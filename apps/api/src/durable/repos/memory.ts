@@ -1,0 +1,272 @@
+import type { MemoryFile, MemoryFileSummary, MemoryRevision, MemoryTree } from "@shiguang/shared";
+import { newId, toIso } from "@shiguang/shared";
+import { markdownTitle } from "../../lib/text";
+
+interface MemoryRow extends Record<string, SqlStorageValue> {
+  path: string;
+  folder: string;
+  title: string;
+  content_md: string;
+  version: number;
+  updated_by: string;
+  updated_at: number;
+}
+
+interface RevisionRow extends Record<string, SqlStorageValue> {
+  id: string;
+  prev_md: string | null;
+  next_md: string | null;
+  source_run_id: string | null;
+  created_at: number;
+}
+
+export const MEMORY_INDEX_PATH = "MEMORY.md";
+export const INSTRUCTIONS_PATH = "instructions/instructions.md";
+
+const folderOf = (path: string): string => {
+  const slash = path.lastIndexOf("/");
+  return slash === -1 ? "" : path.slice(0, slash);
+};
+
+const titleOf = (path: string, content: string): string => {
+  const heading = markdownTitle(content, "");
+  if (heading) return heading;
+  const name = path.split("/").pop() ?? path;
+  return name.replace(/\.md$/i, "");
+};
+
+const mapSummary = (row: {
+  path: string;
+  title: string;
+  updated_at: number;
+}): MemoryFileSummary => ({
+  path: row.path,
+  title: row.title,
+  updated_at: toIso(row.updated_at)!,
+});
+
+const mapRevision = (row: RevisionRow): MemoryRevision => ({
+  id: row.id,
+  prev_md: row.prev_md,
+  next_md: row.next_md,
+  source_run_id: row.source_run_id,
+  created_at: toIso(row.created_at)!,
+});
+
+export const seedMemoryFiles = (sql: SqlStorage, now: number): void => {
+  const memoryIndex = `# 记忆索引
+
+> 这是「拾光」的长期记忆总目录，由夜间 Dreaming 增量维护，你随时可以手动修改。
+
+## 关于我
+- （等待第一次整理）
+
+## 长期关注
+- （尚未归纳）
+
+## 重要的人与事
+- （尚未归纳）
+`;
+  const instructions = `# 助手行为准则
+
+- 你是用户长期共处的个人智能体，语气克制、具体、像一位可靠的朋友。
+- 默认安静：定时器或 Dreaming 醒来时，如果没有真正值得打扰用户的事，调用 stay_silent 结束，不发废话。
+- 时光回廊是只读事实源，绝不修改、删除或「美化」用户的原始记录。
+- 对外发邮件等真实副作用必须通过 defer 审批，绝不擅自执行。
+- 写入记忆时保持精炼，只沉淀长期有效的偏好、关系、项目与结论，不抄流水账。
+- 回答时优先引用记忆和回廊中的具体事实，而不是泛泛而谈。
+`;
+  const rows: Array<[string, string]> = [
+    [MEMORY_INDEX_PATH, memoryIndex],
+    [INSTRUCTIONS_PATH, instructions],
+  ];
+  for (const [path, content] of rows) {
+    sql.exec(
+      `INSERT OR IGNORE INTO memory_files (path, folder, title, content_md, version, updated_by, updated_at)
+       VALUES (?, ?, ?, ?, 1, 'system', ?)`,
+      path,
+      folderOf(path),
+      titleOf(path, content),
+      content,
+      now,
+    );
+  }
+};
+
+export const listMemoryFiles = (sql: SqlStorage): MemoryFileSummary[] =>
+  sql
+    .exec<{ path: string; title: string; updated_at: number }>(
+      `SELECT path, title, updated_at FROM memory_files ORDER BY folder, path`,
+    )
+    .toArray()
+    .map(mapSummary);
+
+export const getMemoryTree = (sql: SqlStorage): MemoryTree => {
+  const rows = sql
+    .exec<{ path: string; folder: string; title: string; updated_at: number }>(
+      `SELECT path, folder, title, updated_at FROM memory_files ORDER BY folder, path`,
+    )
+    .toArray();
+  const folders = new Map<string, MemoryFileSummary[]>();
+  for (const row of rows) {
+    if (row.path === MEMORY_INDEX_PATH) continue;
+    const name = row.folder || "其他";
+    const files = folders.get(name) ?? [];
+    files.push(mapSummary(row));
+    folders.set(name, files);
+  }
+  return {
+    core_index_path: MEMORY_INDEX_PATH,
+    folders: [...folders.entries()]
+      .sort(([a], [b]) => {
+        if (a === "instructions") return -1;
+        if (b === "instructions") return 1;
+        return a.localeCompare(b, "zh-CN");
+      })
+      .map(([name, files]) => ({ name, files })),
+  };
+};
+
+export const getMemoryRow = (sql: SqlStorage, path: string): MemoryRow | null =>
+  sql.exec<MemoryRow>(`SELECT * FROM memory_files WHERE path = ?`, path).toArray()[0] ?? null;
+
+export const getMemoryFile = (sql: SqlStorage, path: string): MemoryFile | null => {
+  const row = getMemoryRow(sql, path);
+  if (!row) return null;
+  const revisions = sql
+    .exec<RevisionRow>(
+      `SELECT id, prev_md, next_md, source_run_id, created_at
+         FROM memory_revisions WHERE file_path = ? ORDER BY created_at DESC LIMIT 10`,
+      path,
+    )
+    .toArray()
+    .map(mapRevision);
+  return {
+    path: row.path,
+    folder: row.folder,
+    title: row.title,
+    content_md: row.content_md,
+    version: row.version,
+    updated_by: row.updated_by,
+    updated_at: toIso(row.updated_at)!,
+    revisions,
+  };
+};
+
+const insertRevision = (
+  sql: SqlStorage,
+  path: string,
+  prev: string | null,
+  next: string | null,
+  sourceRunId: string | null,
+  now: number,
+): void => {
+  sql.exec(
+    `INSERT INTO memory_revisions (id, file_path, prev_md, next_md, source_run_id, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    newId("rev"),
+    path,
+    prev,
+    next,
+    sourceRunId,
+    now,
+  );
+};
+
+export const saveMemoryFileByUser = (
+  sql: SqlStorage,
+  input: { path: string; contentMd: string; expectedVersion: number },
+  now: number,
+): { file: MemoryFile } | { conflict: MemoryFile } => {
+  const row = getMemoryRow(sql, input.path);
+  if (!row) throw new Error("记忆文件不存在");
+  if (row.version !== input.expectedVersion) {
+    return { conflict: getMemoryFile(sql, input.path)! };
+  }
+  sql.exec(
+    `UPDATE memory_files
+        SET content_md = ?, title = ?, version = version + 1, updated_by = 'user', updated_at = ?
+      WHERE path = ? AND version = ?`,
+    input.contentMd,
+    titleOf(input.path, input.contentMd),
+    now,
+    input.path,
+    input.expectedVersion,
+  );
+  insertRevision(sql, input.path, row.content_md, input.contentMd, null, now);
+  return { file: getMemoryFile(sql, input.path)! };
+};
+
+export interface MemoryWriteOp {
+  path: string;
+  content_md: string;
+  title?: string;
+}
+
+export const writeMemoryFileByAgent = (
+  sql: SqlStorage,
+  op: MemoryWriteOp,
+  actor: string,
+  sourceRunId: string | null,
+  now: number,
+): void => {
+  const existing = getMemoryRow(sql, op.path);
+  const title = op.title ?? titleOf(op.path, op.content_md);
+  if (existing) {
+    if (existing.content_md === op.content_md) return;
+    sql.exec(
+      `UPDATE memory_files
+          SET content_md = ?, title = ?, version = version + 1, updated_by = ?, updated_at = ?
+        WHERE path = ?`,
+      op.content_md,
+      title,
+      actor,
+      now,
+      op.path,
+    );
+    insertRevision(sql, op.path, existing.content_md, op.content_md, sourceRunId, now);
+    return;
+  }
+  sql.exec(
+    `INSERT INTO memory_files (path, folder, title, content_md, version, updated_by, updated_at)
+     VALUES (?, ?, ?, ?, 1, ?, ?)`,
+    op.path,
+    folderOf(op.path),
+    title,
+    op.content_md,
+    actor,
+    now,
+  );
+  insertRevision(sql, op.path, null, op.content_md, sourceRunId, now);
+};
+
+export const deleteMemoryFile = (
+  sql: SqlStorage,
+  path: string,
+  actor: string,
+  sourceRunId: string | null,
+  now: number,
+): boolean => {
+  const existing = getMemoryRow(sql, path);
+  if (!existing) return false;
+  sql.exec(`DELETE FROM memory_files WHERE path = ?`, path);
+  insertRevision(sql, path, existing.content_md, null, sourceRunId, now);
+  void actor;
+  return true;
+};
+
+export const hasMemoryFile = (sql: SqlStorage, path: string): boolean =>
+  Boolean(getMemoryRow(sql, path));
+
+export const memoryRevisionsForRun = (
+  sql: SqlStorage,
+  runId: string,
+): Array<{ path: string; prev_md: string | null; next_md: string | null }> =>
+  sql
+    .exec<{ file_path: string; prev_md: string | null; next_md: string | null }>(
+      `SELECT file_path, prev_md, next_md FROM memory_revisions
+        WHERE source_run_id = ? ORDER BY created_at`,
+      runId,
+    )
+    .toArray()
+    .map((row) => ({ path: row.file_path, prev_md: row.prev_md, next_md: row.next_md }));

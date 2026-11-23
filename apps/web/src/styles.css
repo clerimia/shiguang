@@ -1,0 +1,235 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans:
+    "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", system-ui,
+    sans-serif;
+  --font-serif: "Noto Serif SC", "Songti SC", "STSong", "Source Han Serif SC", Georgia, serif;
+
+  --color-paper: #f7f1e8;
+  --color-paper-deep: #efe6d7;
+  --color-paper-card: #fffdf8;
+  --color-line: #e4d8c6;
+  --color-line-strong: #d3c2aa;
+
+  --color-ink: #2a241d;
+  --color-ink-soft: #574c3f;
+  --color-ink-mute: #8a7c69;
+  --color-ink-faint: #b3a593;
+
+  --color-amber: #b8742a;
+  --color-amber-soft: #e9cba3;
+  --color-amber-wash: #f6e8d5;
+
+  --color-moss: #5f6f52;
+  --color-moss-wash: #e5e9de;
+
+  --color-clay: #a9563f;
+
+  --radius-card: 1.25rem;
+  --shadow-card: 0 1px 2px rgb(74 61 44 / 0.04), 0 12px 32px -18px rgb(74 61 44 / 0.28);
+  --shadow-float: 0 2px 6px rgb(74 61 44 / 0.08), 0 24px 48px -24px rgb(74 61 44 / 0.35);
+}
+
+@layer base {
+  html {
+    color-scheme: light;
+  }
+
+  body {
+    min-height: 100dvh;
+    background-color: var(--color-paper);
+    background-image:
+      radial-gradient(60rem 40rem at 88% -10%, rgb(233 203 163 / 0.45), transparent 60%),
+      radial-gradient(48rem 36rem at -10% 100%, rgb(196 205 183 / 0.35), transparent 62%);
+    background-attachment: fixed;
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background: var(--color-amber-soft);
+    color: var(--color-ink);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-amber);
+    outline-offset: 2px;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-line-strong) transparent;
+  }
+}
+
+@layer components {
+  .card {
+    @apply rounded-[var(--radius-card)] border border-line/80 bg-paper-card/85 shadow-[var(--shadow-card)] backdrop-blur-sm;
+  }
+
+  .btn {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-full px-4 py-2 text-sm font-medium transition-all duration-150 select-none disabled:pointer-events-none disabled:opacity-45;
+  }
+
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-full bg-ink px-4 py-2 text-sm font-medium text-paper-card transition-all duration-150 select-none hover:bg-ink-soft active:scale-[0.985] disabled:pointer-events-none disabled:opacity-45;
+  }
+
+  .btn-ghost {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-full border border-line bg-transparent px-4 py-2 text-sm font-medium text-ink-soft transition-all duration-150 select-none hover:border-line-strong hover:bg-paper-deep/60 disabled:pointer-events-none disabled:opacity-45;
+  }
+
+  .btn-amber {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-full bg-amber px-4 py-2 text-sm font-medium text-white transition-all duration-150 select-none hover:bg-[#a5661f] active:scale-[0.985] disabled:pointer-events-none disabled:opacity-45;
+  }
+
+  .input {
+    @apply w-full rounded-xl border border-line bg-paper-card/80 px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-faint focus:border-amber-soft focus:bg-paper-card focus:outline-none;
+  }
+
+  .label {
+    @apply mb-1.5 block text-xs font-medium tracking-wide text-ink-mute;
+  }
+
+  .chip {
+    @apply inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium;
+  }
+
+  .rail-link {
+    @apply flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm text-ink-soft transition-colors hover:bg-paper-deep/70 hover:text-ink;
+  }
+
+  .rail-link-active {
+    @apply bg-paper-card text-ink shadow-[var(--shadow-card)];
+  }
+
+  .prose-shiguang {
+    @apply text-[15px] leading-7 text-ink-soft;
+  }
+
+  .prose-shiguang h1,
+  .prose-shiguang h2,
+  .prose-shiguang h3 {
+    @apply mt-4 mb-2 font-serif font-semibold text-ink;
+  }
+
+  .prose-shiguang h1 {
+    @apply text-xl;
+  }
+
+  .prose-shiguang h2 {
+    @apply text-lg;
+  }
+
+  .prose-shiguang h3 {
+    @apply text-base;
+  }
+
+  .prose-shiguang p {
+    @apply my-2;
+  }
+
+  .prose-shiguang ul {
+    @apply my-2 list-disc pl-5;
+  }
+
+  .prose-shiguang ol {
+    @apply my-2 list-decimal pl-5;
+  }
+
+  .prose-shiguang li {
+    @apply my-1;
+  }
+
+  .prose-shiguang code {
+    @apply rounded bg-paper-deep px-1.5 py-0.5 text-[13px] text-clay;
+  }
+
+  .prose-shiguang pre {
+    @apply my-3 overflow-x-auto rounded-xl bg-ink px-4 py-3 text-[13px] text-paper;
+  }
+
+  .prose-shiguang pre code {
+    @apply bg-transparent p-0 text-paper;
+  }
+
+  .prose-shiguang blockquote {
+    @apply my-3 border-l-2 border-amber-soft pl-4 text-ink-mute;
+  }
+
+  .prose-shiguang a {
+    @apply text-amber underline decoration-amber-soft underline-offset-2;
+  }
+
+  .prose-shiguang table {
+    @apply my-3 w-full border-collapse text-sm;
+  }
+
+  .prose-shiguang th,
+  .prose-shiguang td {
+    @apply border-b border-line px-2 py-1.5 text-left;
+  }
+
+  .prose-shiguang hr {
+    @apply my-5 border-line;
+  }
+}
+
+@layer utilities {
+  .font-display {
+    font-family: var(--font-serif);
+  }
+
+  .safe-bottom {
+    padding-bottom: max(env(safe-area-inset-bottom), 0.5rem);
+  }
+
+  .no-scrollbar {
+    scrollbar-width: none;
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes breathe {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.animate-rise {
+  animation: rise 0.35s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-breathe {
+  animation: breathe 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-rise,
+  .animate-breathe {
+    animation: none;
+  }
+}

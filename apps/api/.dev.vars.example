@@ -1,0 +1,22 @@
+# Copy to .dev.vars and fill in. Never commit .dev.vars.
+APP_PASSCODE=shiguang
+SESSION_SECRET=replace-with-32-random-bytes
+
+# Leave empty to run the deterministic mock model locally.
+ANTHROPIC_API_KEY=
+# Optional OpenAI-compatible gateway (e.g. DeepSeek, Kimi, GLM).
+# Set LLM_PROVIDER=openai together with LLM_API_KEY and LLM_BASE_URL.
+LLM_PROVIDER=anthropic
+LLM_API_KEY=
+LLM_MODEL=
+LLM_BASE_URL=
+
+# Tier 2 email delivery. Without a key, sends are simulated in dev.
+RESEND_API_KEY=
+# Tier 0 web search (optional).
+TAVILY_API_KEY=
+
+# Run Workflows inline instead of dispatching Cloudflare Workflows
+# (useful on the Workers Free plan; see wrangler.jsonc).
+USE_WORKFLOWS=true
+TIMEZONE=Asia/Shanghai

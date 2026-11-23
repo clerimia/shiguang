@@ -1,0 +1,147 @@
+import { clsx, type ClassValue } from "clsx";
+import { twMerge } from "tailwind-merge";
+
+export const cn = (...inputs: ClassValue[]): string => twMerge(clsx(inputs));
+
+const timeFormatter = new Intl.DateTimeFormat("zh-CN", {
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+
+const dayFormatter = new Intl.DateTimeFormat("zh-CN", {
+  month: "long",
+  day: "numeric",
+});
+
+const weekdayFormatter = new Intl.DateTimeFormat("zh-CN", { weekday: "long" });
+
+export const formatTime = (iso: string): string => timeFormatter.format(new Date(iso));
+
+export const formatDate = (iso: string): string => {
+  const date = new Date(iso);
+  const now = new Date();
+  const sameYear = date.getFullYear() === now.getFullYear();
+  return sameYear
+    ? `${dayFormatter.format(date)} ${weekdayFormatter.format(date)}`
+    : new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "long", day: "numeric" }).format(
+        date,
+      );
+};
+
+export const formatDateTime = (iso: string): string => `${formatDate(iso)} ${formatTime(iso)}`;
+
+export const dayKey = (iso: string): string => {
+  const date = new Date(iso);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(
+    date.getDate(),
+  ).padStart(2, "0")}`;
+};
+
+export const dayLabel = (key: string): string => {
+  const today = dayKey(new Date().toISOString());
+  const yesterday = dayKey(new Date(Date.now() - 86_400_000).toISOString());
+  if (key === today) return "今天";
+  if (key === yesterday) return "昨天";
+  const [year, month, day] = key.split("-").map(Number);
+  const date = new Date(year ?? 1970, (month ?? 1) - 1, day ?? 1);
+  return `${dayFormatter.format(date)} ${weekdayFormatter.format(date)}`;
+};
+
+export const groupByDay = <T extends { created_at: string }>(
+  items: T[],
+): Array<{ key: string; label: string; items: T[] }> => {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const key = dayKey(item.created_at);
+    const list = groups.get(key) ?? [];
+    list.push(item);
+    groups.set(key, list);
+  }
+  return [...groups.entries()].map(([key, list]) => ({ key, label: dayLabel(key), items: list }));
+};
+
+export const timeAgo = (iso: string, now = Date.now()): string => {
+  const diff = now - new Date(iso).getTime();
+  if (diff < 60_000) return "刚刚";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  if (diff < 7 * 86_400_000) return `${Math.floor(diff / 86_400_000)} 天前`;
+  return formatDate(iso);
+};
+
+export const statusLabel = (status: string): string => {
+  switch (status) {
+    case "running":
+      return "进行中";
+    case "waiting_approval":
+      return "等待确认";
+    case "done":
+      return "已完成";
+    case "failed":
+      return "失败";
+    case "cancelled":
+      return "已中止";
+    case "pending":
+      return "排队中";
+    case "processing":
+      return "处理中";
+    case "dropped":
+      return "已丢弃";
+    case "silent":
+      return "静默";
+    case "deferred":
+      return "已挂起";
+    case "sent":
+      return "已投递";
+    case "approved":
+      return "已批准";
+    case "rejected":
+      return "已拒绝";
+    case "expired":
+      return "已过期";
+    case "follow_up":
+      return "跟进";
+    case "schedule":
+      return "日程";
+    default:
+      return status;
+  }
+};
+
+export const statusTone = (status: string): string => {
+  switch (status) {
+    case "running":
+    case "started":
+    case "processing":
+      return "bg-amber-wash text-amber";
+    case "waiting_approval":
+    case "deferred":
+    case "pending":
+      return "bg-[#f3ead9] text-[#946a2c]";
+    case "done":
+    case "sent":
+    case "approved":
+      return "bg-moss-wash text-moss";
+    case "failed":
+    case "cancelled":
+    case "rejected":
+      return "bg-[#f5e2dc] text-clay";
+    case "silent":
+    case "dropped":
+    case "expired":
+      return "bg-paper-deep text-ink-mute";
+    default:
+      return "bg-paper-deep text-ink-mute";
+  }
+};
+
+export const firstLine = (value: string, limit = 60): string => {
+  const line = value.split("\n").find((item) => item.trim().length > 0) ?? value;
+  return line.length > limit ? `${line.slice(0, limit - 1)}…` : line;
+};
+
+export const shortPath = (path: string): string => path.replace(/\.md$/, "");
+
+export const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));

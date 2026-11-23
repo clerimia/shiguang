@@ -1,0 +1,19 @@
+{
+  "name": "拾光 ShiGuang",
+  "short_name": "拾光",
+  "description": "把生活与灵感的碎片交给一个安静、可控、常驻的个人智能体。",
+  "lang": "zh-CN",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f7f1e8",
+  "theme_color": "#f7f1e8",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

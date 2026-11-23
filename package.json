@@ -1,0 +1,40 @@
+{
+  "name": "shiguang",
+  "version": "0.1.0",
+  "private": true,
+  "description": "拾光 — an always-on personal agent with a zero-agent capture corridor",
+  "packageManager": "pnpm@9.15.0",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @shiguang/web build && concurrently -k -n api,web -c cyan,magenta \"pnpm --filter @shiguang/api dev\" \"pnpm --filter @shiguang/web dev\"",
+    "dev:api": "pnpm --filter @shiguang/api dev",
+    "dev:web": "pnpm --filter @shiguang/web dev",
+    "build": "pnpm --filter @shiguang/web build && pnpm --filter @shiguang/api build",
+    "deploy": "pnpm build && pnpm --filter @shiguang/api deploy",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "pnpm -r test",
+    "test:api": "pnpm --filter @shiguang/api test",
+    "test:web": "pnpm --filter @shiguang/web test",
+    "clean": "pnpm -r clean && rimraf node_modules apps/*/node_modules packages/*/node_modules"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "concurrently": "^10.0.7",
+    "eslint": "^10.15.0",
+    "eslint-config-prettier": "^10.1.8",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "eslint-plugin-react-refresh": "^0.5.8",
+    "globals": "^17.14.0",
+    "prettier": "^3.10.1",
+    "prettier-plugin-tailwindcss": "^0.8.1",
+    "rimraf": "^6.1.4",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.73.0"
+  }
+}

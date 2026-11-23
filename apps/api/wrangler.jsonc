@@ -1,0 +1,54 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "shiguang-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+  },
+  "vars": {
+    "AGENT_MODEL": "claude-sonnet-5-5",
+    "EMAIL_PROVIDER": "resend",
+    "EMAIL_FROM": "ShiGuang <hello@example.com>",
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "USER_HUB",
+        "class_name": "UserHub",
+      },
+    ],
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["UserHub"],
+    },
+  ],
+  "r2_buckets": [
+    {
+      "binding": "MEDIA",
+      "bucket_name": "shiguang-media",
+    },
+  ],
+  // Cloudflare Workflows require the Workers Paid plan. On the Free plan,
+  // remove this block and set USE_WORKFLOWS=false to run tasks inline in the DO.
+  "workflows": [
+    {
+      "name": "shiguang-task",
+      "binding": "TASK_WORKFLOW",
+      "class_name": "TaskWorkflow",
+    },
+    {
+      "name": "shiguang-dreaming",
+      "binding": "DREAMING_WORKFLOW",
+      "class_name": "DreamingWorkflow",
+    },
+  ],
+  "assets": {
+    "directory": "../web/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+  },
+}
