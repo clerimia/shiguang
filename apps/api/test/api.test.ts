@@ -594,6 +594,125 @@ describe("dreaming commit", () => {
 });
 
 describe("schema migration", () => {
+  it("upgrades a v1 database that already holds sessions and messages", async () => {
+    const typedEnv = env as unknown as Env;
+    const stub = typedEnv.USER_HUB.get(typedEnv.USER_HUB.idFromName("legacy-v1"));
+
+    const outcome = await runInDurableObject(stub, (_instance, state) => {
+      const sql = state.storage.sql;
+      const now = Date.now();
+
+      // Rebuild the pre-v2 shape of the tables migration 2 rewrites.
+      for (const table of ["session_messages", "sessions", "outbox", "routines", "run_traces"]) {
+        sql.exec(`DROP TABLE ${table}`);
+      }
+      sql.exec(
+        `CREATE TABLE sessions (
+          id TEXT PRIMARY KEY,
+          kind TEXT NOT NULL CHECK (kind IN ('main_chat','task','routine_run','dreaming')),
+          routine_id TEXT,
+          workflow_id TEXT,
+          title TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'running'
+            CHECK (status IN ('running','waiting_approval','done','failed','cancelled')),
+          source_thread_ids_json TEXT NOT NULL DEFAULT '[]',
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        )`,
+      );
+      sql.exec(
+        `CREATE TABLE session_messages (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES sessions(id),
+          role TEXT NOT NULL CHECK (role IN ('user','assistant','tool','step','system')),
+          step_name TEXT,
+          content_json TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        )`,
+      );
+      sql.exec(
+        `CREATE TABLE outbox (
+          id TEXT PRIMARY KEY,
+          target_channel TEXT NOT NULL,
+          render_type TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          dispatch_status TEXT NOT NULL DEFAULT 'pending' CHECK (dispatch_status IN ('pending','sent')),
+          created_at INTEGER NOT NULL
+        )`,
+      );
+      sql.exec(
+        `CREATE TABLE routines (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          prompt TEXT NOT NULL,
+          cron_expr TEXT NOT NULL,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          next_run_at INTEGER,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        )`,
+      );
+      sql.exec(
+        `CREATE TABLE run_traces (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          trigger_source TEXT NOT NULL,
+          batched_event_count INTEGER NOT NULL DEFAULT 0,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          tokens_used INTEGER NOT NULL DEFAULT 0,
+          outcome TEXT NOT NULL CHECK (outcome IN ('sent','silent','deferred','failed')),
+          created_at INTEGER NOT NULL
+        )`,
+      );
+      sql.exec(
+        `INSERT INTO sessions
+          (id, kind, title, status, source_thread_ids_json, created_at, updated_at)
+         VALUES ('legacy-run', 'routine_run', '旧任务', 'done', '[]', ?, ?)`,
+        now,
+        now,
+      );
+      sql.exec(
+        `INSERT INTO session_messages
+          (id, session_id, role, content_json, created_at)
+         VALUES ('legacy-msg', 'legacy-run', 'assistant', '[]', ?)`,
+        now,
+      );
+      sql.exec("DELETE FROM schema_migrations WHERE version >= 2");
+
+      migrate(sql);
+
+      const session = sql
+        .exec<Record<string, SqlStorageValue>>("SELECT * FROM sessions WHERE id = 'legacy-run'")
+        .toArray()[0];
+      const messages = sql
+        .exec<{ session_id: string } & Record<string, SqlStorageValue>>(
+          "SELECT session_id FROM session_messages WHERE id = 'legacy-msg'",
+        )
+        .toArray();
+      const versions = sql
+        .exec<{ version: number } & Record<string, SqlStorageValue>>(
+          "SELECT version FROM schema_migrations ORDER BY version",
+        )
+        .toArray()
+        .map((row) => row.version);
+      const foreignKeyTarget = sql
+        .exec<{ table: string } & Record<string, SqlStorageValue>>(
+          "PRAGMA foreign_key_list(session_messages)",
+        )
+        .toArray()[0]?.table;
+
+      return { session, messages, versions, foreignKeyTarget };
+    });
+
+    expect(outcome.session?.kind).toBe("task");
+    expect(outcome.session?.source).toBe("routine_schedule");
+    expect(outcome.session?.trigger_type).toBe("system");
+    expect(outcome.messages).toHaveLength(1);
+    expect(outcome.messages[0]?.session_id).toBe("legacy-run");
+    expect(outcome.versions).toEqual([1, 2, 3]);
+    expect(outcome.foreignKeyTarget).toBe("sessions");
+  });
+
   it("rewrites stale assistant instructions and leaves other files alone", async () => {
     const typedEnv = env as unknown as Env;
     const stub = typedEnv.USER_HUB.get(typedEnv.USER_HUB.idFromName("owner"));

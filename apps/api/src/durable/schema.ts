@@ -163,6 +163,17 @@ const SESSIONS_V2 = `CREATE TABLE sessions_v2 (
   updated_at INTEGER NOT NULL
 )`;
 
+// References sessions_v2 so the parent can be dropped while this table holds
+// rows; renaming sessions_v2 to sessions rewrites the reference.
+const SESSION_MESSAGES_V2 = `CREATE TABLE session_messages_v2 (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES sessions_v2(id),
+  role TEXT NOT NULL CHECK (role IN ('user','assistant','tool','step','system')),
+  step_name TEXT,
+  content_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+)`;
+
 const OUTBOX_V2 = `CREATE TABLE outbox_v2 (
   id TEXT PRIMARY KEY,
   target_channel TEXT NOT NULL,
@@ -319,9 +330,24 @@ const MIGRATIONS: Migration[] = [
               updated_at
          FROM sessions`,
     );
+    // session_messages references sessions. Durable Object SQLite enforces
+    // foreign keys, and DROP TABLE deletes the parent's rows first, so the
+    // child table is rebuilt alongside the parent.
+    sql.exec(SESSION_MESSAGES_V2);
+    sql.exec(
+      `INSERT INTO session_messages_v2
+        (id, session_id, role, step_name, content_json, created_at)
+       SELECT id, session_id, role, step_name, content_json, created_at
+         FROM session_messages`,
+    );
+    sql.exec(`DROP TABLE session_messages`);
     sql.exec(`DROP TABLE sessions`);
     sql.exec(`ALTER TABLE sessions_v2 RENAME TO sessions`);
+    sql.exec(`ALTER TABLE session_messages_v2 RENAME TO session_messages`);
     sql.exec(`CREATE INDEX IF NOT EXISTS idx_sessions_kind ON sessions(kind, created_at DESC)`);
+    sql.exec(
+      `CREATE INDEX IF NOT EXISTS idx_messages_session ON session_messages(session_id, created_at)`,
+    );
 
     sql.exec(OUTBOX_V2);
     const legacyRows = sql
