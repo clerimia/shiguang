@@ -120,7 +120,7 @@ CLAUDE.md                   指向本索引
 - 外部副作用（邮件等）必须走审批；不要绕过 `approvals`。
 - `.dev.vars`、`.wrangler/`、`dist/` 不提交；不要提交任何密钥。
 - 回廊记录没有「已移交」状态；「和拾光聊聊」只带入引用，不直接发送（见 [DESIGN.md](DESIGN.md) §6）。
-- 当前无 License；部署与 Cloudflare 计划、模型供应商等未决事项见 [docs/ROADMAP.md](docs/ROADMAP.md)。
+- 当前无 License；部署与 Cloudflare 计划、模型供应商等未决事项见 GitHub Issues。
 
 ---
 
