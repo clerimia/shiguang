@@ -15,7 +15,7 @@ pnpm dev
 
 ## 修改前
 
-1. 先读 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与相关 ADR，确认改动落在正确的层。
+1. 先读 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，确认改动落在正确的层。
 2. 涉及产品行为时，先对照 [docs/PRD-MVP.md](docs/PRD-MVP.md) 与 [docs/HLD-MVP.md](docs/HLD-MVP.md)。
 3. 新的跨端数据形状，先改 `packages/shared/src/contracts.ts`，再改 API 与前端。
 
