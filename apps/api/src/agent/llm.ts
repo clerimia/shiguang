@@ -3,6 +3,7 @@ import type { AgentMessage, LlmAdapter, LlmRequest, LlmTurn, ToolCall } from "./
 
 const ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-5-5";
 const OPENAI_DEFAULT_MODEL = "gpt-4.1-mini";
+const DEFAULT_MAX_OUTPUT_TOKENS = 1800;
 
 const trimBase = (url: string): string => url.replace(/\/+$/, "");
 
@@ -73,6 +74,7 @@ const anthropicAdapter = (
   apiKey: string,
   baseUrl: string | undefined,
   model: string,
+  maxOutputTokens: number,
 ): LlmAdapter => ({
   name: "anthropic",
   isMock: false,
@@ -87,7 +89,7 @@ const anthropicAdapter = (
       signal: AbortSignal.timeout(90_000),
       body: JSON.stringify({
         model,
-        max_tokens: 1800,
+        max_tokens: maxOutputTokens,
         system: request.system,
         messages: toAnthropicMessages(request.messages),
         tools: request.tools.map((tool) => ({
@@ -160,7 +162,12 @@ const toOpenAiMessages = (request: LlmRequest): unknown[] => [
   }),
 ];
 
-const openAiAdapter = (apiKey: string, baseUrl: string, model: string): LlmAdapter => ({
+const openAiAdapter = (
+  apiKey: string,
+  baseUrl: string,
+  model: string,
+  maxOutputTokens: number,
+): LlmAdapter => ({
   name: "openai-compatible",
   isMock: false,
   async complete(request: LlmRequest): Promise<LlmTurn> {
@@ -173,6 +180,7 @@ const openAiAdapter = (apiKey: string, baseUrl: string, model: string): LlmAdapt
       signal: AbortSignal.timeout(90_000),
       body: JSON.stringify({
         model,
+        max_tokens: maxOutputTokens,
         messages: toOpenAiMessages(request),
         tools: request.tools.map((tool) => ({
           type: "function",
@@ -209,15 +217,23 @@ interface MockStep {
   args?: Record<string, unknown>;
 }
 
+interface MockReport {
+  kind?: string;
+  summary?: string;
+  user_facing_message?: string;
+}
+
 const MOCK_DIRECTIVE = /\[mock\]\s*(\{[\s\S]*\})/;
+
+const MOCK_DONE_TEXT = "（模拟模型）已按指令完成全部工具调用。";
 
 /**
  * The mock can be driven deterministically from a user message so integration
  * tests can exercise tool-driven behaviour without a real model. A message
  * starting with `[mock]{...}` is parsed as a list of tool calls to run, one per
- * turn; the model answers with plain text once they are exhausted.
+ * turn; once they are exhausted the mock closes the run with `report_result`.
  */
-const parseMockDirective = (text: string): MockStep[] | null => {
+const parseMockDirective = (text: string): { steps: MockStep[]; report: MockReport } | null => {
   const match = text.match(MOCK_DIRECTIVE);
   const raw = match?.[1];
   if (!raw) return null;
@@ -226,10 +242,15 @@ const parseMockDirective = (text: string): MockStep[] | null => {
       tool?: string;
       args?: Record<string, unknown>;
       tools?: MockStep[];
+      report?: MockReport;
     };
-    if (Array.isArray(parsed.tools) && parsed.tools.length > 0) return parsed.tools;
-    if (parsed.tool) return [{ tool: parsed.tool, args: parsed.args ?? {} }];
-    return null;
+    const steps = Array.isArray(parsed.tools)
+      ? parsed.tools
+      : parsed.tool
+        ? [{ tool: parsed.tool, args: parsed.args ?? {} }]
+        : [];
+    if (steps.length === 0 && !parsed.report) return null;
+    return { steps, report: parsed.report ?? {} };
   } catch {
     return null;
   }
@@ -249,11 +270,23 @@ const mockAdapter = (): LlmAdapter => ({
       const completed = request.messages
         .slice(lastUserIndex + 1)
         .filter((message) => message.role === "tool").length;
-      const step = directive[completed];
+      const step = directive.steps[completed];
       if (!step) {
         return {
-          text: "（模拟模型）已按指令完成全部工具调用。",
-          toolCalls: [],
+          text: "",
+          toolCalls: [
+            {
+              id: `mock_${crypto.randomUUID()}`,
+              name: "report_result",
+              arguments: {
+                kind: directive.report.kind ?? "success",
+                summary: directive.report.summary ?? MOCK_DONE_TEXT,
+                ...(directive.report.user_facing_message !== undefined
+                  ? { user_facing_message: directive.report.user_facing_message }
+                  : { user_facing_message: MOCK_DONE_TEXT }),
+              },
+            },
+          ],
           inputTokens: 0,
           outputTokens: 0,
         };
@@ -271,15 +304,18 @@ const mockAdapter = (): LlmAdapter => ({
         outputTokens: 0,
       };
     }
-    const isQuietWakeup = request.system.includes("会话类型：定时唤醒");
+    const isQuietWakeup = request.system.includes("会话类型：周期例程运行");
     if (isQuietWakeup) {
       return {
         text: "",
         toolCalls: [
           {
             id: `mock_${crypto.randomUUID()}`,
-            name: "stay_silent",
-            arguments: { reason: "模拟模型：定时唤醒默认安静结束" },
+            name: "report_result",
+            arguments: {
+              kind: "success",
+              summary: "定时唤醒后没有需要打扰用户的事。",
+            },
           },
         ],
         inputTokens: 0,
@@ -288,23 +324,45 @@ const mockAdapter = (): LlmAdapter => ({
     }
     const isTask = request.system.includes("会话类型：后台任务");
     const isHandoff = said.includes("移交");
-    const text = isTask
+    const spoken = isTask
       ? `任务已处理完毕（模拟模式）。\n\n> 当前没有配置真实模型，这是一条可验证链路的占位结果。`
       : `我在。${isHandoff ? "已收到你从回廊移交的线索。" : ""}\n\n${
           said ? `你刚才说：「${said.slice(0, 120)}」` : ""
         }\n\n> 现在是本地模拟模型。在 \`.dev.vars\` 中配置 \`ANTHROPIC_API_KEY\`（或 OpenAI 兼容网关）后，我会进行真实推理并调用工具。`;
-    return { text, toolCalls: [], inputTokens: 0, outputTokens: 0 };
+    return {
+      text: "",
+      toolCalls: [
+        {
+          id: `mock_${crypto.randomUUID()}`,
+          name: "report_result",
+          arguments: { kind: "success", summary: spoken, user_facing_message: spoken },
+        },
+      ],
+      inputTokens: 0,
+      outputTokens: 0,
+    };
   },
 });
 
-export const createLlm = (env: Env): LlmAdapter => {
+export interface LlmOptions {
+  model?: string;
+  maxOutputTokens?: number;
+}
+
+export const createLlm = (env: Env, options: LlmOptions = {}): LlmAdapter => {
   const provider = env.LLM_PROVIDER?.trim().toLowerCase();
-  const model = env.LLM_MODEL?.trim() || env.AGENT_MODEL?.trim();
+  const model = options.model ?? env.LLM_MODEL?.trim() ?? env.AGENT_MODEL?.trim();
+  const maxOutputTokens = options.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
   if (provider === "mock") return mockAdapter();
 
   if (provider === "openai" || env.LLM_BASE_URL) {
     if (env.LLM_API_KEY && env.LLM_BASE_URL) {
-      return openAiAdapter(env.LLM_API_KEY, env.LLM_BASE_URL, model || OPENAI_DEFAULT_MODEL);
+      return openAiAdapter(
+        env.LLM_API_KEY,
+        env.LLM_BASE_URL,
+        model || OPENAI_DEFAULT_MODEL,
+        maxOutputTokens,
+      );
     }
   }
 
@@ -313,6 +371,7 @@ export const createLlm = (env: Env): LlmAdapter => {
       env.ANTHROPIC_API_KEY,
       env.LLM_BASE_URL,
       model || ANTHROPIC_DEFAULT_MODEL,
+      maxOutputTokens,
     );
   }
 

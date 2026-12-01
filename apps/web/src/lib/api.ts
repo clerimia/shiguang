@@ -14,12 +14,18 @@ import type {
   InspectorOverview,
   MemoryFile,
   MemoryTree,
+  OutboxMessage,
+  ProfileSettings,
+  ProfileSettingsResponse,
   Routine,
   RoutineCreateRequest,
+  RoutineDetail,
+  RoutineSetupSession,
   RoutineUpdateRequest,
   Task,
   TaskDetail,
   TaskReplyRequest,
+  TaskSource,
   TaskStatus,
   UpdateAtomRequest,
 } from "@shiguang/shared";
@@ -117,7 +123,8 @@ export const api = {
       { method: "POST", body: input },
     ),
 
-  listTasks: (status?: TaskStatus) => request<{ tasks: Task[] }>(`/api/tasks${qs({ status })}`),
+  listTasks: (filter: { status?: TaskStatus; source?: TaskSource } = {}) =>
+    request<{ tasks: Task[] }>(`/api/tasks${qs({ status: filter.status, source: filter.source })}`),
   createTask: (input: CreateTaskRequest) =>
     request<Task>("/api/tasks", { method: "POST", body: input }),
   taskDetail: (id: string) => request<TaskDetail>(`/api/tasks/${id}`),
@@ -127,12 +134,34 @@ export const api = {
     request<{ ok: boolean; status: string }>(`/api/tasks/${id}/cancel`, { method: "POST" }),
 
   listRoutines: () => request<{ routines: Routine[] }>("/api/routines"),
+  routineDetail: (id: string) => request<RoutineDetail>(`/api/routines/${id}`),
   createRoutine: (input: RoutineCreateRequest) =>
     request<{ routine: Routine }>("/api/routines", { method: "POST", body: input }),
   updateRoutine: (id: string, input: RoutineUpdateRequest) =>
     request<{ routine: Routine }>(`/api/routines/${id}`, { method: "PATCH", body: input }),
   deleteRoutine: (id: string) =>
     request<{ ok: boolean }>(`/api/routines/${id}`, { method: "DELETE" }),
+
+  startRoutineSetup: (text: string) =>
+    request<{ session: RoutineSetupSession }>("/api/routine-setup", {
+      method: "POST",
+      body: { request: text },
+    }),
+  routineSetup: (id: string) =>
+    request<{
+      session: RoutineSetupSession;
+      messages: OutboxMessage[];
+      user_messages: Array<{ id: string; content: string; created_at: string }>;
+    }>(`/api/routine-setup/${id}`),
+  replyRoutineSetup: (id: string, text: string) =>
+    request<AcceptedResponse>(`/api/routine-setup/${id}/reply`, {
+      method: "POST",
+      body: { text, client_event_id: crypto.randomUUID() },
+    }),
+
+  profileSettings: () => request<ProfileSettingsResponse>("/api/profile"),
+  updateProfileSettings: (input: ProfileSettings) =>
+    request<ProfileSettingsResponse>("/api/profile", { method: "PUT", body: input }),
 
   memoryTree: () => request<MemoryTree>("/api/memories"),
   memoryFile: (path: string) => request<MemoryFile>(`/api/memories/file${qs({ path })}`),

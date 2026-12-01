@@ -1,4 +1,4 @@
-import type { InspectorOverview, OutboxCard, RunTrace } from "@shiguang/shared";
+import type { InspectorOverview, OutboxMessage, RunTrace } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
@@ -15,7 +15,7 @@ import { useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { DiffView } from "../components/DiffView";
-import { cardPreview } from "../components/OutboxCardView";
+import { messagePreview } from "../components/MessageView";
 import { useToast } from "../components/toast";
 import { EmptyState, PageHeader, Spinner, StatusPill } from "../components/ui";
 import { api } from "../lib/api";
@@ -71,7 +71,7 @@ const expiryLabel = (iso: string): string => {
   return `${left}后到期`;
 };
 
-const outboxTarget = (card: OutboxCard): { label: string; taskId: string | null } =>
+const outboxTarget = (card: OutboxMessage): { label: string; taskId: string | null } =>
   card.target_channel.startsWith("task:")
     ? { label: "任务", taskId: card.target_channel.slice(5) }
     : { label: "主对话", taskId: null };
@@ -554,7 +554,7 @@ const OutboxDetail = ({ data }: { data: InspectorOverview }) => {
               <span className="ml-auto">{timeAgo(card.created_at)}</span>
             </div>
             <p className="mt-1 line-clamp-2 text-[12px] leading-5 text-foreground/75">
-              {cardPreview(card)}
+              {messagePreview(card)}
             </p>
           </div>
         );
@@ -718,7 +718,7 @@ const InspectorMap = ({
         label={PRIMITIVES.outbox}
         icon={<Send size={14} />}
         value={String(data.stats.pending_outbox)}
-        hint={lastOutbox ? cardPreview(lastOutbox) : "暂无投递"}
+        hint={lastOutbox ? messagePreview(lastOutbox) : "暂无投递"}
         meta={
           data.stats.pending_outbox > 0 ? <NodeStatus tone="warning" text="待投递" /> : undefined
         }

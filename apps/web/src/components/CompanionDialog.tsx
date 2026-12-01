@@ -1,12 +1,13 @@
-import type { Companion } from "@shiguang/shared";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import type { Companion, CostTier, ModelTier } from "@shiguang/shared";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { useToast } from "./toast";
 import { Field, Modal, Spinner } from "./ui";
+import { cn } from "../lib/utils";
 
 interface CompanionDialogProps {
   open: boolean;
@@ -14,6 +15,56 @@ interface CompanionDialogProps {
   companion: Companion | null;
   onClose: () => void;
 }
+
+const MODEL_TIERS: Array<{ value: ModelTier; label: string }> = [
+  { value: "fast", label: "快" },
+  { value: "balanced", label: "均衡" },
+  { value: "deep", label: "深" },
+];
+
+const COST_TIERS: Array<{ value: CostTier; label: string }> = [
+  { value: "economy", label: "省" },
+  { value: "standard", label: "标准" },
+  { value: "premium", label: "足" },
+];
+
+const ChipGroup = <T extends string>({
+  value,
+  options,
+  onChange,
+}: {
+  value: T | null;
+  options: Array<{ value: T; label: string }>;
+  onChange: (value: T | null) => void;
+}) => (
+  <div className="flex flex-wrap gap-1.5">
+    <button
+      type="button"
+      className={cn(
+        "rounded-full px-3 py-1 text-xs transition-colors",
+        value === null ? "bg-white text-foreground" : "text-muted-foreground hover:text-foreground",
+      )}
+      onClick={() => onChange(null)}
+    >
+      跟随默认
+    </button>
+    {options.map((option) => (
+      <button
+        key={option.value}
+        type="button"
+        className={cn(
+          "rounded-full px-3 py-1 text-xs transition-colors",
+          value === option.value
+            ? "bg-white text-foreground"
+            : "text-muted-foreground hover:text-foreground",
+        )}
+        onClick={() => onChange(option.value)}
+      >
+        {option.label}
+      </button>
+    ))}
+  </div>
+);
 
 export const CompanionDialog = (props: CompanionDialogProps) =>
   props.open ? <CompanionForm {...props} /> : null;
@@ -25,15 +76,31 @@ const CompanionForm = ({ open, mode, companion, onClose }: CompanionDialogProps)
   const queryClient = useQueryClient();
   const { toast } = useToast();
 
+  const profile = useQuery({ queryKey: ["profile"], queryFn: api.profileSettings });
+  const [modelTier, setModelTier] = useState<ModelTier | null>(null);
+  const [costTier, setCostTier] = useState<CostTier | null>(null);
+  useEffect(() => {
+    if (!profile.data) return;
+    setModelTier(profile.data.model_tier);
+    setCostTier(profile.data.cost_tier);
+  }, [profile.data]);
+
   const mutation = useMutation({
-    mutationFn: () =>
-      api.updateCompanion({
+    mutationFn: async () => {
+      const updated = await api.updateCompanion({
         name: name.trim(),
         briefing_time: briefingTime,
         quiet_mode: quietMode,
-      }),
+      });
+      await api.updateProfileSettings({
+        model_tier: modelTier,
+        cost_tier: costTier,
+      });
+      return updated;
+    },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
+      void queryClient.invalidateQueries({ queryKey: ["profile"] });
       toast(mode === "onboarding" ? "助手已就位" : "已保存", "success");
       onClose();
     },
@@ -85,6 +152,24 @@ const CompanionForm = ({ open, mode, companion, onClose }: CompanionDialogProps)
         </label>
         <Switch id="quiet-mode" checked={quietMode} onCheckedChange={setQuietMode} />
       </div>
+      {!onboarding && (
+        <>
+          <Field label="模型档">
+            <ChipGroup
+              value={modelTier}
+              options={MODEL_TIERS}
+              onChange={(value) => setModelTier(value)}
+            />
+          </Field>
+          <Field label="成本档">
+            <ChipGroup
+              value={costTier}
+              options={COST_TIERS}
+              onChange={(value) => setCostTier(value)}
+            />
+          </Field>
+        </>
+      )}
     </Modal>
   );
 };

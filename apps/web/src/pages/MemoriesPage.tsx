@@ -164,6 +164,15 @@ export const MemoriesPage = () => {
                   <div className="mt-1 text-[11px] text-muted-foreground/50">
                     {file.path} · v{file.version} · {timeAgo(file.updated_at)}
                   </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground/50">
+                    <span>
+                      来源{" "}
+                      {file.source
+                        ? `${file.source.actor}${file.source.run_id ? ` · ${file.source.run_id}` : ""}`
+                        : "未知"}
+                    </span>
+                    <span>被 {file.references.length} 次运行引用</span>
+                  </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
                   {editing ? (

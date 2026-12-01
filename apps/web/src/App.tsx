@@ -17,6 +17,9 @@ const TaskDetailPage = lazy(async () => ({
   default: (await import("./pages/TaskDetailPage")).TaskDetailPage,
 }));
 const TasksPage = lazy(async () => ({ default: (await import("./pages/TasksPage")).TasksPage }));
+const RoutineSetupPage = lazy(async () => ({
+  default: (await import("./pages/RoutineSetupPage")).RoutineSetupPage,
+}));
 
 export const App = () => (
   <Routes>
@@ -27,6 +30,8 @@ export const App = () => (
       <Route path="/chat" element={<ChatPage />} />
       <Route path="/tasks" element={<TasksPage />} />
       <Route path="/tasks/:id" element={<TaskDetailPage />} />
+      <Route path="/routines/setup" element={<RoutineSetupPage />} />
+      <Route path="/routines/setup/:id" element={<RoutineSetupPage />} />
       <Route path="/memories" element={<MemoriesPage />} />
       <Route path="/inspector" element={<InspectorPage />} />
     </Route>

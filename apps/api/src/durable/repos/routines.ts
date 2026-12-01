@@ -1,4 +1,4 @@
-import type { Routine, TimerRecord } from "@shiguang/shared";
+import type { Routine, RoutineStatus, TimerRecord } from "@shiguang/shared";
 import { newId, toIso } from "@shiguang/shared";
 import { nextRunAt } from "../../lib/cron";
 
@@ -6,8 +6,11 @@ interface RoutineRow extends Record<string, SqlStorageValue> {
   id: string;
   title: string;
   prompt: string;
-  cron_expr: string;
-  enabled: number;
+  crons_json: string;
+  times_json: string;
+  timezone: string;
+  status: RoutineStatus;
+  once: number;
   next_run_at: number | null;
   created_at: number;
   updated_at: number;
@@ -26,12 +29,26 @@ interface TimerRow extends Record<string, SqlStorageValue> {
   updated_at: number;
 }
 
+const parseArray = (json: string): string[] => {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string")
+      : [];
+  } catch {
+    return [];
+  }
+};
+
 const mapRoutine = (row: RoutineRow): Routine => ({
   id: row.id,
   title: row.title,
   prompt: row.prompt,
-  cron_expr: row.cron_expr,
-  enabled: row.enabled === 1,
+  times: parseArray(row.times_json),
+  crons: parseArray(row.crons_json),
+  timezone: row.timezone,
+  status: row.status,
+  once: row.once === 1,
   next_run_at: toIso(row.next_run_at),
   created_at: toIso(row.created_at)!,
   updated_at: toIso(row.updated_at)!,
@@ -47,6 +64,14 @@ const mapTimer = (row: TimerRow): TimerRecord => ({
   note: row.note,
 });
 
+/** The earliest moment any of the routine's schedules fires. */
+export const earliestRunAt = (crons: string[], from: Date, timezone: string): number | null => {
+  const candidates = crons
+    .map((expression) => nextRunAt(expression, from, timezone))
+    .filter((value): value is number => value !== null);
+  return candidates.length > 0 ? Math.min(...candidates) : null;
+};
+
 export const listRoutines = (sql: SqlStorage): Routine[] =>
   sql.exec<RoutineRow>(`SELECT * FROM routines ORDER BY created_at DESC`).toArray().map(mapRoutine);
 
@@ -57,19 +82,29 @@ export const getRoutine = (sql: SqlStorage, id: string): Routine | null => {
 
 export const createRoutine = (
   sql: SqlStorage,
-  input: { title: string; prompt: string; cronExpr: string },
+  input: {
+    title: string;
+    prompt: string;
+    crons: string[];
+    times: string[];
+    timezone: string;
+    once?: boolean;
+  },
   now: number,
-  timezone: string,
 ): Routine => {
-  const next = nextRunAt(input.cronExpr, new Date(now), timezone);
+  const next = earliestRunAt(input.crons, new Date(now), input.timezone);
   const id = newId("routine");
   sql.exec(
-    `INSERT INTO routines (id, title, prompt, cron_expr, enabled, next_run_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 1, ?, ?, ?)`,
+    `INSERT INTO routines
+      (id, title, prompt, crons_json, times_json, timezone, status, once, next_run_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
     id,
     input.title,
     input.prompt,
-    input.cronExpr,
+    JSON.stringify(input.crons),
+    JSON.stringify(input.times),
+    input.timezone,
+    input.once ? 1 : 0,
     next,
     now,
     now,
@@ -80,23 +115,36 @@ export const createRoutine = (
 export const updateRoutine = (
   sql: SqlStorage,
   id: string,
-  input: { title?: string; prompt?: string; cronExpr?: string; enabled?: boolean },
+  input: {
+    title?: string;
+    prompt?: string;
+    crons?: string[];
+    times?: string[];
+    timezone?: string;
+    status?: RoutineStatus;
+    once?: boolean;
+  },
   now: number,
-  timezone: string,
 ): Routine | null => {
   const existing = getRoutine(sql, id);
   if (!existing) return null;
-  const cronExpr = input.cronExpr ?? existing.cron_expr;
-  const enabled = input.enabled ?? existing.enabled;
-  const next = enabled ? nextRunAt(cronExpr, new Date(now), timezone) : null;
+  const crons = input.crons ?? existing.crons;
+  const times = input.times ?? existing.times;
+  const timezone = input.timezone ?? existing.timezone;
+  const status = input.status ?? existing.status;
+  const next = status === "active" ? earliestRunAt(crons, new Date(now), timezone) : null;
   sql.exec(
     `UPDATE routines
-        SET title = ?, prompt = ?, cron_expr = ?, enabled = ?, next_run_at = ?, updated_at = ?
+        SET title = ?, prompt = ?, crons_json = ?, times_json = ?, timezone = ?,
+            status = ?, once = ?, next_run_at = ?, updated_at = ?
       WHERE id = ?`,
     input.title ?? existing.title,
     input.prompt ?? existing.prompt,
-    cronExpr,
-    enabled ? 1 : 0,
+    JSON.stringify(crons),
+    JSON.stringify(times),
+    timezone,
+    status,
+    (input.once ?? existing.once) ? 1 : 0,
     next,
     now,
     id,
@@ -120,7 +168,7 @@ export const routinesDue = (sql: SqlStorage, now: number): Routine[] =>
   sql
     .exec<RoutineRow>(
       `SELECT * FROM routines
-        WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?
+        WHERE status = 'active' AND next_run_at IS NOT NULL AND next_run_at <= ?
         ORDER BY next_run_at ASC`,
       now,
     )
@@ -136,10 +184,19 @@ export const markRoutineScheduled = (
   sql.exec(`UPDATE routines SET next_run_at = ?, updated_at = ? WHERE id = ?`, next, now, id);
 };
 
+/** A one-shot routine stops existing once it has fired. */
+export const markRoutineEnded = (sql: SqlStorage, id: string, now: number): void => {
+  sql.exec(
+    `UPDATE routines SET status = 'ended', next_run_at = NULL, updated_at = ? WHERE id = ?`,
+    now,
+    id,
+  );
+};
+
 export const nextRoutineRunAt = (sql: SqlStorage): number | null =>
   sql
     .exec<{ next: number | null }>(
-      `SELECT MIN(next_run_at) AS next FROM routines WHERE enabled = 1 AND next_run_at IS NOT NULL`,
+      `SELECT MIN(next_run_at) AS next FROM routines WHERE status = 'active' AND next_run_at IS NOT NULL`,
     )
     .toArray()[0]?.next ?? null;
 

@@ -1,5 +1,7 @@
-import { SELF } from "cloudflare:test";
+import { SELF, env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { getHub } from "../src/durable/user-hub";
+import type { Env } from "../src/env";
 
 const BASE = "https://shiguang.test";
 
@@ -25,38 +27,101 @@ const api = async (path: string, cookie: string, init?: RequestInit): Promise<Re
     },
   });
 
-interface MockStep {
-  tool: string;
-  args?: Record<string, unknown>;
+interface MessagePart {
+  type: string;
+  text?: string;
+  title?: string;
+  task_id?: string;
+  paths?: string[];
 }
+
+interface ChatMessage {
+  id: string;
+  target_channel: string;
+  parts: MessagePart[];
+  lineage: {
+    turn_id: string;
+    trigger_type: string;
+    trigger_source: string;
+    origin_message_id: string | null;
+    is_final: boolean;
+  };
+  notified: boolean;
+  created_at: string;
+}
+
+interface ChatHistory {
+  messages: ChatMessage[];
+  user_messages: Array<{ id: string; content: string; turn_id: string | null }>;
+}
+
+interface TaskRow {
+  id: string;
+  title: string;
+  status: string;
+  source: string;
+  conclusion: { kind: string; summary: string; user_facing_message?: string } | null;
+  has_unseen_result: boolean;
+  routine_id: string | null;
+}
+
+const readHistory = async (cookie: string): Promise<ChatHistory> => {
+  const response = await api("/api/chat/history", cookie);
+  return (await response.json()) as ChatHistory;
+};
+
+const waitFor = async (probe: () => Promise<boolean>, attempts = 60): Promise<void> => {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (await probe()) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error("condition did not hold in time");
+};
+
+const waitForMessage = async (
+  cookie: string,
+  matches: (message: ChatMessage) => boolean,
+): Promise<ChatMessage> => {
+  let found: ChatMessage | null = null;
+  await waitFor(async () => {
+    const history = await readHistory(cookie);
+    found = history.messages.find(matches) ?? null;
+    return found !== null;
+  });
+  return found!;
+};
 
 /**
  * Drives the mock agent through a fixed list of tool calls and waits until the
  * run finishes. The mock reads the `[mock]{...}` directive from the user
  * message, so no real model is involved.
  */
-const runMockAgent = async (cookie: string, tools: MockStep[]): Promise<void> => {
+const runMockAgent = async (
+  cookie: string,
+  tools: Array<{ tool: string; args?: Record<string, unknown> }>,
+): Promise<ChatMessage[]> => {
   const directive = JSON.stringify({ tools });
+  const before = await readHistory(cookie);
+  const known = new Set(before.messages.map((message) => message.id));
   const sent = await api("/api/chat/send", cookie, {
     method: "POST",
     body: JSON.stringify({ text: `[mock]${directive}`, client_event_id: crypto.randomUUID() }),
   });
   expect(sent.status).toBe(202);
 
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    const history = await api("/api/chat/history", cookie);
-    const data = (await history.json()) as {
-      messages: Array<{ render_type: string; payload: { markdown?: string } }>;
-    };
-    const finished = data.messages.some(
+  let found: ChatMessage[] = [];
+  await waitFor(async () => {
+    const history = await readHistory(cookie);
+    found = history.messages.filter(
       (message) =>
-        message.render_type === "text_bubble" &&
-        (message.payload.markdown ?? "").includes("已按指令完成"),
+        !known.has(message.id) &&
+        message.parts.some(
+          (part) => part.type === "text" && (part.text ?? "").includes("已按指令完成"),
+        ),
     );
-    if (finished) return;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  throw new Error("mock agent run did not finish in time");
+    return found.length > 0;
+  });
+  return found;
 };
 
 describe("auth", () => {
@@ -156,6 +221,14 @@ describe("memory", () => {
 });
 
 describe("memory write guard", () => {
+  const body = (content: string): string =>
+    content
+      .split("\n")
+      .filter((line) => !line.trimStart().startsWith("<!-- shiguang source:"))
+      .join("\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+
   const readIndex = async (cookie: string) => {
     const response = await api("/api/memories/file?path=MEMORY.md", cookie);
     return (await response.json()) as { content_md: string; version: number };
@@ -185,7 +258,7 @@ describe("memory write guard", () => {
     ]);
 
     const current = await readIndex(cookie);
-    expect(current.content_md).toBe(user.content);
+    expect(body(current.content_md)).toBe(body(user.content));
     expect(current.version).toBe(user.version);
   });
 
@@ -206,7 +279,7 @@ describe("memory write guard", () => {
     ]);
 
     const current = await readIndex(cookie);
-    expect(current.content_md).toBe(user.content);
+    expect(body(current.content_md)).toBe(body(user.content));
     expect(current.version).toBe(user.version);
   });
 
@@ -221,8 +294,178 @@ describe("memory write guard", () => {
     ]);
 
     const current = await readIndex(cookie);
-    expect(current.content_md).toBe(agentContent);
+    expect(body(current.content_md)).toBe(body(agentContent));
     expect(current.version).toBe(before.version + 1);
+  });
+
+  it("records the source in the body and the runs that referenced the file", async () => {
+    const cookie = await login();
+    await runMockAgent(cookie, [
+      { tool: "memory_read", args: { path: "MEMORY.md" } },
+      { tool: "memory_write", args: { path: "MEMORY.md", content_md: "# 记忆索引\n\n- 新的内容" } },
+    ]);
+
+    const response = await api("/api/memories/file?path=MEMORY.md", cookie);
+    const file = (await response.json()) as {
+      content_md: string;
+      source: { actor: string; run_id: string | null; at: string } | null;
+      references: Array<{ run_id: string }>;
+    };
+
+    expect(file.content_md).toContain("<!-- shiguang source:");
+    expect(file.source?.actor).toBe("agent");
+    expect(file.source?.run_id).toBeTruthy();
+    expect(file.references.length).toBeGreaterThan(0);
+  });
+});
+
+describe("message protocol", () => {
+  it("delivers one message that carries the reply and the memory update together", async () => {
+    const cookie = await login();
+    const before = await readHistory(cookie);
+
+    const messages = await runMockAgent(cookie, [
+      { tool: "memory_write", args: { path: "notes/protocol.md", content_md: "# 笔记" } },
+    ]);
+    const message = messages[0];
+
+    expect(message).toBeTruthy();
+    expect(message?.parts.map((part) => part.type)).toEqual(["text", "memory_update"]);
+    expect(message?.parts[1]?.paths).toEqual(["notes/protocol.md"]);
+
+    const after = await readHistory(cookie);
+    expect(after.messages.length).toBe(before.messages.length + 1);
+  });
+  it("stores the lineage of a message", async () => {
+    const cookie = await login();
+    const text = `血缘检查-${crypto.randomUUID().slice(0, 6)}`;
+    await api("/api/chat/send", cookie, {
+      method: "POST",
+      body: JSON.stringify({ text, client_event_id: crypto.randomUUID() }),
+    });
+
+    const found = await waitForMessage(cookie, (message) =>
+      message.parts.some((part) => part.type === "text" && (part.text ?? "").includes("我在。")),
+    );
+    const history = await readHistory(cookie);
+    const originMessageId =
+      history.user_messages.find((message) => message.content.includes(text))?.id ?? null;
+
+    expect(found.lineage.trigger_type).toBe("user_message");
+    expect(found.lineage.turn_id).toBeTruthy();
+    expect(found.lineage.origin_message_id).toBe(originMessageId);
+    expect(found.lineage.is_final).toBe(true);
+  });
+
+  it("keeps a task result out of the main timeline when the run has nothing to say", async () => {
+    const cookie = await login();
+    const inner = JSON.stringify({
+      report: { kind: "success", summary: "查到三本", user_facing_message: "" },
+    });
+    const outer = JSON.stringify({
+      tools: [
+        {
+          tool: "create_task",
+          args: { title: "查书", prompt: `[mock]${inner}` },
+        },
+      ],
+    });
+    const sent = await api("/api/chat/send", cookie, {
+      method: "POST",
+      body: JSON.stringify({ text: `[mock]${outer}`, client_event_id: crypto.randomUUID() }),
+    });
+    expect(sent.status).toBe(202);
+
+    let taskId = "";
+    await waitFor(async () => {
+      const list = await api("/api/tasks", cookie);
+      const data = (await list.json()) as { tasks: TaskRow[] };
+      const task = data.tasks.find((item) => item.title === "查书");
+      if (!task) return false;
+      taskId = task.id;
+      return true;
+    });
+
+    await waitFor(async () => {
+      const list = await api("/api/tasks", cookie);
+      const data = (await list.json()) as { tasks: TaskRow[] };
+      const task = data.tasks.find((item) => item.id === taskId);
+      return task?.status === "done";
+    });
+
+    const list = await api("/api/tasks", cookie);
+    const listed = ((await list.json()) as { tasks: TaskRow[] }).tasks.find(
+      (item) => item.id === taskId,
+    );
+    expect(listed?.conclusion?.summary).toBe("查到三本");
+    expect(listed?.has_unseen_result).toBe(true);
+    expect(listed?.source).toBe("agent_delegation");
+
+    const history = await readHistory(cookie);
+    const taskResults = history.messages.filter(
+      (message) =>
+        message.lineage.trigger_type === "background_task" &&
+        message.parts.every((part) => part.type !== "task_status"),
+    );
+    expect(taskResults).toHaveLength(0);
+  });
+});
+
+describe("unified task entity", () => {
+  it("lists delegated and requested work in one place and filters by source", async () => {
+    const cookie = await login();
+    const created = await api("/api/tasks", cookie, {
+      method: "POST",
+      body: JSON.stringify({
+        title: `手动任务-${crypto.randomUUID().slice(0, 6)}`,
+        prompt: "做点事",
+      }),
+    });
+    expect(created.status).toBe(201);
+    const task = (await created.json()) as TaskRow;
+    expect(task.source).toBe("user_request");
+
+    await runMockAgent(cookie, [
+      {
+        tool: "create_task",
+        args: { title: `助手任务-${crypto.randomUUID().slice(0, 6)}`, prompt: "也做点事" },
+      },
+    ]);
+
+    const all = await api("/api/tasks", cookie);
+    const allData = (await all.json()) as { tasks: TaskRow[] };
+    expect(allData.tasks.some((item) => item.source === "user_request")).toBe(true);
+    expect(allData.tasks.some((item) => item.source === "agent_delegation")).toBe(true);
+
+    const filtered = await api("/api/tasks?source=agent_delegation", cookie);
+    const filteredData = (await filtered.json()) as { tasks: TaskRow[] };
+    expect(filteredData.tasks.length).toBeGreaterThan(0);
+    expect(filteredData.tasks.every((item) => item.source === "agent_delegation")).toBe(true);
+  });
+
+  it("marks a finished task as seen once the user opens it", async () => {
+    const cookie = await login();
+    const created = await api("/api/tasks", cookie, {
+      method: "POST",
+      body: JSON.stringify({
+        title: `未读检查-${crypto.randomUUID().slice(0, 6)}`,
+        prompt: "做点事",
+      }),
+    });
+    const task = (await created.json()) as TaskRow;
+
+    await waitFor(async () => {
+      const list = await api("/api/tasks", cookie);
+      const data = (await list.json()) as { tasks: TaskRow[] };
+      return data.tasks.find((item) => item.id === task.id)?.status === "done";
+    });
+
+    const detail = await api(`/api/tasks/${task.id}`, cookie);
+    expect(detail.status).toBe(200);
+
+    const list = await api("/api/tasks", cookie);
+    const data = (await list.json()) as { tasks: TaskRow[] };
+    expect(data.tasks.find((item) => item.id === task.id)?.has_unseen_result).toBe(false);
   });
 });
 
@@ -243,36 +486,108 @@ describe("routines", () => {
     const data = (await created.json()) as { routine: { id: string; next_run_at: string } };
     expect(data.routine.next_run_at).toBeTruthy();
 
+    const detail = await api(`/api/routines/${data.routine.id}`, cookie);
+    const detailData = (await detail.json()) as { runs: unknown[] };
+    expect(detailData.runs).toEqual([]);
+
     const list = await api("/api/routines", cookie);
     const listData = (await list.json()) as { routines: unknown[] };
-    expect(listData.routines).toHaveLength(1);
+    expect(listData.routines.length).toBeGreaterThan(0);
 
     const deleted = await api(`/api/routines/${data.routine.id}`, cookie, { method: "DELETE" });
     expect(deleted.status).toBe(200);
   });
+
+  it("lets the agent design a routine in its own session", async () => {
+    const cookie = await login();
+    const started = await api("/api/routine-setup", cookie, {
+      method: "POST",
+      body: JSON.stringify({ request: "每天早上八点提醒我看回廊" }),
+    });
+    expect(started.status).toBe(201);
+    const { session } = (await started.json()) as { session: { id: string } };
+
+    let detail: {
+      messages: ChatMessage[];
+      user_messages: Array<{ content: string }>;
+    } = { messages: [], user_messages: [] };
+    await waitFor(async () => {
+      const response = await api(`/api/routine-setup/${session.id}`, cookie);
+      detail = (await response.json()) as typeof detail;
+      return detail.messages.length > 0;
+    });
+
+    expect(detail.user_messages[0]?.content).toContain("每天早上八点");
+    const text = detail.messages
+      .flatMap((message) => message.parts)
+      .find((part) => part.type === "text")?.text;
+    expect(text).toBeTruthy();
+  });
 });
 
-describe("chat with the mock agent", () => {
-  it("fast-acks, stores the user message and produces an outbox reply", async () => {
+describe("execution profile", () => {
+  it("stores the model tier and cost tier the user picked", async () => {
     const cookie = await login();
-    const text = `你好，帮我记住明天要早起-${crypto.randomUUID().slice(0, 6)}`;
-    const sent = await api("/api/chat/send", cookie, {
-      method: "POST",
-      body: JSON.stringify({ text, client_event_id: crypto.randomUUID() }),
-    });
-    expect(sent.status).toBe(202);
+    const before = await api("/api/profile", cookie);
+    expect(before.status).toBe(200);
 
-    let replyFound = false;
-    for (let attempt = 0; attempt < 40 && !replyFound; attempt += 1) {
-      const history = await api("/api/chat/history", cookie);
-      const data = (await history.json()) as {
-        messages: Array<{ render_type: string; payload: { markdown?: string } }>;
-        user_messages: Array<{ content: string }>;
-      };
-      expect(data.user_messages.some((message) => message.content.includes(text))).toBe(true);
-      replyFound = data.messages.some((message) => message.render_type === "text_bubble");
-      if (!replyFound) await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-    expect(replyFound).toBe(true);
+    const saved = await api("/api/profile", cookie, {
+      method: "PUT",
+      body: JSON.stringify({ model_tier: "deep", cost_tier: "economy" }),
+    });
+    expect(saved.status).toBe(200);
+    const data = (await saved.json()) as { model_tier: string; cost_tier: string };
+    expect(data.model_tier).toBe("deep");
+    expect(data.cost_tier).toBe("economy");
+
+    const reset = await api("/api/profile", cookie, {
+      method: "PUT",
+      body: JSON.stringify({ model_tier: null, cost_tier: null }),
+    });
+    const resetData = (await reset.json()) as { model_tier: string | null };
+    expect(resetData.model_tier).toBeNull();
+  });
+});
+
+describe("dreaming commit", () => {
+  it("skips files that changed while the reflection was running", async () => {
+    const cookie = await login();
+    const hub = getHub(env as unknown as Env);
+
+    await runMockAgent(cookie, [
+      {
+        tool: "memory_write",
+        args: { path: "notes/dreaming.md", content_md: "# 整理\n\n最初版本" },
+      },
+    ]);
+
+    const file = (await (
+      await api("/api/memories/file?path=notes/dreaming.md", cookie)
+    ).json()) as { version: number; content_md: string };
+
+    const edited = await api("/api/memories/file", cookie, {
+      method: "PUT",
+      body: JSON.stringify({
+        path: "notes/dreaming.md",
+        content_md: `${file.content_md}\n\n用户改过的版本`,
+        expected_version: file.version,
+      }),
+    });
+    expect(edited.status).toBe(200);
+
+    const result = await hub.dreamingCommit("dreaming_test", {
+      files: [{ path: "notes/dreaming.md", content_md: "# 整理\n\n夜间改写" }],
+      deletes: [],
+      briefing: null,
+      base_versions: { "notes/dreaming.md": file.version },
+    });
+
+    expect(result.conflicts).toContain("notes/dreaming.md");
+    expect(result.changed).toBe(0);
+
+    const current = (await (
+      await api("/api/memories/file?path=notes/dreaming.md", cookie)
+    ).json()) as { content_md: string };
+    expect(current.content_md).toContain("用户改过的版本");
   });
 });

@@ -1,21 +1,28 @@
-import type { OutboxCard, TaskStatus, UserMessage } from "@shiguang/shared";
+import type { OutboxMessage, TaskStatus, UserMessage } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertCircle, ArrowLeft, Ban, CheckCircle2, Loader2, Send } from "lucide-react";
+import { AlertCircle, ArrowLeft, Ban, CheckCircle2, Loader2, Repeat, Send } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
-import { OutboxCardView } from "../components/OutboxCardView";
+import { MessageView } from "../components/MessageView";
 import { useToast } from "../components/toast";
 import { Modal, PageHeader, Spinner, StatusPill } from "../components/ui";
 import { api } from "../lib/api";
-import { cn, formatDateTime, formatTime, groupByDay } from "../lib/utils";
+import { cn, formatDateTime, formatTime, groupByDay, sourceLabel } from "../lib/utils";
 
 type Entry =
   | { kind: "user"; id: string; created_at: string; message: UserMessage }
-  | { kind: "assistant"; id: string; created_at: string; card: OutboxCard };
+  | { kind: "assistant"; id: string; created_at: string; message: OutboxMessage };
 
 const activeStatuses: TaskStatus[] = ["running", "waiting_approval"];
+
+const PRODUCTION_LABEL: Record<string, string> = {
+  success: "完成",
+  partial: "部分完成",
+  degraded: "降级完成",
+  failed: "失败",
+};
 
 export const TaskDetailPage = () => {
   const { id = "" } = useParams();
@@ -63,11 +70,11 @@ export const TaskDetailPage = () => {
         created_at: message.created_at,
         message,
       })),
-      ...data.messages.map<Entry>((card) => ({
+      ...data.messages.map<Entry>((record) => ({
         kind: "assistant",
-        id: card.id,
-        created_at: card.created_at,
-        card,
+        id: record.id,
+        created_at: record.created_at,
+        message: record,
       })),
     ];
     return items.sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
@@ -122,12 +129,24 @@ export const TaskDetailPage = () => {
         }
       />
 
-      {task.summary && (
-        <p className="mb-4 text-sm leading-6 text-muted-foreground">{task.summary}</p>
-      )}
-      <div className="mb-8 text-[11px] text-muted-foreground/50">
-        {formatDateTime(task.created_at)}
+      <div className="mb-4 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground/50">
+        <span>{sourceLabel(task.source)}</span>
+        {task.routine_id && (
+          <span className="inline-flex items-center gap-1">
+            <Repeat size={11} /> 周期任务
+          </span>
+        )}
+        <span>{formatDateTime(task.created_at)}</span>
       </div>
+
+      {task.conclusion && (
+        <div className="mb-6">
+          <div className="mb-1 text-[11px] tracking-[0.14em] text-muted-foreground/60 uppercase">
+            结论 · {PRODUCTION_LABEL[task.conclusion.kind] ?? task.conclusion.kind}
+          </div>
+          <p className="text-[14px] leading-6 text-foreground/85">{task.conclusion.summary}</p>
+        </div>
+      )}
 
       <section className="mb-8">
         <h2 className="mb-4 text-sm font-semibold text-heading">执行轨迹</h2>
@@ -185,16 +204,16 @@ export const TaskDetailPage = () => {
                           {item.message.content}
                         </div>
                         <div className="mt-1 pr-1 text-right text-[11px] text-muted-foreground/40">
-                          {formatTime(item.created_at)}
+                          {formatTime(item.message.created_at)}
                         </div>
                       </div>
                     </div>
                   ) : (
                     <div key={`a:${item.id}`}>
                       <div className="mb-1 text-[11px] text-muted-foreground/40">
-                        {formatTime(item.created_at)}
+                        {formatTime(item.message.created_at)}
                       </div>
-                      <OutboxCardView card={item.card} />
+                      <MessageView message={item.message} />
                     </div>
                   ),
                 )}

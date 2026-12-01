@@ -1,7 +1,9 @@
 import type {
   MemoryFile,
   MemoryFileSummary,
+  MemoryReference,
   MemoryRevision,
+  MemorySource,
   MemoryTree,
   MemoryWriteOutcome,
 } from "@shiguang/shared";
@@ -26,8 +28,52 @@ interface RevisionRow extends Record<string, SqlStorageValue> {
   created_at: number;
 }
 
+interface ReferenceRow extends Record<string, SqlStorageValue> {
+  file_path: string;
+  source_run_id: string;
+  created_at: number;
+}
+
 export const MEMORY_INDEX_PATH = "MEMORY.md";
 export const INSTRUCTIONS_PATH = "instructions/instructions.md";
+
+const SOURCE_PREFIX = "<!-- shiguang source:";
+
+/**
+ * The source annotation lives in the body, so it can never drift away from
+ * the content it describes. One annotation per file: the current writer.
+ */
+const stripAnnotation = (content: string): string =>
+  content
+    .split("\n")
+    .filter((line) => !line.trimStart().startsWith(SOURCE_PREFIX))
+    .join("\n")
+    .trimEnd();
+
+export const withSourceAnnotation = (
+  content: string,
+  actor: string,
+  runId: string | null,
+  now: number,
+): string => {
+  const body = stripAnnotation(content);
+  const label = runId ? `${actor} · ${runId}` : actor;
+  return `${body}\n\n${SOURCE_PREFIX} ${label} at=${new Date(now).toISOString()} -->\n`;
+};
+
+export const parseSourceAnnotation = (content: string): MemorySource | null => {
+  const line = content.split("\n").find((item) => item.trimStart().startsWith(SOURCE_PREFIX));
+  if (!line) return null;
+  const body = line.slice(line.indexOf(SOURCE_PREFIX) + SOURCE_PREFIX.length);
+  const match = /^(.*?)\s+at=(\S+)\s*-->$/.exec(body.trim());
+  if (!match) return null;
+  const [actor = "", runId] = (match[1] ?? "").split(" · ");
+  return {
+    actor: actor || "unknown",
+    run_id: runId ?? null,
+    at: match[2] ?? new Date().toISOString(),
+  };
+};
 
 const folderOf = (path: string): string => {
   const slash = path.lastIndexOf("/");
@@ -155,9 +201,41 @@ export const getMemoryFile = (sql: SqlStorage, path: string): MemoryFile | null 
     version: row.version,
     updated_by: row.updated_by,
     updated_at: toIso(row.updated_at)!,
+    source: parseSourceAnnotation(row.content_md),
+    references: listMemoryReferences(sql, path),
     revisions,
   };
 };
+
+/** Remember that a run pulled this file into its context. */
+export const recordMemoryReference = (
+  sql: SqlStorage,
+  path: string,
+  sourceRunId: string,
+  now: number,
+): void => {
+  sql.exec(
+    `INSERT OR IGNORE INTO memory_references (id, file_path, source_run_id, created_at)
+     VALUES (?, ?, ?, ?)`,
+    newId("ref"),
+    path,
+    sourceRunId,
+    now,
+  );
+};
+
+export const listMemoryReferences = (sql: SqlStorage, path: string): MemoryReference[] =>
+  sql
+    .exec<ReferenceRow>(
+      `SELECT file_path, source_run_id, created_at FROM memory_references
+        WHERE file_path = ? ORDER BY created_at DESC LIMIT 20`,
+      path,
+    )
+    .toArray()
+    .map((row) => ({
+      run_id: row.source_run_id,
+      created_at: toIso(row.created_at)!,
+    }));
 
 const insertRevision = (
   sql: SqlStorage,
@@ -189,17 +267,18 @@ export const saveMemoryFileByUser = (
   if (row.version !== input.expectedVersion) {
     return { conflict: getMemoryFile(sql, input.path)! };
   }
+  const next = withSourceAnnotation(input.contentMd, "user", null, now);
   sql.exec(
     `UPDATE memory_files
         SET content_md = ?, title = ?, version = version + 1, updated_by = 'user', updated_at = ?
       WHERE path = ? AND version = ?`,
-    input.contentMd,
-    titleOf(input.path, input.contentMd),
+    next,
+    titleOf(input.path, next),
     now,
     input.path,
     input.expectedVersion,
   );
-  insertRevision(sql, input.path, row.content_md, input.contentMd, null, now);
+  insertRevision(sql, input.path, row.content_md, next, null, now);
   return { file: getMemoryFile(sql, input.path)! };
 };
 
@@ -222,7 +301,6 @@ export const writeMemoryFileByAgent = (
   now: number,
 ): MemoryWriteOutcome => {
   const existing = getMemoryRow(sql, op.path);
-  const title = op.title ?? titleOf(op.path, op.content_md);
   const expected = op.expected_version ?? null;
   if (existing) {
     if (expected !== null && existing.version !== expected) {
@@ -233,38 +311,40 @@ export const writeMemoryFileByAgent = (
         expected_version: expected,
       };
     }
-    if (existing.content_md === op.content_md) {
+    if (stripAnnotation(existing.content_md) === stripAnnotation(op.content_md)) {
       return { status: "unchanged", path: op.path, version: existing.version };
     }
+    const next = withSourceAnnotation(op.content_md, actor, sourceRunId, now);
     sql.exec(
       `UPDATE memory_files
           SET content_md = ?, title = ?, version = version + 1, updated_by = ?, updated_at = ?
         WHERE path = ? AND version = ?`,
-      op.content_md,
-      title,
+      next,
+      op.title ?? titleOf(op.path, next),
       actor,
       now,
       op.path,
       existing.version,
     );
-    insertRevision(sql, op.path, existing.content_md, op.content_md, sourceRunId, now);
+    insertRevision(sql, op.path, existing.content_md, next, sourceRunId, now);
     return { status: "written", path: op.path, version: existing.version + 1 };
   }
   if (expected !== null) {
     // The file was removed after the writer read it.
     return { status: "conflict", path: op.path, version: 0, expected_version: expected };
   }
+  const next = withSourceAnnotation(op.content_md, actor, sourceRunId, now);
   sql.exec(
     `INSERT INTO memory_files (path, folder, title, content_md, version, updated_by, updated_at)
      VALUES (?, ?, ?, ?, 1, ?, ?)`,
     op.path,
     folderOf(op.path),
-    title,
-    op.content_md,
+    op.title ?? titleOf(op.path, next),
+    next,
     actor,
     now,
   );
-  insertRevision(sql, op.path, null, op.content_md, sourceRunId, now);
+  insertRevision(sql, op.path, null, next, sourceRunId, now);
   return { status: "written", path: op.path, version: 1 };
 };
 

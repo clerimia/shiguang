@@ -9,11 +9,38 @@ export const isoTimestampSchema = z.string().min(1);
 export const nonEmptyTextSchema = z.string().trim().min(1).max(20_000);
 export const clientEventIdSchema = z.string().min(8).max(128);
 
-export const sessionKindSchema = z.enum(["main_chat", "task", "routine_run", "dreaming"]);
+/**
+ * A session is where the agent loop runs. `main_chat` is the conversation,
+ * `task` is one unit of delegated work (a background task or a routine run),
+ * `routine_setup` is the throwaway conversation used to design a routine,
+ * `dreaming` is the nightly memory consolidation.
+ */
+export const sessionKindSchema = z.enum(["main_chat", "task", "routine_setup", "dreaming"]);
 export type SessionKind = z.infer<typeof sessionKindSchema>;
 
+/** Delivery result of a run: did the run talk to the user, or not. */
 export const runOutcomeSchema = z.enum(["sent", "silent", "deferred", "failed"]);
 export type RunOutcome = z.infer<typeof runOutcomeSchema>;
+
+/** Quality of the work a run produced. Orthogonal to `runOutcome`. */
+export const productionKindSchema = z.enum(["success", "partial", "degraded", "failed"]);
+export type ProductionKind = z.infer<typeof productionKindSchema>;
+
+/** What triggered a run. */
+export const triggerTypeSchema = z.enum([
+  "user_message",
+  "corridor_handoff",
+  "background_task",
+  "routine_schedule",
+  "follow_up_timer",
+  "dreaming",
+  "system",
+]);
+export type TriggerType = z.infer<typeof triggerTypeSchema>;
+
+/** Where a run came from within its trigger type. */
+export const triggerSourceSchema = z.string().min(1).max(120);
+export type TriggerSource = z.infer<typeof triggerSourceSchema>;
 
 export const taskStatusSchema = z.enum([
   "running",
@@ -114,14 +141,8 @@ export const corridorListResponseSchema = z.object({
 export type CorridorListResponse = z.infer<typeof corridorListResponseSchema>;
 
 /* ------------------------------------------------------------------ */
-/* Outbox cards                                                        */
+/* Message parts                                                       */
 /* ------------------------------------------------------------------ */
-
-export const outboxTargetChannelSchema = z.union([
-  z.literal("chat"),
-  z.string().regex(/^task:[A-Za-z0-9_-]+$/),
-]);
-export type OutboxTargetChannel = z.infer<typeof outboxTargetChannelSchema>;
 
 export const editableFieldSchema = z.object({
   key: z.string().min(1),
@@ -131,39 +152,24 @@ export const editableFieldSchema = z.object({
 });
 export type EditableField = z.infer<typeof editableFieldSchema>;
 
-export const outboxCardBaseSchema = z.object({
-  id: idSchema,
-  target_channel: outboxTargetChannelSchema,
-  created_at: isoTimestampSchema,
-  dispatch_status: z.enum(["pending", "sent"]),
-});
-
-export const textBubblePayloadSchema = z.object({
-  markdown: z.string(),
+export const textPartSchema = z.object({
+  type: z.literal("text"),
+  text: z.string(),
   source_thread_ids: z.array(idSchema).optional(),
-  updated_memory_paths: z.array(z.string()).optional(),
 });
-export type TextBubblePayload = z.infer<typeof textBubblePayloadSchema>;
+export type TextPart = z.infer<typeof textPartSchema>;
 
-export const textBubbleCardSchema = outboxCardBaseSchema.extend({
-  render_type: z.literal("text_bubble"),
-  payload: textBubblePayloadSchema,
-});
-
-export const taskPortalPayloadSchema = z.object({
+export const taskStatusPartSchema = z.object({
+  type: z.literal("task_status"),
   task_id: idSchema,
   title: z.string(),
   status: taskStatusSchema,
   summary: z.string(),
 });
-export type TaskPortalPayload = z.infer<typeof taskPortalPayloadSchema>;
+export type TaskStatusPart = z.infer<typeof taskStatusPartSchema>;
 
-export const taskPortalCardSchema = outboxCardBaseSchema.extend({
-  render_type: z.literal("task_portal_card"),
-  payload: taskPortalPayloadSchema,
-});
-
-export const deferApprovalPayloadSchema = z.object({
+export const approvalRequestPartSchema = z.object({
+  type: z.literal("approval_request"),
   approval_id: idSchema,
   workflow_id: z.string().nullable(),
   tool_name: z.string(),
@@ -171,12 +177,7 @@ export const deferApprovalPayloadSchema = z.object({
   expires_at: isoTimestampSchema,
   editable_fields: z.array(editableFieldSchema),
 });
-export type DeferApprovalPayload = z.infer<typeof deferApprovalPayloadSchema>;
-
-export const deferApprovalCardSchema = outboxCardBaseSchema.extend({
-  render_type: z.literal("defer_approval_form"),
-  payload: deferApprovalPayloadSchema,
-});
+export type ApprovalRequestPart = z.infer<typeof approvalRequestPartSchema>;
 
 export const briefingPayloadSchema = z.object({
   date: z.string(),
@@ -185,19 +186,99 @@ export const briefingPayloadSchema = z.object({
 });
 export type BriefingPayload = z.infer<typeof briefingPayloadSchema>;
 
-export const briefingCardSchema = outboxCardBaseSchema.extend({
-  render_type: z.literal("briefing_card"),
-  payload: briefingPayloadSchema,
+export const briefingPartSchema = briefingPayloadSchema.extend({
+  type: z.literal("briefing"),
 });
+export type BriefingPart = z.infer<typeof briefingPartSchema>;
 
-export const outboxCardSchema = z.discriminatedUnion("render_type", [
-  textBubbleCardSchema,
-  taskPortalCardSchema,
-  deferApprovalCardSchema,
-  briefingCardSchema,
+export const memoryUpdatePartSchema = z.object({
+  type: z.literal("memory_update"),
+  paths: z.array(z.string()),
+});
+export type MemoryUpdatePart = z.infer<typeof memoryUpdatePartSchema>;
+
+export const questionPartSchema = z.object({
+  type: z.literal("question"),
+  text: z.string(),
+  options: z.array(z.string()).optional(),
+});
+export type QuestionPart = z.infer<typeof questionPartSchema>;
+
+const KNOWN_PART_TYPES = [
+  "text",
+  "task_status",
+  "approval_request",
+  "briefing",
+  "memory_update",
+  "question",
+] as const;
+
+const partUnion = z.discriminatedUnion("type", [
+  textPartSchema,
+  taskStatusPartSchema,
+  approvalRequestPartSchema,
+  briefingPartSchema,
+  memoryUpdatePartSchema,
+  questionPartSchema,
 ]);
-export type OutboxCard = z.infer<typeof outboxCardSchema>;
-export type RenderType = OutboxCard["render_type"];
+
+/**
+ * One run produces one user-visible message made of several parts. The part
+ * type is the discriminant a renderer dispatches on; an unknown part type
+ * degrades to plain text instead of breaking the message.
+ */
+export const messagePartSchema = z.preprocess((value) => {
+  if (!value || typeof value !== "object") return { type: "text", text: String(value ?? "") };
+  const record = value as Record<string, unknown>;
+  const type = record.type;
+  if (typeof type === "string" && !KNOWN_PART_TYPES.includes(type as "text")) {
+    const { type: _ignored, ...rest } = record;
+    return { type: "text", text: JSON.stringify(rest) };
+  }
+  return record;
+}, partUnion);
+export type MessagePart = z.infer<typeof partUnion>;
+export type MessagePartType = MessagePart["type"];
+
+/* ------------------------------------------------------------------ */
+/* Message lineage                                                     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Where a message came from. `turn_id` groups everything derived from one
+ * user request, `origin_message_id` points back at the message that started
+ * the turn, and `is_final` marks the production that ended a run.
+ */
+export const messageLineageSchema = z.object({
+  turn_id: idSchema,
+  trigger_type: triggerTypeSchema,
+  trigger_source: triggerSourceSchema,
+  origin_message_id: idSchema.nullable(),
+  is_final: z.boolean(),
+});
+export type MessageLineage = z.infer<typeof messageLineageSchema>;
+
+/* ------------------------------------------------------------------ */
+/* Outbox messages                                                     */
+/* ------------------------------------------------------------------ */
+
+export const outboxTargetChannelSchema = z.union([
+  z.literal("chat"),
+  z.string().regex(/^task:[A-Za-z0-9_-]+$/),
+  z.string().regex(/^setup:[A-Za-z0-9_-]+$/),
+]);
+export type OutboxTargetChannel = z.infer<typeof outboxTargetChannelSchema>;
+
+export const outboxMessageSchema = z.object({
+  id: idSchema,
+  target_channel: outboxTargetChannelSchema,
+  parts: z.array(messagePartSchema),
+  lineage: messageLineageSchema,
+  notified: z.boolean(),
+  dispatch_status: z.enum(["pending", "sent"]),
+  created_at: isoTimestampSchema,
+});
+export type OutboxMessage = z.infer<typeof outboxMessageSchema>;
 
 /* ------------------------------------------------------------------ */
 /* Chat                                                                */
@@ -207,12 +288,13 @@ export const userMessageSchema = z.object({
   id: idSchema,
   session_id: idSchema,
   content: z.string(),
+  turn_id: idSchema.nullable(),
   created_at: isoTimestampSchema,
 });
 export type UserMessage = z.infer<typeof userMessageSchema>;
 
 export const chatHistoryResponseSchema = z.object({
-  messages: z.array(outboxCardSchema),
+  messages: z.array(outboxMessageSchema),
   user_messages: z.array(userMessageSchema),
   next_cursor: isoTimestampSchema.nullable(),
 });
@@ -247,12 +329,33 @@ export type ApprovalResolveRequest = z.infer<typeof approvalResolveSchema>;
 /* Tasks & routines                                                    */
 /* ------------------------------------------------------------------ */
 
+/** How a unit of work came to exist. */
+export const taskSourceSchema = z.enum([
+  "user_request",
+  "agent_delegation",
+  "routine_schedule",
+  "follow_up_timer",
+]);
+export type TaskSource = z.infer<typeof taskSourceSchema>;
+
+/** The structured result a run produced. */
+export const runConclusionSchema = z.object({
+  kind: productionKindSchema,
+  summary: z.string(),
+  user_facing_message: z.string().optional(),
+});
+export type RunConclusion = z.infer<typeof runConclusionSchema>;
+
 export const taskSchema = z.object({
   id: idSchema,
   title: z.string(),
   status: taskStatusSchema,
+  source: taskSourceSchema,
   routine_id: idSchema.nullable(),
-  summary: z.string(),
+  conclusion: runConclusionSchema.nullable(),
+  turn_id: idSchema.nullable(),
+  origin_message_id: idSchema.nullable(),
+  has_unseen_result: z.boolean(),
   created_at: isoTimestampSchema,
   updated_at: isoTimestampSchema,
 });
@@ -270,7 +373,7 @@ export type TaskStep = z.infer<typeof taskStepSchema>;
 export const taskDetailSchema = z.object({
   task: taskSchema,
   steps: z.array(taskStepSchema),
-  messages: z.array(outboxCardSchema),
+  messages: z.array(outboxMessageSchema),
   user_messages: z.array(userMessageSchema),
 });
 export type TaskDetail = z.infer<typeof taskDetailSchema>;
@@ -288,17 +391,45 @@ export const taskReplySchema = z.object({
 });
 export type TaskReplyRequest = z.infer<typeof taskReplySchema>;
 
+export const taskListQuerySchema = z.object({
+  status: taskStatusSchema.optional(),
+  source: taskSourceSchema.optional(),
+});
+export type TaskListQuery = z.infer<typeof taskListQuerySchema>;
+
+export const routineStatusSchema = z.enum(["active", "paused", "ended"]);
+export type RoutineStatus = z.infer<typeof routineStatusSchema>;
+
 export const routineSchema = z.object({
   id: idSchema,
   title: z.string(),
   prompt: z.string(),
-  cron_expr: z.string(),
-  enabled: z.boolean(),
+  times: z.array(z.string()),
+  crons: z.array(z.string()),
+  timezone: z.string(),
+  status: routineStatusSchema,
+  once: z.boolean(),
   next_run_at: isoTimestampSchema.nullable(),
   created_at: isoTimestampSchema,
   updated_at: isoTimestampSchema,
 });
 export type Routine = z.infer<typeof routineSchema>;
+
+export const routineRunSchema = z.object({
+  task_id: idSchema,
+  title: z.string(),
+  status: taskStatusSchema,
+  summary: z.string(),
+  has_unseen_result: z.boolean(),
+  started_at: isoTimestampSchema,
+});
+export type RoutineRun = z.infer<typeof routineRunSchema>;
+
+export const routineDetailSchema = z.object({
+  routine: routineSchema,
+  runs: z.array(routineRunSchema),
+});
+export type RoutineDetail = z.infer<typeof routineDetailSchema>;
 
 export const routineCreateSchema = z.object({
   title: z.string().trim().min(1).max(120),
@@ -311,9 +442,81 @@ export const routineUpdateSchema = z.object({
   title: z.string().trim().min(1).max(120).optional(),
   prompt: z.string().trim().min(1).max(20_000).optional(),
   cron_expr: z.string().trim().min(1).max(120).optional(),
-  enabled: z.boolean().optional(),
+  status: routineStatusSchema.optional(),
 });
 export type RoutineUpdateRequest = z.infer<typeof routineUpdateSchema>;
+
+/* ------------------------------------------------------------------ */
+/* Routine setup session                                               */
+/* ------------------------------------------------------------------ */
+
+export const routineSetupStartSchema = z.object({
+  request: z.string().trim().min(1).max(20_000),
+});
+export type RoutineSetupStartRequest = z.infer<typeof routineSetupStartSchema>;
+
+export const routineSetupReplySchema = z.object({
+  text: nonEmptyTextSchema,
+  client_event_id: clientEventIdSchema.optional(),
+});
+export type RoutineSetupReplyRequest = z.infer<typeof routineSetupReplySchema>;
+
+export const routineSetupSessionSchema = z.object({
+  id: idSchema,
+  title: z.string(),
+  status: taskStatusSchema,
+  created_at: isoTimestampSchema,
+});
+export type RoutineSetupSession = z.infer<typeof routineSetupSessionSchema>;
+
+/* ------------------------------------------------------------------ */
+/* Execution profile                                                   */
+/* ------------------------------------------------------------------ */
+
+export const modelTierSchema = z.enum(["fast", "balanced", "deep"]);
+export type ModelTier = z.infer<typeof modelTierSchema>;
+
+export const costTierSchema = z.enum(["economy", "standard", "premium"]);
+export type CostTier = z.infer<typeof costTierSchema>;
+
+/** `accumulated` replays the session history; `self_contained` starts clean. */
+export const contextBaselineSchema = z.enum(["accumulated", "self_contained"]);
+export type ContextBaseline = z.infer<typeof contextBaselineSchema>;
+
+export const toolSetSchema = z.enum([
+  "conversation",
+  "task",
+  "routine",
+  "dreaming",
+  "routine_setup",
+]);
+export type ToolSet = z.infer<typeof toolSetSchema>;
+
+/**
+ * The four dimensions of a run: which model, which tools, which context
+ * baseline, which cost budget. They are independent on purpose — a routine
+ * setup conversation uses the conversation model but the routine tools.
+ */
+export const executionProfileSchema = z.object({
+  model_tier: modelTierSchema,
+  cost_tier: costTierSchema,
+  context_baseline: contextBaselineSchema,
+  tool_set: toolSetSchema,
+});
+export type ExecutionProfile = z.infer<typeof executionProfileSchema>;
+
+/** The only knobs the user gets: capability and budget, never behaviour rules. */
+export const profileSettingsSchema = z.object({
+  model_tier: modelTierSchema.nullable().optional(),
+  cost_tier: costTierSchema.nullable().optional(),
+});
+export type ProfileSettings = z.infer<typeof profileSettingsSchema>;
+
+export const profileSettingsResponseSchema = z.object({
+  model_tier: modelTierSchema.nullable(),
+  cost_tier: costTierSchema.nullable(),
+});
+export type ProfileSettingsResponse = z.infer<typeof profileSettingsResponseSchema>;
 
 /* ------------------------------------------------------------------ */
 /* Memory                                                              */
@@ -347,6 +550,21 @@ export const memoryRevisionSchema = z.object({
 });
 export type MemoryRevision = z.infer<typeof memoryRevisionSchema>;
 
+/** Who wrote the current content of a memory file. */
+export const memorySourceSchema = z.object({
+  actor: z.string(),
+  run_id: idSchema.nullable(),
+  at: isoTimestampSchema,
+});
+export type MemorySource = z.infer<typeof memorySourceSchema>;
+
+/** A run that pulled this memory file into its context. */
+export const memoryReferenceSchema = z.object({
+  run_id: idSchema,
+  created_at: isoTimestampSchema,
+});
+export type MemoryReference = z.infer<typeof memoryReferenceSchema>;
+
 export const memoryFileSchema = z.object({
   path: z.string(),
   folder: z.string(),
@@ -355,6 +573,8 @@ export const memoryFileSchema = z.object({
   version: z.number().int().positive(),
   updated_by: z.string(),
   updated_at: isoTimestampSchema,
+  source: memorySourceSchema.nullable(),
+  references: z.array(memoryReferenceSchema),
   revisions: z.array(memoryRevisionSchema),
 });
 export type MemoryFile = z.infer<typeof memoryFileSchema>;
@@ -436,6 +656,7 @@ export const runTraceSchema = z.object({
   duration_ms: z.number().int().nonnegative(),
   tokens_used: z.number().int().nonnegative(),
   outcome: runOutcomeSchema,
+  production_kind: productionKindSchema.nullable(),
   created_at: isoTimestampSchema,
 });
 export type RunTrace = z.infer<typeof runTraceSchema>;
@@ -456,7 +677,7 @@ export type DreamingDiff = z.infer<typeof dreamingDiffSchema>;
 export const inspectorOverviewSchema = z.object({
   inbox_recent: z.array(inboxEventSchema),
   active_timers: z.array(timerRecordSchema),
-  outbox_recent: z.array(outboxCardSchema),
+  outbox_recent: z.array(outboxMessageSchema),
   pending_approvals: z.array(approvalSummarySchema),
   run_traces: z.array(runTraceSchema),
   latest_dreaming_diffs: z.array(dreamingDiffSchema),
@@ -480,7 +701,7 @@ export const wsFrameSchema = z.discriminatedUnion("type", [
     run_id: idSchema,
     delta_text: z.string(),
   }),
-  z.object({ type: z.literal("outbox.message"), message: outboxCardSchema }),
+  z.object({ type: z.literal("outbox.message"), message: outboxMessageSchema }),
   z.object({
     type: z.literal("task.status_update"),
     task_id: idSchema,

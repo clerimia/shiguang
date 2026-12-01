@@ -1,8 +1,9 @@
 # 《拾光（ShiGuang）》MVP 概要架构设计（HLD）
 
-- **文档版本**：v2.0（MVP 概要设计定稿版）
-- **架构范围**：对应《拾光 MVP 产品需求文档（10 条核心 User Stories）》
+- **文档版本**：v2.1（MVP 概要设计 + 第二轮迭代：产出协议与统一事情）
+- **架构范围**：对应《拾光 MVP 产品需求文档（10 条核心 User Stories）》，以及第二轮迭代新增的产出协议与统一事情需求
 - **架构模式**：薄客户端（Thin Client） + Cloudflare 边缘重服务端（控制面、状态总线与全量个人存储）
+- **当前实现**：见 [ARCHITECTURE.md](ARCHITECTURE.md)；本文是高层设计，不追求与代码逐行对应
 
 ---
 
@@ -228,9 +229,9 @@ MVP 阶段全部跑在单一云平台（Cloudflare）的免费/轻量托管基�
 
   `{ type: "chat.stream_delta", run_id, delta_text }`
 
-- **`outbox.message`**（Outbox 持久化落盘后的正式消息推送，覆盖并固化所有卡片形态）：
+- **`outbox.message`**（Outbox 持久化落盘后的正式消息推送，覆盖并固化所有内容形态）：
 
-  `{ type: "outbox.message", message: OutboxCard }`
+  `{ type: "outbox.message", message: OutboxMessage }`
 
 - **`task.status_update`**（后台任务状态迁移或步骤推进实时通知）：
 
@@ -242,29 +243,30 @@ MVP 阶段全部跑在单一云平台（Cloudflare）的免费/轻量托管基�
 
 ---
 
-### 4.4 Outbox 自定义前端渲染组件协议（`OutboxCard`）
+### 4.4 出站消息协议（`OutboxMessage` 与 part）
 
 每一条写入 `outbox` 表并由 Dispatcher 发往客户端的消息遵循统一信封结构：
 
-`{ id, target_channel: "chat" | "task:<id>", render_type, payload, created_at }`
+`{ id, target_channel: "chat" | "task:<id>" | "setup:<id>", parts: Part[], lineage, notified, dispatch_status, created_at }`
 
-4 种自定义组件 `payload` 结构定义如下：
+**一次运行 = 一条用户可见消息 = 若干 part**。用户读到的是一段连贯的回应（文字、任务卡、审批卡、记忆更新连续出现），而不是多个独立气泡。
 
-1. **`render_type = "text_bubble"`**（普通回复 / 带溯源与记忆标签）：
+`Part` 是判别联合，按 `type` 分发渲染：
 
-   `{ markdown: string, source_thread_ids?: string[], updated_memory_paths?: string[] }`
+1. **`type = "text"`**（文字）：`{ text: string, source_thread_ids?: string[] }`
+2. **`type = "task_status"`**（任务传送门）：`{ task_id, title, status, summary }`
+3. **`type = "approval_request"`**（可编辑交互审批）：`{ approval_id, workflow_id, tool_name, status, expires_at, editable_fields[] }`
+4. **`type = "briefing"`**（晨间微光简报）：`{ date, highlights[], pending_reminders[] }`
+5. **`type = "memory_update"`**（记忆已更新）：`{ paths[] }`
+6. **`type = "question"`**（助手反问）：`{ text, options? }`
 
-2. **`render_type = "task_portal_card"`**（主对话流内嵌的任务传送门）：
+未知 part 类型降级为纯文本，不让整条消息渲染失败。
 
-   `{ task_id: string, title: string, status: "running" | "waiting_approval" | "done" | "failed" | "cancelled", summary: string }`
+**血缘（`lineage`）**随消息一起落库，让消息可回溯来路：
 
-3. **`render_type = "defer_approval_form"`**（高危工具挂起后的可编辑交互审批卡）：
+`{ turn_id, trigger_type, trigger_source, origin_message_id, is_final }`
 
-   `{ approval_id: string, workflow_id: string, tool_name: string, status: "pending" | "approved" | "rejected" | "expired", expires_at: string, editable_fields: [{ key: string, label: string, type: "text" | "textarea" | "datetime", value: string }] }`
-
-4. **`render_type = "briefing_card"`**（Dreaming 晨间微光简报卡片）：
-
-   `{ date: string, highlights: string[], pending_reminders: [{ title: string, suggested_prompt: string }] }`
+回合标识 `turn_id` 串联派生关系：主对话里每条用户消息开启一个回合，派生的任务继承该回合，任务结果回注时携带同一个 `turn_id`，前端据此把它放回那次提问附近。血缘由运行时补齐，不进工具参数，模型无法伪造。
 
 ---
 
@@ -294,13 +296,61 @@ MVP 阶段全部跑在单一云平台（Cloudflare）的免费/轻量托管基�
 
 ## 6. 核心逻辑数据模型总览（UserHub DO 内嵌 SQLite · 8 张核心表）
 
-|   #   | 表名                                | 所属模块     | 核心字段与关系说明                                                                                                                                                                                                             |
-| :---: | :---------------------------------- | :----------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **1** | `corridor_atoms` (+ `corridor_fts`) | 时光回廊     | `id` (PK), `root_id` (NULL 为 Root Note，非空指向父 Root 构成 Thread), `content`, `image_r2_key`, `deleted_at`, `created_at`；配合 FTS5 虚表实现全文检索                                                                       |
-| **2** | `routines`                          | 定时器       | `id` (PK), `title`, `prompt`, `cron_expr`, `scheduler_ref_id`, `enabled`, `next_run_at`                                                                                                                                        |
-| **3** | `sessions`                          | 会话与任务   | `id` (PK), `kind` (`main_chat`                                                                                                                                                                                                 | `task`                | `routine_run` | `dreaming`), `routine_id` (FK), `workflow_id`, `title`, `status`, `source_thread_ids_json`, `created_at`, `updated_at` |
-| **4** | `session_messages`                  | 会话详情     | `id` (PK), `session_id` (FK), `role`, `step_name`, `content_json`, `created_at`（统一存储对话上下文与任务中间步骤）                                                                                                            |
-| **5** | `event_inbox`                       | 事件总线     | `id` (PK), `idempotency_key` (UNIQUE), `target_session_id`, `event_type`, `payload_json`, `status` (`pending`                                                                                                                  | `processing`          | `done`        | `dropped`), `created_at`                                                                                               |
-| **6** | `outbox`                            | 出站消息     | `id` (PK), `target_channel`, `render_type`, `payload_json`, `dispatch_status` (`pending`                                                                                                                                       | `sent`), `created_at` |
-| **7** | `memory_files`                      | 活记忆       | `path` (PK, 如 `MEMORY.md` / `projects/thesis.md`), `folder`, `title`, `content_md`, `version` (乐观锁), `updated_by`, `updated_at`                                                                                            |
-| **8** | `memory_revisions` & `run_traces`   | 演化与可观测 | `memory_revisions` (`id`, `file_path`, `prev_md`, `next_md`, `source_run_id`, `created_at`)；`run_traces` (`id`, `session_id`, `trigger_source`, `batched_event_count`, `duration_ms`, `tokens_used`, `outcome`, `created_at`) |
+|   #   | 表名                                | 所属模块     | 核心字段与关系说明                                                                                                                                                                                                                                                                 |
+| :---: | :---------------------------------- | :----------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1** | `corridor_atoms` (+ `corridor_fts`) | 时光回廊     | `id` (PK), `root_id` (NULL 为 Root Note，非空指向父 Root 构成 Thread), `content`, `image_r2_key`, `deleted_at`, `created_at`；配合 FTS5 虚表实现全文检索                                                                                                                           |
+| **2** | `routines`                          | 定时器       | `id` (PK), `title`, `prompt`, `crons_json` (多时段), `times_json` (展示用 HH:mm), `timezone`, `status` (`active`/`paused`/`ended`), `once`, `next_run_at`                                                                                                                          |
+| **3** | `sessions`                          | 会话与任务   | `id` (PK), `kind` (`main_chat`/`task`/`routine_setup`/`dreaming`), `source` (任务来源), `routine_id`, `workflow_id`, `title`, `status`, `turn_id`, `origin_message_id`, `trigger_type`, `trigger_source`, `conclusion_json`, `completed_at`, `seen_at`, `created_at`, `updated_at` |
+| **4** | `session_messages`                  | 会话详情     | `id` (PK), `session_id` (FK), `role`, `step_name`, `content_json`, `created_at`（统一存储对话上下文与任务中间步骤）                                                                                                                                                                |
+| **5** | `event_inbox`                       | 事件总线     | `id` (PK), `idempotency_key` (UNIQUE), `target_session_id`, `event_type`, `payload_json`, `status` (`pending`                                                                                                                                                                      | `processing` | `done` | `dropped`), `created_at` |
+| **6** | `outbox`                            | 出站消息     | `id` (PK), `target_channel`, `parts_json` (part 数组), `turn_id`, `trigger_type`, `trigger_source`, `origin_message_id`, `is_final`, `notified` (是否进主对话时间线), `dispatch_status` (`pending`/`sent`), `created_at`                                                           |
+| **7** | `memory_files`                      | 活记忆       | `path` (PK, 如 `MEMORY.md` / `projects/thesis.md`), `folder`, `title`, `content_md`, `version` (乐观锁), `updated_by`, `updated_at`                                                                                                                                                |
+| **8** | `memory_revisions` & `run_traces`   | 演化与可观测 | `memory_revisions` (`id`, `file_path`, `prev_md`, `next_md`, `source_run_id`, `created_at`)；`run_traces` (`id`, `session_id`, `trigger_source`, `batched_event_count`, `duration_ms`, `tokens_used`, `outcome` 投递结果, `production_kind` 产出质量, `created_at`)                |
+
+---
+
+## 7. 第二轮迭代：产出协议、统一事情与执行剖面
+
+第一轮 MVP 把「助手交代过的事」拆在两个地方（后台任务与周期例程各一处），把「助手什么时候该打断用户」完全交给模型自觉，把每条消息的来路丢掉了。第二轮迭代收敛这三点。
+
+### 7.1 统一任务实体
+
+后台任务、例程运行、跟进闹钟唤醒收敛为同一类实体（`sessions.kind = 'task'`），靠 `source` 区分来路（`user_request` / `agent_delegation` / `routine_schedule` / `follow_up_timer`）。用户在一个时间线里看到「我交代过的所有事」，可按来源筛选，每件事都能追问、看结论、可重试。
+
+会话类型因此收敛为四类：`main_chat`（主对话）/ `task`（一件事）/ `routine_setup`（例程创建会话）/ `dreaming`（夜间整理）。
+
+### 7.2 结构化产出契约（取代规则层）
+
+一次运行的终态产出是结构化的：
+
+```
+RunConclusion { kind: success | partial | degraded | failed, summary: string, user_facing_message?: string }
+```
+
+- `summary` 必填，进任务详情与审计。
+- `user_facing_message` 可选——**它就是「要不要打扰用户」的答案**，由模型在拥有完整上下文时判断。
+- 产出种类区分成功 / 部分完成 / 降级完成 / 失败。
+
+**投递规则只有一条**：产出里有面向用户的话，就回注主对话；没有，就安静入库（仍可在《事情》列表里翻到）。
+
+**不引入规则层配置**。早期设计曾想加一条「这条任务跑完要不要打断我」的规则，被推翻：对前沿模型，给出「什么时候该做什么」的硬规则反而降低表现；应当告诉模型目的，由模型判断。用户侧只保留一个全局安静开关。
+
+**投递结果与产出质量是两个维度**：`outcome`（发了/静默/挂起/失败）与 `production_kind`（成功/部分/降级/失败）分列，不合并。
+
+### 7.3 执行剖面
+
+> 执行剖面 = 模型 + 工具集 + 上下文基线 + 成本档。
+
+四个维度独立可配：对话用累积上下文，任务与例程用全新自包含；例程创建会话则是「对话模型 + 累积上下文 + 建例程工具」。用户可配置的只有能力维度（模型档、成本档、安静程度），不开放行为规则。
+
+剖面定义在运行时契约层，与 agent loop 实现解耦，将来替换运行时不必重做工具契约。
+
+### 7.4 例程创建回到对话
+
+用户用自然语言描述需求，助手解析出频率、时间、时区与指令，**先复述确认再落地**；创建过程发生在独立会话里，不污染主对话。服务端只负责校验表达式合法性与排下次运行时间，频率校验失败时把错误回给模型让它重新解析。表单入口保留作为兜底。
+
+例程支持多个触发时刻（展示为「每天 08:13、21:13」）；一次性例程到期后标记为「已结束」，不与「已暂停」混列。
+
+### 7.5 记忆写入的并发安全
+
+助手改写长期记忆前必须确认文件还是它读到的那一版：写入接受版本基线，版本已变则拒绝写入并返回当前内容让模型合并；本次运行没读过、且文件最近由用户修改时一律拒绝，要求先读。夜间整理在提交阶段按采集快照校验，版本已变的文件跳过并显式列出，留给下一轮合并。

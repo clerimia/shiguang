@@ -1,6 +1,6 @@
 import { seedMemoryFiles } from "./repos/memory";
 
-const BASE_STATEMENTS = [
+const INITIAL_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -141,6 +141,58 @@ const BASE_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_timers_due ON timers(status, due_at)`,
 ];
 
+const SESSIONS_V2 = `CREATE TABLE sessions_v2 (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('main_chat','task','routine_setup','dreaming')),
+  title TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'running'
+    CHECK (status IN ('running','waiting_approval','done','failed','cancelled')),
+  source TEXT NOT NULL DEFAULT 'user_request'
+    CHECK (source IN ('user_request','agent_delegation','routine_schedule','follow_up_timer')),
+  routine_id TEXT,
+  workflow_id TEXT,
+  turn_id TEXT,
+  origin_message_id TEXT,
+  trigger_type TEXT NOT NULL DEFAULT 'system',
+  trigger_source TEXT NOT NULL DEFAULT 'legacy',
+  conclusion_json TEXT,
+  completed_at INTEGER,
+  seen_at INTEGER,
+  source_thread_ids_json TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+)`;
+
+const OUTBOX_V2 = `CREATE TABLE outbox_v2 (
+  id TEXT PRIMARY KEY,
+  target_channel TEXT NOT NULL,
+  parts_json TEXT NOT NULL DEFAULT '[]',
+  turn_id TEXT NOT NULL,
+  trigger_type TEXT NOT NULL DEFAULT 'system',
+  trigger_source TEXT NOT NULL DEFAULT 'legacy',
+  origin_message_id TEXT,
+  is_final INTEGER NOT NULL DEFAULT 1,
+  notified INTEGER NOT NULL DEFAULT 0,
+  dispatch_status TEXT NOT NULL DEFAULT 'pending' CHECK (dispatch_status IN ('pending','sent')),
+  created_at INTEGER NOT NULL
+)`;
+
+const ROUTINES_V2 = `CREATE TABLE routines_v2 (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  crons_json TEXT NOT NULL DEFAULT '[]',
+  times_json TEXT NOT NULL DEFAULT '[]',
+  timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','paused','ended')),
+  once INTEGER NOT NULL DEFAULT 0,
+  next_run_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+)`;
+
+type Migration = (sql: SqlStorage) => void;
+
 const FTS_VIRTUAL = `CREATE VIRTUAL TABLE IF NOT EXISTS corridor_fts USING fts5(
   atom_id UNINDEXED,
   content,
@@ -152,17 +204,160 @@ const FTS_PLAIN = `CREATE TABLE IF NOT EXISTS corridor_fts (
   content TEXT NOT NULL
 )`;
 
-type Migration = (sql: SqlStorage) => void;
+interface LegacyOutboxRow {
+  id: string;
+  target_channel: string;
+  render_type: string;
+  payload_json: string;
+  dispatch_status: string;
+  created_at: number;
+}
+
+const legacyPayload = (json: string): Record<string, unknown> => {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+};
+
+const legacyParts = (row: LegacyOutboxRow): unknown[] => {
+  const payload = legacyPayload(row.payload_json);
+  switch (row.render_type) {
+    case "text_bubble":
+      return [
+        {
+          type: "text",
+          text: String(payload.markdown ?? ""),
+          ...(Array.isArray(payload.source_thread_ids)
+            ? { source_thread_ids: payload.source_thread_ids }
+            : {}),
+        },
+      ];
+    case "task_portal_card":
+      return [
+        {
+          type: "task_status",
+          task_id: String(payload.task_id ?? ""),
+          title: String(payload.title ?? ""),
+          status: String(payload.status ?? "running"),
+          summary: String(payload.summary ?? ""),
+        },
+      ];
+    case "defer_approval_form":
+      return [
+        {
+          type: "approval_request",
+          approval_id: String(payload.approval_id ?? ""),
+          workflow_id: payload.workflow_id ?? null,
+          tool_name: String(payload.tool_name ?? ""),
+          status: String(payload.status ?? "pending"),
+          expires_at: String(payload.expires_at ?? ""),
+          editable_fields: Array.isArray(payload.editable_fields) ? payload.editable_fields : [],
+        },
+      ];
+    case "briefing_card":
+      return [
+        {
+          type: "briefing",
+          date: String(payload.date ?? ""),
+          highlights: Array.isArray(payload.highlights) ? payload.highlights : [],
+          pending_reminders: Array.isArray(payload.pending_reminders)
+            ? payload.pending_reminders
+            : [],
+        },
+      ];
+    default:
+      return [{ type: "text", text: "" }];
+  }
+};
 
 const MIGRATIONS: Migration[] = [
   (sql) => {
-    for (const statement of BASE_STATEMENTS) sql.exec(statement);
+    for (const statement of INITIAL_STATEMENTS) sql.exec(statement);
     try {
       sql.exec(FTS_VIRTUAL);
     } catch (error) {
       console.warn("[shiguang] FTS5 unavailable, falling back to LIKE search", error);
       sql.exec(FTS_PLAIN);
     }
+  },
+  (sql) => {
+    sql.exec(SESSIONS_V2);
+    sql.exec(
+      `INSERT INTO sessions_v2
+        (id, kind, title, status, source, routine_id, workflow_id, trigger_type,
+         trigger_source, source_thread_ids_json, created_at, updated_at)
+       SELECT id,
+              CASE WHEN kind = 'routine_run' THEN 'task' ELSE kind END,
+              title,
+              status,
+              CASE WHEN kind = 'routine_run' THEN 'routine_schedule' ELSE 'user_request' END,
+              routine_id,
+              workflow_id,
+              'system',
+              'legacy',
+              source_thread_ids_json,
+              created_at,
+              updated_at
+         FROM sessions`,
+    );
+    sql.exec(`DROP TABLE sessions`);
+    sql.exec(`ALTER TABLE sessions_v2 RENAME TO sessions`);
+    sql.exec(`CREATE INDEX IF NOT EXISTS idx_sessions_kind ON sessions(kind, created_at DESC)`);
+
+    sql.exec(OUTBOX_V2);
+    const legacyRows = sql
+      .exec<LegacyOutboxRow & Record<string, SqlStorageValue>>(`SELECT * FROM outbox`)
+      .toArray();
+    for (const row of legacyRows) {
+      sql.exec(
+        `INSERT INTO outbox_v2
+          (id, target_channel, parts_json, turn_id, trigger_type, trigger_source,
+           origin_message_id, is_final, notified, dispatch_status, created_at)
+         VALUES (?, ?, ?, ?, 'system', 'legacy', NULL, 1, ?, ?, ?)`,
+        row.id,
+        row.target_channel,
+        JSON.stringify(legacyParts(row)),
+        row.id,
+        row.target_channel === "chat" ? 1 : 0,
+        row.dispatch_status,
+        row.created_at,
+      );
+    }
+    sql.exec(`DROP TABLE outbox`);
+    sql.exec(`ALTER TABLE outbox_v2 RENAME TO outbox`);
+    sql.exec(
+      `CREATE INDEX IF NOT EXISTS idx_outbox_channel ON outbox(target_channel, created_at DESC)`,
+    );
+    sql.exec(`CREATE INDEX IF NOT EXISTS idx_outbox_notified ON outbox(notified, created_at DESC)`);
+
+    sql.exec(ROUTINES_V2);
+    sql.exec(
+      `INSERT INTO routines_v2
+        (id, title, prompt, crons_json, times_json, timezone, status, next_run_at, created_at, updated_at)
+       SELECT id, title, prompt, json_array(cron_expr), '[]', 'Asia/Shanghai',
+              CASE WHEN enabled = 1 THEN 'active' ELSE 'paused' END,
+              next_run_at, created_at, updated_at
+         FROM routines`,
+    );
+    sql.exec(`DROP TABLE routines`);
+    sql.exec(`ALTER TABLE routines_v2 RENAME TO routines`);
+
+    sql.exec(`ALTER TABLE run_traces ADD COLUMN production_kind TEXT`);
+
+    sql.exec(
+      `CREATE TABLE IF NOT EXISTS memory_references (
+        id TEXT PRIMARY KEY,
+        file_path TEXT NOT NULL,
+        source_run_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      )`,
+    );
+    sql.exec(
+      `CREATE INDEX IF NOT EXISTS idx_memory_refs_path ON memory_references(file_path, created_at DESC)`,
+    );
   },
 ];
 
@@ -208,8 +403,10 @@ export const seedDatabase = (sql: SqlStorage, now: number): void => {
   );
   sql.exec(
     `INSERT OR IGNORE INTO sessions
-      (id, kind, routine_id, workflow_id, title, status, source_thread_ids_json, created_at, updated_at)
-     VALUES ('main', 'main_chat', NULL, NULL, '主对话', 'running', '[]', ?, ?)`,
+      (id, kind, title, status, source, routine_id, workflow_id, trigger_type,
+       trigger_source, source_thread_ids_json, created_at, updated_at)
+     VALUES ('main', 'main_chat', '主对话', 'running', 'user_request', NULL, NULL,
+             'system', 'seed', '[]', ?, ?)`,
     now,
     now,
   );

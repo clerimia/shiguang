@@ -24,7 +24,7 @@ export const RealtimeProvider = ({ children }: { children: ReactNode }) => {
       if (frame.type === "ping") return;
       if (frame.type === "outbox.message") {
         const message = frame.message;
-        if (message.target_channel === "chat") {
+        if (message.notified) {
           queryClient.setQueryData<ChatHistoryResponse>(["chat"], (current) => {
             if (!current) return current;
             if (current.messages.some((item) => item.id === message.id)) return current;
@@ -34,6 +34,10 @@ export const RealtimeProvider = ({ children }: { children: ReactNode }) => {
         if (message.target_channel.startsWith("task:")) {
           const taskId = message.target_channel.slice("task:".length);
           void queryClient.invalidateQueries({ queryKey: ["task", taskId] });
+        }
+        if (message.target_channel.startsWith("setup:")) {
+          const sessionId = message.target_channel.slice("setup:".length);
+          void queryClient.invalidateQueries({ queryKey: ["routine-setup", sessionId] });
         }
         void queryClient.invalidateQueries({ queryKey: ["tasks"] });
         void queryClient.invalidateQueries({ queryKey: ["inspector"] });

@@ -51,7 +51,7 @@ export default tseslint.config(
           allowExportNames: [
             "useToast",
             "useRealtime",
-            "cardPreview",
+            "messagePreview",
             "buttonVariants",
             "badgeVariants",
           ],

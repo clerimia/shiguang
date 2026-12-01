@@ -143,6 +143,26 @@ export const firstLine = (value: string, limit = 60): string => {
   return line.length > limit ? `${line.slice(0, limit - 1)}…` : line;
 };
 
+export const taskSummary = (task: {
+  status: string;
+  conclusion: { summary: string } | null;
+}): string => task.conclusion?.summary ?? statusLabel(task.status);
+
+export const sourceLabel = (source: string): string => {
+  switch (source) {
+    case "user_request":
+      return "你交代的";
+    case "agent_delegation":
+      return "助手拆解的";
+    case "routine_schedule":
+      return "周期跑的";
+    case "follow_up_timer":
+      return "闹钟唤醒的";
+    default:
+      return source;
+  }
+};
+
 export const shortPath = (path: string): string => path.replace(/\.md$/, "");
 
 export const sleep = (ms: number): Promise<void> =>

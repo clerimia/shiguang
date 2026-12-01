@@ -79,3 +79,7 @@ export const setSetting = (
     now,
   );
 };
+
+export const deleteSetting = (sql: SqlStorage, key: string): void => {
+  sql.exec(`DELETE FROM settings WHERE key = ?`, key);
+};

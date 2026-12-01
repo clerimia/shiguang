@@ -1,10 +1,22 @@
 import { describe, expect, it } from "vitest";
 import {
   chatSendSchema,
+  executionProfileSchema,
   memoryWriteOutcomeSchema,
-  outboxCardSchema,
+  messagePartSchema,
+  outboxMessageSchema,
   routineCreateSchema,
+  runConclusionSchema,
+  taskSchema,
 } from "./contracts";
+
+const lineage = {
+  turn_id: "turn_1",
+  trigger_type: "user_message",
+  trigger_source: "chat",
+  origin_message_id: "msg_1",
+  is_final: true,
+};
 
 describe("contracts", () => {
   it("requires text or handoff ids when sending a chat message", () => {
@@ -14,16 +26,103 @@ describe("contracts", () => {
     expect(chatSendSchema.safeParse({ handoff_root_ids: ["atom_1"] }).success).toBe(true);
   });
 
-  it("parses a text bubble outbox card", () => {
-    const parsed = outboxCardSchema.safeParse({
-      id: "out_1",
+  it("accepts every part type and degrades an unknown one to plain text", () => {
+    const parts = [
+      { type: "text", text: "你好" },
+      {
+        type: "task_status",
+        task_id: "task_1",
+        title: "查书",
+        status: "running",
+        summary: "推进中",
+      },
+      {
+        type: "approval_request",
+        approval_id: "apv_1",
+        workflow_id: null,
+        tool_name: "send_email",
+        status: "pending",
+        expires_at: new Date().toISOString(),
+        editable_fields: [],
+      },
+      { type: "briefing", date: "2026-12-01", highlights: [], pending_reminders: [] },
+      { type: "memory_update", paths: ["MEMORY.md"] },
+      { type: "question", text: "要哪本？" },
+    ];
+    for (const part of parts) {
+      expect(messagePartSchema.safeParse(part).success).toBe(true);
+    }
+    const unknown = messagePartSchema.safeParse({ type: "hologram", payload: {} });
+    expect(unknown.success).toBe(true);
+    expect(unknown.data).toEqual({ type: "text", text: JSON.stringify({ payload: {} }) });
+  });
+
+  it("parses an outbox message that carries several parts and its lineage", () => {
+    const parsed = outboxMessageSchema.safeParse({
+      id: "msg_out_1",
       target_channel: "chat",
-      render_type: "text_bubble",
+      parts: [
+        { type: "text", text: "我先拆了个任务" },
+        { type: "task_status", task_id: "task_1", title: "查书", status: "running", summary: "" },
+      ],
+      lineage,
+      notified: true,
       dispatch_status: "pending",
       created_at: new Date().toISOString(),
-      payload: { markdown: "你好" },
     });
     expect(parsed.success).toBe(true);
+  });
+
+  it("keeps the conclusion summary mandatory and the user facing message optional", () => {
+    expect(runConclusionSchema.safeParse({ kind: "success", summary: "找到了三本" }).success).toBe(
+      true,
+    );
+    expect(runConclusionSchema.safeParse({ kind: "success" }).success).toBe(false);
+    expect(
+      runConclusionSchema.safeParse({
+        kind: "partial",
+        summary: "找到两本",
+        user_facing_message: "有两本",
+      }).success,
+    ).toBe(true);
+    expect(runConclusionSchema.safeParse({ kind: "done", summary: "x" }).success).toBe(false);
+  });
+
+  it("describes a unified task with its source, conclusion and unread flag", () => {
+    const parsed = taskSchema.safeParse({
+      id: "task_1",
+      title: "查书",
+      status: "done",
+      source: "agent_delegation",
+      routine_id: null,
+      conclusion: { kind: "success", summary: "找到三本" },
+      turn_id: "turn_1",
+      origin_message_id: "msg_1",
+      has_unseen_result: true,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+    expect(parsed.success).toBe(true);
+    expect(taskSchema.safeParse({ id: "task_1", source: "unknown" }).success).toBe(false);
+  });
+
+  it("describes an execution profile with four independent dimensions", () => {
+    expect(
+      executionProfileSchema.safeParse({
+        model_tier: "deep",
+        cost_tier: "standard",
+        context_baseline: "self_contained",
+        tool_set: "routine",
+      }).success,
+    ).toBe(true);
+    expect(
+      executionProfileSchema.safeParse({
+        model_tier: "deep",
+        cost_tier: "standard",
+        context_baseline: "cumulative",
+        tool_set: "routine",
+      }).success,
+    ).toBe(false);
   });
 
   it("rejects an invalid cron expression shape", () => {

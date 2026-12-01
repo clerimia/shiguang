@@ -1,11 +1,14 @@
 import type {
-  SessionKind,
-  Task,
-  TaskStatus,
-  TaskStep,
-  UserMessage,
+  RunConclusion,
   RunOutcome,
   RunTrace,
+  SessionKind,
+  Task,
+  TaskSource,
+  TaskStatus,
+  TaskStep,
+  TriggerType,
+  UserMessage,
 } from "@shiguang/shared";
 import { newId, toIso } from "@shiguang/shared";
 import { truncate } from "../../lib/text";
@@ -13,10 +16,18 @@ import { truncate } from "../../lib/text";
 export interface SessionRow extends Record<string, SqlStorageValue> {
   id: string;
   kind: SessionKind;
-  routine_id: string | null;
-  workflow_id: string | null;
   title: string;
   status: TaskStatus;
+  source: TaskSource;
+  routine_id: string | null;
+  workflow_id: string | null;
+  turn_id: string | null;
+  origin_message_id: string | null;
+  trigger_type: TriggerType;
+  trigger_source: string;
+  conclusion_json: string | null;
+  completed_at: number | null;
+  seen_at: number | null;
   source_thread_ids_json: string;
   created_at: number;
   updated_at: number;
@@ -39,6 +50,7 @@ interface TraceRow extends Record<string, SqlStorageValue> {
   duration_ms: number;
   tokens_used: number;
   outcome: RunOutcome;
+  production_kind: string | null;
   created_at: number;
 }
 
@@ -58,8 +70,7 @@ const parseJson = <T>(value: string, fallback: T): T => {
   }
 };
 
-const summaryFor = (status: TaskStatus, lastText: string | undefined): string => {
-  if (lastText?.trim()) return truncate(lastText.replaceAll(/\s+/g, " ").trim(), 120);
+export const statusSummary = (status: TaskStatus): string => {
   switch (status) {
     case "running":
       return "正在推进";
@@ -74,13 +85,43 @@ const summaryFor = (status: TaskStatus, lastText: string | undefined): string =>
   }
 };
 
+const conclusionOf = (row: SessionRow): RunConclusion | null =>
+  row.conclusion_json ? parseJson<RunConclusion | null>(row.conclusion_json, null) : null;
+
+const hasUnseenResult = (row: SessionRow): boolean => {
+  if (!row.conclusion_json || row.completed_at === null) return false;
+  return row.completed_at > (row.seen_at ?? 0);
+};
+
+const mapTask = (row: SessionRow): Task => {
+  const conclusion = conclusionOf(row);
+  return {
+    id: row.id,
+    title: row.title,
+    status: row.status,
+    source: row.source,
+    routine_id: row.routine_id,
+    conclusion,
+    turn_id: row.turn_id,
+    origin_message_id: row.origin_message_id,
+    has_unseen_result: hasUnseenResult(row),
+    created_at: toIso(row.created_at)!,
+    updated_at: toIso(row.updated_at)!,
+  };
+};
+
 export const createSession = (
   sql: SqlStorage,
   input: {
     id?: string;
     kind: SessionKind;
     title: string;
+    source?: TaskSource;
     routineId?: string | null;
+    turnId?: string | null;
+    originMessageId?: string | null;
+    triggerType?: TriggerType;
+    triggerSource?: string;
     sourceThreadIds?: string[];
     status?: TaskStatus;
   },
@@ -89,13 +130,20 @@ export const createSession = (
   const id = input.id ?? newId(input.kind === "task" ? "task" : "sess");
   sql.exec(
     `INSERT INTO sessions
-      (id, kind, routine_id, workflow_id, title, status, source_thread_ids_json, created_at, updated_at)
-     VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
+      (id, kind, title, status, source, routine_id, workflow_id, turn_id, origin_message_id,
+       trigger_type, trigger_source, conclusion_json, completed_at, seen_at,
+       source_thread_ids_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?)`,
     id,
     input.kind,
-    input.routineId ?? null,
     input.title,
     input.status ?? "running",
+    input.source ?? "user_request",
+    input.routineId ?? null,
+    input.turnId ?? null,
+    input.originMessageId ?? null,
+    input.triggerType ?? "system",
+    input.triggerSource ?? "manual",
     JSON.stringify(input.sourceThreadIds ?? []),
     now,
     now,
@@ -112,7 +160,17 @@ export const updateSessionStatus = (
   status: TaskStatus,
   now: number,
 ): void => {
-  sql.exec(`UPDATE sessions SET status = ?, updated_at = ? WHERE id = ?`, status, now, id);
+  const completedAt = status === "done" || status === "failed" ? now : null;
+  sql.exec(
+    `UPDATE sessions
+        SET status = ?, updated_at = ?,
+            completed_at = COALESCE(?, completed_at)
+      WHERE id = ?`,
+    status,
+    now,
+    completedAt,
+    id,
+  );
 };
 
 export const setSessionWorkflow = (
@@ -124,76 +182,79 @@ export const setSessionWorkflow = (
   sql.exec(`UPDATE sessions SET workflow_id = ?, updated_at = ? WHERE id = ?`, workflowId, now, id);
 };
 
-export const listTasks = (sql: SqlStorage, status?: TaskStatus): Task[] => {
-  const rows = status
-    ? sql
-        .exec<SessionRow & { last_text: string | null }>(
-          `SELECT s.*, (
-              SELECT m.content_json FROM session_messages m
-               WHERE m.session_id = s.id AND m.role = 'assistant'
-               ORDER BY m.created_at DESC LIMIT 1
-           ) AS last_text
-           FROM sessions s
-           WHERE s.kind IN ('task','routine_run') AND s.status = ?
-           ORDER BY s.created_at DESC`,
-          status,
-        )
-        .toArray()
-    : sql
-        .exec<SessionRow & { last_text: string | null }>(
-          `SELECT s.*, (
-              SELECT m.content_json FROM session_messages m
-               WHERE m.session_id = s.id AND m.role = 'assistant'
-               ORDER BY m.created_at DESC LIMIT 1
-           ) AS last_text
-           FROM sessions s
-           WHERE s.kind IN ('task','routine_run')
-           ORDER BY s.created_at DESC`,
-        )
-        .toArray();
-  return rows.map((row) => {
-    const assistant = row.last_text
-      ? parseJson<StoredAssistantContent>(row.last_text, { text: "", toolCalls: [] })
-      : { text: "", toolCalls: [] };
-    return {
-      id: row.id,
-      title: row.title,
-      status: row.status,
-      routine_id: row.routine_id,
-      summary: summaryFor(row.status, assistant.text),
-      created_at: toIso(row.created_at)!,
-      updated_at: toIso(row.updated_at)!,
-    };
-  });
+/** Point a session at the turn it belongs to; later runs inherit this lineage. */
+export const startTurn = (
+  sql: SqlStorage,
+  id: string,
+  turnId: string,
+  originMessageId: string | null,
+  now: number,
+): void => {
+  sql.exec(
+    `UPDATE sessions SET turn_id = ?, origin_message_id = ?, updated_at = ? WHERE id = ?`,
+    turnId,
+    originMessageId,
+    now,
+    id,
+  );
+};
+
+export const recordConclusion = (
+  sql: SqlStorage,
+  id: string,
+  conclusion: RunConclusion,
+  now: number,
+): void => {
+  sql.exec(
+    `UPDATE sessions SET conclusion_json = ?, updated_at = ? WHERE id = ?`,
+    JSON.stringify(conclusion),
+    now,
+    id,
+  );
+};
+
+export const markTaskSeen = (sql: SqlStorage, id: string, now: number): void => {
+  sql.exec(`UPDATE sessions SET seen_at = ? WHERE id = ?`, now, id);
+};
+
+export const listTasks = (
+  sql: SqlStorage,
+  filter: { status?: TaskStatus; source?: TaskSource } = {},
+): Task[] => {
+  const clauses: string[] = ["kind = 'task'"];
+  const params: SqlStorageValue[] = [];
+  if (filter.status) {
+    clauses.push("status = ?");
+    params.push(filter.status);
+  }
+  if (filter.source) {
+    clauses.push("source = ?");
+    params.push(filter.source);
+  }
+  const rows = sql
+    .exec<SessionRow>(
+      `SELECT * FROM sessions WHERE ${clauses.join(" AND ")} ORDER BY created_at DESC`,
+      ...params,
+    )
+    .toArray();
+  return rows.map(mapTask);
 };
 
 export const getTask = (sql: SqlStorage, id: string): Task | null => {
   const row = sql
-    .exec<SessionRow & { last_text: string | null }>(
-      `SELECT s.*, (
-          SELECT m.content_json FROM session_messages m
-           WHERE m.session_id = s.id AND m.role = 'assistant'
-           ORDER BY m.created_at DESC LIMIT 1
-       ) AS last_text
-       FROM sessions s
-       WHERE s.id = ? AND s.kind IN ('task','routine_run')`,
-      id,
-    )
+    .exec<SessionRow>(`SELECT * FROM sessions WHERE id = ? AND kind = 'task'`, id)
     .toArray()[0];
-  if (!row) return null;
-  const assistant = row.last_text
-    ? parseJson<StoredAssistantContent>(row.last_text, { text: "", toolCalls: [] })
-    : { text: "", toolCalls: [] };
-  return {
-    id: row.id,
-    title: row.title,
-    status: row.status,
-    routine_id: row.routine_id,
-    summary: summaryFor(row.status, assistant.text),
-    created_at: toIso(row.created_at)!,
-    updated_at: toIso(row.updated_at)!,
-  };
+  return row ? mapTask(row) : null;
 };
+
+export const listRoutineRuns = (sql: SqlStorage, routineId: string): Task[] =>
+  sql
+    .exec<SessionRow>(
+      `SELECT * FROM sessions WHERE kind = 'task' AND routine_id = ? ORDER BY created_at DESC`,
+      routineId,
+    )
+    .toArray()
+    .map(mapTask);
 
 export const taskConclusionsSince = (
   sql: SqlStorage,
@@ -201,28 +262,22 @@ export const taskConclusionsSince = (
   limit = 20,
 ): Array<{ sessionId: string; title: string; text: string }> =>
   sql
-    .exec<{ id: string; title: string; content_json: string }>(
-      `SELECT s.id, s.title, m.content_json
-         FROM sessions s
-         JOIN session_messages m ON m.session_id = s.id AND m.role = 'assistant'
-        WHERE s.kind IN ('task','routine_run')
-          AND s.updated_at > ?
-          AND m.id = (
-            SELECT m2.id FROM session_messages m2
-             WHERE m2.session_id = s.id AND m2.role = 'assistant'
-             ORDER BY m2.created_at DESC LIMIT 1
-          )
-        ORDER BY s.updated_at DESC LIMIT ?`,
+    .exec<{ id: string; title: string; conclusion_json: string | null }>(
+      `SELECT id, title, conclusion_json
+         FROM sessions
+        WHERE kind = 'task' AND updated_at > ? AND conclusion_json IS NOT NULL
+        ORDER BY updated_at DESC LIMIT ?`,
       sinceMs,
       limit,
     )
     .toArray()
     .map((row) => {
-      const parsed = parseJson<StoredAssistantContent>(row.content_json, {
-        text: "",
-        toolCalls: [],
-      });
-      return { sessionId: row.id, title: row.title, text: parsed.text };
+      const conclusion = parseJson<RunConclusion | null>(row.conclusion_json ?? "null", null);
+      return {
+        sessionId: row.id,
+        title: row.title,
+        text: conclusion ? truncate(conclusion.summary, 400) : "",
+      };
     })
     .filter((row) => row.text.trim().length > 0);
 
@@ -231,7 +286,7 @@ export const countActiveTasks = (sql: SqlStorage): number =>
     sql
       .exec<{ count: number }>(
         `SELECT COUNT(*) AS count FROM sessions
-          WHERE kind IN ('task','routine_run') AND status IN ('running','waiting_approval')`,
+          WHERE kind = 'task' AND status IN ('running','waiting_approval')`,
       )
       .toArray()[0]?.count ?? 0,
   );
@@ -272,10 +327,17 @@ export const appendUserMessage = (
   sql: SqlStorage,
   sessionId: string,
   text: string,
+  turnId: string | null,
   now: number,
 ): UserMessage => {
   const row = appendMessage(sql, { sessionId, role: "user", content: { text } }, now);
-  return { id: row.id, session_id: sessionId, content: text, created_at: toIso(now)! };
+  return {
+    id: row.id,
+    session_id: sessionId,
+    content: text,
+    turn_id: turnId,
+    created_at: toIso(now)!,
+  };
 };
 
 export const recordStep = (
@@ -297,6 +359,27 @@ export const recordStep = (
     now,
   );
 };
+
+/**
+ * The input of the current turn: every user message sent after the last
+ * assistant or tool message. A self contained run starts from exactly this.
+ */
+export const turnInput = (sql: SqlStorage, sessionId: string): string =>
+  sql
+    .exec<MessageRow>(
+      `SELECT content_json FROM session_messages
+        WHERE session_id = ? AND role = 'user'
+          AND created_at > COALESCE(
+            (SELECT MAX(created_at) FROM session_messages
+              WHERE session_id = ? AND role IN ('assistant','tool')), 0)
+        ORDER BY created_at ASC`,
+      sessionId,
+      sessionId,
+    )
+    .toArray()
+    .map((row) => parseJson<StoredUserContent>(row.content_json, { text: "" }).text)
+    .filter((text) => text.trim().length > 0)
+    .join("\n\n");
 
 export const getRecentMessages = (sql: SqlStorage, sessionId: string, limit = 40): MessageRow[] => {
   const rows = sql
@@ -337,10 +420,12 @@ export const listUserMessages = (
           limit,
         )
         .toArray();
+  const turnId = getSession(sql, sessionId)?.turn_id ?? null;
   return rows.reverse().map((row) => ({
     id: row.id,
     session_id: sessionId,
     content: parseJson<StoredUserContent>(row.content_json, { text: "" }).text,
+    turn_id: turnId,
     created_at: toIso(row.created_at)!,
   }));
 };
@@ -376,14 +461,15 @@ export const recordRunTrace = (
     durationMs: number;
     tokensUsed: number;
     outcome: RunOutcome;
+    productionKind?: string | null;
   },
   now: number,
 ): string => {
   const id = newId("run");
   sql.exec(
     `INSERT INTO run_traces
-      (id, session_id, trigger_source, batched_event_count, duration_ms, tokens_used, outcome, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      (id, session_id, trigger_source, batched_event_count, duration_ms, tokens_used, outcome, production_kind, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     id,
     input.sessionId,
     input.triggerSource,
@@ -391,6 +477,7 @@ export const recordRunTrace = (
     input.durationMs,
     input.tokensUsed,
     input.outcome,
+    input.productionKind ?? null,
     now,
   );
   return id;
@@ -408,6 +495,7 @@ export const listRunTraces = (sql: SqlStorage, limit = 20): RunTrace[] =>
       duration_ms: row.duration_ms,
       tokens_used: row.tokens_used,
       outcome: row.outcome,
+      production_kind: row.production_kind as RunTrace["production_kind"],
       created_at: toIso(row.created_at)!,
     }));
 

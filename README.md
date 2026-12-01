@@ -17,13 +17,14 @@
 
 ## 产品界面
 
-| 页面                  | 作用                                                                                |
-| --------------------- | ----------------------------------------------------------------------------------- |
-| 时光回廊 `/`          | 零打扰捕获、图片、线索回复、搜索、编辑/删除、多选带入主对话引用                     |
-| 主对话 `/chat`        | 一条连续对话；文本、任务门户卡、审批表单、晨间简报、记忆更新标记                    |
-| 任务 `/tasks`         | 后台任务列表、执行轨迹、任务内追问与中止；cron 定时任务管理                         |
-| 活记忆 `/memories`    | `MEMORY.md` 与分文件夹的 Markdown 记忆；编辑、乐观锁冲突提示、版本 diff             |
-| 透明视界 `/inspector` | Inbox、Timers、Permissions、Outbox、运行轨迹、夜间 Dreaming 变更 diff、手动触发整理 |
+| 页面                           | 作用                                                                                |
+| ------------------------------ | ----------------------------------------------------------------------------------- |
+| 时光回廊 `/`                   | 零打扰捕获、图片、线索回复、搜索、编辑/删除、多选带入主对话引用                     |
+| 主对话 `/chat`                 | 一条连续对话；文字、任务卡、审批表单、晨间简报、记忆更新出现在同一条消息里          |
+| 事情 `/tasks`                  | 我交代过的所有事：后台任务、例程运行、闹钟唤醒；执行轨迹、结论、未读标记、来源筛选  |
+| 安排周期任务 `/routines/setup` | 用一句话安排每天几点的事，助手复述确认后落地；不污染主对话                          |
+| 活记忆 `/memories`             | `MEMORY.md` 与分文件夹的 Markdown 记忆；编辑、乐观锁冲突提示、版本 diff             |
+| 透明视界 `/inspector`          | Inbox、Timers、Permissions、Outbox、运行轨迹、夜间 Dreaming 变更 diff、手动触发整理 |
 
 移动端为悬浮玻璃胶囊导航，桌面端为单列信息流 + 吸顶顶栏。回廊与主对话都是「旧 → 新」的连续流，底部共用同构的 Composer。视觉语言是低饱和蓝灰环境、留白分节、暖金细节点缀；组件基于 **shadcn/ui + Radix + Tailwind CSS 4**，设计令牌、组件规范与待对齐细节见 [DESIGN.md](DESIGN.md)。
 
@@ -48,7 +49,7 @@
 │ Inbox · Timers · Outbox · Permissions          │
 │ Corridor · Sessions · Tasks · Routines        │
 │ Memory + Revisions · Run Traces · Approvals   │
-│ Worker/Run · 03:00 Dreaming · WS 广播          │
+│ Worker/Run · 夜间 Dreaming · WS 广播            │
 └──────┬──────────────────┬────────────────────┘
        │                  │
   LLM adapter        Cloudflare Workflows（可选）
@@ -58,12 +59,13 @@
 ```
 
 - **同步写、异步想**：回廊捕获、记忆编辑、任务创建等直接写 SQLite；对话消息进入 Event Inbox，HTTP 立即返回 `202`，再由 DO 串行唤醒 Agent。
-- **Outbox 协议**：Agent 的输出先落 Outbox，再通过 WSS 推送；断线重连后从历史接口补齐，不依赖“在线时才存在”的流。
+- **Outbox 协议**：Agent 的输出先落 Outbox，再通过 WSS 推送；断线重连后从历史接口补齐，不依赖“在线时才存在”的流。一条 Outbox 记录 = 一条用户可见消息 = 若干 part（文字 / 任务卡 / 审批 / 简报 / 记忆更新 / 问答）。
+- **消息有血缘**：每条消息带回合标识、触发类型、触发来源与来源消息，任务结果因此能落回你提问的位置附近。
 - **单实例串行**：每个会话通过 Promise 链串行运行，避免同一会话的两次唤醒互相覆盖。
-- **可替换模型**：统一 `LlmAdapter`，支持 Anthropic Messages、任意 OpenAI 兼容网关，以及无需密钥的确定性 Mock。
+- **可替换模型**：统一 `LlmAdapter`，支持 Anthropic Messages、任意 OpenAI 兼容网关，以及无需密钥的确定性 Mock。模型档、成本档、工具集与上下文基线由执行剖面统一决定。
 - **Workflows 可选**：有 Paid 计划时用 Cloudflare Workflows 托管长任务与 Dreaming；没有时设 `USE_WORKFLOWS=false`，在 DO 内联执行。
 
-事件 Inbox、定时器、Worker/Run、记忆、权限、Outbox 与 Anthropic《Building always-on agents》的对应关系见 [docs/ALWAYS-ON-AGENT.md](docs/ALWAYS-ON-AGENT.md)；更多实现细节与 HLD 偏差记录见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+事件 Inbox、定时器、Worker/Run、记忆、权限、Outbox 与 Anthropic《Building always-on agents》的对应关系，以及更多实现细节与 HLD 偏差记录，见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ---
 
@@ -124,21 +126,24 @@ Wrangler/Miniflare 会在 `.wrangler/` 下模拟 Durable Object SQLite 与 R2。
 
 ## 环境变量
 
-| 变量                | 必需 | 说明                                                                  |
-| ------------------- | ---- | --------------------------------------------------------------------- |
-| `APP_PASSCODE`      | 是   | 单人登录口令                                                          |
-| `SESSION_SECRET`    | 是   | HMAC 会话签名密钥，建议 32+ 随机字节                                  |
-| `ANTHROPIC_API_KEY` | 否   | Anthropic Messages API；缺失时回退 Mock                               |
-| `LLM_PROVIDER`      | 否   | `anthropic` / `openai` / `mock`；配置 `LLM_BASE_URL` 时走 OpenAI 兼容 |
-| `LLM_API_KEY`       | 否   | OpenAI 兼容网关的密钥                                                 |
-| `LLM_BASE_URL`      | 否   | OpenAI 兼容端点，如 `https://api.deepseek.com/v1`                     |
-| `LLM_MODEL`         | 否   | 覆盖 `AGENT_MODEL`；Anthropic 默认 `claude-sonnet-5-5`                |
-| `AGENT_MODEL`       | 否   | `wrangler.jsonc` 中的默认模型                                         |
-| `RESEND_API_KEY`    | 否   | 审批通过后真实发信；缺失时模拟发送                                    |
-| `EMAIL_FROM`        | 否   | Resend 已验证发件人，如 `ShiGuang <hi@your.domain>`                   |
-| `TAVILY_API_KEY`    | 否   | 联网搜索；缺失时 Agent 仍可读取已知 URL                               |
-| `USE_WORKFLOWS`     | 否   | 设为 `false` 时任务与 Dreaming 在 DO 内联执行                         |
-| `TIMEZONE`          | 否   | 定时任务与 Dreaming 时区，默认 `Asia/Shanghai`                        |
+| 变量                 | 必需 | 说明                                                                  |
+| -------------------- | ---- | --------------------------------------------------------------------- |
+| `APP_PASSCODE`       | 是   | 单人登录口令                                                          |
+| `SESSION_SECRET`     | 是   | HMAC 会话签名密钥，建议 32+ 随机字节                                  |
+| `ANTHROPIC_API_KEY`  | 否   | Anthropic Messages API；缺失时回退 Mock                               |
+| `LLM_PROVIDER`       | 否   | `anthropic` / `openai` / `mock`；配置 `LLM_BASE_URL` 时走 OpenAI 兼容 |
+| `LLM_API_KEY`        | 否   | OpenAI 兼容网关的密钥                                                 |
+| `LLM_BASE_URL`       | 否   | OpenAI 兼容端点，如 `https://api.deepseek.com/v1`                     |
+| `LLM_MODEL`          | 否   | 覆盖 `AGENT_MODEL`；Anthropic 默认 `claude-sonnet-5-5`                |
+| `LLM_MODEL_FAST`     | 否   | 模型档「快」使用的模型                                                |
+| `LLM_MODEL_BALANCED` | 否   | 模型档「均衡」使用的模型                                              |
+| `LLM_MODEL_DEEP`     | 否   | 模型档「深」使用的模型                                                |
+| `AGENT_MODEL`        | 否   | `wrangler.jsonc` 中的默认模型                                         |
+| `RESEND_API_KEY`     | 否   | 审批通过后真实发信；缺失时模拟发送                                    |
+| `EMAIL_FROM`         | 否   | Resend 已验证发件人，如 `ShiGuang <hi@your.domain>`                   |
+| `TAVILY_API_KEY`     | 否   | 联网搜索；缺失时 Agent 仍可读取已知 URL                               |
+| `USE_WORKFLOWS`      | 否   | 设为 `false` 时任务与 Dreaming 在 DO 内联执行                         |
+| `TIMEZONE`           | 否   | 定时任务与 Dreaming 时区，默认 `Asia/Shanghai`                        |
 
 生产环境请使用 `wrangler secret put <NAME>` 写入密钥，不要把 `.dev.vars` 提交到仓库。
 
@@ -189,9 +194,6 @@ docs/
   PRD-MVP.md           产品需求
   HLD-MVP.md           高层设计
   ARCHITECTURE.md      当前实现与设计偏差
-  ALWAYS-ON-AGENT.md   Inbox/Timers/Worker/Memory/Permissions/Outbox 映射
-  ROADMAP.md           后续计划与待定决策
-  adr/                 架构决策记录
 ```
 
 ---
@@ -212,11 +214,12 @@ docs/
 pnpm test
 ```
 
-- `apps/api/test/api.test.ts`：在 Miniflare 中通过 `SELF` 调用真实 Worker，覆盖认证、回廊、搜索、记忆乐观锁、定时任务校验、Mock 对话与 Outbox 轮询。
+- `apps/api/test/api.test.ts`：在 Miniflare 中通过 `SELF` 调用真实 Worker，覆盖认证、回廊、搜索、记忆乐观锁与写入守卫、part 协议与消息血缘、统一任务与来源过滤、产出投递规则、例程创建会话、执行剖面设置。
+- `apps/api/test/agent.test.ts`：用假的运行时端口驱动 agent 运行循环，断言对外契约（多 part 合成一条消息、冲突时交回当前内容、终态产出摘要必填）。
 - `packages/shared/src/contracts.test.ts`：Zod 契约边界。
 - `apps/web/src/test/utils.test.ts`：日期分组、状态文案与展示工具。
 
-测试环境强制 `LLM_PROVIDER=mock`、`USE_WORKFLOWS=false`。
+测试环境强制 `LLM_PROVIDER=mock`、`USE_WORKFLOWS=false`。Mock LLM 可被一条 `[mock]{...}` 指令确定性地驱动，因此工具链与投递规则都能端到端验证。
 
 ---
 
@@ -241,7 +244,7 @@ pnpm test
 
 ## 待定决策
 
-产品与部署仍有几项需要你拍板：Cloudflare 计划与 Workflows、模型供应商、邮件发件域名、许可协议、GitHub 远程与部署域名。详见 [docs/ROADMAP.md](docs/ROADMAP.md)。
+产品与部署仍有几项需要拍板：Cloudflare 计划与 Workflows、模型供应商、邮件发件域名、许可协议、部署域名。已知的取舍与偏差记录在 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 的偏差表里。
 
 ## 文档
 
@@ -250,12 +253,9 @@ pnpm test
 - [产品需求（MVP）](docs/PRD-MVP.md)
 - [高层设计（MVP）](docs/HLD-MVP.md)
 - [当前架构与实现偏差](docs/ARCHITECTURE.md)
-- [Always-on Agent 架构映射](docs/ALWAYS-ON-AGENT.md)
-- [路线图与待定决策](docs/ROADMAP.md)
 - [贡献指南](CONTRIBUTING.md)
-- [ADR 0001：monorepo 与技术栈](docs/adr/0001-monorepo-and-stack.md)
-- [ADR 0002：UserHub 与事件驱动](docs/adr/0002-userhub-and-events.md)
-- [ADR 0003：可选 Workflows 与 LLM 适配](docs/adr/0003-optional-workflows-and-llm.md)
+
+规格与工单在仓库的 GitHub Issues 里（仓库为 private）。
 
 ## License
 

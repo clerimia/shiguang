@@ -3,10 +3,14 @@ import type {
   CorridorAtom,
   MemoryFileSummary,
   MemoryWriteOutcome,
-  OutboxCard,
-  RenderType,
+  MessageLineage,
+  MessagePart,
+  OutboxMessage,
+  Routine,
   SessionKind,
+  TaskSource,
   TaskStatus,
+  TriggerType,
 } from "@shiguang/shared";
 
 export interface ToolCall {
@@ -56,12 +60,21 @@ export interface SessionInfo {
   kind: SessionKind;
   title: string;
   status: TaskStatus;
+  source: TaskSource;
 }
 
 export interface ActiveTaskSummary {
   id: string;
   title: string;
   status: TaskStatus;
+  summary: string;
+}
+
+export interface TaskConclusionSummary {
+  id: string;
+  title: string;
+  status: TaskStatus;
+  source: TaskSource;
   summary: string;
 }
 
@@ -81,13 +94,40 @@ export interface ApprovalRecord {
   status: "pending" | "approved" | "rejected" | "expired";
 }
 
+/** Where a run's output goes and how it reaches the main conversation. */
+export interface DeliveryTarget {
+  channel: string;
+  /** Messages in this channel always belong to the main conversation timeline. */
+  inTimeline: boolean;
+  /** A user-facing message here may be pushed into the main timeline. */
+  notifyToTimeline: boolean;
+}
+
+export interface RoutineDraft {
+  title: string;
+  instruction: string;
+  times: string[];
+  cronExpr?: string;
+  timezone: string;
+  once: boolean;
+}
+
+export interface RoutineCreation {
+  routine: Routine;
+  scheduleLabel: string;
+  nextRuns: string[];
+}
+
 export interface AgentPort {
   getCompanion(): Companion;
   getSystemMemory(): { instructions: string; memoryIndex: string };
   getActiveTasks(): ActiveTaskSummary[];
   getSessionInfo(sessionId: string): SessionInfo | null;
+  getLineage(sessionId: string): MessageLineage;
+  getDeliveryTarget(sessionId: string): DeliveryTarget;
 
   getHistory(sessionId: string, limit: number): AgentMessage[];
+  getTurnInput(sessionId: string): string;
   appendAssistantMessage(sessionId: string, message: { text: string; toolCalls: ToolCall[] }): void;
   appendToolMessage(
     sessionId: string,
@@ -100,12 +140,15 @@ export interface AgentPort {
     detail: string,
   ): void;
   updateSessionStatus(sessionId: string, status: TaskStatus): void;
+  saveConclusion(sessionId: string, conclusion: RunConclusionPayload): void;
 
-  postOutbox(input: {
-    targetChannel: string;
-    renderType: RenderType;
-    payload: unknown;
-  }): OutboxCard;
+  postMessage(input: {
+    channel: string;
+    parts: MessagePart[];
+    notified: boolean;
+    isFinal: boolean;
+    lineage: MessageLineage;
+  }): OutboxMessage;
 
   searchCorridor(query: string, limit: number): CorridorAtom[];
   listMemoryFiles(): MemoryFileSummary[];
@@ -126,8 +169,13 @@ export interface AgentPort {
   createTask(input: { title: string; prompt: string; sourceSessionId: string }): {
     id: string;
     title: string;
+    status: TaskStatus;
+    summary: string;
   };
   spawnTask(taskId: string): Promise<void>;
+  createRoutine(draft: RoutineDraft): RoutineCreation;
+
+  listTasks(filter: { status?: TaskStatus; source?: TaskSource }): TaskConclusionSummary[];
 
   createApproval(input: {
     sessionId: string;
@@ -150,9 +198,10 @@ export interface AgentPort {
   searchWeb(query: string): Promise<string>;
 }
 
-export const targetChannelFor = (session: SessionInfo): string =>
-  session.kind === "main_chat"
-    ? "chat"
-    : session.kind === "task"
-      ? `task:${session.id}`
-      : `task:${session.id}`;
+export interface RunConclusionPayload {
+  kind: "success" | "partial" | "degraded" | "failed";
+  summary: string;
+  user_facing_message?: string;
+}
+
+export type { TriggerType };

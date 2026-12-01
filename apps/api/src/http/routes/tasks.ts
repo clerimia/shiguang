@@ -1,27 +1,25 @@
 import { Hono } from "hono";
 import {
   createTaskSchema,
+  profileSettingsSchema,
   routineCreateSchema,
+  routineSetupReplySchema,
+  routineSetupStartSchema,
   routineUpdateSchema,
+  taskListQuerySchema,
   taskReplySchema,
-  taskStatusSchema,
 } from "@shiguang/shared";
-import { z } from "zod";
 import { getHub } from "../../durable/user-hub";
 import { badRequest, notFound } from "../../lib/errors";
 import { isValidCron } from "../../lib/cron";
 import type { AppEnv } from "../types";
 import { readJson, readQuery } from "../validate";
 
-const taskListQuerySchema = z.object({
-  status: taskStatusSchema.optional(),
-});
-
 export const taskRoutes = new Hono<AppEnv>();
 
 taskRoutes.get("/api/tasks", async (c) => {
   const query = readQuery(c, taskListQuerySchema);
-  const tasks = await getHub(c.env).listTaskItems(query.status);
+  const tasks = await getHub(c.env).listTaskItems(query);
   return c.json({ tasks });
 });
 
@@ -53,6 +51,12 @@ taskRoutes.get("/api/routines", async (c) => {
   return c.json({ routines });
 });
 
+taskRoutes.get("/api/routines/:id", async (c) => {
+  const detail = await getHub(c.env).routineDetail(c.req.param("id"));
+  if (!detail) throw notFound("定时任务不存在");
+  return c.json(detail);
+});
+
 taskRoutes.post("/api/routines", async (c) => {
   const body = await readJson(c, routineCreateSchema);
   if (!isValidCron(body.cron_expr)) throw badRequest("cron 表达式无效");
@@ -73,4 +77,33 @@ taskRoutes.patch("/api/routines/:id", async (c) => {
 taskRoutes.delete("/api/routines/:id", async (c) => {
   const ok = await getHub(c.env).deleteRoutineItem(c.req.param("id"));
   return c.json({ ok });
+});
+
+taskRoutes.post("/api/routine-setup", async (c) => {
+  const body = await readJson(c, routineSetupStartSchema);
+  const session = await getHub(c.env).startRoutineSetup(body.request);
+  return c.json({ session }, 201);
+});
+
+taskRoutes.get("/api/routine-setup/:id", async (c) => {
+  const detail = await getHub(c.env).routineSetupDetail(c.req.param("id"));
+  if (!detail) throw notFound("会话不存在");
+  return c.json(detail);
+});
+
+taskRoutes.post("/api/routine-setup/:id/reply", async (c) => {
+  const body = await readJson(c, routineSetupReplySchema);
+  const accepted = await getHub(c.env).replyRoutineSetup(c.req.param("id"), body.text);
+  return c.json(accepted, 202);
+});
+
+taskRoutes.get("/api/profile", async (c) => {
+  const settings = await getHub(c.env).readProfileSettings();
+  return c.json(settings);
+});
+
+taskRoutes.put("/api/profile", async (c) => {
+  const body = await readJson(c, profileSettingsSchema);
+  const settings = await getHub(c.env).saveProfileSettings(body);
+  return c.json(settings);
 });

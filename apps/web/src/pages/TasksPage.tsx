@@ -1,6 +1,6 @@
-import type { Task } from "@shiguang/shared";
+import type { Routine, Task, TaskSource } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CalendarClock, ListChecks, Plus, Repeat, Trash2 } from "lucide-react";
+import { CalendarClock, ListChecks, MessageSquarePlus, Plus, Repeat, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
@@ -11,7 +11,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "../components/toast";
 import { EmptyState, Field, Modal, PageHeader, Spinner, StatusPill } from "../components/ui";
 import { api } from "../lib/api";
-import { cn, firstLine, formatDateTime, timeAgo } from "../lib/utils";
+import { cn, firstLine, formatDateTime, sourceLabel, taskSummary, timeAgo } from "../lib/utils";
 
 type Tab = "tasks" | "routines";
 type CreateMode = "task" | "routine" | null;
@@ -23,11 +23,52 @@ const CRON_PRESETS = [
   { label: "每周一 10:00", expr: "0 10 * * 1" },
 ];
 
+const SOURCE_FILTERS: Array<{ value: TaskSource | "all"; label: string }> = [
+  { value: "all", label: "全部" },
+  { value: "user_request", label: "你交代的" },
+  { value: "agent_delegation", label: "助手拆解的" },
+  { value: "routine_schedule", label: "周期跑的" },
+  { value: "follow_up_timer", label: "闹钟唤醒的" },
+];
+
 const isActive = (task: Task): boolean =>
   task.status === "running" || task.status === "waiting_approval";
 
+const routineSchedule = (routine: Routine): string =>
+  routine.times.length > 0 ? `每天 ${routine.times.join("、")}` : (routine.crons[0] ?? "—");
+
+const RoutineRuns = ({ routineId }: { routineId: string }) => {
+  const { data } = useQuery({
+    queryKey: ["routine", routineId],
+    queryFn: () => api.routineDetail(routineId),
+  });
+  const runs = data?.runs ?? [];
+  if (runs.length === 0) {
+    return <p className="pt-1 text-[12px] text-muted-foreground/50">还没有运行记录。</p>;
+  }
+  return (
+    <div className="space-y-1 pt-2">
+      {runs.slice(0, 5).map((run) => (
+        <Link
+          key={run.task_id}
+          to={`/tasks/${encodeURIComponent(run.task_id)}`}
+          className="flex items-center gap-3 py-1 text-[12px] text-foreground/70 hover:text-foreground"
+        >
+          <span className="text-muted-foreground/50">{formatDateTime(run.started_at)}</span>
+          <span className="min-w-0 flex-1 truncate">{run.summary}</span>
+          {run.has_unseen_result && (
+            <span className="size-1.5 shrink-0 rounded-full bg-warm" aria-label="有未读结果" />
+          )}
+          <StatusPill status={run.status} />
+        </Link>
+      ))}
+    </div>
+  );
+};
+
 export const TasksPage = () => {
   const [tab, setTab] = useState<Tab>("tasks");
+  const [source, setSource] = useState<TaskSource | "all">("all");
   const [filter, setFilter] = useState<"all" | "active">("all");
   const [createMode, setCreateMode] = useState<CreateMode>(null);
   const [taskTitle, setTaskTitle] = useState("");
@@ -36,6 +77,7 @@ export const TasksPage = () => {
   const [routinePrompt, setRoutinePrompt] = useState("");
   const [routineCron, setRoutineCron] = useState(CRON_PRESETS[0]!.expr);
   const [deleteRoutineId, setDeleteRoutineId] = useState<string | null>(null);
+  const [expandedRoutine, setExpandedRoutine] = useState<string | null>(null);
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { toast } = useToast();
@@ -79,7 +121,7 @@ export const TasksPage = () => {
 
   const toggleRoutine = useMutation({
     mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
-      api.updateRoutine(id, { enabled }),
+      api.updateRoutine(id, { status: enabled ? "active" : "paused" }),
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["routines"] }),
     onError: (error) => toast(error instanceof Error ? error.message : "更新失败", "error"),
   });
@@ -95,33 +137,43 @@ export const TasksPage = () => {
   });
 
   const allTasks = tasks.data?.tasks ?? [];
-  const shownTasks = filter === "active" ? allTasks.filter(isActive) : allTasks;
+  const shownTasks = allTasks.filter((task) => {
+    if (filter === "active" && !isActive(task)) return false;
+    if (source !== "all" && task.source !== source) return false;
+    return true;
+  });
   const activeCount = allTasks.filter(isActive).length;
+  const unseenCount = allTasks.filter((task) => task.has_unseen_result).length;
   const allRoutines = routines.data?.routines ?? [];
 
   return (
     <div>
       <PageHeader
-        title="任务"
+        title="事情"
         actions={
-          <Button
-            variant="brand"
-            onClick={() => setCreateMode(tab === "tasks" ? "task" : "routine")}
-          >
-            <Plus size={15} /> 新建
-          </Button>
+          <>
+            <Button variant="secondary" onClick={() => navigate("/routines/setup")}>
+              <MessageSquarePlus size={15} /> 用对话安排
+            </Button>
+            <Button
+              variant="brand"
+              onClick={() => setCreateMode(tab === "tasks" ? "task" : "routine")}
+            >
+              <Plus size={15} /> 新建
+            </Button>
+          </>
         }
       />
 
       <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
         <Tabs value={tab} onValueChange={(value) => setTab(value as Tab)}>
           <TabsList>
-            <TabsTrigger value="tasks">任务</TabsTrigger>
+            <TabsTrigger value="tasks">事情</TabsTrigger>
             <TabsTrigger value="routines">定时任务</TabsTrigger>
           </TabsList>
         </Tabs>
         {tab === "tasks" && (
-          <div className="flex items-center gap-4 text-xs">
+          <div className="flex flex-wrap items-center gap-4 text-xs">
             <button
               type="button"
               className={cn(
@@ -142,23 +194,51 @@ export const TasksPage = () => {
             >
               进行中{activeCount > 0 ? ` ${activeCount}` : ""}
             </button>
+            {unseenCount > 0 && (
+              <span className="inline-flex items-center gap-1.5 text-warm">
+                <span className="size-1.5 rounded-full bg-warm" />
+                {unseenCount} 条新结果
+              </span>
+            )}
           </div>
         )}
       </div>
 
       {tab === "tasks" && (
         <>
+          <div className="mb-4 flex flex-wrap gap-1.5">
+            {SOURCE_FILTERS.map((item) => (
+              <button
+                key={item.value}
+                type="button"
+                className={cn(
+                  "rounded-full px-3 py-1 text-xs transition-colors",
+                  source === item.value
+                    ? "bg-white text-foreground"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => setSource(item.value)}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+
           {tasks.isPending && (
             <div className="flex justify-center py-16">
               <Spinner className="text-muted-foreground/50" />
             </div>
           )}
           {!tasks.isPending && shownTasks.length === 0 && (
-            <EmptyState title={filter === "active" ? "没有进行中的任务" : "还没有任务"} />
+            <EmptyState title={filter === "active" ? "没有进行中的事情" : "还没有事情"} />
           )}
           <div className="space-y-1">
             {shownTasks.map((task) => (
-              <Link key={task.id} to={`/tasks/${task.id}`} className="group block py-4">
+              <Link
+                key={task.id}
+                to={`/tasks/${encodeURIComponent(task.id)}`}
+                className="group block py-4"
+              >
                 <div className="flex items-start justify-between gap-4">
                   <div className="flex min-w-0 items-start gap-3">
                     <ListChecks size={16} className="mt-0.5 shrink-0 text-muted-foreground/50" />
@@ -170,14 +250,21 @@ export const TasksPage = () => {
                         {task.routine_id && (
                           <Repeat size={11} className="shrink-0 text-muted-foreground/40" />
                         )}
+                        {task.has_unseen_result && (
+                          <span
+                            className="size-1.5 shrink-0 rounded-full bg-warm"
+                            aria-label="有未读结果"
+                          />
+                        )}
                       </div>
-                      {task.summary && (
+                      {taskSummary(task) && (
                         <p className="mt-1 line-clamp-2 text-[13px] leading-5 text-muted-foreground">
-                          {task.summary}
+                          {taskSummary(task)}
                         </p>
                       )}
-                      <div className="mt-2 text-[11px] text-muted-foreground/50">
-                        {timeAgo(task.updated_at)}
+                      <div className="mt-2 flex flex-wrap items-center gap-x-3 text-[11px] text-muted-foreground/50">
+                        <span>{sourceLabel(task.source)}</span>
+                        <span>{timeAgo(task.updated_at)}</span>
                       </div>
                     </div>
                   </div>
@@ -199,41 +286,61 @@ export const TasksPage = () => {
           {!routines.isPending && allRoutines.length === 0 && <EmptyState title="还没有定时任务" />}
           <div className="space-y-1">
             {allRoutines.map((routine) => (
-              <div key={routine.id} className="group flex items-start justify-between gap-4 py-4">
-                <div className="flex min-w-0 items-start gap-3">
-                  <CalendarClock size={16} className="mt-0.5 shrink-0 text-muted-foreground/50" />
-                  <div className="min-w-0">
-                    <h2 className="truncate text-[15px] font-semibold text-heading">
-                      {routine.title}
-                    </h2>
-                    <p className="mt-1 line-clamp-2 text-[13px] leading-5 text-muted-foreground">
-                      {firstLine(routine.prompt, 120)}
-                    </p>
-                    <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground/50">
-                      <code className="font-mono">{routine.cron_expr}</code>
-                      <span>{routine.next_run_at ? formatDateTime(routine.next_run_at) : "—"}</span>
+              <div key={routine.id} className="group py-4">
+                <div className="flex items-start justify-between gap-4">
+                  <div className="flex min-w-0 items-start gap-3">
+                    <CalendarClock size={16} className="mt-0.5 shrink-0 text-muted-foreground/50" />
+                    <div className="min-w-0">
+                      <h2 className="truncate text-[15px] font-semibold text-heading">
+                        {routine.title}
+                      </h2>
+                      <p className="mt-1 line-clamp-2 text-[13px] leading-5 text-muted-foreground">
+                        {firstLine(routine.prompt, 120)}
+                      </p>
+                      <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground/50">
+                        <span>{routineSchedule(routine)}</span>
+                        <span>
+                          {routine.next_run_at ? formatDateTime(routine.next_run_at) : "—"}
+                        </span>
+                        <button
+                          type="button"
+                          className="underline-offset-2 hover:text-foreground hover:underline"
+                          onClick={() =>
+                            setExpandedRoutine((current) =>
+                              current === routine.id ? null : routine.id,
+                            )
+                          }
+                        >
+                          运行记录
+                        </button>
+                      </div>
                     </div>
                   </div>
+                  <div className="flex shrink-0 items-center gap-2 pt-0.5">
+                    {routine.status === "ended" ? (
+                      <span className="text-[11px] text-muted-foreground/50">已结束</span>
+                    ) : (
+                      <Switch
+                        aria-label={routine.status === "active" ? "暂停定时任务" : "启用定时任务"}
+                        checked={routine.status === "active"}
+                        disabled={toggleRoutine.isPending}
+                        onCheckedChange={(checked) =>
+                          toggleRoutine.mutate({ id: routine.id, enabled: checked })
+                        }
+                      />
+                    )}
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label="删除定时任务"
+                      className="reveal text-muted-foreground hover:text-destructive"
+                      onClick={() => setDeleteRoutineId(routine.id)}
+                    >
+                      <Trash2 size={14} />
+                    </Button>
+                  </div>
                 </div>
-                <div className="flex shrink-0 items-center gap-2 pt-0.5">
-                  <Switch
-                    aria-label={routine.enabled ? "暂停定时任务" : "启用定时任务"}
-                    checked={routine.enabled}
-                    disabled={toggleRoutine.isPending}
-                    onCheckedChange={(checked) =>
-                      toggleRoutine.mutate({ id: routine.id, enabled: checked })
-                    }
-                  />
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
-                    aria-label="删除定时任务"
-                    className="reveal text-muted-foreground hover:text-destructive"
-                    onClick={() => setDeleteRoutineId(routine.id)}
-                  >
-                    <Trash2 size={14} />
-                  </Button>
-                </div>
+                {expandedRoutine === routine.id && <RoutineRuns routineId={routine.id} />}
               </div>
             ))}
           </div>

@@ -94,5 +94,5 @@ pnpm build
 
 ## 文档
 
-- 架构级取舍写 ADR（`docs/adr/`），并在 `docs/ARCHITECTURE.md` 的偏差表中登记。
+- 架构级取舍写进 `docs/ARCHITECTURE.md` 的偏差表，并在 `docs/HLD-MVP.md` 记录设计意图。
 - 修改环境变量、脚本或部署方式时同步更新 README。

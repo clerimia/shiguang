@@ -1,11 +1,11 @@
-import type { OutboxCard, UserMessage } from "@shiguang/shared";
+import type { OutboxMessage, TriggerType, UserMessage } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, Send, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
-import { OutboxCardView } from "../components/OutboxCardView";
+import { MessageView } from "../components/MessageView";
 import { useToast } from "../components/toast";
 import { LogoMark, Spinner, StatusDot } from "../components/ui";
 import { api } from "../lib/api";
@@ -16,7 +16,17 @@ import { formatTime, groupByDay } from "../lib/utils";
 
 type TimelineItem =
   | { kind: "user"; id: string; created_at: string; message: UserMessage }
-  | { kind: "assistant"; id: string; created_at: string; card: OutboxCard };
+  | { kind: "assistant"; id: string; created_at: string; message: OutboxMessage };
+
+const TRIGGER_LABEL: Record<TriggerType, string> = {
+  user_message: "",
+  corridor_handoff: "回廊移交",
+  background_task: "后台任务",
+  routine_schedule: "周期任务",
+  follow_up_timer: "跟进闹钟",
+  dreaming: "夜间整理",
+  system: "系统",
+};
 
 const TypingDots = () => (
   <div className="flex items-center gap-1 py-1.5" aria-label="正在生成">
@@ -103,6 +113,7 @@ export const ChatPage = () => {
           id: tempId,
           session_id: "main",
           content: display,
+          turn_id: null,
           created_at: new Date().toISOString(),
         },
       ]);
@@ -126,9 +137,19 @@ export const ChatPage = () => {
   const timeline = useMemo<TimelineItem[]>(() => {
     const data = history.data;
     if (!data) return [];
-    const userMessages = [...data.user_messages, ...optimistic];
-    const seen = new Set<string>();
+    const userMessages = [...data.user_messages, ...optimistic].sort(
+      (a, b) => Date.parse(a.created_at) - Date.parse(b.created_at),
+    );
+    const byTurn = new Map<string, OutboxMessage[]>();
+    for (const message of data.messages) {
+      const turn = message.lineage.turn_id;
+      const list = byTurn.get(turn) ?? [];
+      list.push(message);
+      byTurn.set(turn, list);
+    }
     const items: TimelineItem[] = [];
+    const placed = new Set<string>();
+    const seen = new Set<string>();
     for (const message of userMessages) {
       if (seen.has(message.id)) continue;
       seen.add(message.id);
@@ -138,11 +159,30 @@ export const ChatPage = () => {
         created_at: message.created_at,
         message,
       });
+      const turn = message.turn_id;
+      if (!turn) continue;
+      for (const record of byTurn.get(turn) ?? []) {
+        placed.add(record.id);
+        items.push({
+          kind: "assistant",
+          id: record.id,
+          created_at: record.created_at,
+          message: record,
+        });
+      }
     }
-    for (const card of data.messages) {
-      items.push({ kind: "assistant", id: card.id, created_at: card.created_at, card });
+    const leftovers = data.messages
+      .filter((message) => !placed.has(message.id))
+      .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
+    for (const record of leftovers) {
+      items.push({
+        kind: "assistant",
+        id: record.id,
+        created_at: record.created_at,
+        message: record,
+      });
     }
-    return items.sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
+    return items;
   }, [history.data, optimistic]);
 
   const groups = useMemo(() => groupByDay(timeline), [timeline]);
@@ -208,12 +248,12 @@ export const ChatPage = () => {
                         {item.message.content}
                       </div>
                       <div className="mt-1 pr-1 text-right text-[11px] text-muted-foreground/45">
-                        {formatTime(item.created_at)}
+                        {formatTime(item.message.created_at)}
                       </div>
                     </div>
                   </div>
                 ) : (
-                  <div key={`card:${item.id}`} className="flex gap-3">
+                  <div key={`assistant:${item.id}`} className="flex gap-3">
                     <div className="mt-0.5 shrink-0">
                       <LogoMark size={26} />
                     </div>
@@ -223,16 +263,15 @@ export const ChatPage = () => {
                           {companionName}
                         </span>
                         <span className="text-[11px] text-muted-foreground/45">
-                          {formatTime(item.created_at)}
+                          {formatTime(item.message.created_at)}
                         </span>
+                        {TRIGGER_LABEL[item.message.lineage.trigger_type] && (
+                          <span className="text-[11px] text-muted-foreground/40">
+                            {TRIGGER_LABEL[item.message.lineage.trigger_type]}
+                          </span>
+                        )}
                       </div>
-                      {item.card.render_type === "text_bubble" ? (
-                        <div className="py-1">
-                          <OutboxCardView card={item.card} />
-                        </div>
-                      ) : (
-                        <OutboxCardView card={item.card} />
-                      )}
+                      <MessageView message={item.message} />
                     </div>
                   </div>
                 ),

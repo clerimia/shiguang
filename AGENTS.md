@@ -10,13 +10,12 @@
 
 ## 1. 先读什么
 
-| 你在做什么             | 先读                                                                                             |
-| ---------------------- | ------------------------------------------------------------------------------------------------ |
-| 理解产品与范围         | [README.md](README.md)、[docs/PRD-MVP.md](docs/PRD-MVP.md)                                       |
-| 改架构 / 事件流 / 审批 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)、[docs/ALWAYS-ON-AGENT.md](docs/ALWAYS-ON-AGENT.md) |
-| 改前端 / 视觉 / 组件   | [DESIGN.md](DESIGN.md)（硬性约束，必读）                                                         |
-| 看高层设计与偏差       | [docs/HLD-MVP.md](docs/HLD-MVP.md)                                                               |
-| 看后续计划与未决事项   | [docs/ROADMAP.md](docs/ROADMAP.md)、[docs/adr/](docs/adr/)                                       |
+| 你在做什么             | 先读                                                       |
+| ---------------------- | ---------------------------------------------------------- |
+| 理解产品与范围         | [README.md](README.md)、[docs/PRD-MVP.md](docs/PRD-MVP.md) |
+| 改架构 / 事件流 / 审批 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)               |
+| 改前端 / 视觉 / 组件   | [DESIGN.md](DESIGN.md)（硬性约束，必读）                   |
+| 看高层设计与偏差       | [docs/HLD-MVP.md](docs/HLD-MVP.md)                         |
 
 `CLAUDE.md` 通过 `@AGENTS.md` 引入本文件；修改索引只改这里。
 
@@ -83,9 +82,6 @@ docs/
   PRD-MVP.md                产品需求
   HLD-MVP.md                高层设计
   ARCHITECTURE.md           当前实现与 HLD 偏差
-  ALWAYS-ON-AGENT.md        六原语与代码映射
-  ROADMAP.md                后续计划
-  adr/                      架构决策
 DESIGN.md                   设计体系与硬性约束
 AGENTS.md                   本索引
 CLAUDE.md                   指向本索引
@@ -103,10 +99,13 @@ CLAUDE.md                   指向本索引
 | Memory / Dreaming        | `apps/api/src/durable/repos/memory.ts`、`apps/api/src/agent/dreaming.ts`            |
 | Permissions / 审批       | `apps/api/src/durable/repos/approvals.ts`、`agent/tools.ts`                         |
 | Outbox / 实时推送        | `apps/api/src/durable/repos/outbox.ts`、`packages/shared/src/contracts.ts`（WS 帧） |
+| part 协议 / 消息血缘     | `packages/shared/src/contracts.ts`、`apps/api/src/agent/runner.ts`（投递规则）      |
+| 执行剖面                 | `apps/api/src/agent/profile.ts`                                                     |
 | Agent prompt             | `apps/api/src/agent/prompts.ts`                                                     |
 | 共享契约                 | `packages/shared/src/contracts.ts`                                                  |
 | 设计令牌                 | `apps/web/src/styles.css`                                                           |
 | 应用级 UI 组合           | `apps/web/src/components/ui.tsx`                                                    |
+| part 渲染器              | `apps/web/src/components/MessageView.tsx`                                           |
 | 回廊 → 对话引用          | `apps/web/src/lib/handoff.ts`、`apps/web/src/pages/ChatPage.tsx`                    |
 
 ---
@@ -140,12 +139,12 @@ CLAUDE.md                   指向本索引
 
 ### Issue tracker
 
-本地 markdown，spec 与工单在 `docs/specs/<feature>/`。见 `docs/agents/issue-tracker.md`。
+GitHub Issues（仓库为 private）。规格与工单都在仓库的 Issues 里，标签见下一节。用 `gh issue list` / `gh issue create` 读写。
 
 ### Triage labels
 
-默认五档：`needs-triage` / `needs-info` / `ready-for-agent` / `ready-for-human` / `wontfix`。见 `docs/agents/triage-labels.md`。
+默认五档：`needs-triage` / `needs-info` / `ready-for-agent` / `ready-for-human` / `wontfix`。
 
 ### Domain docs
 
-单上下文：根目录 `CONTEXT.md`（可选，按需创建）+ `docs/adr/`。见 `docs/agents/domain.md`。
+单上下文：根目录 `CONTEXT.md`（可选，按需创建）。

@@ -1,16 +1,15 @@
-import type { BriefingPayload } from "@shiguang/shared";
+import type { ExecutionProfile, MessagePart, ProductionKind, RunOutcome } from "@shiguang/shared";
 import { buildSystemPrompt } from "./prompts";
-import { AGENT_TOOLS, executeTool } from "./tools";
-import {
-  targetChannelFor,
-  type AgentEvent,
-  type AgentMessage,
-  type AgentPort,
-  type LlmAdapter,
-  type ToolCall,
+import { COST_BUDGETS, TOOL_SETS } from "./profile";
+import { executeTool, toolsFor } from "./tools";
+import type {
+  AgentEvent,
+  AgentMessage,
+  AgentPort,
+  LlmAdapter,
+  RunConclusionPayload,
+  ToolCall,
 } from "./types";
-
-export type RunOutcome = "sent" | "silent" | "deferred" | "failed";
 
 export interface RunAgentOptions {
   llm: LlmAdapter;
@@ -18,12 +17,15 @@ export interface RunAgentOptions {
   sessionId: string;
   events: AgentEvent[];
   timezone: string;
+  profile: ExecutionProfile;
   now?: number;
   maxSteps?: number;
 }
 
 export interface RunAgentResult {
   outcome: RunOutcome;
+  productionKind: ProductionKind;
+  conclusion: RunConclusionPayload | null;
   tokensUsed: number;
   error?: string;
 }
@@ -59,15 +61,23 @@ const formatHandoffContext = (payload: Record<string, unknown>): string => {
 };
 
 export const runAgent = async (options: RunAgentOptions): Promise<RunAgentResult> => {
-  const { llm, port, sessionId, events, timezone } = options;
+  const { llm, port, sessionId, events, timezone, profile } = options;
   const now = options.now ?? Date.now();
-  const maxSteps = options.maxSteps ?? 6;
+  const budget = COST_BUDGETS[profile.cost_tier];
+  const maxSteps = options.maxSteps ?? budget.maxSteps;
   const session = port.getSessionInfo(sessionId);
   if (!session) {
-    return { outcome: "failed", tokensUsed: 0, error: `session 不存在：${sessionId}` };
+    return {
+      outcome: "failed",
+      productionKind: "failed",
+      conclusion: null,
+      tokensUsed: 0,
+      error: `session 不存在：${sessionId}`,
+    };
   }
 
-  const targetChannel = targetChannelFor(session);
+  const target = port.getDeliveryTarget(sessionId);
+  const lineage = port.getLineage(sessionId);
   const sourceThreadIds = events.flatMap((event) =>
     Array.isArray(event.payload.handoff_root_ids)
       ? (event.payload.handoff_root_ids as string[])
@@ -84,9 +94,16 @@ export const runAgent = async (options: RunAgentOptions): Promise<RunAgentResult
     events,
     now,
     timezone,
+    profile,
   });
 
-  const history: AgentMessage[] = port.getHistory(sessionId, 48);
+  const history: AgentMessage[] = [];
+  if (profile.context_baseline === "accumulated") {
+    history.push(...port.getHistory(sessionId, 48));
+  } else {
+    const turnInput = port.getTurnInput(sessionId);
+    if (turnInput) history.push({ role: "user", content: turnInput });
+  }
   for (const event of events) {
     if (event.type !== "handoff") continue;
     const context = formatHandoffContext(event.payload);
@@ -98,33 +115,54 @@ export const runAgent = async (options: RunAgentOptions): Promise<RunAgentResult
     }
   }
   let tokensUsed = 0;
-  const memoryPaths = new Set<string>();
+  const parts: MessagePart[] = [];
+  let conclusion: RunConclusionPayload | null = null;
+  let suspended = false;
 
-  const finish = (outcome: RunOutcome, error?: string): RunAgentResult => {
+  const finish = (
+    outcome: RunOutcome,
+    productionKind: ProductionKind,
+    error?: string,
+  ): RunAgentResult => {
     if (session.kind !== "main_chat") {
       port.updateSessionStatus(
         sessionId,
         outcome === "failed" ? "failed" : outcome === "deferred" ? "waiting_approval" : "done",
       );
     }
+    if (conclusion && session.kind === "task") port.saveConclusion(sessionId, conclusion);
     if (error) console.error("[shiguang] agent run failed", { sessionId, error });
-    return { outcome, tokensUsed, ...(error ? { error } : {}) };
+    return {
+      outcome,
+      productionKind,
+      conclusion,
+      tokensUsed,
+      ...(error ? { error } : {}),
+    };
   };
 
-  const postBubble = (markdown: string): void => {
-    port.postOutbox({
-      targetChannel,
-      renderType: "text_bubble",
-      payload: {
-        markdown,
+  const deliver = (isFinal: boolean): void => {
+    const userFacing = conclusion?.user_facing_message?.trim();
+    const content: MessagePart[] = [];
+    if (userFacing) {
+      content.push({
+        type: "text",
+        text: userFacing,
         ...(sourceThreadIds.length > 0 ? { source_thread_ids: sourceThreadIds } : {}),
-        ...(memoryPaths.size > 0 ? { updated_memory_paths: [...memoryPaths] } : {}),
-      },
+      });
+    }
+    content.push(...parts);
+    if (content.length === 0) return;
+    port.postMessage({
+      channel: target.channel,
+      parts: content,
+      notified: target.inTimeline || (target.notifyToTimeline && Boolean(userFacing)),
+      isFinal,
+      lineage: { ...lineage, is_final: isFinal },
     });
   };
 
   try {
-    // A deferred tool resumes here after the user resolves its approval card.
     for (const event of events.filter((item) => item.type === "approval.resolved")) {
       const approval = port.getApproval(readString(event.payload.approval_id));
       if (!approval) continue;
@@ -151,17 +189,18 @@ export const runAgent = async (options: RunAgentOptions): Promise<RunAgentResult
       history.push({ role: "user", content: "请根据当前上下文开始本轮行动。" });
     }
 
-    let lastText = "";
+    const toolset = toolsFor(TOOL_SETS[profile.tool_set]);
     for (let stepIndex = 0; stepIndex < maxSteps; stepIndex += 1) {
-      const turn = await llm.complete({ system, messages: history, tools: AGENT_TOOLS });
+      const turn = await llm.complete({ system, messages: history, tools: toolset });
       tokensUsed += turn.inputTokens + turn.outputTokens;
-      lastText = turn.text;
 
       if (turn.toolCalls.length === 0) {
         port.appendAssistantMessage(sessionId, { text: turn.text, toolCalls: [] });
-        if (!turn.text.trim()) return finish("silent");
-        postBubble(turn.text);
-        return finish("sent");
+        const spoken = turn.text.trim();
+        conclusion = spoken
+          ? { kind: "success", summary: spoken, user_facing_message: spoken }
+          : { kind: "success", summary: "本轮没有产生结论。" };
+        break;
       }
 
       const toolCalls: ToolCall[] = turn.toolCalls;
@@ -172,10 +211,10 @@ export const runAgent = async (options: RunAgentOptions): Promise<RunAgentResult
         const execution = await executeTool(call, {
           port,
           sessionId,
-          targetChannel,
+          timezone,
           sourceThreadIds,
         });
-        for (const path of execution.memoryPaths ?? []) memoryPaths.add(path);
+        parts.push(...(execution.parts ?? []));
         const toolMessage = {
           toolCallId: call.id,
           name: call.name,
@@ -183,23 +222,39 @@ export const runAgent = async (options: RunAgentOptions): Promise<RunAgentResult
         };
         port.appendToolMessage(sessionId, toolMessage);
         history.push({ role: "tool", ...toolMessage });
-        if (execution.terminal === "silent") return finish("silent");
-        if (execution.terminal === "deferred") return finish("deferred");
+        if (execution.conclusion) conclusion = execution.conclusion;
+        if (execution.terminal === "reported") {
+          deliver(true);
+          return finish(
+            conclusion?.user_facing_message ? "sent" : "silent",
+            conclusion?.kind ?? "success",
+          );
+        }
+        if (execution.terminal === "deferred") {
+          suspended = true;
+          break;
+        }
       }
+      if (suspended) break;
     }
 
-    if (lastText.trim()) postBubble(lastText);
-    return finish("failed", `超过 ${maxSteps} 步仍未收敛`);
+    if (suspended) {
+      deliver(false);
+      return finish("deferred", conclusion?.kind ?? "partial");
+    }
+    if (!conclusion) {
+      conclusion = { kind: "degraded", summary: `超过 ${maxSteps} 步仍未收敛` };
+    }
+    deliver(true);
+    return finish(
+      conclusion.user_facing_message ? "sent" : "silent",
+      conclusion.kind,
+      conclusion.kind === "degraded" ? `超过 ${maxSteps} 步仍未收敛` : undefined,
+    );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return finish("failed", message);
+    conclusion = { kind: "failed", summary: message };
+    deliver(true);
+    return finish("failed", "failed", message);
   }
-};
-
-export const briefingMessage = (briefing: BriefingPayload): string => {
-  const highlights = briefing.highlights.map((item) => `- ${item}`).join("\n");
-  const reminders = briefing.pending_reminders
-    .map((item) => `- ${item.title}：${item.suggested_prompt}`)
-    .join("\n");
-  return `## ${briefing.date} 微光简报\n\n${highlights}${reminders ? `\n\n### 待跟进\n${reminders}` : ""}`;
 };

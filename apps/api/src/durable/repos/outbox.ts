@@ -1,46 +1,84 @@
-import type { OutboxCard, RenderType } from "@shiguang/shared";
+import type { MessageLineage, MessagePart, OutboxMessage } from "@shiguang/shared";
 import { newId, toIso } from "@shiguang/shared";
 
 interface OutboxRow extends Record<string, SqlStorageValue> {
   id: string;
   target_channel: string;
-  render_type: RenderType;
-  payload_json: string;
+  parts_json: string;
+  turn_id: string;
+  trigger_type: string;
+  trigger_source: string;
+  origin_message_id: string | null;
+  is_final: number;
+  notified: number;
   dispatch_status: "pending" | "sent";
   created_at: number;
 }
 
-const mapCard = (row: OutboxRow): OutboxCard => {
-  const base = {
-    id: row.id,
-    target_channel: row.target_channel,
-    dispatch_status: row.dispatch_status,
-    created_at: toIso(row.created_at)!,
-  };
-  const payload = JSON.parse(row.payload_json) as unknown;
-  return { ...base, render_type: row.render_type, payload } as OutboxCard;
+const parseParts = (json: string): MessagePart[] => {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return Array.isArray(parsed) ? (parsed as MessagePart[]) : [];
+  } catch {
+    return [];
+  }
 };
 
-export const appendOutbox = (
+const mapMessage = (row: OutboxRow): OutboxMessage => ({
+  id: row.id,
+  target_channel: row.target_channel,
+  parts: parseParts(row.parts_json),
+  lineage: {
+    turn_id: row.turn_id,
+    trigger_type: row.trigger_type as OutboxMessage["lineage"]["trigger_type"],
+    trigger_source: row.trigger_source,
+    origin_message_id: row.origin_message_id,
+    is_final: row.is_final === 1,
+  },
+  notified: row.notified === 1,
+  dispatch_status: row.dispatch_status,
+  created_at: toIso(row.created_at)!,
+});
+
+export interface AppendMessageInput {
+  targetChannel: string;
+  parts: MessagePart[];
+  lineage: MessageLineage;
+  notified: boolean;
+}
+
+export const appendOutboxMessage = (
   sql: SqlStorage,
-  input: { targetChannel: string; renderType: RenderType; payload: unknown },
+  input: AppendMessageInput,
   now: number,
-): OutboxCard => {
-  const id = newId("out");
+): OutboxMessage => {
+  const id = newId("msg_out");
   sql.exec(
-    `INSERT INTO outbox (id, target_channel, render_type, payload_json, dispatch_status, created_at)
-     VALUES (?, ?, ?, ?, 'pending', ?)`,
+    `INSERT INTO outbox
+      (id, target_channel, parts_json, turn_id, trigger_type, trigger_source,
+       origin_message_id, is_final, notified, dispatch_status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
     id,
     input.targetChannel,
-    input.renderType,
-    JSON.stringify(input.payload),
+    JSON.stringify(input.parts),
+    input.lineage.turn_id,
+    input.lineage.trigger_type,
+    input.lineage.trigger_source,
+    input.lineage.origin_message_id,
+    input.lineage.is_final ? 1 : 0,
+    input.notified ? 1 : 0,
     now,
   );
-  return mapCard({
+  return mapMessage({
     id,
     target_channel: input.targetChannel,
-    render_type: input.renderType,
-    payload_json: JSON.stringify(input.payload),
+    parts_json: JSON.stringify(input.parts),
+    turn_id: input.lineage.turn_id,
+    trigger_type: input.lineage.trigger_type,
+    trigger_source: input.lineage.trigger_source,
+    origin_message_id: input.lineage.origin_message_id,
+    is_final: input.lineage.is_final ? 1 : 0,
+    notified: input.notified ? 1 : 0,
     dispatch_status: "pending",
     created_at: now,
   });
@@ -51,7 +89,7 @@ export const listOutbox = (
   channel: string,
   beforeMs: number | null,
   limit: number,
-): OutboxCard[] => {
+): OutboxMessage[] => {
   const rows = beforeMs
     ? sql
         .exec<OutboxRow>(
@@ -70,14 +108,39 @@ export const listOutbox = (
           limit,
         )
         .toArray();
-  return rows.reverse().map(mapCard);
+  return rows.reverse().map(mapMessage);
 };
 
-export const listRecentOutbox = (sql: SqlStorage, limit = 20): OutboxCard[] =>
+/** The main conversation timeline: messages addressed to chat plus task results worth showing. */
+export const listTimeline = (
+  sql: SqlStorage,
+  beforeMs: number | null,
+  limit: number,
+): OutboxMessage[] => {
+  const rows = beforeMs
+    ? sql
+        .exec<OutboxRow>(
+          `SELECT * FROM outbox WHERE notified = 1 AND created_at < ?
+            ORDER BY created_at DESC LIMIT ?`,
+          beforeMs,
+          limit,
+        )
+        .toArray()
+    : sql
+        .exec<OutboxRow>(
+          `SELECT * FROM outbox WHERE notified = 1
+            ORDER BY created_at DESC LIMIT ?`,
+          limit,
+        )
+        .toArray();
+  return rows.reverse().map(mapMessage);
+};
+
+export const listRecentOutbox = (sql: SqlStorage, limit = 20): OutboxMessage[] =>
   sql
     .exec<OutboxRow>(`SELECT * FROM outbox ORDER BY created_at DESC LIMIT ?`, limit)
     .toArray()
-    .map(mapCard);
+    .map(mapMessage);
 
 export const countPendingOutbox = (sql: SqlStorage): number =>
   Number(
@@ -94,23 +157,28 @@ export const markOutboxSent = (sql: SqlStorage, ids: string[]): void => {
   }
 };
 
-export const updateApprovalCard = (
+export const updateApprovalPart = (
   sql: SqlStorage,
   approvalId: string,
   status: "approved" | "rejected" | "expired",
 ): void => {
   const rows = sql
-    .exec<OutboxRow>(`SELECT * FROM outbox WHERE render_type = 'defer_approval_form'`)
+    .exec<OutboxRow>(`SELECT * FROM outbox WHERE parts_json LIKE '%"approval_request"%'`)
     .toArray();
   for (const row of rows) {
-    const payload = JSON.parse(row.payload_json) as { approval_id?: string; status?: string };
-    if (payload.approval_id !== approvalId) continue;
-    payload.status = status;
-    sql.exec(`UPDATE outbox SET payload_json = ? WHERE id = ?`, JSON.stringify(payload), row.id);
+    const parts = parseParts(row.parts_json);
+    let changed = false;
+    const updated = parts.map((part) => {
+      if (part.type !== "approval_request" || part.approval_id !== approvalId) return part;
+      changed = true;
+      return { ...part, status };
+    });
+    if (!changed) continue;
+    sql.exec(`UPDATE outbox SET parts_json = ? WHERE id = ?`, JSON.stringify(updated), row.id);
   }
 };
 
-export const findOutboxById = (sql: SqlStorage, id: string): OutboxCard | null => {
+export const findOutboxById = (sql: SqlStorage, id: string): OutboxMessage | null => {
   const row = sql.exec<OutboxRow>(`SELECT * FROM outbox WHERE id = ?`, id).toArray()[0];
-  return row ? mapCard(row) : null;
+  return row ? mapMessage(row) : null;
 };

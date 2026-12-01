@@ -1,6 +1,6 @@
-import type { OutboxCard } from "@shiguang/shared";
+import type { MessagePart, OutboxMessage } from "@shiguang/shared";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Check, ListChecks, X } from "lucide-react";
+import { Check, CircleHelp, ListChecks, X } from "lucide-react";
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
@@ -13,60 +13,43 @@ import { Markdown } from "./Markdown";
 import { useToast } from "./toast";
 import { Spinner, StatusPill } from "./ui";
 
-type DeferCard = Extract<OutboxCard, { render_type: "defer_approval_form" }>;
-type TaskCard = Extract<OutboxCard, { render_type: "task_portal_card" }>;
-type BriefingCard = Extract<OutboxCard, { render_type: "briefing_card" }>;
-type TextCard = Extract<OutboxCard, { render_type: "text_bubble" }>;
-
-const TextBubble = ({ card }: { card: TextCard }) => {
-  const sources = card.payload.source_thread_ids ?? [];
-  const memoryPaths = card.payload.updated_memory_paths ?? [];
+const TextPart = ({ part }: { part: Extract<MessagePart, { type: "text" }> }) => {
+  const sources = part.source_thread_ids ?? [];
   return (
     <div className="min-w-0">
-      <Markdown content={card.payload.markdown} className="text-[15px] leading-7" />
-      {(sources.length > 0 || memoryPaths.length > 0) && (
+      <Markdown content={part.text} className="text-[15px] leading-7" />
+      {sources.length > 0 && (
         <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground/50">
-          {sources.length > 0 && (
-            <Link
-              to={`/corridor/${encodeURIComponent(sources[0]!)}`}
-              className="hover:text-foreground hover:underline"
-            >
-              来源 {sources.length > 1 ? `+${sources.length - 1}` : ""}
-            </Link>
-          )}
-          {memoryPaths.map((path) => (
-            <Link
-              key={path}
-              to={`/memories?path=${encodeURIComponent(path)}`}
-              className="hover:text-foreground hover:underline"
-            >
-              {shortPath(path)}
-            </Link>
-          ))}
+          <Link
+            to={`/corridor/${encodeURIComponent(sources[0]!)}`}
+            className="hover:text-foreground hover:underline"
+          >
+            来源 {sources.length > 1 ? `+${sources.length - 1}` : ""}
+          </Link>
         </div>
       )}
     </div>
   );
 };
 
-const TaskPortal = ({ card }: { card: TaskCard }) => (
-  <Link to={`/tasks/${encodeURIComponent(card.payload.task_id)}`} className="group block py-1">
+const TaskStatusPart = ({ part }: { part: Extract<MessagePart, { type: "task_status" }> }) => (
+  <Link to={`/tasks/${encodeURIComponent(part.task_id)}`} className="group block py-1">
     <div className="flex items-start gap-3">
       <ListChecks size={16} className="mt-0.5 shrink-0 text-muted-foreground/50" />
       <div className="min-w-0 flex-1">
-        <div className="text-[15px] font-semibold text-heading">{card.payload.title}</div>
-        {card.payload.summary && (
+        <div className="text-[15px] font-semibold text-heading">{part.title}</div>
+        {part.summary && (
           <p className="mt-1 line-clamp-2 text-[13px] leading-5 text-muted-foreground">
-            {card.payload.summary}
+            {part.summary}
           </p>
         )}
       </div>
-      <StatusPill status={card.payload.status} className="shrink-0 pt-0.5" />
+      <StatusPill status={part.status} className="shrink-0 pt-0.5" />
     </div>
   </Link>
 );
 
-const Briefing = ({ card }: { card: BriefingCard }) => {
+const BriefingPart = ({ part }: { part: Extract<MessagePart, { type: "briefing" }> }) => {
   const navigate = useNavigate();
   const openPrompt = (prompt: string) => {
     sessionStorage.setItem("shiguang:chat-draft", prompt);
@@ -76,12 +59,12 @@ const Briefing = ({ card }: { card: BriefingCard }) => {
     <div className="py-1">
       <div className="mb-2 flex items-baseline gap-2">
         <span className="text-[14px] font-semibold text-heading">晨间简报</span>
-        <span className="text-[11px] text-muted-foreground/50">{card.payload.date}</span>
+        <span className="text-[11px] text-muted-foreground/50">{part.date}</span>
       </div>
       <div className="space-y-2">
-        {card.payload.highlights.length > 0 ? (
+        {part.highlights.length > 0 ? (
           <ul className="space-y-1.5">
-            {card.payload.highlights.map((line, index) => (
+            {part.highlights.map((line, index) => (
               <li
                 key={`${index}-${line}`}
                 className="flex gap-3 text-[14px] leading-6 text-foreground/80"
@@ -94,9 +77,9 @@ const Briefing = ({ card }: { card: BriefingCard }) => {
         ) : (
           <p className="text-sm text-muted-foreground">—</p>
         )}
-        {card.payload.pending_reminders.length > 0 && (
+        {part.pending_reminders.length > 0 && (
           <div className="space-y-0.5 pt-1">
-            {card.payload.pending_reminders.map((item) => (
+            {part.pending_reminders.map((item) => (
               <button
                 key={item.title}
                 type="button"
@@ -113,17 +96,52 @@ const Briefing = ({ card }: { card: BriefingCard }) => {
   );
 };
 
-const DeferApproval = ({ card }: { card: DeferCard }) => {
+const MemoryUpdatePart = ({ part }: { part: Extract<MessagePart, { type: "memory_update" }> }) => (
+  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground/50">
+    {part.paths.map((path) => (
+      <Link
+        key={path}
+        to={`/memories?path=${encodeURIComponent(path)}`}
+        className="hover:text-foreground hover:underline"
+      >
+        {shortPath(path)}
+      </Link>
+    ))}
+  </div>
+);
+
+const QuestionPart = ({ part }: { part: Extract<MessagePart, { type: "question" }> }) => (
+  <div className="py-1">
+    <div className="flex items-start gap-2">
+      <CircleHelp size={15} className="mt-0.5 shrink-0 text-muted-foreground/50" />
+      <p className="text-[14px] leading-6 text-foreground/85">{part.text}</p>
+    </div>
+    {part.options && part.options.length > 0 && (
+      <div className="mt-2 flex flex-wrap gap-2 pl-6">
+        {part.options.map((option) => (
+          <span
+            key={option}
+            className="rounded-full border border-border px-3 py-1 text-[12px] text-muted-foreground"
+          >
+            {option}
+          </span>
+        ))}
+      </div>
+    )}
+  </div>
+);
+
+const ApprovalPart = ({ part }: { part: Extract<MessagePart, { type: "approval_request" }> }) => {
   const [fields, setFields] = useState<Record<string, string>>(() =>
-    Object.fromEntries(card.payload.editable_fields.map((field) => [field.key, field.value])),
+    Object.fromEntries(part.editable_fields.map((field) => [field.key, field.value])),
   );
   const queryClient = useQueryClient();
   const { toast } = useToast();
-  const resolved = card.payload.status !== "pending";
+  const resolved = part.status !== "pending";
 
   const mutation = useMutation({
     mutationFn: (decision: "approve" | "reject") =>
-      api.resolveApproval(card.payload.approval_id, {
+      api.resolveApproval(part.approval_id, {
         decision,
         ...(decision === "approve" ? { edited_params: fields } : {}),
         client_event_id: crypto.randomUUID(),
@@ -141,13 +159,11 @@ const DeferApproval = ({ card }: { card: DeferCard }) => {
     <div className="py-1">
       <div className="mb-2 flex items-center gap-2">
         <span className="text-[14px] font-semibold text-heading">需要你的确认</span>
-        <code className="font-mono text-[11px] text-muted-foreground/60">
-          {card.payload.tool_name}
-        </code>
-        <StatusPill status={card.payload.status} className="ml-auto" />
+        <code className="font-mono text-[11px] text-muted-foreground/60">{part.tool_name}</code>
+        <StatusPill status={part.status} className="ml-auto" />
       </div>
       <div className="space-y-2">
-        {card.payload.editable_fields.map((field) => (
+        {part.editable_fields.map((field) => (
           <div key={field.key}>
             <Label className="mb-1" htmlFor={`approval-field-${field.key}`}>
               {field.label}
@@ -179,9 +195,9 @@ const DeferApproval = ({ card }: { card: DeferCard }) => {
         <div className="flex flex-wrap items-center gap-2 pt-1">
           {resolved ? (
             <p className="text-xs text-muted-foreground">
-              {card.payload.status === "approved" && "已批准。"}
-              {card.payload.status === "rejected" && "已拒绝。"}
-              {card.payload.status === "expired" && "已过期。"}
+              {part.status === "approved" && "已批准。"}
+              {part.status === "rejected" && "已拒绝。"}
+              {part.status === "expired" && "已过期。"}
             </p>
           ) : (
             <>
@@ -201,7 +217,7 @@ const DeferApproval = ({ card }: { card: DeferCard }) => {
                 <X size={14} /> 拒绝
               </Button>
               <span className="ml-auto text-[11px] text-muted-foreground/40">
-                {formatDateTime(card.payload.expires_at)}
+                {formatDateTime(part.expires_at)}
               </span>
             </>
           )}
@@ -211,30 +227,46 @@ const DeferApproval = ({ card }: { card: DeferCard }) => {
   );
 };
 
-export const OutboxCardView = ({ card, className }: { card: OutboxCard; className?: string }) => {
-  switch (card.render_type) {
-    case "text_bubble":
-      return <TextBubble card={card} />;
-    case "task_portal_card":
-      return <TaskPortal card={card} />;
-    case "briefing_card":
-      return <Briefing card={card} />;
-    case "defer_approval_form":
-      return <DeferApproval card={card} />;
-    default:
-      return <div className={cn("text-sm text-muted-foreground", className)}>未知卡片</div>;
+const PartView = ({ part }: { part: MessagePart }) => {
+  switch (part.type) {
+    case "text":
+      return <TextPart part={part} />;
+    case "task_status":
+      return <TaskStatusPart part={part} />;
+    case "approval_request":
+      return <ApprovalPart part={part} />;
+    case "briefing":
+      return <BriefingPart part={part} />;
+    case "memory_update":
+      return <MemoryUpdatePart part={part} />;
+    case "question":
+      return <QuestionPart part={part} />;
   }
 };
 
-export const cardPreview = (card: OutboxCard): string => {
-  switch (card.render_type) {
-    case "text_bubble":
-      return firstLine(card.payload.markdown.replaceAll(/[#*`>]/g, ""), 80);
-    case "task_portal_card":
-      return `${card.payload.title} · ${firstLine(card.payload.summary, 50)}`;
-    case "defer_approval_form":
-      return `待确认：${card.payload.tool_name}`;
-    case "briefing_card":
-      return card.payload.highlights[0] ?? "晨间简报";
+export const MessageView = ({
+  message,
+  className,
+}: {
+  message: OutboxMessage;
+  className?: string;
+}) => (
+  <div className={cn("space-y-3", className)}>
+    {message.parts.map((part, index) => (
+      <PartView key={`${part.type}-${index}`} part={part} />
+    ))}
+  </div>
+);
+
+export const messagePreview = (message: OutboxMessage): string => {
+  for (const part of message.parts) {
+    if (part.type === "text") return firstLine(part.text.replaceAll(/[#*`>]/g, ""), 80);
+    if (part.type === "task_status") {
+      return `${part.title} · ${firstLine(part.summary, 50)}`;
+    }
+    if (part.type === "approval_request") return `待确认：${part.tool_name}`;
+    if (part.type === "briefing") return part.highlights[0] ?? "晨间简报";
+    if (part.type === "question") return firstLine(part.text, 80);
   }
+  return "（无内容）";
 };
