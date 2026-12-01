@@ -35,7 +35,7 @@ const PRIMITIVES: Record<PrimitiveKey, string> = {
 const SESSION_KIND_LABEL: Record<string, string> = {
   main_chat: "主对话",
   task: "任务",
-  routine_run: "例程",
+  routine_setup: "例程设置",
   dreaming: "Dreaming",
 };
 

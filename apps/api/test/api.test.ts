@@ -1,6 +1,7 @@
-import { SELF, env } from "cloudflare:test";
+import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { getHub } from "../src/durable/user-hub";
+import { migrate, staleInstructionRewrites } from "../src/durable/schema";
 import type { Env } from "../src/env";
 
 const BASE = "https://shiguang.test";
@@ -589,5 +590,57 @@ describe("dreaming commit", () => {
       await api("/api/memories/file?path=notes/dreaming.md", cookie)
     ).json()) as { content_md: string };
     expect(current.content_md).toContain("用户改过的版本");
+  });
+});
+
+describe("schema migration", () => {
+  it("rewrites stale assistant instructions and leaves other files alone", async () => {
+    const typedEnv = env as unknown as Env;
+    const stub = typedEnv.USER_HUB.get(typedEnv.USER_HUB.idFromName("owner"));
+
+    const outcome = await runInDurableObject(stub, (_instance, state) => {
+      const sql = state.storage.sql;
+      const now = Date.now();
+
+      sql.exec(
+        `INSERT OR REPLACE INTO memory_files
+          (path, folder, title, content_md, version, updated_by, updated_at)
+         VALUES (?, 'instructions', '助手行为准则', ?, 1, 'system', ?)`,
+        "instructions/instructions.md",
+        staleInstructionRewrites.map(([stale]) => stale).join("\n"),
+        now,
+      );
+      sql.exec(
+        `INSERT OR REPLACE INTO memory_files
+          (path, folder, title, content_md, version, updated_by, updated_at)
+         VALUES ('notes/hand-edited.md', 'notes', '手改', ?, 4, 'user', ?)`,
+        "- 我自己写的规矩，不该被动。\n",
+        now,
+      );
+
+      sql.exec("DELETE FROM schema_migrations WHERE version = 3");
+      migrate(sql);
+
+      const read = (path: string): { content_md: string; version: number } =>
+        sql
+          .exec<{ content_md: string; version: number } & Record<string, SqlStorageValue>>(
+            "SELECT content_md, version FROM memory_files WHERE path = ?",
+            path,
+          )
+          .toArray()[0] ?? { content_md: "", version: 0 };
+
+      return {
+        instructions: read("instructions/instructions.md"),
+        handEdited: read("notes/hand-edited.md"),
+      };
+    });
+
+    expect(outcome.instructions.content_md).toContain("report_result");
+    expect(outcome.instructions.content_md).toContain("send_email");
+    expect(outcome.instructions.content_md).not.toContain("stay_silent");
+    expect(outcome.instructions.content_md).not.toContain("defer");
+
+    expect(outcome.handEdited.content_md).toBe("- 我自己写的规矩，不该被动。\n");
+    expect(outcome.handEdited.version).toBe(4);
   });
 });

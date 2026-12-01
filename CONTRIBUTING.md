@@ -23,9 +23,9 @@ pnpm dev
 
 ### 契约（`packages/shared`）
 
-- 所有请求/响应、WS 帧、Outbox 卡片都以 Zod schema 为唯一事实源，类型一律由 `z.infer` 推导。
+- 所有请求/响应、WS 帧、Outbox 消息都以 Zod schema 为唯一事实源，类型一律由 `z.infer` 推导。
 - ID 使用带前缀的 UUID（`newId("atom")`），API 边界时间使用 ISO 字符串，SQLite 内使用 epoch ms。
-- 新增 Outbox 渲染类型时，必须同步 `outboxCardSchema` 判别联合与前端 `OutboxCardView`。
+- 新增消息 part 类型时，必须同步 `messagePartSchema` 判别联合与前端 `MessageView` 的渲染分支；未知 part 类型由契约降级为纯文本，不报错。
 
 ### API（`apps/api`）
 

@@ -226,6 +226,14 @@ Task {
 
 SQLite 内时间统一为 epoch ms；API 边界转为 ISO 字符串。ID 为带前缀的 UUID。
 
+迁移按版本追加，不改写已发布版本：
+
+| 版本 | 内容                                                                                                    |
+| ---- | ------------------------------------------------------------------------------------------------------- |
+| v1   | 初始表结构：回廊、记忆、会话、Inbox、Outbox（`render_type` + `payload`）、例程、审批、运行审计          |
+| v2   | 会话改血缘/来源/结论/已读时间；Outbox 改 part 数组 + 血缘 + `notified`；例程改多时段 + 状态；新建引用表 |
+| v3   | 修正种子化的助手行为准则（`stay_silent` → `report_result`，`defer` → `send_email`），只改仍含旧行的文件 |
+
 ---
 
 ## 10. 关键流程
@@ -305,6 +313,42 @@ WSS `/ws` 由 DO 持有，使用 hibernation API。帧契约在 `packages/shared
 
 ---
 
+## 11.5 当前 HTTP 接口
+
+HLD 里的接口表是设计稿；下面是代码里真实存在的路由。
+
+| Method & Path                                    | 作用                                                    |
+| ------------------------------------------------ | ------------------------------------------------------- |
+| `POST /api/auth/login`                           | 口令换会话 Cookie                                       |
+| `POST /api/auth/logout`                          | 注销                                                    |
+| `GET /api/bootstrap`                             | 首屏一次性拉取会话、助手档案、设置                      |
+| `GET /api/companion` / `PUT`                     | 助手档案：名字、头像、关注领域、安静模式、简报时间      |
+| `GET /api/profile` / `PUT`                       | 执行剖面：模型档与成本档（`null` 表示跟随默认）         |
+| `GET /api/chat/history`                          | 主对话消息（Outbox part 数组 + 用户消息合并）与任务列表 |
+| `POST /api/chat/send`                            | 发送用户消息，返回 `202`，异步进 Inbox                  |
+| `POST /api/approvals/:id/resolve`                | 审批决定，可带用户微调后的参数                          |
+| `GET/POST/PATCH/DELETE /api/corridor/atoms`      | 回廊根记录与线索回复的增删改查                          |
+| `GET /api/tasks`                                 | 统一事情时间线，支持 `status` / `source` 过滤           |
+| `POST /api/tasks`                                | 手动建任务（表单入口）                                  |
+| `GET /api/tasks/:id`                             | 任务详情：结论、步骤、消息、来源                        |
+| `POST /api/tasks/:id/reply`                      | 在任务线程里追问                                        |
+| `POST /api/tasks/:id/cancel`                     | 中止运行中的任务                                        |
+| `GET /api/routines`                              | 例程列表                                                |
+| `GET /api/routines/:id`                          | 例程详情 + 运行记录                                     |
+| `POST /api/routines`                             | 建例程（表单兜底入口，Agent 主路径见 §8）               |
+| `PATCH /api/routines/:id`                        | 改指令、时刻或启停（`status`）                          |
+| `DELETE /api/routines/:id`                       | 删例程模板，保留历史运行记录                            |
+| `POST /api/routine-setup`                        | 起例程创建会话                                          |
+| `GET /api/routine-setup/:id`                     | 例程创建会话状态                                        |
+| `POST /api/routine-setup/:id/reply`              | 在例程创建会话里回话                                    |
+| `GET /api/memories`                              | 记忆树                                                  |
+| `GET/PUT/DELETE /api/memories/file`              | 读写删单篇记忆（乐观锁）                                |
+| `GET /api/inspector/overview`                    | 五原语状态、耗时与 Token 统计、最近记忆 Diff            |
+| `POST /api/inspector/dreaming/trigger`           | 手动触发一次夜间整理                                    |
+| `POST /api/media/upload` / `GET /api/media/:key` | 媒体上传与读取                                          |
+
+---
+
 ## 12. 认证与安全
 
 - 单一 `APP_PASSCODE` 登录，HMAC 签名 Cookie（`shiguang_session`，HttpOnly、SameSite=Lax、30 天），同时也接受 Bearer。
@@ -317,18 +361,24 @@ WSS `/ws` 由 DO 持有，使用 hibernation API。帧契约在 `packages/shared
 
 ## 13. 与 HLD 的偏差
 
-| HLD                                                      | 当前实现                                                   | 原因                                               |
-| -------------------------------------------------------- | ---------------------------------------------------------- | -------------------------------------------------- |
-| 重任务全部由 Workflows 编排                              | Workflows **可选**；无绑定时在 DO 内联运行                 | 让 Free 计划与本地环境可运行，同时保留 Paid 路径   |
-| Dreaming 分为 Load / Reflect / Commit                    | Load 合并进 Gather                                         | MVP 数据量小，减少一次序列化与 RPC                 |
-| 任务 Agent 循环在 Workflow 中                            | 循环在 DO 的 `runAgent`，Workflow 只负责调度与会话         | 复用同一 runner，避免两套状态机                    |
-| 消息用 `render_type` + `payload`                         | 改为 part 数组 + 血缘                                      | 一次产出可以带多块内容，且可回溯来路               |
-| 会话分 `main_chat` / `task` / `routine_run` / `dreaming` | 收敛为 `main_chat` / `task` / `routine_setup` / `dreaming` | 后台任务与例程运行是同一类实体；例程创建是独立会话 |
-| 交付规则由渲染类型隐含                                   | 结构化产出 + 单一投递规则                                  | 「要不要打扰」由模型判断，不配规则层               |
-| 仅 `GET /api/chat/history` 返回 Outbox                   | 额外返回 `user_messages`                                   | 主对话没有会话消息接口，用户消息需与消息合并渲染   |
-| 任务由 Agent 创建                                        | 额外提供 `POST /api/tasks`                                 | 任务页需要手动创建入口                             |
-| 审批仅存在于 Outbox payload                              | 增加 `approvals` 表与 `tool_call_id`                       | 需要状态机、幂等恢复与过期处理                     |
-| 未定义 FTS 降级                                          | trigram FTS5，失败回退 `LIKE`                              | 兼容 DO SQLite 能力差异与中文短查询                |
+| HLD                                                      | 当前实现                                                                          | 原因                                                 |
+| -------------------------------------------------------- | --------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| 重任务全部由 Workflows 编排                              | Workflows **可选**；无绑定时在 DO 内联运行                                        | 让 Free 计划与本地环境可运行，同时保留 Paid 路径     |
+| Dreaming 分为 Load / Reflect / Commit                    | Load 合并进 Gather                                                                | MVP 数据量小，减少一次序列化与 RPC                   |
+| 任务 Agent 循环在 Workflow 中                            | 循环在 DO 的 `runAgent`，Workflow 只负责调度与会话                                | 复用同一 runner，避免两套状态机                      |
+| 消息用 `render_type` + `payload`                         | 改为 part 数组 + 血缘                                                             | 一次产出可以带多块内容，且可回溯来路                 |
+| 会话分 `main_chat` / `task` / `routine_run` / `dreaming` | 收敛为 `main_chat` / `task` / `routine_setup` / `dreaming`                        | 后台任务与例程运行是同一类实体；例程创建是独立会话   |
+| 交付规则由渲染类型隐含                                   | 结构化产出 + 单一投递规则                                                         | 「要不要打扰」由模型判断，不配规则层                 |
+| 仅 `GET /api/chat/history` 返回 Outbox                   | 额外返回 `user_messages`                                                          | 主对话没有会话消息接口，用户消息需与消息合并渲染     |
+| 任务由 Agent 创建                                        | 额外提供 `POST /api/tasks`                                                        | 任务页需要手动创建入口                               |
+| 审批仅存在于 Outbox payload                              | 增加 `approvals` 表与 `tool_call_id`                                              | 需要状态机、幂等恢复与过期处理                       |
+| Tier 2 挂起由模型调用 `defer` 工具发起                   | 网关拦截 `send_email` 并产出 `approval_request` part                              | 不让模型自己「暂停自己」，拦截必须发生在网关层       |
+| 任务列表只有 `status` 过滤                               | 统一「事情」时间线，另支持 `source` 过滤，任务带结论与未读标记                    | 后台任务、例程运行、闹钟醒来要在一个地方看全         |
+| 未定义 FTS 降级                                          | trigram FTS5，失败回退 `LIKE`                                                     | 兼容 DO SQLite 能力差异与中文短查询                  |
+| 例程用 `cron_expr` + `enabled` 布尔量                    | 实体存 `crons[]` / `times[]` + `status` + `once`；HTTP 写入仍收单个 `cron_expr`   | 一条例程可配多时段；「一次性到期」与「暂停」语义不同 |
+| 例程由 `POST /api/routines` 直接创建                     | 主路径是 Agent 的 `create_routine` 两段式（预览 → 确认），HTTP 表单创建降级为兜底 | 自然语言说需求更准，表单留给助手帮不上忙时           |
+| 任务与例程是两套接口                                     | 统一为「事情」：`sessions.kind='task'`，用 `source` 区分来源                      | 后台任务、例程运行、闹钟醒来本质是同一件事           |
+| 没有执行剖面                                             | 新增 `GET/PUT /api/profile`：模型档与成本档                                       | 四维独立，行为规则不开放给用户                       |
 
 ---
 

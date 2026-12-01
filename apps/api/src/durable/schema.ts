@@ -273,6 +273,22 @@ const legacyParts = (row: LegacyOutboxRow): unknown[] => {
   }
 };
 
+/**
+ * Seeded assistant instructions that named tools the agent no longer has.
+ * Each pair is (old line, current line); a file is only touched when it still
+ * contains the old line verbatim, so hand-edited instructions stay untouched.
+ */
+export const staleInstructionRewrites: Array<[string, string]> = [
+  [
+    "- 默认安静：定时器或 Dreaming 醒来时，如果没有真正值得打扰用户的事，调用 stay_silent 结束，不发废话。",
+    "- 默认安静：定时器或 Dreaming 醒来时，如果没有真正值得打扰用户的事，调用 report_result 结束并把「给用户看的话」留空，不发废话。",
+  ],
+  [
+    "- 对外发邮件等真实副作用必须通过 defer 审批，绝不擅自执行。",
+    "- 对外发邮件等真实副作用必须走 send_email，它会先生成审批卡交给用户批准，绝不擅自执行。",
+  ],
+];
+
 const MIGRATIONS: Migration[] = [
   (sql) => {
     for (const statement of INITIAL_STATEMENTS) sql.exec(statement);
@@ -358,6 +374,22 @@ const MIGRATIONS: Migration[] = [
     sql.exec(
       `CREATE INDEX IF NOT EXISTS idx_memory_refs_path ON memory_references(file_path, created_at DESC)`,
     );
+  },
+  (sql) => {
+    for (const [stale, current] of staleInstructionRewrites) {
+      sql.exec(
+        `UPDATE memory_files
+            SET content_md = replace(content_md, ?, ?),
+                version = version + 1,
+                updated_at = ?
+          WHERE path = 'instructions/instructions.md'
+            AND instr(content_md, ?) > 0`,
+        stale,
+        current,
+        Date.now(),
+        stale,
+      );
+    }
   },
 ];
 
