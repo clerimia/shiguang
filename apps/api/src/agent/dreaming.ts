@@ -7,6 +7,8 @@ export interface DreamingMemoryFile {
   path: string;
   title: string;
   content_md: string;
+  /** Version at gather time; used to detect edits made while dreaming ran. */
+  version: number;
 }
 
 export interface DreamingInput {
@@ -27,6 +29,8 @@ export interface DreamingResult {
   files: DreamingFileOp[];
   deletes: string[];
   briefing: BriefingPayload | null;
+  /** path -> version observed during Gather, used as the write baseline. */
+  base_versions: Record<string, number>;
 }
 
 const SYSTEM = `你是「拾光」的夜间 Dreaming 记忆整理器。你的工作是把新发生的事实提纯成长期记忆，并修正过时或错误的旧记忆。
@@ -47,7 +51,12 @@ const SYSTEM = `你是「拾光」的夜间 Dreaming 记忆整理器。你的工
   "briefing": { "date": "2026-11-23", "highlights": ["..."], "pending_reminders": [{ "title": "...", "suggested_prompt": "..." }] } | null
 }`;
 
-const emptyResult = (): DreamingResult => ({ files: [], deletes: [], briefing: null });
+const emptyResult = (): DreamingResult => ({
+  files: [],
+  deletes: [],
+  briefing: null,
+  base_versions: {},
+});
 
 const extractJson = (raw: string): unknown => {
   const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
@@ -126,7 +135,7 @@ const sanitizeResult = (value: unknown, dateLabel: string): DreamingResult => {
       };
     }
   }
-  return { files, deletes, briefing };
+  return { files, deletes, briefing, base_versions: {} };
 };
 
 export const reflectDreaming = async (
@@ -166,7 +175,13 @@ export const reflectDreaming = async (
     tools: [],
   });
   try {
-    return sanitizeResult(extractJson(turn.text), dateLabel);
+    const sanitized = sanitizeResult(extractJson(turn.text), dateLabel);
+    // The model never sees versions; we attach the gather-time snapshot here so
+    // the commit step can detect edits made while the reflection was running.
+    sanitized.base_versions = Object.fromEntries(
+      input.memoryFiles.map((file) => [file.path, file.version]),
+    );
+    return sanitized;
   } catch (error) {
     console.warn("[shiguang] dreaming output could not be parsed", error, turn.text.slice(0, 500));
     return emptyResult();

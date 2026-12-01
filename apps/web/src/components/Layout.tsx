@@ -15,6 +15,15 @@ import { api } from "../lib/api";
 import { authErrorStatus, useBootstrap } from "../lib/auth";
 import { RealtimeProvider, useRealtime } from "../lib/realtime";
 import { cn } from "../lib/utils";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { CompanionDialog } from "./CompanionDialog";
 import { useToast } from "./toast";
 import { LogoMark, Spinner, StatusDot, Wordmark } from "./ui";
@@ -22,7 +31,8 @@ import { LogoMark, Spinner, StatusDot, Wordmark } from "./ui";
 interface NavItem {
   href: string;
   label: string;
-  icon: ComponentType<{ size?: number; strokeWidth?: number }>;
+  shortLabel: string;
+  icon: ComponentType<{ size?: number; strokeWidth?: number; className?: string }>;
   match: (path: string) => boolean;
 }
 
@@ -30,43 +40,53 @@ const NAV: NavItem[] = [
   {
     href: "/",
     label: "时光回廊",
+    shortLabel: "回廊",
     icon: Sun,
     match: (path) => path === "/" || path.startsWith("/corridor"),
   },
-  { href: "/chat", label: "主对话", icon: MessageCircle, match: (path) => path === "/chat" },
-  { href: "/tasks", label: "任务", icon: ListChecks, match: (path) => path.startsWith("/tasks") },
+  {
+    href: "/chat",
+    label: "主对话",
+    shortLabel: "对话",
+    icon: MessageCircle,
+    match: (path) => path === "/chat",
+  },
+  {
+    href: "/tasks",
+    label: "任务",
+    shortLabel: "任务",
+    icon: ListChecks,
+    match: (path) => path.startsWith("/tasks"),
+  },
   {
     href: "/memories",
     label: "活记忆",
+    shortLabel: "记忆",
     icon: BookOpen,
     match: (path) => path.startsWith("/memories"),
   },
   {
     href: "/inspector",
     label: "透明视界",
+    shortLabel: "视界",
     icon: Telescope,
     match: (path) => path.startsWith("/inspector"),
   },
 ];
 
 const Splash = () => (
-  <div className="flex min-h-dvh flex-col items-center justify-center gap-5">
-    <LogoMark size={54} />
-    <div className="font-display text-2xl tracking-[0.2em] text-ink">拾光</div>
-    <div className="h-px w-24 animate-pulse bg-gradient-to-r from-transparent via-amber/60 to-transparent" />
+  <div className="flex min-h-dvh items-center justify-center">
+    <LogoMark size={36} />
   </div>
 );
 
 const BootError = ({ onRetry }: { onRetry: () => void }) => (
   <div className="flex min-h-dvh flex-col items-center justify-center gap-4 px-6 text-center">
-    <LogoMark size={44} />
-    <h1 className="font-display text-xl text-ink">没能连接到时光服务</h1>
-    <p className="max-w-md text-sm text-ink-mute">
-      请确认 Cloudflare Worker 已在本地启动（默认 8787 端口），然后重试。
-    </p>
-    <button type="button" className="btn-primary" onClick={onRetry}>
-      重新连接
-    </button>
+    <LogoMark size={36} />
+    <h1 className="text-base font-semibold text-heading">没能连接到时光服务</h1>
+    <Button variant="secondary" onClick={onRetry}>
+      重试
+    </Button>
   </div>
 );
 
@@ -89,95 +109,97 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
   });
 
   const companionName = bootstrap.companion.name.trim() || "未命名助手";
+  const online = realtime.status === "online";
+  const activeItem = NAV.find((item) => item.match(location.pathname)) ?? NAV[0]!;
+  const isFeed = location.pathname === "/" || location.pathname === "/chat";
 
   return (
     <div className="min-h-dvh">
-      <aside className="fixed inset-y-0 left-0 z-30 hidden w-60 flex-col border-r border-line/70 bg-paper/65 px-4 py-6 backdrop-blur-md md:flex">
-        <Link to="/" className="mb-9 px-2">
-          <Wordmark />
-        </Link>
-        <nav className="flex flex-col gap-1">
-          {NAV.map((item) => {
-            const active = item.match(location.pathname);
-            const Icon = item.icon;
-            return (
-              <Link
-                key={item.href}
-                to={item.href}
-                className={cn("rail-link", active && "rail-link-active")}
-              >
-                <Icon size={17} strokeWidth={active ? 2.1 : 1.8} />
-                <span>{item.label}</span>
-                {item.href === "/chat" && active && (
-                  <span className="ml-auto size-1.5 rounded-full bg-amber" />
-                )}
-              </Link>
-            );
-          })}
-        </nav>
-
-        <div className="mt-auto space-y-3">
-          <div className="rounded-2xl border border-line/80 bg-paper-card/60 px-3.5 py-3">
-            <div className="flex items-center gap-2">
-              <StatusDot online={realtime.status === "online"} />
-              <span className="text-sm font-medium text-ink">{companionName}</span>
-            </div>
-            <p className="mt-1.5 text-[11px] leading-5 text-ink-mute">
-              {bootstrap.companion.quiet_mode ? "安静模式 · 默认不打扰" : "主动模式"}
-            </p>
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(true)}
-              className="mt-2 inline-flex items-center gap-1 text-[11px] text-amber hover:underline"
-            >
-              <Settings size={12} /> 设置
-            </button>
-          </div>
-          <button
-            type="button"
-            onClick={() => logout.mutate()}
-            className="rail-link w-full text-ink-mute"
-          >
-            <LogOut size={16} />
-            <span>退出登录</span>
-            {logout.isPending && <Spinner className="ml-auto" />}
-          </button>
-        </div>
-      </aside>
-
-      <div className="md:pl-60">
-        <header className="sticky top-0 z-20 flex items-center justify-between border-b border-line/60 bg-paper/80 px-4 py-3 backdrop-blur-md md:hidden">
-          <Link to="/">
+      <header className="sticky top-0 z-30 bg-background/65 backdrop-blur-xl">
+        <div className="mx-auto flex h-14 w-full max-w-3xl items-center gap-2 px-4 md:px-6">
+          <Link to="/" className="shrink-0" aria-label="回到首页">
             <Wordmark compact />
           </Link>
-          <div className="flex items-center gap-3">
-            <StatusDot online={realtime.status === "online"} />
-            <button
-              type="button"
-              aria-label="设置"
-              className="rounded-full p-2 text-ink-mute hover:bg-paper-deep"
-              onClick={() => setSettingsOpen(true)}
-            >
-              <Settings size={17} />
-            </button>
+
+          <nav className="ml-4 hidden flex-1 items-center gap-1 md:flex" aria-label="主导航">
+            {NAV.map((item) => {
+              const active = item.match(location.pathname);
+              return (
+                <Link
+                  key={item.href}
+                  to={item.href}
+                  aria-current={active ? "page" : undefined}
+                  className={cn(
+                    "rounded-full px-3 py-2 text-[13px] transition-colors",
+                    active
+                      ? "bg-white/80 text-heading shadow-soft"
+                      : "text-muted-foreground hover:bg-white/45 hover:text-foreground",
+                  )}
+                >
+                  {item.label}
+                </Link>
+              );
+            })}
+          </nav>
+
+          <div className="ml-auto flex items-center gap-2 md:ml-0">
+            <span className="inline-flex" title={online ? "实时连接正常" : "实时连接断开"}>
+              <StatusDot online={online} />
+            </span>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  aria-label="账户与设置"
+                  className="rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+                >
+                  <Avatar className="size-7 ring-2 ring-white/60">
+                    <AvatarFallback className="text-[11px]">
+                      {companionName.slice(0, 1)}
+                    </AvatarFallback>
+                  </Avatar>
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="min-w-44">
+                <DropdownMenuLabel>{companionName}</DropdownMenuLabel>
+                <DropdownMenuItem onSelect={() => setSettingsOpen(true)}>
+                  <Settings /> 助手设置
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  variant="destructive"
+                  disabled={logout.isPending}
+                  onSelect={() => logout.mutate()}
+                >
+                  <LogOut /> 退出登录
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
           </div>
-        </header>
+        </div>
+      </header>
 
-        <main className="mx-auto w-full max-w-5xl px-4 pt-6 pb-28 sm:px-6 md:pt-10 md:pb-14">
-          <Suspense
-            fallback={
-              <div className="flex justify-center py-24">
-                <Spinner className="text-ink-faint" />
-              </div>
-            }
-          >
-            <Outlet />
-          </Suspense>
-        </main>
-      </div>
+      <main
+        className={cn(
+          "mx-auto w-full max-w-3xl px-4 pt-8 sm:px-6 md:pt-10",
+          isFeed ? "pb-64 md:pb-52" : "pb-16 md:pb-20",
+        )}
+      >
+        <div className="sr-only" aria-live="polite">
+          {activeItem.label}
+        </div>
+        <Suspense
+          fallback={
+            <div className="flex justify-center py-24">
+              <Spinner className="text-muted-foreground/50" />
+            </div>
+          }
+        >
+          <Outlet />
+        </Suspense>
+      </main>
 
-      <nav className="safe-bottom fixed inset-x-0 bottom-0 z-30 border-t border-line/70 bg-paper/90 px-2 pt-1.5 backdrop-blur-md md:hidden">
-        <div className="flex items-center justify-around">
+      <nav className="safe-bottom fixed inset-x-3 bottom-3 z-30 md:hidden" aria-label="移动端导航">
+        <div className="glass-panel-strong flex items-center justify-around rounded-2xl px-1.5 py-1.5">
           {NAV.map((item) => {
             const active = item.match(location.pathname);
             const Icon = item.icon;
@@ -185,19 +207,14 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
               <Link
                 key={item.href}
                 to={item.href}
+                aria-current={active ? "page" : undefined}
                 className={cn(
-                  "flex min-w-14 flex-col items-center gap-1 rounded-xl px-2 py-1.5 text-[10px]",
-                  active ? "text-ink" : "text-ink-mute",
+                  "flex min-w-14 flex-col items-center gap-1 rounded-xl px-2 py-2 text-[11px] transition-colors",
+                  active ? "bg-white/80 text-heading shadow-soft" : "text-muted-foreground",
                 )}
               >
-                <Icon size={19} strokeWidth={active ? 2.2 : 1.8} />
-                <span>{item.label === "透明视界" ? "视界" : item.label}</span>
-                <span
-                  className={cn(
-                    "h-1 w-1 rounded-full transition-colors",
-                    active ? "bg-amber" : "bg-transparent",
-                  )}
-                />
+                <Icon size={18} />
+                <span>{item.shortLabel}</span>
               </Link>
             );
           })}

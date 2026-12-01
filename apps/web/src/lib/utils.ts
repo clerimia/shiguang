@@ -109,30 +109,32 @@ export const statusLabel = (status: string): string => {
   }
 };
 
-export const statusTone = (status: string): string => {
+export type StatusVariant =
+  "default" | "secondary" | "outline" | "brand" | "success" | "warning" | "danger" | "info";
+
+export const statusVariant = (status: string): StatusVariant => {
   switch (status) {
     case "running":
     case "started":
     case "processing":
-      return "bg-amber-wash text-amber";
+      return "brand";
     case "waiting_approval":
     case "deferred":
     case "pending":
-      return "bg-[#f3ead9] text-[#946a2c]";
+      return "warning";
     case "done":
     case "sent":
     case "approved":
-      return "bg-moss-wash text-moss";
+      return "success";
     case "failed":
     case "cancelled":
     case "rejected":
-      return "bg-[#f5e2dc] text-clay";
+      return "danger";
     case "silent":
     case "dropped":
     case "expired":
-      return "bg-paper-deep text-ink-mute";
     default:
-      return "bg-paper-deep text-ink-mute";
+      return "secondary";
   }
 };
 

@@ -3,23 +3,37 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import {
   Check,
   ImagePlus,
-  Link2,
   Loader2,
   MessageSquare,
+  MoreHorizontal,
   Pencil,
   Search,
   Send,
   Sparkles,
-  Sun,
   Trash2,
   X,
 } from "lucide-react";
-import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "../components/toast";
-import { EmptyState, Modal, PageHeader, Spinner } from "../components/ui";
+import { Modal, Spinner } from "../components/ui";
 import { api } from "../lib/api";
-import { cn, formatDate, formatTime, groupByDay, timeAgo } from "../lib/utils";
+import {
+  mergePendingHandoff,
+  readPendingHandoff,
+  writePendingHandoff,
+  type PendingHandoffItem,
+} from "../lib/handoff";
+import { cn, firstLine, formatDate, formatTime, groupByDay } from "../lib/utils";
 
 interface UploadedImage {
   key: string;
@@ -29,14 +43,14 @@ interface UploadedImage {
 const AtomBody = ({ atom }: { atom: CorridorAtom }) => (
   <>
     {atom.content && (
-      <p className="text-[14px] leading-7 whitespace-pre-wrap text-ink-soft">{atom.content}</p>
+      <p className="text-[15px] leading-7 whitespace-pre-wrap text-foreground/85">{atom.content}</p>
     )}
     {atom.image_url && (
       <a
         href={atom.image_url}
         target="_blank"
         rel="noreferrer"
-        className="mt-2 block overflow-hidden rounded-xl border border-line/70"
+        className="mt-2 block overflow-hidden rounded-2xl border border-white/60 shadow-soft"
       >
         <img
           src={atom.image_url}
@@ -56,7 +70,7 @@ const ThreadDrawer = ({
 }: {
   rootId: string;
   onClose: () => void;
-  onHandoff: (id: string) => void;
+  onHandoff: (atom: CorridorAtom) => void;
 }) => {
   const [replyText, setReplyText] = useState("");
   const queryClient = useQueryClient();
@@ -66,14 +80,6 @@ const ThreadDrawer = ({
     queryFn: () => api.thread(rootId),
     refetchInterval: 10_000,
   });
-
-  useEffect(() => {
-    const handle = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", handle);
-    return () => document.removeEventListener("keydown", handle);
-  }, [onClose]);
 
   useEffect(() => {
     setReplyText("");
@@ -91,90 +97,61 @@ const ThreadDrawer = ({
   });
 
   return (
-    <div className="fixed inset-0 z-40">
-      <button
-        type="button"
-        aria-label="关闭线索"
-        className="absolute inset-0 bg-ink/20 backdrop-blur-[1px]"
-        onClick={onClose}
-      />
-      <aside className="absolute inset-y-0 right-0 flex w-full max-w-md flex-col border-l border-line bg-paper shadow-[var(--shadow-float)]">
-        <header className="flex items-center justify-between border-b border-line/70 px-5 py-4">
-          <div className="flex items-center gap-2">
-            <MessageSquare size={16} className="text-amber" />
-            <h2 className="font-display text-lg font-semibold text-ink">线索</h2>
-            {thread.data && (
-              <span className="ml-1 text-[11px] text-ink-faint">
-                {thread.data.replies.length} 条回复
-              </span>
-            )}
-          </div>
-          <button
-            type="button"
-            aria-label="关闭"
-            className="rounded-full p-1.5 text-ink-mute hover:bg-paper-deep hover:text-ink"
-            onClick={onClose}
-          >
-            <X size={17} />
-          </button>
-        </header>
+    <Sheet open onOpenChange={(next) => !next && onClose()}>
+      <SheetContent side="right" showCloseButton={false} className="gap-0 p-0">
+        <SheetHeader className="flex-row items-center justify-between px-6 py-5">
+          <SheetTitle>线索</SheetTitle>
+          <Button variant="ghost" size="icon-sm" aria-label="关闭" onClick={onClose}>
+            <X size={16} />
+          </Button>
+        </SheetHeader>
 
-        <div className="flex-1 overflow-y-auto px-5 py-4">
+        <div className="flex-1 overflow-y-auto px-6 py-5">
           {thread.isPending && (
             <div className="flex justify-center py-14">
-              <Spinner className="text-ink-faint" />
+              <Spinner className="text-muted-foreground/50" />
             </div>
           )}
           {thread.isError && (
-            <p className="py-10 text-center text-sm text-clay">这条线索可能已经被删除。</p>
+            <p className="py-10 text-center text-sm text-destructive">这条线索可能已经被删除。</p>
           )}
           {thread.data && (
             <div className="space-y-4">
-              <div className="rounded-2xl border border-line bg-paper-card/80 p-4">
-                <div className="mb-2 flex items-center gap-2 text-[11px] text-ink-faint">
+              <div className="pb-4">
+                <div className="mb-2 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground/80">
                   <span>{formatDate(thread.data.root.created_at)}</span>
                   <span>{formatTime(thread.data.root.created_at)}</span>
-                  {thread.data.root.is_handoff_linked && (
-                    <span className="chip bg-moss-wash px-1.5 py-0.5 text-[10px] text-moss">
-                      <Link2 size={10} /> 已移交
-                    </span>
-                  )}
                 </div>
                 <AtomBody atom={thread.data.root} />
               </div>
 
               {thread.data.replies.map((item) => (
-                <div key={item.id} className="ml-5 border-l-2 border-line pl-4">
-                  <div className="mb-1 text-[10px] text-ink-faint">
+                <div key={item.id} className="ml-4 pl-4">
+                  <div className="mb-1 text-[11px] text-muted-foreground/70">
                     {formatDate(item.created_at)} {formatTime(item.created_at)}
                   </div>
                   <AtomBody atom={item} />
                 </div>
               ))}
 
-              {thread.data.replies.length === 0 && (
-                <p className="py-4 text-center text-xs text-ink-faint">
-                  还没有补充。线索可以从一句后续开始。
-                </p>
-              )}
-
-              <button
-                type="button"
-                className="btn-ghost w-full text-xs"
-                onClick={() => onHandoff(thread.data.root.id)}
+              <Button
+                variant="secondary"
+                size="sm"
+                className="w-full"
+                onClick={() => onHandoff(thread.data.root)}
               >
-                <Sparkles size={13} /> 把这条线索交给拾光
-              </button>
+                <Sparkles size={13} /> 和拾光聊聊这条记录
+              </Button>
             </div>
           )}
         </div>
 
-        <div className="border-t border-line/70 px-4 py-3">
-          <textarea
+        <div className="px-6 py-5">
+          <Textarea
             value={replyText}
             rows={2}
-            placeholder="延续这条线索…"
-            className="input max-h-32 min-h-12 resize-none"
+            placeholder="延续这条线索"
+            className="max-h-32 min-h-12"
             onChange={(event) => setReplyText(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
@@ -183,20 +160,18 @@ const ThreadDrawer = ({
               }
             }}
           />
-          <div className="mt-2 flex items-center justify-between">
-            <span className="text-[10px] text-ink-faint">追加不会惊动 AI</span>
-            <button
-              type="button"
-              className="btn-primary py-1.5 text-xs"
+          <div className="mt-2 flex justify-end">
+            <Button
+              size="sm"
               disabled={!replyText.trim() || reply.isPending}
               onClick={() => reply.mutate()}
             >
               {reply.isPending ? <Spinner /> : <Send size={13} />} 追加
-            </button>
+            </Button>
           </div>
         </div>
-      </aside>
-    </div>
+      </SheetContent>
+    </Sheet>
   );
 };
 
@@ -215,6 +190,10 @@ export const CorridorPage = () => {
   const [editText, setEditText] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<CorridorAtom | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const stickRef = useRef(true);
+  const initialScrollRef = useRef(false);
+  const lastSelectedRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (text) localStorage.setItem("shiguang:corridor-draft", text);
@@ -234,7 +213,56 @@ export const CorridorPage = () => {
   });
 
   const atoms = useMemo(() => feed.data?.pages.flatMap((page) => page.items) ?? [], [feed.data]);
-  const groups = useMemo(() => groupByDay(atoms), [atoms]);
+  const ordered = useMemo(() => [...atoms].reverse(), [atoms]);
+  const groups = useMemo(() => groupByDay(ordered), [ordered]);
+  const lastId = ordered.at(-1)?.id;
+
+  useEffect(() => {
+    const onScroll = () => {
+      const doc = document.documentElement;
+      stickRef.current = doc.scrollHeight - window.scrollY - window.innerHeight < 220;
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+
+  // 首次进入直接落到最新，避免从顶部平滑滑下；之后的新记录仍平滑跟随
+  useLayoutEffect(() => {
+    if (!lastId) return;
+    const bottom = document.documentElement.scrollHeight;
+    if (!initialScrollRef.current) {
+      initialScrollRef.current = true;
+      stickRef.current = true;
+      window.scrollTo({ top: bottom, behavior: "instant" });
+      return;
+    }
+    if (!stickRef.current) return;
+    window.scrollTo({ top: bottom, behavior: "smooth" });
+  }, [lastId]);
+
+  useEffect(() => {
+    setSelected(new Set());
+    lastSelectedRef.current = null;
+  }, [deferredSearch]);
+
+  useEffect(() => {
+    setSelected((current) => {
+      const available = new Set(atoms.map((atom) => atom.id));
+      const next = new Set([...current].filter((id) => available.has(id)));
+      return next.size === current.size ? current : next;
+    });
+  }, [atoms]);
+
+  useEffect(() => {
+    if (selected.size === 0 || rootId) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setSelected(new Set());
+      lastSelectedRef.current = null;
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selected.size, rootId]);
 
   const capture = useMutation({
     mutationFn: () =>
@@ -247,22 +275,18 @@ export const CorridorPage = () => {
       setText("");
       setImage(null);
       localStorage.removeItem("shiguang:corridor-draft");
+      stickRef.current = true;
       await queryClient.invalidateQueries({ queryKey: ["corridor"] });
     },
     onError: (error) => toast(error instanceof Error ? error.message : "记录失败", "error"),
   });
 
-  const handoff = useMutation({
-    mutationFn: (ids: string[]) =>
-      api.sendChat({ handoff_root_ids: ids, client_event_id: crypto.randomUUID() }),
-    onSuccess: () => {
-      setSelected(new Set());
-      void queryClient.invalidateQueries({ queryKey: ["corridor"] });
-      navigate("/chat");
-      toast("已交给拾光，正在后台整理", "success");
-    },
-    onError: (error) => toast(error instanceof Error ? error.message : "移交失败", "error"),
-  });
+  const queueHandoff = (items: PendingHandoffItem[]) => {
+    writePendingHandoff(mergePendingHandoff(readPendingHandoff(), items));
+    setSelected(new Set());
+    lastSelectedRef.current = null;
+    navigate("/chat");
+  };
 
   const update = useMutation({
     mutationFn: ({ id, content }: { id: string; content: string }) =>
@@ -280,6 +304,12 @@ export const CorridorPage = () => {
     mutationFn: (id: string) => api.deleteAtom(id),
     onSuccess: async (_data, id) => {
       setDeleteTarget(null);
+      setSelected((current) => {
+        if (!current.has(id)) return current;
+        const next = new Set(current);
+        next.delete(id);
+        return next;
+      });
       if (rootId === id) navigate("/");
       await queryClient.invalidateQueries({ queryKey: ["corridor"] });
       toast("已删除", "success");
@@ -301,185 +331,161 @@ export const CorridorPage = () => {
     }
   };
 
-  const toggleSpace = (id: string) => {
+  const toggleSelect = (id: string, withRange: boolean) => {
     setSelected((current) => {
       const next = new Set(current);
+      const anchor = lastSelectedRef.current;
+
+      if (withRange && anchor) {
+        const from = ordered.findIndex((atom) => atom.id === anchor);
+        const to = ordered.findIndex((atom) => atom.id === id);
+        if (from !== -1 && to !== -1) {
+          const start = Math.min(from, to);
+          const end = Math.max(from, to);
+          const select = !current.has(id);
+          for (let index = start; index <= end; index += 1) {
+            const atomId = ordered[index]?.id;
+            if (!atomId) continue;
+            if (select) next.add(atomId);
+            else next.delete(atomId);
+          }
+          lastSelectedRef.current = id;
+          return next;
+        }
+      }
+
       if (next.has(id)) next.delete(id);
       else next.add(id);
+      lastSelectedRef.current = id;
       return next;
     });
+  };
+
+  const clearSelection = () => {
+    setSelected(new Set());
+    lastSelectedRef.current = null;
+  };
+
+  const allSelected = atoms.length > 0 && atoms.every((atom) => selected.has(atom.id));
+
+  const toggleSelectAll = () => {
+    if (allSelected) {
+      clearSelection();
+      return;
+    }
+    setSelected(new Set(atoms.map((atom) => atom.id)));
+    lastSelectedRef.current = ordered.at(-1)?.id ?? null;
   };
 
   const canCapture = Boolean(text.trim() || image) && !capture.isPending && !uploading;
 
   return (
-    <div className="mx-auto max-w-3xl">
-      <PageHeader
-        eyebrow="Time Corridor"
-        title="时光回廊"
-        description="随手记下此刻。写下即落库，不触发对话，也不打扰任何人。"
-        actions={
-          <span className="chip bg-paper-card text-ink-mute">
-            <Sun size={12} className="text-amber" />
-            {deferredSearch ? `${atoms.length} 条匹配` : `${atoms.length} 条记录`}
-          </span>
-        }
-      />
+    <div>
+      <header className="mb-6 flex items-center gap-3">
+        <h1 className="text-[22px] leading-tight font-semibold tracking-[-0.02em] text-heading">
+          时光回廊
+        </h1>
+      </header>
 
-      <section className="card mb-6 p-4">
-        <textarea
-          value={text}
-          rows={3}
-          placeholder="此刻在想什么？一个念头、一句话、一张图…"
-          className="max-h-60 min-h-20 w-full resize-none bg-transparent px-1 text-[15px] leading-7 text-ink placeholder:text-ink-faint focus:outline-none"
-          onChange={(event) => setText(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-              event.preventDefault();
-              if (canCapture) capture.mutate();
-            }
-          }}
+      <div className="mb-2 flex items-center gap-2 py-2">
+        <Search size={15} className="shrink-0 text-muted-foreground/50" />
+        <input
+          value={search}
+          placeholder="搜索回廊…"
+          className="w-full bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/50"
+          onChange={(event) => setSearch(event.target.value)}
         />
-        {image && (
-          <div className="relative mt-2 inline-block">
-            <img
-              src={image.url}
-              alt="待记录的图片"
-              className="max-h-44 rounded-xl border border-line object-cover"
-            />
-            <button
-              type="button"
-              aria-label="移除图片"
-              className="absolute -top-2 -right-2 rounded-full border border-line bg-paper-card p-1 text-ink-mute shadow-sm hover:text-clay"
-              onClick={() => setImage(null)}
-            >
-              <X size={12} />
-            </button>
-          </div>
-        )}
-        <div className="mt-2 flex items-center justify-between gap-2 border-t border-line/60 pt-2.5">
-          <div className="flex items-center gap-2">
-            <input
-              ref={fileRef}
-              type="file"
-              accept="image/png,image/jpeg,image/webp,image/gif"
-              className="hidden"
-              onChange={(event) => void upload(event.target.files?.[0])}
-            />
-            <button
-              type="button"
-              className="btn-ghost px-2.5 py-1.5 text-xs"
-              disabled={uploading}
-              onClick={() => fileRef.current?.click()}
-            >
-              {uploading ? <Loader2 size={14} className="animate-spin" /> : <ImagePlus size={14} />}
-              图片
-            </button>
-            <span className="hidden text-[10px] text-ink-faint sm:inline">
-              Ctrl / ⌘ + Enter 记下 · 不会唤醒 AI
-            </span>
-          </div>
-          <button
+        {search && (
+          <Button
             type="button"
-            className="btn-primary py-1.5 text-xs"
-            disabled={!canCapture}
-            onClick={() => capture.mutate()}
+            variant="ghost"
+            size="icon-xs"
+            aria-label="清除搜索"
+            onClick={() => setSearch("")}
           >
-            {capture.isPending ? <Spinner /> : <Check size={14} />} 记下
-          </button>
-        </div>
-      </section>
-
-      <div className="mb-6 flex items-center gap-2">
-        <div className="relative flex-1">
-          <Search
-            size={14}
-            className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-ink-faint"
-          />
-          <input
-            value={search}
-            placeholder="搜索回廊…"
-            className="input bg-paper-card/60 pl-9"
-            onChange={(event) => setSearch(event.target.value)}
-          />
-          {search && (
-            <button
-              type="button"
-              aria-label="清除搜索"
-              className="absolute top-1/2 right-3 -translate-y-1/2 text-ink-faint hover:text-ink"
-              onClick={() => setSearch("")}
-            >
-              <X size={13} />
-            </button>
-          )}
-        </div>
-        {feed.isFetching && <Spinner className="text-ink-faint" />}
+            <X size={12} />
+          </Button>
+        )}
+        {feed.isFetching && <Spinner className="shrink-0 text-muted-foreground/40" />}
       </div>
 
       {feed.isPending && (
         <div className="flex justify-center py-16">
-          <Spinner className="text-ink-faint" />
+          <Spinner className="text-muted-foreground/50" />
         </div>
       )}
 
       {!feed.isPending && atoms.length === 0 && (
-        <EmptyState
-          icon={<Sun size={40} className="text-amber-soft" />}
-          title={deferredSearch ? "没有找到相关记录" : "回廊还是空的"}
-          description={
-            deferredSearch
-              ? "换个词试试。搜索会同时匹配线索与其回复。"
-              : "从今天的第一条开始吧。它不需要完整，也不需要有用。"
-          }
-        />
+        <p className="py-20 text-center text-sm text-muted-foreground/60">
+          {deferredSearch ? "没有匹配记录" : "暂无记录"}
+        </p>
       )}
 
-      <div className="space-y-9">
+      <div className={selected.size > 0 ? "selecting" : undefined}>
+        {feed.hasNextPage && (
+          <div className="flex justify-center py-3">
+            <Button
+              variant="ghost"
+              size="xs"
+              className="text-muted-foreground"
+              disabled={feed.isFetchingNextPage}
+              onClick={() => void feed.fetchNextPage()}
+            >
+              {feed.isFetchingNextPage ? <Spinner /> : null} 加载更早的记录
+            </Button>
+          </div>
+        )}
+
         {groups.map((group) => (
           <section key={group.key}>
-            <div className="mb-3 flex items-center gap-3">
-              <span className="text-[11px] font-medium tracking-[0.16em] text-ink-faint">
+            <div className="pt-6 pb-2">
+              <span className="text-[11px] font-medium tracking-[0.14em] text-muted-foreground/60 uppercase">
                 {group.label}
               </span>
-              <span className="h-px flex-1 bg-line/70" />
-              <span className="text-[10px] text-ink-faint">{group.items.length}</span>
             </div>
-            <div className="space-y-3">
-              {group.items.map((atom) => {
-                const isEditing = editingId === atom.id;
-                const isSelected = selected.has(atom.id);
-                return (
-                  <article
-                    key={atom.id}
-                    className={cn(
-                      "card group relative p-4 transition-colors",
-                      isSelected && "border-amber-soft bg-amber-wash/30",
-                    )}
-                  >
-                    <div className="mb-2 flex items-center gap-2 text-[10px] text-ink-faint">
-                      <span>{timeAgo(atom.created_at)}</span>
-                      <span>·</span>
-                      <span>{formatTime(atom.created_at)}</span>
-                      {atom.is_handoff_linked && (
-                        <span className="chip bg-moss-wash px-1.5 py-0.5 text-[10px] text-moss">
-                          <Link2 size={10} /> 已移交给拾光
-                        </span>
+
+            {group.items.map((atom) => {
+              const isEditing = editingId === atom.id;
+              const isSelected = selected.has(atom.id);
+              return (
+                <article key={atom.id} className="group flex gap-3 py-6">
+                  <div className="flex w-14 shrink-0 items-start gap-1 pt-1">
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={isSelected}
+                      aria-label={isSelected ? "取消选择这条记录" : "选择这条记录"}
+                      data-selected={isSelected}
+                      className={cn(
+                        "select-check relative mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-[4px] border transition-colors after:absolute after:-inset-3 after:content-['']",
+                        isSelected
+                          ? "border-brand bg-brand text-brand-foreground"
+                          : "border-foreground/25 text-transparent hover:border-foreground/50",
                       )}
-                      {atom.reply_count > 0 && (
-                        <span className="ml-auto inline-flex items-center gap-1">
-                          <MessageSquare size={11} />
-                          {atom.reply_count}
-                        </span>
-                      )}
+                      onClick={(event) => toggleSelect(atom.id, event.shiftKey)}
+                    >
+                      <Check size={10} aria-hidden="true" />
+                    </button>
+                    <div className="text-[11px] leading-4 text-muted-foreground/55 tabular-nums">
+                      {formatTime(atom.created_at)}
                     </div>
+                  </div>
+
+                  <div className="min-w-0 flex-1">
+                    {atom.reply_count > 0 && (
+                      <div className="mb-2 inline-flex items-center gap-1.5 text-[11px] text-muted-foreground/60">
+                        <MessageSquare size={11} />
+                        {atom.reply_count} 条回复
+                      </div>
+                    )}
 
                     {isEditing ? (
                       <div>
-                        <textarea
+                        <Textarea
                           value={editText}
                           rows={3}
                           autoFocus
-                          className="input min-h-24 resize-y"
+                          className="min-h-24 resize-y"
                           onChange={(event) => setEditText(event.target.value)}
                           onKeyDown={(event) => {
                             if (event.key === "Escape") setEditingId(null);
@@ -492,21 +498,16 @@ export const CorridorPage = () => {
                           }}
                         />
                         <div className="mt-2 flex justify-end gap-2">
-                          <button
-                            type="button"
-                            className="btn-ghost py-1 text-xs"
-                            onClick={() => setEditingId(null)}
-                          >
+                          <Button variant="ghost" size="sm" onClick={() => setEditingId(null)}>
                             取消
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-primary py-1 text-xs"
+                          </Button>
+                          <Button
+                            size="sm"
                             disabled={!editText.trim() || update.isPending}
                             onClick={() => update.mutate({ id: atom.id, content: editText.trim() })}
                           >
                             保存
-                          </button>
+                          </Button>
                         </div>
                       </div>
                     ) : (
@@ -514,87 +515,180 @@ export const CorridorPage = () => {
                     )}
 
                     {!isEditing && (
-                      <div className="mt-3 flex items-center gap-1 border-t border-line/50 pt-2.5">
-                        <button
-                          type="button"
-                          className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] text-ink-mute transition-colors hover:bg-paper-deep hover:text-ink"
+                      <div className="reveal mt-2 flex items-center gap-1 text-muted-foreground">
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          className="text-muted-foreground"
                           onClick={() => navigate(`/corridor/${encodeURIComponent(atom.id)}`)}
                         >
                           <MessageSquare size={12} />
-                          {atom.reply_count > 0 ? `${atom.reply_count} 条回复` : "展开线索"}
-                        </button>
-                        <button
-                          type="button"
-                          className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] text-ink-mute transition-colors hover:bg-paper-deep hover:text-ink"
-                          onClick={() => {
-                            setEditingId(atom.id);
-                            setEditText(atom.content);
-                          }}
+                          回应
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          className="text-muted-foreground"
+                          onClick={() =>
+                            queueHandoff([
+                              {
+                                id: atom.id,
+                                preview: firstLine(atom.content.trim() || "图片记录", 90),
+                              },
+                            ])
+                          }
                         >
-                          <Pencil size={12} /> 编辑
-                        </button>
-                        <button
-                          type="button"
-                          className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] text-ink-mute transition-colors hover:bg-[#f5e2dc] hover:text-clay"
-                          onClick={() => setDeleteTarget(atom)}
-                        >
-                          <Trash2 size={12} /> 删除
-                        </button>
-                        <button
-                          type="button"
-                          className={cn(
-                            "ml-auto inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] transition-colors",
-                            isSelected
-                              ? "border-amber bg-amber text-white"
-                              : "border-line text-ink-mute hover:border-line-strong hover:text-ink",
-                          )}
-                          onClick={() => toggleSpace(atom.id)}
-                        >
-                          {isSelected ? <Check size={11} /> : <Sparkles size={11} />}
-                          {isSelected ? "已选" : "交给拾光"}
-                        </button>
+                          <Sparkles size={11} /> 和拾光聊聊
+                        </Button>
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <Button
+                              variant="ghost"
+                              size="icon-xs"
+                              aria-label="更多操作"
+                              className="text-muted-foreground"
+                            >
+                              <MoreHorizontal size={14} />
+                            </Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end">
+                            <DropdownMenuItem
+                              onSelect={() => {
+                                setEditingId(atom.id);
+                                setEditText(atom.content);
+                              }}
+                            >
+                              <Pencil /> 编辑
+                            </DropdownMenuItem>
+                            <DropdownMenuItem
+                              variant="destructive"
+                              onSelect={() => setDeleteTarget(atom)}
+                            >
+                              <Trash2 /> 删除
+                            </DropdownMenuItem>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
                       </div>
                     )}
-                  </article>
-                );
-              })}
-            </div>
+                  </div>
+                </article>
+              );
+            })}
           </section>
         ))}
       </div>
 
-      {feed.hasNextPage && (
-        <div className="mt-8 flex justify-center">
-          <button
-            type="button"
-            className="btn-ghost text-xs"
-            disabled={feed.isFetchingNextPage}
-            onClick={() => void feed.fetchNextPage()}
-          >
-            {feed.isFetchingNextPage ? <Spinner /> : null} 加载更早的记录
-          </button>
+      <div className="fixed inset-x-0 bottom-24 z-30 px-4 sm:px-6 md:bottom-5">
+        <div className="glass-panel-strong mx-auto w-full max-w-[720px] rounded-[26px] p-2 shadow-float">
+          <Textarea
+            ref={inputRef}
+            value={text}
+            rows={2}
+            placeholder="此刻在想什么？"
+            className="max-h-44 min-h-14 resize-none border-0 bg-transparent px-3 py-2 text-[14px] leading-6 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
+            onChange={(event) => setText(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                event.preventDefault();
+                if (canCapture) capture.mutate();
+              }
+            }}
+          />
+          {image && (
+            <div className="relative mt-1 ml-1 inline-block">
+              <img
+                src={image.url}
+                alt="待记录的图片"
+                className="max-h-36 rounded-xl border border-white/60 object-cover shadow-soft"
+              />
+              <Button
+                type="button"
+                variant="secondary"
+                size="icon-xs"
+                aria-label="移除图片"
+                className="absolute -top-2 -right-2 rounded-full"
+                onClick={() => setImage(null)}
+              >
+                <X size={12} />
+              </Button>
+            </div>
+          )}
+          <div className="flex items-center justify-between gap-2 px-2 pt-1">
+            <div className="flex items-center gap-1">
+              <input
+                ref={fileRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                className="hidden"
+                onChange={(event) => void upload(event.target.files?.[0])}
+              />
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                aria-label="添加图片"
+                disabled={uploading}
+                onClick={() => fileRef.current?.click()}
+              >
+                {uploading ? (
+                  <Loader2 size={15} className="animate-spin" />
+                ) : (
+                  <ImagePlus size={15} />
+                )}
+              </Button>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              disabled={!canCapture}
+              onClick={() => capture.mutate()}
+              className="gap-1"
+            >
+              {capture.isPending ? <Spinner /> : <Check size={13} />} 记下
+            </Button>
+          </div>
         </div>
-      )}
+      </div>
 
       {selected.size > 0 && (
-        <div className="fixed inset-x-0 bottom-20 z-30 flex justify-center px-4 md:bottom-6">
-          <div className="animate-rise flex items-center gap-3 rounded-full border border-line bg-paper-card px-3 py-2 shadow-[var(--shadow-float)]">
-            <span className="pl-1 text-xs text-ink-soft">已选 {selected.size} 条</span>
-            <button
-              type="button"
-              className="text-[11px] text-ink-mute hover:text-ink"
-              onClick={() => setSelected(new Set())}
+        <div className="fixed inset-x-0 bottom-56 z-30 flex justify-center px-4 md:bottom-40">
+          <div className="glass-panel-strong flex animate-rise items-center gap-3 rounded-full py-2 pr-2 pl-4">
+            <span role="status" aria-live="polite" className="text-xs text-foreground/80">
+              已选 {selected.size} 条
+            </span>
+            {!allSelected && atoms.length > 1 && (
+              <Button
+                variant="ghost"
+                size="xs"
+                className="text-muted-foreground"
+                onClick={toggleSelectAll}
+              >
+                全选
+              </Button>
+            )}
+            <Button
+              variant="ghost"
+              size="xs"
+              className="text-muted-foreground"
+              onClick={clearSelection}
             >
               清空
-            </button>
-            <button
-              type="button"
-              className="btn-primary py-1.5 text-xs"
-              disabled={handoff.isPending}
-              onClick={() => handoff.mutate([...selected])}
+            </Button>
+            <Button
+              size="sm"
+              onClick={() =>
+                queueHandoff(
+                  atoms
+                    .filter((atom) => selected.has(atom.id))
+                    .map((atom) => ({
+                      id: atom.id,
+                      preview: firstLine(atom.content.trim() || "图片记录", 90),
+                    })),
+                )
+              }
             >
-              {handoff.isPending ? <Spinner /> : <Sparkles size={13} />} 交给拾光
-            </button>
+              <Sparkles size={13} /> 和拾光聊聊
+            </Button>
           </div>
         </div>
       )}
@@ -603,7 +697,11 @@ export const CorridorPage = () => {
         <ThreadDrawer
           rootId={rootId}
           onClose={() => navigate("/")}
-          onHandoff={(id) => handoff.mutate([id])}
+          onHandoff={(atom) =>
+            queueHandoff([
+              { id: atom.id, preview: firstLine(atom.content.trim() || "图片记录", 90) },
+            ])
+          }
         />
       )}
 
@@ -613,29 +711,27 @@ export const CorridorPage = () => {
         title="删除这条记录？"
         footer={
           <>
-            <button type="button" className="btn-ghost" onClick={() => setDeleteTarget(null)}>
+            <Button variant="ghost" onClick={() => setDeleteTarget(null)}>
               取消
-            </button>
-            <button
-              type="button"
-              className="btn-amber"
+            </Button>
+            <Button
+              variant="destructive"
               disabled={remove.isPending}
               onClick={() => {
                 if (deleteTarget) remove.mutate(deleteTarget.id);
               }}
             >
               {remove.isPending ? <Spinner /> : null} 确认删除
-            </button>
+            </Button>
           </>
         }
       >
-        <p className="text-sm leading-6 text-ink-soft">
-          删除后，这条记录与它的全部回复会从回廊中移除。已经移交给拾光的上下文不会被撤回。
+        <p className="text-sm leading-6 text-foreground/80">
+          记录与全部回复会从回廊移除，已带入对话的内容不受影响。
         </p>
         {deleteTarget?.content && (
-          <p className="mt-3 rounded-xl bg-paper-deep/60 px-3 py-2 text-xs leading-5 text-ink-mute">
-            {deleteTarget.content.slice(0, 160)}
-            {deleteTarget.content.length > 160 ? "…" : ""}
+          <p className="mt-3 line-clamp-3 text-xs leading-5 text-muted-foreground">
+            {deleteTarget.content}
           </p>
         )}
       </Modal>

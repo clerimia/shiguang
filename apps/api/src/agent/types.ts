@@ -2,6 +2,7 @@ import type {
   Companion,
   CorridorAtom,
   MemoryFileSummary,
+  MemoryWriteOutcome,
   OutboxCard,
   RenderType,
   SessionKind,
@@ -109,7 +110,17 @@ export interface AgentPort {
   searchCorridor(query: string, limit: number): CorridorAtom[];
   listMemoryFiles(): MemoryFileSummary[];
   readMemoryFile(path: string): MemoryReadResult | null;
-  writeMemoryFile(path: string, content: string, title?: string): void;
+  /**
+   * Writes a memory file. `expectedVersion` is the version the agent based its
+   * content on; when the file moved on, the write is refused instead of
+   * overwriting the newer content.
+   */
+  writeMemoryFile(
+    path: string,
+    content: string,
+    title?: string,
+    expectedVersion?: number,
+  ): MemoryWriteOutcome;
 
   setFollowUp(dueAt: number, note: string): void;
   createTask(input: { title: string; prompt: string; sourceSessionId: string }): {

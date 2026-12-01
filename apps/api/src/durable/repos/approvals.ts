@@ -59,6 +59,35 @@ export const resolveApprovalRow = (
   );
 };
 
+export interface ApprovalSummaryRow extends Record<string, SqlStorageValue> {
+  id: string;
+  session_id: string;
+  session_kind: string | null;
+  tool_name: string;
+  status: "pending" | "approved" | "rejected" | "expired";
+  expires_at: number;
+  created_at: number;
+}
+
+export const listPendingApprovals = (sql: SqlStorage, limit = 20): ApprovalSummaryRow[] =>
+  sql
+    .exec<ApprovalSummaryRow>(
+      `SELECT a.id, a.session_id, s.kind AS session_kind, a.tool_name, a.status,
+              a.expires_at, a.created_at
+         FROM approvals a
+         LEFT JOIN sessions s ON s.id = a.session_id
+        WHERE a.status = 'pending'
+        ORDER BY a.created_at DESC
+        LIMIT ?`,
+      limit,
+    )
+    .toArray();
+
+export const countPendingApprovals = (sql: SqlStorage): number =>
+  sql
+    .exec<{ count: number }>(`SELECT COUNT(*) AS count FROM approvals WHERE status = 'pending'`)
+    .toArray()[0]?.count ?? 0;
+
 export const expireApprovals = (sql: SqlStorage, now: number): ApprovalRow[] => {
   const rows = sql
     .exec<ApprovalRow>(`SELECT * FROM approvals WHERE status = 'pending' AND expires_at <= ?`, now)

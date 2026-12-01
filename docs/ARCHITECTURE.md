@@ -39,25 +39,40 @@ R2: media/<uuid>.<ext>
 - `apps/api/src/durable/user-hub.ts`：唯一业务 Durable Object，固定用 `idFromName("owner")` 获取。
 - DO 使用 SQLite 存储；`ctx.blockConcurrencyWhile` 在构造时执行迁移、种子、FTS 探测、卡住事件重置与下一次 alarm 安排。
 
+### 2.1 常驻智能体（Always-on Agent）原语
+
+拾光的运行模型对应 Anthropic《Building always-on agents》的循环：事件进入 Inbox，Worker 取走并开启一次 run，run 读取 Memory、在 Permissions 内行动，结果写入 Outbox，Timers 负责下一次唤醒。完整映射见 [ALWAYS-ON-AGENT.md](ALWAYS-ON-AGENT.md)。
+
+| 原语         | 本仓库实现                                                                                     |
+| ------------ | ---------------------------------------------------------------------------------------------- |
+| Event Inbox  | `event_inbox` + HTTP handler 落库 + `kick` 唤醒；`drainSession` 批量取事件，失败重试           |
+| Timers       | `timers`（follow-up / schedule）+ `routines`（cron）+ DO alarm 作为 scheduler                  |
+| Worker / Run | `drainSession` 串行、`runAgent` 工具循环、`run_traces` 审计                                    |
+| Memory       | `memory_files` + `memory_revisions`；`MEMORY.md` 索引、`instructions/` 行为准则、Dreaming 整理 |
+| Permissions  | `approvals` + `defer_approval_form`；Tier 2 工具挂起，用户决定以事件回到 Inbox                 |
+| Outbox       | `outbox` 表 + WSS 广播 / 历史补齐；主对话与任务分频道                                          |
+
+「透明视界」页面直接展示这六个原语的实时状态（含待审批列表），因此架构不是隐含约定，而是界面的一部分。
+
 ## 3. 数据模型
 
-| 表                  | 用途                                                                  |
-| ------------------- | --------------------------------------------------------------------- |
-| `settings`          | 键值设置：Dreaming 水位、下次运行时间等                               |
-| `companion`         | 单一助手档案：名字、安静模式、简报时间                                |
-| `corridor_atoms`    | 回廊根记录与线索回复；软删除；`handed_off_at` 标记已移交              |
-| `corridor_fts`      | FTS5 trigram 虚拟表；平台不支持时退化为普通表 + `LIKE`                |
-| `sessions`          | 主对话、任务、例程运行、Dreaming；状态与 workflow id                  |
-| `session_messages`  | 模型、用户、工具消息（JSON 内容）                                     |
-| `event_inbox`       | 待处理事件；幂等键、状态、重试次数、payload                           |
-| `outbox`            | 待投递卡片；频道、渲染类型、payload、投递状态                         |
-| `routines`          | cron 定时任务与 `next_run_at`                                         |
-| `timers`            | 跟进与日程；alarm 消费                                                |
-| `memory_files`      | Markdown 记忆、版本号、更新者                                         |
-| `memory_revisions`  | 每次记忆写入的前后内容与来源 run                                      |
-| `run_traces`        | Agent 运行审计：触发源、批大小、耗时、token、结果                     |
-| `approvals`         | Tier 2 审批：工具、参数、状态、tool_call_id、过期时间                 |
-| `schema_migrations` | 迁移版本记录（DO SQLite 对 `PRAGMA user_version` 返回 `SQLITE_AUTH`） |
+| 表                  | 用途                                                                        |
+| ------------------- | --------------------------------------------------------------------------- |
+| `settings`          | 键值设置：Dreaming 水位、下次运行时间等                                     |
+| `companion`         | 单一助手档案：名字、安静模式、简报时间                                      |
+| `corridor_atoms`    | 回廊根记录与线索回复；软删除；`handed_off_at` 标记已移交                    |
+| `corridor_fts`      | FTS5 trigram 虚拟表；平台不支持时退化为普通表 + `LIKE`                      |
+| `sessions`          | 主对话、任务、例程运行、Dreaming；状态与 workflow id                        |
+| `session_messages`  | 模型、用户、工具消息（JSON 内容）                                           |
+| `event_inbox`       | 待处理事件；幂等键、状态、重试次数、payload                                 |
+| `outbox`            | 待投递卡片；频道、渲染类型、payload、投递状态                               |
+| `routines`          | cron 定时任务与 `next_run_at`                                               |
+| `timers`            | 跟进与日程；alarm 消费                                                      |
+| `memory_files`      | Markdown 记忆、版本号、更新者                                               |
+| `memory_revisions`  | 每次记忆写入的前后内容与来源 run                                            |
+| `run_traces`        | Agent 运行审计：触发源、批大小、耗时、token、结果                           |
+| `approvals`         | Tier 2 审批：工具、参数、状态、tool_call_id、过期时间；Inspector 展示待审批 |
+| `schema_migrations` | 迁移版本记录（DO SQLite 对 `PRAGMA user_version` 返回 `SQLITE_AUTH`）       |
 
 SQLite 内时间统一为 epoch ms；API 边界转为 ISO 字符串。ID 为带前缀的 UUID。
 
@@ -74,7 +89,7 @@ SQLite 内时间统一为 epoch ms；API 边界转为 ISO 字符串。ID 为带�
 `POST /api/chat/send`：
 
 1. 生成幂等键，写入 `event_inbox`（`chat.message` 或 `handoff`）。
-2. 写入一条用户消息（移交给定时，显示“移交了 N 条…”）。
+2. 写入一条用户消息（用户未补充文字时，显示“想和你聊聊这 N 条回廊记录。”）。
 3. 标记相关回廊记录已移交。
 4. `kick("main")` 触发后台 drain。
 5. 立即返回 `202 { accepted, event_id, session_id }`。

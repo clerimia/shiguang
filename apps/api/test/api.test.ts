@@ -25,6 +25,40 @@ const api = async (path: string, cookie: string, init?: RequestInit): Promise<Re
     },
   });
 
+interface MockStep {
+  tool: string;
+  args?: Record<string, unknown>;
+}
+
+/**
+ * Drives the mock agent through a fixed list of tool calls and waits until the
+ * run finishes. The mock reads the `[mock]{...}` directive from the user
+ * message, so no real model is involved.
+ */
+const runMockAgent = async (cookie: string, tools: MockStep[]): Promise<void> => {
+  const directive = JSON.stringify({ tools });
+  const sent = await api("/api/chat/send", cookie, {
+    method: "POST",
+    body: JSON.stringify({ text: `[mock]${directive}`, client_event_id: crypto.randomUUID() }),
+  });
+  expect(sent.status).toBe(202);
+
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    const history = await api("/api/chat/history", cookie);
+    const data = (await history.json()) as {
+      messages: Array<{ render_type: string; payload: { markdown?: string } }>;
+    };
+    const finished = data.messages.some(
+      (message) =>
+        message.render_type === "text_bubble" &&
+        (message.payload.markdown ?? "").includes("已按指令完成"),
+    );
+    if (finished) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error("mock agent run did not finish in time");
+};
+
 describe("auth", () => {
   it("rejects a wrong passcode and accepts the configured one", async () => {
     const denied = await SELF.fetch(`${BASE}/api/auth/login`, {
@@ -118,6 +152,77 @@ describe("memory", () => {
 
     const blocked = await api("/api/memories/file?path=MEMORY.md", cookie, { method: "DELETE" });
     expect(blocked.status).toBe(400);
+  });
+});
+
+describe("memory write guard", () => {
+  const readIndex = async (cookie: string) => {
+    const response = await api("/api/memories/file?path=MEMORY.md", cookie);
+    return (await response.json()) as { content_md: string; version: number };
+  };
+
+  const userEdit = async (cookie: string, note: string) => {
+    const file = await readIndex(cookie);
+    const content = `${file.content_md}\n\n- ${note}`;
+    const saved = await api("/api/memories/file", cookie, {
+      method: "PUT",
+      body: JSON.stringify({
+        path: "MEMORY.md",
+        content_md: content,
+        expected_version: file.version,
+      }),
+    });
+    expect(saved.status).toBe(200);
+    return { content, version: file.version + 1 };
+  };
+
+  it("refuses an agent write that would overwrite a user edit the agent never read", async () => {
+    const cookie = await login();
+    const user = await userEdit(cookie, "用户补充：这一条不能被覆盖");
+
+    await runMockAgent(cookie, [
+      { tool: "memory_write", args: { path: "MEMORY.md", content_md: "助手想覆盖的内容" } },
+    ]);
+
+    const current = await readIndex(cookie);
+    expect(current.content_md).toBe(user.content);
+    expect(current.version).toBe(user.version);
+  });
+
+  it("refuses an agent write that carries a stale version", async () => {
+    const cookie = await login();
+    const before = await readIndex(cookie);
+    const user = await userEdit(cookie, "用户补充：第二条");
+
+    await runMockAgent(cookie, [
+      {
+        tool: "memory_write",
+        args: {
+          path: "MEMORY.md",
+          content_md: "助手想覆盖的内容",
+          expected_version: before.version,
+        },
+      },
+    ]);
+
+    const current = await readIndex(cookie);
+    expect(current.content_md).toBe(user.content);
+    expect(current.version).toBe(user.version);
+  });
+
+  it("allows an agent write once it has read the current version", async () => {
+    const cookie = await login();
+    const before = await readIndex(cookie);
+    const agentContent = `${before.content_md}\n\n- 助手补充的一条`;
+
+    await runMockAgent(cookie, [
+      { tool: "memory_read", args: { path: "MEMORY.md" } },
+      { tool: "memory_write", args: { path: "MEMORY.md", content_md: agentContent } },
+    ]);
+
+    const current = await readIndex(cookie);
+    expect(current.content_md).toBe(agentContent);
+    expect(current.version).toBe(before.version + 1);
   });
 });
 

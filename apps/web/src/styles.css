@@ -1,119 +1,301 @@
 @import "tailwindcss";
+@import "tw-animate-css";
+@import "@fontsource-variable/figtree";
 
-@theme {
+@custom-variant dark (&:is(.dark *));
+
+:root {
+  --radius: 0.875rem;
+
+  /* Environment / surfaces — 低饱和蓝灰环境 + 半透明白玻璃 */
+  --background: #dddee3;
+  --background-gradient:
+    radial-gradient(72rem 48rem at 88% -12%, rgb(172 205 236 / 0.55), transparent 62%),
+    radial-gradient(56rem 40rem at -8% 108%, rgb(255 221 185 / 0.4), transparent 64%),
+    linear-gradient(145deg, #e2e3e9 0%, #d8dae1 38%, #dddee3 66%, #dbdce4 100%);
+  --foreground: #3c3b41;
+  --heading: #2b2a31;
+  --card: rgb(255 255 255 / 0.64);
+  --card-foreground: #3c3b41;
+  --popover: #fdfdfe;
+  --popover-foreground: #3c3b41;
+  --primary: #3c3b41;
+  --primary-foreground: #ffffff;
+  --secondary: rgb(52 52 81 / 0.07);
+  --secondary-foreground: #3c3b41;
+  --muted: rgb(52 52 81 / 0.045);
+  --muted-foreground: #5c5b63;
+  --accent: rgb(0 138 255 / 0.1);
+  --accent-foreground: #0068c9;
+  --destructive: #e5484d;
+  --destructive-foreground: #ffffff;
+  --border: rgb(60 59 65 / 0.08);
+  --border-strong: rgb(60 59 65 / 0.14);
+  --wire: rgb(60 59 65 / 0.22);
+  --input: rgb(60 59 65 / 0.13);
+  --ring: rgb(60 59 65 / 0.26);
+
+  /* 品牌与语义 */
+  --brand: #008aff;
+  --brand-foreground: #ffffff;
+  --brand-soft: #e6f4ff;
+  --warm: #b8742a;
+  --warm-soft: #f1e3cf;
+  --warm-ink: #7a4c17;
+  --success: #1f8a57;
+  --success-soft: #e9f9ee;
+  --warning: #9a6a1c;
+  --warning-soft: #fff4d6;
+  --danger-soft: #feecee;
+  --info: #0068c9;
+  --info-soft: #e6f4ff;
+
+  /* 玻璃与投影 */
+  --glass: rgb(255 255 255 / 0.62);
+  --glass-strong: rgb(255 255 255 / 0.82);
+  --glass-border: rgb(255 255 255 / 0.55);
+  --overlay: rgb(45 45 52 / 0.26);
+  --glass-shadow:
+    inset 0 1px 1px rgb(255 255 255 / 0.55), 0 18px 50px -28px rgb(60 59 65 / 0.32),
+    0 2px 8px rgb(100 100 100 / 0.06);
+  --float-shadow: 0 32px 70px -32px rgb(60 59 65 / 0.45), 0 2px 12px rgb(100 100 100 / 0.08);
+}
+
+@theme inline {
   --font-sans:
-    "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", system-ui,
-    sans-serif;
-  --font-serif: "Noto Serif SC", "Songti SC", "STSong", "Source Han Serif SC", Georgia, serif;
+    "Figtree Variable", "Figtree", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei",
+    "Noto Sans SC", system-ui, sans-serif;
+  --font-display:
+    "Noto Serif SC", "Songti SC", "STSong", "Source Han Serif SC", "Figtree Variable", Georgia,
+    serif;
+  --font-mono:
+    "Geist Mono", "SFMono-Regular", "Cascadia Code", "JetBrains Mono", ui-monospace, monospace;
 
-  --color-paper: #f7f1e8;
-  --color-paper-deep: #efe6d7;
-  --color-paper-card: #fffdf8;
-  --color-line: #e4d8c6;
-  --color-line-strong: #d3c2aa;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-heading: var(--heading);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-wire: var(--wire);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
 
-  --color-ink: #2a241d;
-  --color-ink-soft: #574c3f;
-  --color-ink-mute: #8a7c69;
-  --color-ink-faint: #b3a593;
+  --color-brand: var(--brand);
+  --color-brand-foreground: var(--brand-foreground);
+  --color-brand-soft: var(--brand-soft);
+  --color-warm: var(--warm);
+  --color-warm-soft: var(--warm-soft);
+  --color-warm-ink: var(--warm-ink);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-danger-soft: var(--danger-soft);
+  --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
 
-  --color-amber: #b8742a;
-  --color-amber-soft: #e9cba3;
-  --color-amber-wash: #f6e8d5;
+  --color-glass: var(--glass);
+  --color-glass-strong: var(--glass-strong);
+  --color-glass-border: var(--glass-border);
+  --color-overlay: var(--overlay);
 
-  --color-moss: #5f6f52;
-  --color-moss-wash: #e5e9de;
+  --radius-xs: 0.25rem;
+  --radius-sm: calc(var(--radius) - 0.375rem);
+  --radius-md: calc(var(--radius) - 0.25rem);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 0.25rem);
+  --radius-2xl: calc(var(--radius) + 0.5rem);
+  --radius-3xl: calc(var(--radius) + 1rem);
+  --radius-4xl: calc(var(--radius) + 1.5rem);
 
-  --color-clay: #a9563f;
+  --shadow-glass: var(--glass-shadow);
+  --shadow-float: var(--float-shadow);
+  --shadow-soft: 0 1px 2px rgb(60 59 65 / 0.05), 0 8px 24px -18px rgb(60 59 65 / 0.22);
 
-  --radius-card: 1.25rem;
-  --shadow-card: 0 1px 2px rgb(74 61 44 / 0.04), 0 12px 32px -18px rgb(74 61 44 / 0.28);
-  --shadow-float: 0 2px 6px rgb(74 61 44 / 0.08), 0 24px 48px -24px rgb(74 61 44 / 0.35);
+  --ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
+
+  --animate-rise: rise 0.4s cubic-bezier(0.22, 1, 0.36, 1) both;
+  --animate-fade: fade 0.25s ease-out both;
+  --animate-breathe: breathe 1.8s ease-in-out infinite;
+
+  @keyframes rise {
+    from {
+      opacity: 0;
+      transform: translateY(10px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes fade {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes breathe {
+    0%,
+    100% {
+      opacity: 0.45;
+      transform: scale(0.92);
+    }
+    50% {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+}
+
+@keyframes flow-y {
+  0% {
+    top: 0;
+    opacity: 0;
+  }
+  15%,
+  85% {
+    opacity: 1;
+  }
+  100% {
+    top: 100%;
+    opacity: 0;
+  }
+}
+
+@keyframes flow-x {
+  0% {
+    left: 0;
+    opacity: 0;
+  }
+  15%,
+  85% {
+    opacity: 1;
+  }
+  100% {
+    left: 100%;
+    opacity: 0;
+  }
 }
 
 @layer base {
+  * {
+    border-color: var(--border);
+  }
+
   html {
     color-scheme: light;
+    scroll-behavior: smooth;
   }
 
   body {
     min-height: 100dvh;
-    background-color: var(--color-paper);
-    background-image:
-      radial-gradient(60rem 40rem at 88% -10%, rgb(233 203 163 / 0.45), transparent 60%),
-      radial-gradient(48rem 36rem at -10% 100%, rgb(196 205 183 / 0.35), transparent 62%);
+    background-color: var(--background);
+    background-image: var(--background-gradient);
     background-attachment: fixed;
-    color: var(--color-ink);
+    color: var(--foreground);
     font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    font-variant-numeric: tabular-nums;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
   }
 
+  /* 图标统一细线：字形尺寸由组件决定，描边全站一致 */
+  .lucide {
+    stroke-width: 1.5;
+  }
+
   ::selection {
-    background: var(--color-amber-soft);
-    color: var(--color-ink);
+    background: rgb(172 205 236 / 0.7);
+    color: var(--foreground);
   }
 
   :focus-visible {
-    outline: 2px solid var(--color-amber);
+    outline: 2px solid var(--ring);
     outline-offset: 2px;
   }
 
   * {
     scrollbar-width: thin;
-    scrollbar-color: var(--color-line-strong) transparent;
+    scrollbar-color: rgb(60 59 65 / 0.18) transparent;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
   }
 }
 
 @layer components {
-  .card {
-    @apply rounded-[var(--radius-card)] border border-line/80 bg-paper-card/85 shadow-[var(--shadow-card)] backdrop-blur-sm;
+  /* 漂浮层：面板、侧栏、顶栏 */
+  .glass-panel {
+    background: var(--glass);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-shadow);
+    backdrop-filter: blur(22px) saturate(1.45);
+    -webkit-backdrop-filter: blur(22px) saturate(1.45);
   }
 
-  .btn {
-    @apply inline-flex items-center justify-center gap-1.5 rounded-full px-4 py-2 text-sm font-medium transition-all duration-150 select-none disabled:pointer-events-none disabled:opacity-45;
+  .glass-panel-strong {
+    background: var(--glass-strong);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-shadow);
+    backdrop-filter: blur(26px) saturate(1.5);
+    -webkit-backdrop-filter: blur(26px) saturate(1.5);
   }
 
-  .btn-primary {
-    @apply inline-flex items-center justify-center gap-1.5 rounded-full bg-ink px-4 py-2 text-sm font-medium text-paper-card transition-all duration-150 select-none hover:bg-ink-soft active:scale-[0.985] disabled:pointer-events-none disabled:opacity-45;
+  .hairline {
+    border-color: rgb(60 59 65 / 0.08);
   }
 
-  .btn-ghost {
-    @apply inline-flex items-center justify-center gap-1.5 rounded-full border border-line bg-transparent px-4 py-2 text-sm font-medium text-ink-soft transition-all duration-150 select-none hover:border-line-strong hover:bg-paper-deep/60 disabled:pointer-events-none disabled:opacity-45;
-  }
-
-  .btn-amber {
-    @apply inline-flex items-center justify-center gap-1.5 rounded-full bg-amber px-4 py-2 text-sm font-medium text-white transition-all duration-150 select-none hover:bg-[#a5661f] active:scale-[0.985] disabled:pointer-events-none disabled:opacity-45;
-  }
-
-  .input {
-    @apply w-full rounded-xl border border-line bg-paper-card/80 px-3.5 py-2.5 text-sm text-ink placeholder:text-ink-faint focus:border-amber-soft focus:bg-paper-card focus:outline-none;
-  }
-
-  .label {
-    @apply mb-1.5 block text-xs font-medium tracking-wide text-ink-mute;
-  }
-
-  .chip {
-    @apply inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium;
-  }
-
-  .rail-link {
-    @apply flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm text-ink-soft transition-colors hover:bg-paper-deep/70 hover:text-ink;
-  }
-
-  .rail-link-active {
-    @apply bg-paper-card text-ink shadow-[var(--shadow-card)];
+  .text-balance {
+    text-wrap: balance;
   }
 
   .prose-shiguang {
-    @apply text-[15px] leading-7 text-ink-soft;
+    @apply text-[15px] leading-7 text-foreground/85;
+  }
+
+  .prose-shiguang > *:first-child {
+    @apply mt-0;
+  }
+
+  .prose-shiguang > *:last-child {
+    @apply mb-0;
   }
 
   .prose-shiguang h1,
   .prose-shiguang h2,
   .prose-shiguang h3 {
-    @apply mt-4 mb-2 font-serif font-semibold text-ink;
+    @apply mt-5 mb-2 font-semibold tracking-tight text-heading;
   }
 
   .prose-shiguang h1 {
@@ -129,39 +311,43 @@
   }
 
   .prose-shiguang p {
-    @apply my-2;
+    @apply my-3;
   }
 
   .prose-shiguang ul {
-    @apply my-2 list-disc pl-5;
+    @apply my-3 list-disc pl-5;
   }
 
   .prose-shiguang ol {
-    @apply my-2 list-decimal pl-5;
+    @apply my-3 list-decimal pl-5;
   }
 
   .prose-shiguang li {
     @apply my-1;
   }
 
+  .prose-shiguang strong {
+    @apply font-medium text-foreground;
+  }
+
   .prose-shiguang code {
-    @apply rounded bg-paper-deep px-1.5 py-0.5 text-[13px] text-clay;
+    @apply rounded-md bg-secondary px-1.5 py-0.5 font-mono text-[13px] text-foreground/80;
   }
 
   .prose-shiguang pre {
-    @apply my-3 overflow-x-auto rounded-xl bg-ink px-4 py-3 text-[13px] text-paper;
+    @apply my-3 overflow-x-auto rounded-xl bg-[#2d2d31] px-4 py-3 text-[13px] text-white/90;
   }
 
   .prose-shiguang pre code {
-    @apply bg-transparent p-0 text-paper;
+    @apply bg-transparent p-0 text-inherit;
   }
 
   .prose-shiguang blockquote {
-    @apply my-3 border-l-2 border-amber-soft pl-4 text-ink-mute;
+    @apply my-3 border-l-2 border-warm/40 pl-4 text-muted-foreground;
   }
 
   .prose-shiguang a {
-    @apply text-amber underline decoration-amber-soft underline-offset-2;
+    @apply text-accent-foreground underline decoration-brand/30 underline-offset-2 hover:decoration-brand;
   }
 
   .prose-shiguang table {
@@ -170,19 +356,15 @@
 
   .prose-shiguang th,
   .prose-shiguang td {
-    @apply border-b border-line px-2 py-1.5 text-left;
+    @apply border-b border-border px-2 py-1.5 text-left;
   }
 
   .prose-shiguang hr {
-    @apply my-5 border-line;
+    @apply my-5 border-border;
   }
 }
 
 @layer utilities {
-  .font-display {
-    font-family: var(--font-serif);
-  }
-
   .safe-bottom {
     padding-bottom: max(env(safe-area-inset-bottom), 0.5rem);
   }
@@ -194,42 +376,58 @@
   .no-scrollbar::-webkit-scrollbar {
     display: none;
   }
-}
 
-@keyframes rise {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
+  .mask-fade-b {
+    mask-image: linear-gradient(to bottom, black 82%, transparent 100%);
   }
-  to {
-    opacity: 1;
-    transform: translateY(0);
+
+  .tracking-brand {
+    letter-spacing: 0.16em;
   }
-}
 
-@keyframes breathe {
-  0%,
-  100% {
-    opacity: 0.45;
-    transform: scale(0.92);
+  /* 视界结构图：有待处理队列时，沿连接线缓慢移动的数据点 */
+  .flow-y {
+    animation: flow-y 2.8s linear infinite;
   }
-  50% {
-    opacity: 1;
-    transform: scale(1);
+
+  .flow-x {
+    animation: flow-x 2.8s linear infinite;
   }
-}
 
-.animate-rise {
-  animation: rise 0.35s cubic-bezier(0.22, 1, 0.36, 1) both;
-}
+  /* 次要控件按意图出现：指针精确的设备上默认隐藏，悬停或聚焦时显现 */
+  .reveal {
+    transition: opacity 150ms cubic-bezier(0.4, 0, 0.2, 1);
+  }
 
-.animate-breathe {
-  animation: breathe 1.6s ease-in-out infinite;
-}
+  @media (hover: hover) and (pointer: fine) {
+    .reveal {
+      opacity: 0;
+    }
 
-@media (prefers-reduced-motion: reduce) {
-  .animate-rise,
-  .animate-breathe {
-    animation: none;
+    .group:hover .reveal,
+    .group:focus-within .reveal {
+      opacity: 1;
+    }
+  }
+
+  /* 选择圈：桌面悬停/聚焦出现；一旦进入选择状态或已选中则常显 */
+  .select-check {
+    transition:
+      opacity 150ms cubic-bezier(0.4, 0, 0.2, 1),
+      border-color 150ms cubic-bezier(0.4, 0, 0.2, 1),
+      background-color 150ms cubic-bezier(0.4, 0, 0.2, 1);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .select-check {
+      opacity: 0;
+    }
+
+    .group:hover .select-check,
+    .group:focus-within .select-check,
+    .selecting .select-check,
+    .select-check[data-selected="true"] {
+      opacity: 1;
+    }
   }
 }

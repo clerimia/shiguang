@@ -6,7 +6,7 @@ import {
   groupByDay,
   shortPath,
   statusLabel,
-  statusTone,
+  statusVariant,
 } from "../lib/utils";
 
 const at = (day: number, hour: number): string => new Date(2026, 10, day, hour, 0, 0).toISOString();
@@ -46,7 +46,7 @@ describe("display helpers", () => {
     expect(statusLabel("processing")).toBe("处理中");
     expect(statusLabel("approved")).toBe("已批准");
     expect(statusLabel("expired")).toBe("已过期");
-    expect(statusTone("done")).toContain("moss");
+    expect(statusVariant("done")).toBe("success");
   });
 
   it("hides the markdown suffix for display", () => {

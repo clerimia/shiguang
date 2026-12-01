@@ -49,7 +49,7 @@ const describeEvents = (events: AgentEvent[]): string => {
           const ids = Array.isArray(event.payload.handoff_root_ids)
             ? (event.payload.handoff_root_ids as string[]).length
             : 0;
-          return `- 用户从时光回廊移交了 ${ids} 条线程，完整时序与邻近切片见对话上下文。`;
+          return `- 用户想和你深入聊聊时光回廊里的 ${ids} 条记录，完整时序与邻近切片见对话上下文。`;
         }
         case "timer.followup":
           return `- 到期跟进闹钟：${String(event.payload.note ?? "无备注")}。请先核查用户是否已完成，若无价值务必 stay_silent。`;

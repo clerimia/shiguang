@@ -359,6 +359,31 @@ export const memoryFileSchema = z.object({
 });
 export type MemoryFile = z.infer<typeof memoryFileSchema>;
 
+/**
+ * Result of a memory write. `conflict` means the file changed after the writer
+ * last read it, so the write was refused instead of overwriting newer content.
+ * `expected_version: null` means the writer had no baseline at all.
+ */
+export const memoryWriteOutcomeSchema = z.discriminatedUnion("status", [
+  z.object({
+    status: z.literal("written"),
+    path: z.string(),
+    version: z.number().int().positive(),
+  }),
+  z.object({
+    status: z.literal("unchanged"),
+    path: z.string(),
+    version: z.number().int().positive(),
+  }),
+  z.object({
+    status: z.literal("conflict"),
+    path: z.string(),
+    version: z.number().int().nonnegative(),
+    expected_version: z.number().int().positive().nullable(),
+  }),
+]);
+export type MemoryWriteOutcome = z.infer<typeof memoryWriteOutcomeSchema>;
+
 export const memorySaveSchema = z.object({
   path: z.string().trim().min(1).max(200),
   content_md: z.string().max(200_000),
@@ -392,6 +417,17 @@ export const timerRecordSchema = z.object({
 });
 export type TimerRecord = z.infer<typeof timerRecordSchema>;
 
+export const approvalSummarySchema = z.object({
+  id: idSchema,
+  session_id: idSchema,
+  session_kind: sessionKindSchema.nullable(),
+  tool_name: z.string(),
+  status: approvalStatusSchema,
+  expires_at: isoTimestampSchema,
+  created_at: isoTimestampSchema,
+});
+export type ApprovalSummary = z.infer<typeof approvalSummarySchema>;
+
 export const runTraceSchema = z.object({
   id: idSchema,
   session_id: idSchema,
@@ -421,11 +457,13 @@ export const inspectorOverviewSchema = z.object({
   inbox_recent: z.array(inboxEventSchema),
   active_timers: z.array(timerRecordSchema),
   outbox_recent: z.array(outboxCardSchema),
+  pending_approvals: z.array(approvalSummarySchema),
   run_traces: z.array(runTraceSchema),
   latest_dreaming_diffs: z.array(dreamingDiffSchema),
   stats: z.object({
     pending_events: z.number().int().nonnegative(),
     pending_outbox: z.number().int().nonnegative(),
+    pending_approvals: z.number().int().nonnegative(),
     active_tasks: z.number().int().nonnegative(),
     memory_files: z.number().int().nonnegative(),
   }),

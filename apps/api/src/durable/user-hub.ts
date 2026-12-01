@@ -49,9 +49,11 @@ import { sendEmail } from "../services/email";
 import { fetchPageText, searchWeb } from "../services/web";
 import { migrate, isFtsVirtual, seedDatabase } from "./schema";
 import {
+  countPendingApprovals,
   createApproval,
   expireApprovals,
   getApprovalRow,
+  listPendingApprovals,
   resolveApprovalRow,
 } from "./repos/approvals";
 import {
@@ -315,7 +317,7 @@ export class UserHub extends DurableObject<Env> {
     if (!queued.inserted) {
       return { accepted: true, event_id: queued.id, session_id: "main" };
     }
-    const display = text || `移交了 ${handoffIds.length} 条时光回廊线索，请帮我整理并继续推进。`;
+    const display = text || `想和你聊聊这 ${handoffIds.length} 条回廊记录。`;
     appendUserMessage(this.sql, "main", display, now);
     if (handoffIds.length > 0) markHandedOff(this.sql, handoffIds, now);
     this.kick("main");
@@ -584,7 +586,7 @@ export class UserHub extends DurableObject<Env> {
     if (safePath === MEMORY_INDEX_PATH || safePath === INSTRUCTIONS_PATH) {
       throw new ApiError(400, "PROTECTED_FILE", "核心记忆文件不能删除，可以编辑");
     }
-    return deleteMemoryFile(this.sql, safePath, "user", null, Date.now());
+    return deleteMemoryFile(this.sql, safePath, "user", null, Date.now()).status === "deleted";
   }
 
   /* ---------------------------------------------------------------- */
@@ -611,11 +613,22 @@ export class UserHub extends DurableObject<Env> {
       inbox_recent: listRecentEvents(this.sql, limit),
       active_timers: listActiveTimers(this.sql, limit),
       outbox_recent: listRecentOutbox(this.sql, limit),
+      pending_approvals: listPendingApprovals(this.sql, limit).map((row) => ({
+        id: row.id,
+        session_id: row.session_id,
+        session_kind:
+          row.session_kind as InspectorOverview["pending_approvals"][number]["session_kind"],
+        tool_name: row.tool_name,
+        status: row.status,
+        expires_at: toIso(row.expires_at)!,
+        created_at: toIso(row.created_at)!,
+      })),
       run_traces: listRunTraces(this.sql, limit),
       latest_dreaming_diffs: latestDiffs,
       stats: {
         pending_events: countPendingEvents(this.sql),
         pending_outbox: countPendingOutbox(this.sql),
+        pending_approvals: countPendingApprovals(this.sql),
         active_tasks: countActiveTasks(this.sql),
         memory_files: listMemoryFiles(this.sql).length,
       },
@@ -675,7 +688,12 @@ export class UserHub extends DurableObject<Env> {
       .filter((file) => !file.path.startsWith("instructions/"))
       .map((file) => getMemoryRow(this.sql, file.path))
       .filter((row): row is NonNullable<typeof row> => Boolean(row))
-      .map((row) => ({ path: row.path, title: row.title, content_md: row.content_md }));
+      .map((row) => ({
+        path: row.path,
+        title: row.title,
+        content_md: row.content_md,
+        version: row.version,
+      }));
     return {
       sessionId,
       gatheredAt: now,
@@ -693,16 +711,46 @@ export class UserHub extends DurableObject<Env> {
     sessionId: string,
     result: DreamingResult,
     tokensUsed = 0,
-  ): Promise<{ changed: number }> {
+  ): Promise<{ changed: number; conflicts: string[] }> {
     await this.ready;
     const now = Date.now();
     let changed = 0;
+    const conflicts: string[] = [];
     for (const file of result.files) {
-      writeMemoryFileByAgent(this.sql, file, "dreaming", sessionId, now);
-      changed += 1;
+      const expected = result.base_versions[file.path];
+      const existing = getMemoryRow(this.sql, file.path);
+      if (existing && expected === undefined) {
+        // The file was not part of the gather snapshot; refuse to guess.
+        conflicts.push(file.path);
+        continue;
+      }
+      const outcome = writeMemoryFileByAgent(
+        this.sql,
+        {
+          path: file.path,
+          content_md: file.content_md,
+          ...(file.title ? { title: file.title } : {}),
+          expected_version: expected ?? null,
+        },
+        "dreaming",
+        sessionId,
+        now,
+      );
+      if (outcome.status === "written") changed += 1;
+      else if (outcome.status === "conflict") conflicts.push(file.path);
     }
     for (const path of result.deletes) {
-      if (deleteMemoryFile(this.sql, path, "dreaming", sessionId, now)) changed += 1;
+      const expected = result.base_versions[path];
+      if (expected === undefined) {
+        conflicts.push(path);
+        continue;
+      }
+      const outcome = deleteMemoryFile(this.sql, path, "dreaming", sessionId, now, expected);
+      if (outcome.status === "deleted") changed += 1;
+      else if (outcome.status === "conflict") conflicts.push(path);
+    }
+    if (conflicts.length > 0) {
+      console.warn("[shiguang] dreaming skipped conflicting memory files", conflicts);
     }
     if (result.briefing) {
       this.postOutboxCard({
@@ -731,7 +779,7 @@ export class UserHub extends DurableObject<Env> {
       run_id: sessionId,
       changed_files_count: changed,
     });
-    return { changed };
+    return { changed, conflicts };
   }
 
   private async runDreamingInline(sessionId: string): Promise<void> {
@@ -972,6 +1020,9 @@ export class UserHub extends DurableObject<Env> {
 
   private createAgentPort(sessionId: string): AgentPort {
     const sql = this.sql;
+    // Versions this run has read. They are the baseline for memory writes, so an
+    // edit the user made mid-run is refused instead of silently overwritten.
+    const memoryVersions = new Map<string, number>();
     return {
       getCompanion: () => getCompanion(sql),
       getSystemMemory: () => {
@@ -1016,23 +1067,42 @@ export class UserHub extends DurableObject<Env> {
       listMemoryFiles: () => listMemoryFiles(sql),
       readMemoryFile: (path) => {
         const file = getMemoryFile(sql, safeMemoryPath(path));
-        return file
-          ? {
-              path: file.path,
-              title: file.title,
-              content_md: file.content_md,
-              version: file.version,
-            }
-          : null;
+        if (!file) return null;
+        memoryVersions.set(file.path, file.version);
+        return {
+          path: file.path,
+          title: file.title,
+          content_md: file.content_md,
+          version: file.version,
+        };
       },
-      writeMemoryFile: (path, content, title) => {
-        writeMemoryFileByAgent(
+      writeMemoryFile: (path, content, title, expectedVersion) => {
+        const safe = safeMemoryPath(path);
+        const row = getMemoryRow(sql, safe);
+        const baseline = expectedVersion ?? memoryVersions.get(safe);
+        if (baseline === undefined && row && row.updated_by === "user") {
+          // The user edited this file and we have not read it in this run.
+          return {
+            status: "conflict",
+            path: safe,
+            version: row.version,
+            expected_version: null,
+          };
+        }
+        const outcome = writeMemoryFileByAgent(
           sql,
-          { path: safeMemoryPath(path), content_md: content, ...(title ? { title } : {}) },
+          {
+            path: safe,
+            content_md: content,
+            ...(title ? { title } : {}),
+            expected_version: baseline ?? null,
+          },
           "agent",
           sessionId,
           Date.now(),
         );
+        if (outcome.status === "written") memoryVersions.set(safe, outcome.version);
+        return outcome;
       },
       setFollowUp: (dueAt, note) => {
         createFollowUpTimer(sql, { dueAt, note, sessionId }, Date.now());

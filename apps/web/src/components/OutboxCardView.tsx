@@ -1,21 +1,14 @@
 import type { OutboxCard } from "@shiguang/shared";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import {
-  ArrowUpRight,
-  BookOpen,
-  CalendarDays,
-  Check,
-  Clock3,
-  ListChecks,
-  Mail,
-  ShieldCheck,
-  Sparkles,
-  X,
-} from "lucide-react";
+import { Check, ListChecks, X } from "lucide-react";
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
 import { cn, firstLine, formatDateTime, shortPath } from "../lib/utils";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 import { Markdown } from "./Markdown";
 import { useToast } from "./toast";
 import { Spinner, StatusPill } from "./ui";
@@ -32,23 +25,21 @@ const TextBubble = ({ card }: { card: TextCard }) => {
     <div className="min-w-0">
       <Markdown content={card.payload.markdown} className="text-[15px] leading-7" />
       {(sources.length > 0 || memoryPaths.length > 0) && (
-        <div className="mt-3 flex flex-wrap items-center gap-1.5">
+        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground/50">
           {sources.length > 0 && (
             <Link
               to={`/corridor/${encodeURIComponent(sources[0]!)}`}
-              className="chip bg-paper-deep text-ink-mute transition-colors hover:text-ink"
+              className="hover:text-foreground hover:underline"
             >
-              <BookOpen size={11} />
-              来源线索 {sources.length > 1 ? `+${sources.length - 1}` : ""}
+              来源 {sources.length > 1 ? `+${sources.length - 1}` : ""}
             </Link>
           )}
           {memoryPaths.map((path) => (
             <Link
               key={path}
               to={`/memories?path=${encodeURIComponent(path)}`}
-              className="chip bg-moss-wash text-moss transition-opacity hover:opacity-80"
+              className="hover:text-foreground hover:underline"
             >
-              <Sparkles size={11} />
               {shortPath(path)}
             </Link>
           ))}
@@ -59,29 +50,18 @@ const TextBubble = ({ card }: { card: TextCard }) => {
 };
 
 const TaskPortal = ({ card }: { card: TaskCard }) => (
-  <Link
-    to={`/tasks/${encodeURIComponent(card.payload.task_id)}`}
-    className="group block rounded-2xl border border-line bg-paper/70 p-4 transition-all hover:border-line-strong hover:bg-paper-card"
-  >
-    <div className="flex items-start justify-between gap-3">
-      <div className="flex min-w-0 items-start gap-2.5">
-        <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full bg-amber-wash text-amber">
-          <ListChecks size={14} />
-        </span>
-        <div className="min-w-0">
-          <div className="truncate text-sm font-medium text-ink">{card.payload.title}</div>
-          <p className="mt-1 line-clamp-2 text-xs leading-5 text-ink-mute">
-            {card.payload.summary || "任务已创建，正在后台处理。"}
+  <Link to={`/tasks/${encodeURIComponent(card.payload.task_id)}`} className="group block py-1">
+    <div className="flex items-start gap-3">
+      <ListChecks size={16} className="mt-0.5 shrink-0 text-muted-foreground/50" />
+      <div className="min-w-0 flex-1">
+        <div className="text-[15px] font-semibold text-heading">{card.payload.title}</div>
+        {card.payload.summary && (
+          <p className="mt-1 line-clamp-2 text-[13px] leading-5 text-muted-foreground">
+            {card.payload.summary}
           </p>
-        </div>
+        )}
       </div>
-      <div className="flex shrink-0 items-center gap-2">
-        <StatusPill status={card.payload.status} />
-        <ArrowUpRight
-          size={14}
-          className="text-ink-faint transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
-        />
-      </div>
+      <StatusPill status={card.payload.status} className="shrink-0 pt-0.5" />
     </div>
   </Link>
 );
@@ -93,37 +73,37 @@ const Briefing = ({ card }: { card: BriefingCard }) => {
     navigate("/chat?draft=1");
   };
   return (
-    <div className="overflow-hidden rounded-2xl border border-amber-soft/80 bg-[linear-gradient(140deg,#fffaf0,#f8efe0)]">
-      <div className="flex items-center gap-2 border-b border-amber-soft/60 px-4 py-3">
-        <CalendarDays size={15} className="text-amber" />
-        <span className="text-sm font-medium text-ink">晨间简报</span>
-        <span className="ml-auto text-[11px] text-ink-faint">{card.payload.date}</span>
+    <div className="py-1">
+      <div className="mb-2 flex items-baseline gap-2">
+        <span className="text-[14px] font-semibold text-heading">晨间简报</span>
+        <span className="text-[11px] text-muted-foreground/50">{card.payload.date}</span>
       </div>
-      <div className="space-y-3 px-4 py-3.5">
+      <div className="space-y-2">
         {card.payload.highlights.length > 0 ? (
           <ul className="space-y-1.5">
             {card.payload.highlights.map((line, index) => (
-              <li key={`${index}-${line}`} className="flex gap-2 text-sm leading-6 text-ink-soft">
-                <span className="mt-2 size-1 shrink-0 rounded-full bg-amber" />
+              <li
+                key={`${index}-${line}`}
+                className="flex gap-3 text-[14px] leading-6 text-foreground/80"
+              >
+                <span className="mt-2 size-1 shrink-0 rounded-full bg-warm" />
                 {line}
               </li>
             ))}
           </ul>
         ) : (
-          <p className="text-sm text-ink-mute">今天没有需要特别提醒的事。</p>
+          <p className="text-sm text-muted-foreground">—</p>
         )}
         {card.payload.pending_reminders.length > 0 && (
-          <div className="space-y-1.5 border-t border-amber-soft/60 pt-3">
-            <div className="text-[11px] tracking-wider text-ink-mute uppercase">悬而未决</div>
+          <div className="space-y-0.5 pt-1">
             {card.payload.pending_reminders.map((item) => (
               <button
                 key={item.title}
                 type="button"
                 onClick={() => openPrompt(item.suggested_prompt)}
-                className="flex w-full items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-left text-sm text-ink-soft transition-colors hover:bg-amber-wash/60"
+                className="block w-full text-left text-sm text-foreground/70 transition-colors hover:text-foreground"
               >
-                <span>{item.title}</span>
-                <ArrowUpRight size={13} className="shrink-0 text-ink-faint" />
+                {item.title}
               </button>
             ))}
           </div>
@@ -149,7 +129,7 @@ const DeferApproval = ({ card }: { card: DeferCard }) => {
         client_event_id: crypto.randomUUID(),
       }),
     onSuccess: (_result, decision) => {
-      toast(decision === "approve" ? "已批准，拾光继续执行" : "已拒绝", "success");
+      toast(decision === "approve" ? "已批准" : "已拒绝", "success");
       void queryClient.invalidateQueries({ queryKey: ["chat"] });
       void queryClient.invalidateQueries({ queryKey: ["tasks"] });
       void queryClient.invalidateQueries({ queryKey: ["inspector"] });
@@ -158,25 +138,24 @@ const DeferApproval = ({ card }: { card: DeferCard }) => {
   });
 
   return (
-    <div className="overflow-hidden rounded-2xl border border-amber-soft bg-amber-wash/40">
-      <div className="flex items-center gap-2 border-b border-amber-soft/70 px-4 py-3">
-        <ShieldCheck size={15} className="text-amber" />
-        <span className="text-sm font-medium text-ink">需要你的确认</span>
-        <span className="ml-auto">
-          <StatusPill status={card.payload.status} />
-        </span>
+    <div className="py-1">
+      <div className="mb-2 flex items-center gap-2">
+        <span className="text-[14px] font-semibold text-heading">需要你的确认</span>
+        <code className="font-mono text-[11px] text-muted-foreground/60">
+          {card.payload.tool_name}
+        </code>
+        <StatusPill status={card.payload.status} className="ml-auto" />
       </div>
-      <div className="space-y-3 px-4 py-4">
-        <div className="flex items-center gap-1.5 text-xs text-ink-mute">
-          <Mail size={12} />
-          对外发送 · <code className="rounded bg-paper-card/70 px-1">{card.payload.tool_name}</code>
-        </div>
+      <div className="space-y-2">
         {card.payload.editable_fields.map((field) => (
-          <label key={field.key} className="block">
-            <span className="label">{field.label}</span>
+          <div key={field.key}>
+            <Label className="mb-1" htmlFor={`approval-field-${field.key}`}>
+              {field.label}
+            </Label>
             {field.type === "textarea" ? (
-              <textarea
-                className="input min-h-28 resize-y bg-paper-card/80"
+              <Textarea
+                id={`approval-field-${field.key}`}
+                className="min-h-24 bg-white/70"
                 value={fields[field.key] ?? ""}
                 disabled={resolved || mutation.isPending}
                 onChange={(event) =>
@@ -184,8 +163,9 @@ const DeferApproval = ({ card }: { card: DeferCard }) => {
                 }
               />
             ) : (
-              <input
-                className="input bg-paper-card/80"
+              <Input
+                id={`approval-field-${field.key}`}
+                className="bg-white/70"
                 type={field.type === "datetime" ? "datetime-local" : "text"}
                 value={fields[field.key] ?? ""}
                 disabled={resolved || mutation.isPending}
@@ -194,36 +174,34 @@ const DeferApproval = ({ card }: { card: DeferCard }) => {
                 }
               />
             )}
-          </label>
+          </div>
         ))}
         <div className="flex flex-wrap items-center gap-2 pt-1">
           {resolved ? (
-            <p className="text-xs text-ink-mute">
-              {card.payload.status === "approved" && "已批准，拾光会继续完成后续步骤。"}
-              {card.payload.status === "rejected" && "已拒绝，拾光不会执行这次操作。"}
-              {card.payload.status === "expired" && "审批已过期，未执行任何操作。"}
+            <p className="text-xs text-muted-foreground">
+              {card.payload.status === "approved" && "已批准。"}
+              {card.payload.status === "rejected" && "已拒绝。"}
+              {card.payload.status === "expired" && "已过期。"}
             </p>
           ) : (
             <>
-              <button
-                type="button"
-                className="btn-primary"
+              <Button
+                size="sm"
                 disabled={mutation.isPending}
                 onClick={() => mutation.mutate("approve")}
               >
-                {mutation.isPending ? <Spinner /> : <Check size={15} />} 批准并继续
-              </button>
-              <button
-                type="button"
-                className="btn-ghost"
+                {mutation.isPending ? <Spinner /> : <Check size={14} />} 批准
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
                 disabled={mutation.isPending}
                 onClick={() => mutation.mutate("reject")}
               >
-                <X size={15} /> 拒绝
-              </button>
-              <span className="ml-auto inline-flex items-center gap-1 text-[11px] text-ink-faint">
-                <Clock3 size={11} />
-                {formatDateTime(card.payload.expires_at)} 前有效
+                <X size={14} /> 拒绝
+              </Button>
+              <span className="ml-auto text-[11px] text-muted-foreground/40">
+                {formatDateTime(card.payload.expires_at)}
               </span>
             </>
           )}
@@ -244,7 +222,7 @@ export const OutboxCardView = ({ card, className }: { card: OutboxCard; classNam
     case "defer_approval_form":
       return <DeferApproval card={card} />;
     default:
-      return <div className={cn("text-sm text-ink-mute", className)}>未知卡片</div>;
+      return <div className={cn("text-sm text-muted-foreground", className)}>未知卡片</div>;
   }
 };
 

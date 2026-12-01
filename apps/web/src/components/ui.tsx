@@ -1,6 +1,12 @@
-import { X } from "lucide-react";
-import { useEffect, type ReactNode } from "react";
-import { cn, statusLabel, statusTone } from "../lib/utils";
+import type { ReactNode } from "react";
+import { cn, statusLabel, statusVariant, type StatusVariant } from "../lib/utils";
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 
 export const LogoMark = ({ size = 30 }: { size?: number }) => (
   <svg
@@ -24,45 +30,58 @@ export const LogoMark = ({ size = 30 }: { size?: number }) => (
 
 export const Wordmark = ({ compact = false }: { compact?: boolean }) => (
   <div className="flex items-center gap-2.5">
-    <LogoMark size={compact ? 26 : 32} />
-    <div className="leading-none">
-      <div className="font-display text-[22px] font-semibold tracking-[0.12em] text-ink">拾光</div>
-      {!compact && (
-        <div className="mt-1 text-[10px] tracking-[0.28em] text-ink-faint uppercase">ShiGuang</div>
-      )}
+    <LogoMark size={compact ? 24 : 30} />
+    <div className="font-display text-[20px] leading-none font-medium tracking-[0.14em] text-foreground">
+      拾光
     </div>
   </div>
 );
 
-export const PageHeader = ({
-  eyebrow,
-  title,
-  description,
-  actions,
-}: {
-  eyebrow?: string;
-  title: string;
-  description?: string;
-  actions?: ReactNode;
-}) => (
-  <header className="mb-7 flex flex-wrap items-end justify-between gap-4">
-    <div>
-      {eyebrow && (
-        <div className="mb-1.5 text-[11px] font-medium tracking-[0.22em] text-amber uppercase">
-          {eyebrow}
-        </div>
-      )}
-      <h1 className="font-display text-[28px] leading-tight font-semibold text-ink md:text-[34px]">
-        {title}
-      </h1>
-      {description && <p className="mt-2 max-w-2xl text-sm text-ink-mute">{description}</p>}
-    </div>
-    {actions && <div className="flex items-center gap-2">{actions}</div>}
+export const PageHeader = ({ title, actions }: { title: string; actions?: ReactNode }) => (
+  <header className="mb-8 flex flex-wrap items-center justify-between gap-4">
+    <h1 className="text-[22px] leading-tight font-semibold tracking-[-0.02em] text-balance text-heading">
+      {title}
+    </h1>
+    {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
   </header>
 );
 
+export const SectionLabel = ({
+  children,
+  className,
+}: {
+  children: ReactNode;
+  className?: string;
+}) => (
+  <div
+    className={cn(
+      "text-[11px] font-medium tracking-[0.16em] text-muted-foreground/70 uppercase",
+      className,
+    )}
+  >
+    {children}
+  </div>
+);
+
+const STATUS_TEXT: Record<StatusVariant, string> = {
+  default: "text-foreground",
+  secondary: "text-muted-foreground",
+  outline: "text-muted-foreground",
+  brand: "text-accent-foreground",
+  success: "text-success",
+  warning: "text-warning",
+  danger: "text-destructive",
+  info: "text-info",
+};
+
 export const StatusPill = ({ status, className }: { status: string; className?: string }) => (
-  <span className={cn("chip", statusTone(status), className)}>
+  <span
+    className={cn(
+      "inline-flex items-center gap-1.5 text-[11px] leading-4 font-medium",
+      STATUS_TEXT[statusVariant(status)],
+      className,
+    )}
+  >
     <span className="size-1.5 rounded-full bg-current opacity-70" />
     {statusLabel(status)}
   </span>
@@ -81,19 +100,20 @@ export const Spinner = ({ className }: { className?: string }) => (
 export const EmptyState = ({
   icon,
   title,
-  description,
   action,
+  className,
 }: {
   icon?: ReactNode;
   title: string;
-  description?: string;
   action?: ReactNode;
+  className?: string;
 }) => (
-  <div className="flex flex-col items-center justify-center rounded-[var(--radius-card)] border border-dashed border-line-strong/70 px-6 py-16 text-center">
-    {icon && <div className="mb-4 text-ink-faint">{icon}</div>}
-    <h3 className="font-display text-lg font-medium text-ink">{title}</h3>
-    {description && <p className="mt-2 max-w-sm text-sm leading-6 text-ink-mute">{description}</p>}
-    {action && <div className="mt-5">{action}</div>}
+  <div
+    className={cn("flex flex-col items-center justify-center px-6 py-20 text-center", className)}
+  >
+    {icon && <div className="mb-4 text-muted-foreground/60">{icon}</div>}
+    <h3 className="text-[15px] font-medium text-balance text-foreground/80">{title}</h3>
+    {action && <div className="mt-6">{action}</div>}
   </div>
 );
 
@@ -112,75 +132,31 @@ export const Modal = ({
   footer?: ReactNode;
   size?: "sm" | "md" | "lg";
 }) => {
-  useEffect(() => {
-    if (!open) return;
-    const handle = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", handle);
-    const previous = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => {
-      document.removeEventListener("keydown", handle);
-      document.body.style.overflow = previous;
-    };
-  }, [open, onClose]);
-
-  if (!open) return null;
   const width = size === "sm" ? "max-w-sm" : size === "lg" ? "max-w-2xl" : "max-w-lg";
+
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center p-0 sm:items-center sm:p-6">
-      <button
-        type="button"
-        aria-label="关闭"
-        className="absolute inset-0 bg-ink/25 backdrop-blur-[2px]"
-        onClick={onClose}
-      />
-      <div
-        role="dialog"
-        aria-modal="true"
-        className={cn(
-          "animate-rise relative z-10 w-full rounded-t-[1.75rem] border border-line bg-paper-card shadow-[var(--shadow-float)] sm:rounded-[1.5rem]",
-          width,
-        )}
-      >
-        {title && (
-          <div className="flex items-center justify-between border-b border-line/70 px-5 py-4">
-            <h2 className="font-display text-lg font-semibold text-ink">{title}</h2>
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-full p-1.5 text-ink-mute transition-colors hover:bg-paper-deep hover:text-ink"
-              aria-label="关闭"
-            >
-              <X size={17} />
-            </button>
-          </div>
-        )}
-        <div className="max-h-[75dvh] overflow-y-auto px-5 py-5">{children}</div>
-        {footer && (
-          <div className="flex items-center justify-end gap-2 border-t border-line/70 px-5 py-4">
-            {footer}
-          </div>
-        )}
-      </div>
-    </div>
+    <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
+      <DialogContent className={cn("max-h-[88dvh] gap-0 overflow-hidden p-0", width)}>
+        <DialogHeader className="px-6 pt-6 pr-14">
+          {title ? (
+            <DialogTitle>{title}</DialogTitle>
+          ) : (
+            <DialogTitle className="sr-only">对话框</DialogTitle>
+          )}
+        </DialogHeader>
+        <div className="max-h-[62dvh] overflow-y-auto px-6 py-5">{children}</div>
+        {footer && <DialogFooter className="px-6 pb-6">{footer}</DialogFooter>}
+      </DialogContent>
+    </Dialog>
   );
 };
 
-export const Field = ({
-  label,
-  hint,
-  children,
-}: {
-  label: string;
-  hint?: string;
-  children: ReactNode;
-}) => (
+export const Field = ({ label, children }: { label: string; children: ReactNode }) => (
   <label className="mb-4 block">
-    <span className="label">{label}</span>
+    <span className="mb-2 flex items-center gap-2 text-[12px] leading-none font-medium text-muted-foreground select-none">
+      {label}
+    </span>
     {children}
-    {hint && <span className="mt-1.5 block text-[11px] leading-5 text-ink-faint">{hint}</span>}
   </label>
 );
 
@@ -188,7 +164,7 @@ export const StatusDot = ({ online }: { online: boolean }) => (
   <span
     className={cn(
       "inline-flex size-2 rounded-full",
-      online ? "animate-breathe bg-moss" : "bg-ink-faint/60",
+      online ? "animate-breathe bg-success" : "bg-muted-foreground/40",
     )}
     title={online ? "实时连接正常" : "实时连接断开"}
   />

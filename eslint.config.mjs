@@ -48,7 +48,13 @@ export default tseslint.config(
         "error",
         {
           allowConstantExport: true,
-          allowExportNames: ["useToast", "useRealtime", "cardPreview"],
+          allowExportNames: [
+            "useToast",
+            "useRealtime",
+            "cardPreview",
+            "buttonVariants",
+            "badgeVariants",
+          ],
         },
       ],
     },

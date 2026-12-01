@@ -1,16 +1,13 @@
 import type { Task } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  ArrowUpRight,
-  CalendarClock,
-  Clock3,
-  ListChecks,
-  Plus,
-  Repeat,
-  Trash2,
-} from "lucide-react";
+import { CalendarClock, ListChecks, Plus, Repeat, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "../components/toast";
 import { EmptyState, Field, Modal, PageHeader, Spinner, StatusPill } from "../components/ui";
 import { api } from "../lib/api";
@@ -103,51 +100,33 @@ export const TasksPage = () => {
   const allRoutines = routines.data?.routines ?? [];
 
   return (
-    <div className="mx-auto max-w-4xl">
+    <div>
       <PageHeader
-        eyebrow="Background Work"
         title="任务"
-        description="长活、多步骤的事，以及需要定期发生的事，都在后台安静推进。"
         actions={
-          <button
-            type="button"
-            className="btn-primary"
+          <Button
+            variant="brand"
             onClick={() => setCreateMode(tab === "tasks" ? "task" : "routine")}
           >
-            <Plus size={15} /> 新建{tab === "tasks" ? "任务" : "定时任务"}
-          </button>
+            <Plus size={15} /> 新建
+          </Button>
         }
       />
 
-      <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex rounded-full border border-line bg-paper-card/60 p-1">
-          {(
-            [
-              ["tasks", "任务", activeCount],
-              ["routines", "定时任务", allRoutines.length],
-            ] as const
-          ).map(([key, label, count]) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => setTab(key)}
-              className={cn(
-                "rounded-full px-4 py-1.5 text-xs transition-colors",
-                tab === key ? "bg-ink text-paper-card" : "text-ink-mute hover:text-ink",
-              )}
-            >
-              {label}
-              <span className="ml-1.5 opacity-60">{count}</span>
-            </button>
-          ))}
-        </div>
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
+        <Tabs value={tab} onValueChange={(value) => setTab(value as Tab)}>
+          <TabsList>
+            <TabsTrigger value="tasks">任务</TabsTrigger>
+            <TabsTrigger value="routines">定时任务</TabsTrigger>
+          </TabsList>
+        </Tabs>
         {tab === "tasks" && (
-          <div className="flex items-center gap-1.5 text-[11px] text-ink-mute">
+          <div className="flex items-center gap-4 text-xs">
             <button
               type="button"
               className={cn(
-                "rounded-full px-3 py-1",
-                filter === "all" ? "bg-paper-deep text-ink" : "hover:text-ink",
+                "text-muted-foreground transition-colors hover:text-foreground",
+                filter === "all" && "text-foreground",
               )}
               onClick={() => setFilter("all")}
             >
@@ -156,12 +135,12 @@ export const TasksPage = () => {
             <button
               type="button"
               className={cn(
-                "rounded-full px-3 py-1",
-                filter === "active" ? "bg-paper-deep text-ink" : "hover:text-ink",
+                "text-muted-foreground transition-colors hover:text-foreground",
+                filter === "active" && "text-foreground",
               )}
               onClick={() => setFilter("active")}
             >
-              进行中 {activeCount > 0 ? activeCount : ""}
+              进行中{activeCount > 0 ? ` ${activeCount}` : ""}
             </button>
           </div>
         )}
@@ -171,62 +150,38 @@ export const TasksPage = () => {
         <>
           {tasks.isPending && (
             <div className="flex justify-center py-16">
-              <Spinner className="text-ink-faint" />
+              <Spinner className="text-muted-foreground/50" />
             </div>
           )}
           {!tasks.isPending && shownTasks.length === 0 && (
-            <EmptyState
-              icon={<ListChecks size={38} className="text-ink-faint" />}
-              title={filter === "active" ? "没有进行中的任务" : "还没有任务"}
-              description="需要多步完成的事，可以直接丢到这里；也可以在主对话里让拾光自己拆分。"
-              action={
-                <button type="button" className="btn-primary" onClick={() => setCreateMode("task")}>
-                  <Plus size={15} /> 新建任务
-                </button>
-              }
-            />
+            <EmptyState title={filter === "active" ? "没有进行中的任务" : "还没有任务"} />
           )}
-          <div className="space-y-3">
+          <div className="space-y-1">
             {shownTasks.map((task) => (
-              <Link
-                key={task.id}
-                to={`/tasks/${task.id}`}
-                className="card group block p-4 transition-colors hover:border-line-strong"
-              >
-                <div className="flex items-start justify-between gap-3">
+              <Link key={task.id} to={`/tasks/${task.id}`} className="group block py-4">
+                <div className="flex items-start justify-between gap-4">
                   <div className="flex min-w-0 items-start gap-3">
-                    <span className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-full bg-amber-wash text-amber">
-                      <ListChecks size={16} />
-                    </span>
+                    <ListChecks size={16} className="mt-0.5 shrink-0 text-muted-foreground/50" />
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
-                        <h3 className="font-display truncate text-base font-semibold text-ink">
+                        <h2 className="truncate text-[15px] font-semibold text-heading">
                           {task.title}
-                        </h3>
+                        </h2>
                         {task.routine_id && (
-                          <span className="chip bg-paper-deep px-1.5 py-0.5 text-[10px] text-ink-mute">
-                            <Repeat size={10} /> 例程
-                          </span>
+                          <Repeat size={11} className="shrink-0 text-muted-foreground/40" />
                         )}
                       </div>
-                      <p className="mt-1 line-clamp-2 text-xs leading-5 text-ink-mute">
-                        {task.summary || "等待拾光整理摘要…"}
-                      </p>
-                      <div className="mt-2 flex items-center gap-3 text-[10px] text-ink-faint">
-                        <span className="inline-flex items-center gap-1">
-                          <Clock3 size={10} /> 更新于 {timeAgo(task.updated_at)}
-                        </span>
-                        <span>{formatDateTime(task.created_at)}</span>
+                      {task.summary && (
+                        <p className="mt-1 line-clamp-2 text-[13px] leading-5 text-muted-foreground">
+                          {task.summary}
+                        </p>
+                      )}
+                      <div className="mt-2 text-[11px] text-muted-foreground/50">
+                        {timeAgo(task.updated_at)}
                       </div>
                     </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <StatusPill status={task.status} />
-                    <ArrowUpRight
-                      size={15}
-                      className="text-ink-faint transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
-                    />
-                  </div>
+                  <StatusPill status={task.status} className="shrink-0 pt-0.5" />
                 </div>
               </Link>
             ))}
@@ -238,78 +193,46 @@ export const TasksPage = () => {
         <>
           {routines.isPending && (
             <div className="flex justify-center py-16">
-              <Spinner className="text-ink-faint" />
+              <Spinner className="text-muted-foreground/50" />
             </div>
           )}
-          {!routines.isPending && allRoutines.length === 0 && (
-            <EmptyState
-              icon={<CalendarClock size={38} className="text-ink-faint" />}
-              title="还没有定时任务"
-              description="让某件事按固定节奏发生，比如每周五回顾一次这周的记录。"
-              action={
-                <button
-                  type="button"
-                  className="btn-primary"
-                  onClick={() => setCreateMode("routine")}
-                >
-                  <Plus size={15} /> 新建定时任务
-                </button>
-              }
-            />
-          )}
-          <div className="space-y-3">
+          {!routines.isPending && allRoutines.length === 0 && <EmptyState title="还没有定时任务" />}
+          <div className="space-y-1">
             {allRoutines.map((routine) => (
-              <div key={routine.id} className="card p-4">
-                <div className="flex items-start justify-between gap-3">
+              <div key={routine.id} className="group flex items-start justify-between gap-4 py-4">
+                <div className="flex min-w-0 items-start gap-3">
+                  <CalendarClock size={16} className="mt-0.5 shrink-0 text-muted-foreground/50" />
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <h3 className="font-display truncate text-base font-semibold text-ink">
-                        {routine.title}
-                      </h3>
-                      <span
-                        className={cn(
-                          "chip px-1.5 py-0.5 text-[10px]",
-                          routine.enabled
-                            ? "bg-moss-wash text-moss"
-                            : "bg-paper-deep text-ink-mute",
-                        )}
-                      >
-                        {routine.enabled ? "已启用" : "已暂停"}
-                      </span>
-                    </div>
-                    <p className="mt-1 line-clamp-2 text-xs leading-5 text-ink-mute">
+                    <h2 className="truncate text-[15px] font-semibold text-heading">
+                      {routine.title}
+                    </h2>
+                    <p className="mt-1 line-clamp-2 text-[13px] leading-5 text-muted-foreground">
                       {firstLine(routine.prompt, 120)}
                     </p>
-                    <div className="mt-2 flex flex-wrap items-center gap-3 text-[10px] text-ink-faint">
-                      <code className="rounded bg-paper-deep px-1.5 py-0.5 text-ink-mute">
-                        {routine.cron_expr}
-                      </code>
-                      <span>
-                        下次运行：
-                        {routine.next_run_at ? formatDateTime(routine.next_run_at) : "—"}
-                      </span>
+                    <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground/50">
+                      <code className="font-mono">{routine.cron_expr}</code>
+                      <span>{routine.next_run_at ? formatDateTime(routine.next_run_at) : "—"}</span>
                     </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <button
-                      type="button"
-                      className="btn-ghost px-2.5 py-1 text-[11px]"
-                      disabled={toggleRoutine.isPending}
-                      onClick={() =>
-                        toggleRoutine.mutate({ id: routine.id, enabled: !routine.enabled })
-                      }
-                    >
-                      {routine.enabled ? "暂停" : "启用"}
-                    </button>
-                    <button
-                      type="button"
-                      aria-label="删除定时任务"
-                      className="rounded-full p-1.5 text-ink-faint transition-colors hover:bg-[#f5e2dc] hover:text-clay"
-                      onClick={() => setDeleteRoutineId(routine.id)}
-                    >
-                      <Trash2 size={14} />
-                    </button>
-                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-2 pt-0.5">
+                  <Switch
+                    aria-label={routine.enabled ? "暂停定时任务" : "启用定时任务"}
+                    checked={routine.enabled}
+                    disabled={toggleRoutine.isPending}
+                    onCheckedChange={(checked) =>
+                      toggleRoutine.mutate({ id: routine.id, enabled: checked })
+                    }
+                  />
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="删除定时任务"
+                    className="reveal text-muted-foreground hover:text-destructive"
+                    onClick={() => setDeleteRoutineId(routine.id)}
+                  >
+                    <Trash2 size={14} />
+                  </Button>
                 </div>
               </div>
             ))}
@@ -323,34 +246,32 @@ export const TasksPage = () => {
         title="新建任务"
         footer={
           <>
-            <button type="button" className="btn-ghost" onClick={() => setCreateMode(null)}>
+            <Button variant="ghost" onClick={() => setCreateMode(null)}>
               取消
-            </button>
-            <button
-              type="button"
-              className="btn-primary"
+            </Button>
+            <Button
+              variant="brand"
               disabled={!taskTitle.trim() || !taskPrompt.trim() || createTask.isPending}
               onClick={() => createTask.mutate()}
             >
-              {createTask.isPending ? <Spinner /> : null} 交给拾光
-            </button>
+              {createTask.isPending ? <Spinner /> : null} 创建
+            </Button>
           </>
         }
       >
-        <Field label="任务标题" hint="短一点，方便以后在列表里认出来。">
-          <input
-            className="input"
+        <Field label="标题">
+          <Input
             value={taskTitle}
             maxLength={120}
-            placeholder="例如：调研三款个人知识库工具"
+            placeholder="调研三款个人知识库工具"
             onChange={(event) => setTaskTitle(event.target.value)}
           />
         </Field>
-        <Field label="要做到什么" hint="背景、目标、限制都可以写。拾光会自己拆步骤并持续汇报。">
-          <textarea
-            className="input min-h-40 resize-y"
+        <Field label="要做什么">
+          <Textarea
+            className="min-h-40 resize-y"
             value={taskPrompt}
-            placeholder="我想要…，重点看…，最好在…之前有结论。"
+            placeholder="调研三款工具的价格与导出能力。"
             onChange={(event) => setTaskPrompt(event.target.value)}
           />
         </Field>
@@ -362,12 +283,11 @@ export const TasksPage = () => {
         title="新建定时任务"
         footer={
           <>
-            <button type="button" className="btn-ghost" onClick={() => setCreateMode(null)}>
+            <Button variant="ghost" onClick={() => setCreateMode(null)}>
               取消
-            </button>
-            <button
-              type="button"
-              className="btn-primary"
+            </Button>
+            <Button
+              variant="brand"
               disabled={
                 !routineTitle.trim() ||
                 !routinePrompt.trim() ||
@@ -377,30 +297,29 @@ export const TasksPage = () => {
               onClick={() => createRoutine.mutate()}
             >
               {createRoutine.isPending ? <Spinner /> : null} 创建
-            </button>
+            </Button>
           </>
         }
       >
         <Field label="名称">
-          <input
-            className="input"
+          <Input
             value={routineTitle}
             maxLength={120}
-            placeholder="例如：每周回顾"
+            placeholder="每周回顾"
             onChange={(event) => setRoutineTitle(event.target.value)}
           />
         </Field>
-        <Field label="每次醒来要做什么" hint="无事可做时，拾光可以选择保持静默。">
-          <textarea
-            className="input min-h-32 resize-y"
+        <Field label="每次醒来要做什么">
+          <Textarea
+            className="min-h-32 resize-y"
             value={routinePrompt}
-            placeholder="回顾本周回廊与任务，整理出值得继续推进的三件事。"
+            placeholder="回顾本周回廊与任务。"
             onChange={(event) => setRoutinePrompt(event.target.value)}
           />
         </Field>
-        <Field label="运行节奏" hint="使用标准 cron（服务器时区，默认 Asia/Shanghai）。">
-          <input
-            className="input font-mono"
+        <Field label="运行节奏">
+          <Input
+            className="font-mono"
             value={routineCron}
             onChange={(event) => setRoutineCron(event.target.value)}
           />
@@ -411,10 +330,10 @@ export const TasksPage = () => {
               key={preset.expr}
               type="button"
               className={cn(
-                "rounded-full border px-2.5 py-1 text-[11px] transition-colors",
+                "rounded-full px-3 py-1 text-xs transition-colors",
                 routineCron === preset.expr
-                  ? "border-amber bg-amber-wash text-amber"
-                  : "border-line text-ink-mute hover:text-ink",
+                  ? "bg-white text-foreground"
+                  : "text-muted-foreground hover:text-foreground",
               )}
               onClick={() => setRoutineCron(preset.expr)}
             >
@@ -430,25 +349,22 @@ export const TasksPage = () => {
         title="删除这个定时任务？"
         footer={
           <>
-            <button type="button" className="btn-ghost" onClick={() => setDeleteRoutineId(null)}>
+            <Button variant="ghost" onClick={() => setDeleteRoutineId(null)}>
               取消
-            </button>
-            <button
-              type="button"
-              className="btn-amber"
+            </Button>
+            <Button
+              variant="destructive"
               disabled={deleteRoutine.isPending}
               onClick={() => {
                 if (deleteRoutineId) deleteRoutine.mutate(deleteRoutineId);
               }}
             >
               {deleteRoutine.isPending ? <Spinner /> : null} 删除
-            </button>
+            </Button>
           </>
         }
       >
-        <p className="text-sm leading-6 text-ink-soft">
-          删除后它不会再自动醒来。已经产生的任务与记录会保留。
-        </p>
+        <p className="text-sm leading-6 text-foreground/70">删除后不会再自动运行。</p>
       </Modal>
     </div>
   );

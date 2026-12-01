@@ -204,10 +204,73 @@ const openAiAdapter = (apiKey: string, baseUrl: string, model: string): LlmAdapt
   },
 });
 
+interface MockStep {
+  tool: string;
+  args?: Record<string, unknown>;
+}
+
+const MOCK_DIRECTIVE = /\[mock\]\s*(\{[\s\S]*\})/;
+
+/**
+ * The mock can be driven deterministically from a user message so integration
+ * tests can exercise tool-driven behaviour without a real model. A message
+ * starting with `[mock]{...}` is parsed as a list of tool calls to run, one per
+ * turn; the model answers with plain text once they are exhausted.
+ */
+const parseMockDirective = (text: string): MockStep[] | null => {
+  const match = text.match(MOCK_DIRECTIVE);
+  const raw = match?.[1];
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as {
+      tool?: string;
+      args?: Record<string, unknown>;
+      tools?: MockStep[];
+    };
+    if (Array.isArray(parsed.tools) && parsed.tools.length > 0) return parsed.tools;
+    if (parsed.tool) return [{ tool: parsed.tool, args: parsed.args ?? {} }];
+    return null;
+  } catch {
+    return null;
+  }
+};
+
 const mockAdapter = (): LlmAdapter => ({
   name: "mock",
   isMock: true,
   async complete(request: LlmRequest): Promise<LlmTurn> {
+    const lastUserIndex = request.messages.map((message) => message.role).lastIndexOf("user");
+    const lastUser = lastUserIndex === -1 ? undefined : request.messages[lastUserIndex];
+    const said = lastUser && "content" in lastUser ? lastUser.content : "";
+    const directive = parseMockDirective(said);
+    if (directive) {
+      // Only tool calls made after this directive count, so a run never skips
+      // steps because earlier runs in the same session left tool messages.
+      const completed = request.messages
+        .slice(lastUserIndex + 1)
+        .filter((message) => message.role === "tool").length;
+      const step = directive[completed];
+      if (!step) {
+        return {
+          text: "（模拟模型）已按指令完成全部工具调用。",
+          toolCalls: [],
+          inputTokens: 0,
+          outputTokens: 0,
+        };
+      }
+      return {
+        text: "",
+        toolCalls: [
+          {
+            id: `mock_${crypto.randomUUID()}`,
+            name: step.tool,
+            arguments: step.args ?? {},
+          },
+        ],
+        inputTokens: 0,
+        outputTokens: 0,
+      };
+    }
     const isQuietWakeup = request.system.includes("会话类型：定时唤醒");
     if (isQuietWakeup) {
       return {
@@ -223,8 +286,6 @@ const mockAdapter = (): LlmAdapter => ({
         outputTokens: 0,
       };
     }
-    const lastUser = [...request.messages].reverse().find((message) => message.role === "user");
-    const said = lastUser && "content" in lastUser ? lastUser.content : "";
     const isTask = request.system.includes("会话类型：后台任务");
     const isHandoff = said.includes("移交");
     const text = isTask

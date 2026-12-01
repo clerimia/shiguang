@@ -1,4 +1,10 @@
-import type { MemoryFile, MemoryFileSummary, MemoryRevision, MemoryTree } from "@shiguang/shared";
+import type {
+  MemoryFile,
+  MemoryFileSummary,
+  MemoryRevision,
+  MemoryTree,
+  MemoryWriteOutcome,
+} from "@shiguang/shared";
 import { newId, toIso } from "@shiguang/shared";
 import { markdownTitle } from "../../lib/text";
 
@@ -201,6 +207,11 @@ export interface MemoryWriteOp {
   path: string;
   content_md: string;
   title?: string;
+  /**
+   * Version the writer based its content on. When provided and no longer
+   * current, the write is refused so a newer edit is never silently lost.
+   */
+  expected_version?: number | null;
 }
 
 export const writeMemoryFileByAgent = (
@@ -209,23 +220,39 @@ export const writeMemoryFileByAgent = (
   actor: string,
   sourceRunId: string | null,
   now: number,
-): void => {
+): MemoryWriteOutcome => {
   const existing = getMemoryRow(sql, op.path);
   const title = op.title ?? titleOf(op.path, op.content_md);
+  const expected = op.expected_version ?? null;
   if (existing) {
-    if (existing.content_md === op.content_md) return;
+    if (expected !== null && existing.version !== expected) {
+      return {
+        status: "conflict",
+        path: op.path,
+        version: existing.version,
+        expected_version: expected,
+      };
+    }
+    if (existing.content_md === op.content_md) {
+      return { status: "unchanged", path: op.path, version: existing.version };
+    }
     sql.exec(
       `UPDATE memory_files
           SET content_md = ?, title = ?, version = version + 1, updated_by = ?, updated_at = ?
-        WHERE path = ?`,
+        WHERE path = ? AND version = ?`,
       op.content_md,
       title,
       actor,
       now,
       op.path,
+      existing.version,
     );
     insertRevision(sql, op.path, existing.content_md, op.content_md, sourceRunId, now);
-    return;
+    return { status: "written", path: op.path, version: existing.version + 1 };
+  }
+  if (expected !== null) {
+    // The file was removed after the writer read it.
+    return { status: "conflict", path: op.path, version: 0, expected_version: expected };
   }
   sql.exec(
     `INSERT INTO memory_files (path, folder, title, content_md, version, updated_by, updated_at)
@@ -238,7 +265,18 @@ export const writeMemoryFileByAgent = (
     now,
   );
   insertRevision(sql, op.path, null, op.content_md, sourceRunId, now);
+  return { status: "written", path: op.path, version: 1 };
 };
+
+export type MemoryDeleteOutcome =
+  | { status: "deleted"; path: string }
+  | { status: "missing"; path: string }
+  | {
+      status: "conflict";
+      path: string;
+      version: number;
+      expected_version: number;
+    };
 
 export const deleteMemoryFile = (
   sql: SqlStorage,
@@ -246,13 +284,26 @@ export const deleteMemoryFile = (
   actor: string,
   sourceRunId: string | null,
   now: number,
-): boolean => {
+  expectedVersion?: number | null,
+): MemoryDeleteOutcome => {
   const existing = getMemoryRow(sql, path);
-  if (!existing) return false;
+  if (!existing) return { status: "missing", path };
+  if (
+    expectedVersion !== undefined &&
+    expectedVersion !== null &&
+    existing.version !== expectedVersion
+  ) {
+    return {
+      status: "conflict",
+      path,
+      version: existing.version,
+      expected_version: expectedVersion,
+    };
+  }
   sql.exec(`DELETE FROM memory_files WHERE path = ?`, path);
   insertRevision(sql, path, existing.content_md, null, sourceRunId, now);
   void actor;
-  return true;
+  return { status: "deleted", path };
 };
 
 export const hasMemoryFile = (sql: SqlStorage, path: string): boolean =>

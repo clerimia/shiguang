@@ -17,15 +17,15 @@
 
 ## 产品界面
 
-| 页面                  | 作用                                                                    |
-| --------------------- | ----------------------------------------------------------------------- |
-| 时光回廊 `/`          | 零打扰捕获、图片、线索回复、搜索、编辑/删除、多选移交给拾光             |
-| 主对话 `/chat`        | 一条连续对话；文本、任务门户卡、审批表单、晨间简报、记忆更新标记        |
-| 任务 `/tasks`         | 后台任务列表、执行轨迹、任务内追问与中止；cron 定时任务管理             |
-| 活记忆 `/memories`    | `MEMORY.md` 与分文件夹的 Markdown 记忆；编辑、乐观锁冲突提示、版本 diff |
-| 透明视界 `/inspector` | 收件箱、Outbox、定时器、运行轨迹、夜间 Dreaming 变更 diff、手动触发整理 |
+| 页面                  | 作用                                                                                |
+| --------------------- | ----------------------------------------------------------------------------------- |
+| 时光回廊 `/`          | 零打扰捕获、图片、线索回复、搜索、编辑/删除、多选带入主对话引用                     |
+| 主对话 `/chat`        | 一条连续对话；文本、任务门户卡、审批表单、晨间简报、记忆更新标记                    |
+| 任务 `/tasks`         | 后台任务列表、执行轨迹、任务内追问与中止；cron 定时任务管理                         |
+| 活记忆 `/memories`    | `MEMORY.md` 与分文件夹的 Markdown 记忆；编辑、乐观锁冲突提示、版本 diff             |
+| 透明视界 `/inspector` | Inbox、Timers、Permissions、Outbox、运行轨迹、夜间 Dreaming 变更 diff、手动触发整理 |
 
-移动端为底部导航，桌面端为左侧书脊式导航。视觉语言是暖纸、墨色、琥珀与苔绿，中文衬线标题。
+移动端为悬浮玻璃胶囊导航，桌面端为单列信息流 + 吸顶顶栏。回廊与主对话都是「旧 → 新」的连续流，底部共用同构的 Composer。视觉语言是低饱和蓝灰环境、留白分节、暖金细节点缀；组件基于 **shadcn/ui + Radix + Tailwind CSS 4**，设计令牌、组件规范与待对齐细节见 [DESIGN.md](DESIGN.md)。
 
 ---
 
@@ -45,10 +45,10 @@
                 │ Durable Object RPC
 ┌───────────────▼──────────────────────────────┐
 │ UserHub Durable Object（内嵌 SQLite）          │
-│ Event Inbox / Outbox / Timers / Alarms        │
+│ Inbox · Timers · Outbox · Permissions          │
 │ Corridor · Sessions · Tasks · Routines        │
 │ Memory + Revisions · Run Traces · Approvals   │
-│ Agent runner · 03:00 Dreaming · WS 广播        │
+│ Worker/Run · 03:00 Dreaming · WS 广播          │
 └──────┬──────────────────┬────────────────────┘
        │                  │
   LLM adapter        Cloudflare Workflows（可选）
@@ -63,14 +63,14 @@
 - **可替换模型**：统一 `LlmAdapter`，支持 Anthropic Messages、任意 OpenAI 兼容网关，以及无需密钥的确定性 Mock。
 - **Workflows 可选**：有 Paid 计划时用 Cloudflare Workflows 托管长任务与 Dreaming；没有时设 `USE_WORKFLOWS=false`，在 DO 内联执行。
 
-更多实现细节与 HLD 偏差记录见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+事件 Inbox、定时器、Worker/Run、记忆、权限、Outbox 与 Anthropic《Building always-on agents》的对应关系见 [docs/ALWAYS-ON-AGENT.md](docs/ALWAYS-ON-AGENT.md)；更多实现细节与 HLD 偏差记录见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ---
 
 ## 技术栈
 
 - **Monorepo**：pnpm workspaces，TypeScript 6（strict + `noUncheckedIndexedAccess`）
-- **前端**：React 19、Vite 8、Tailwind CSS 4、React Router 7、TanStack Query 5、react-markdown、lucide-react、diff
+- **前端**：React 19、Vite 8、Tailwind CSS 4、shadcn/ui（Radix UI + CVA）、sonner、Figtree Variable、React Router 7、TanStack Query 5、react-markdown、lucide-react、diff
 - **边缘服务**：Hono 4、Cloudflare Workers、Durable Objects（SQLite）、R2、Workflows
 - **数据**：DO SQLite + FTS5 trigram（不可用时自动降级为 `LIKE` 搜索）
 - **契约**：Zod 4，前后端共享于 `@shiguang/shared`
@@ -175,14 +175,21 @@ apps/
   web/                 React PWA
     src/
       pages/           回廊、主对话、任务、记忆、透明视界
-      components/      Outbox 卡片、审批表单、布局、通用 UI
+      components/      布局、Outbox 卡片、审批表单、应用级组合组件
+        ui/            shadcn/ui 基础组件（Button/Card/Dialog/Tabs/…）
       lib/             API client、实时连接、认证、工具函数
+    components.json    shadcn/ui 配置
+DESIGN.md              设计体系与令牌
+AGENTS.md              agent 索引
+CLAUDE.md              指向 AGENTS.md
+
 packages/
   shared/              Zod 契约、领域类型与 ID/时间工具
 docs/
   PRD-MVP.md           产品需求
   HLD-MVP.md           高层设计
   ARCHITECTURE.md      当前实现与设计偏差
+  ALWAYS-ON-AGENT.md   Inbox/Timers/Worker/Memory/Permissions/Outbox 映射
   ROADMAP.md           后续计划与待定决策
   adr/                 架构决策记录
 ```
@@ -238,9 +245,12 @@ pnpm test
 
 ## 文档
 
+- [Agent 索引](AGENTS.md)（`CLAUDE.md` 引入同一份）
+- [设计体系](DESIGN.md)
 - [产品需求（MVP）](docs/PRD-MVP.md)
 - [高层设计（MVP）](docs/HLD-MVP.md)
 - [当前架构与实现偏差](docs/ARCHITECTURE.md)
+- [Always-on Agent 架构映射](docs/ALWAYS-ON-AGENT.md)
 - [路线图与待定决策](docs/ROADMAP.md)
 - [贡献指南](CONTRIBUTING.md)
 - [ADR 0001：monorepo 与技术栈](docs/adr/0001-monorepo-and-stack.md)

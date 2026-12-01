@@ -32,13 +32,17 @@ export const AGENT_TOOLS: ToolDefinition[] = [
   {
     name: "memory_write",
     description:
-      "创建或覆盖写入一个长期记忆 Markdown 文件。只写长期有效的信息，不要抄流水账。写入后用户会在对话里看到「记忆已更新」。",
+      "创建或覆盖写入一个长期记忆 Markdown 文件。只写长期有效的信息，不要抄流水账。写入后用户会在对话里看到「记忆已更新」。如果这个文件你还没读过，先 memory_read 再写，否则可能覆盖用户刚做的修改。",
     inputSchema: {
       type: "object",
       properties: {
         path: { type: "string", description: "文件路径，如 people/mentor.md" },
         content_md: { type: "string", description: "完整 Markdown 正文" },
         title: { type: "string", description: "可选标题" },
+        expected_version: {
+          type: "integer",
+          description: "你读到该文件时的版本号（memory_read 会给出）。可选，但填上更安全。",
+        },
       },
       required: ["path", "content_md"],
     },
@@ -179,8 +183,37 @@ export const executeTool = async (call: ToolCall, context: ToolContext): Promise
         const content = asString(call.arguments.content_md);
         if (!path || !content.trim()) return { content: "path 与 content_md 都不能为空。" };
         const title = asString(call.arguments.title) || undefined;
-        port.writeMemoryFile(path, content, title);
-        return { content: `已写入记忆文件 ${path}。`, memoryPaths: [path] };
+        const explicit = call.arguments.expected_version;
+        const expectedVersion = typeof explicit === "number" ? explicit : undefined;
+        const outcome = port.writeMemoryFile(path, content, title, expectedVersion);
+        if (outcome.status === "written") {
+          return {
+            content: `已写入记忆文件 ${outcome.path}（版本 ${outcome.version}）。`,
+            memoryPaths: [outcome.path],
+          };
+        }
+        if (outcome.status === "unchanged") {
+          return {
+            content: `记忆文件 ${outcome.path} 内容未发生变化，未重复写入。`,
+            memoryPaths: [outcome.path],
+          };
+        }
+        const current = port.readMemoryFile(outcome.path);
+        const reason =
+          outcome.expected_version === null
+            ? "你在本次运行里还没有读过这个文件，而它最近一次修改来自用户。"
+            : `你依据的版本是 ${outcome.expected_version}，文件当前已经是版本 ${outcome.version}。`;
+        return {
+          content: [
+            `写入被拒绝：${reason}`,
+            current
+              ? `当前内容如下，请基于它合并后再写：\n${truncate(current.content_md, 4000)}`
+              : "",
+            "请先 memory_read 重新读取，再调用 memory_write。",
+          ]
+            .filter(Boolean)
+            .join("\n"),
+        };
       }
       case "set_follow_up": {
         const dueAt = Date.parse(asString(call.arguments.due_at));

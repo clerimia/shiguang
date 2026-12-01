@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { chatSendSchema, outboxCardSchema, routineCreateSchema } from "./contracts";
+import {
+  chatSendSchema,
+  memoryWriteOutcomeSchema,
+  outboxCardSchema,
+  routineCreateSchema,
+} from "./contracts";
 
 describe("contracts", () => {
   it("requires text or handoff ids when sending a chat message", () => {
@@ -24,6 +29,24 @@ describe("contracts", () => {
   it("rejects an invalid cron expression shape", () => {
     expect(
       routineCreateSchema.safeParse({ title: "早报", prompt: "总结", cron_expr: "" }).success,
+    ).toBe(false);
+  });
+
+  it("describes a memory write outcome including a version conflict", () => {
+    expect(
+      memoryWriteOutcomeSchema.safeParse({ status: "written", path: "MEMORY.md", version: 2 })
+        .success,
+    ).toBe(true);
+    expect(
+      memoryWriteOutcomeSchema.safeParse({
+        status: "conflict",
+        path: "MEMORY.md",
+        version: 4,
+        expected_version: 3,
+      }).success,
+    ).toBe(true);
+    expect(
+      memoryWriteOutcomeSchema.safeParse({ status: "conflict", path: "MEMORY.md" }).success,
     ).toBe(false);
   });
 });

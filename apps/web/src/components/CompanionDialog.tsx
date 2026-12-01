@@ -2,8 +2,11 @@ import type { Companion } from "@shiguang/shared";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api } from "../lib/api";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { useToast } from "./toast";
-import { Field, Modal } from "./ui";
+import { Field, Modal, Spinner } from "./ui";
 
 interface CompanionDialogProps {
   open: boolean;
@@ -43,31 +46,25 @@ const CompanionForm = ({ open, mode, companion, onClose }: CompanionDialogProps)
     <Modal
       open={open}
       onClose={onClose}
-      title={onboarding ? "先给这位常驻者起个名字" : "助手设置"}
+      title={onboarding ? "命名助手" : "助手设置"}
       footer={
         <>
-          <button type="button" className="btn-ghost" onClick={onClose}>
+          <Button variant="ghost" onClick={onClose}>
             取消
-          </button>
-          <button
-            type="button"
-            className="btn-primary"
+          </Button>
+          <Button
+            variant="brand"
             disabled={!name.trim() || mutation.isPending}
             onClick={() => mutation.mutate()}
           >
-            {mutation.isPending ? "保存中…" : onboarding ? "开始使用" : "保存"}
-          </button>
+            {mutation.isPending ? <Spinner /> : null}
+            {onboarding ? "开始" : "保存"}
+          </Button>
         </>
       }
     >
-      <p className="mb-5 text-sm leading-6 text-ink-mute">
-        {onboarding
-          ? "它会替你记住长期的事，也会在夜里安静整理。你随时可以修改记忆与它的行为准则。"
-          : "修改会立刻生效，下一次唤醒时就会采用新的设定。"}
-      </p>
-      <Field label="助手名字" hint="一个你愿意长期称呼的名字，比如「阿拾」。">
-        <input
-          className="input"
+      <Field label="名字">
+        <Input
           value={name}
           maxLength={40}
           autoFocus
@@ -75,29 +72,18 @@ const CompanionForm = ({ open, mode, companion, onClose }: CompanionDialogProps)
           onChange={(event) => setName(event.target.value)}
         />
       </Field>
-      <div className="grid gap-4 sm:grid-cols-2">
-        <Field label="晨间简报时间" hint="Dreaming 若有高价值回顾，会在这个时间之后投递。">
-          <input
-            className="input"
-            type="time"
-            value={briefingTime}
-            onChange={(event) => setBriefingTime(event.target.value)}
-          />
-        </Field>
-        <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-line bg-paper/60 px-3.5 py-3">
-          <input
-            type="checkbox"
-            className="mt-1 size-4 accent-[#b8742a]"
-            checked={quietMode}
-            onChange={(event) => setQuietMode(event.target.checked)}
-          />
-          <span>
-            <span className="block text-sm font-medium text-ink">默认保持安静</span>
-            <span className="mt-0.5 block text-[11px] leading-5 text-ink-mute">
-              定时唤醒无事可做时，允许它什么都不发。
-            </span>
-          </span>
+      <Field label="晨间简报时间">
+        <Input
+          type="time"
+          value={briefingTime}
+          onChange={(event) => setBriefingTime(event.target.value)}
+        />
+      </Field>
+      <div className="flex items-center justify-between py-1">
+        <label htmlFor="quiet-mode" className="text-[13px] text-foreground/75">
+          默认保持安静
         </label>
+        <Switch id="quiet-mode" checked={quietMode} onCheckedChange={setQuietMode} />
       </div>
     </Modal>
   );

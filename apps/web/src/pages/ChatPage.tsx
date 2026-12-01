@@ -1,36 +1,32 @@
 import type { OutboxCard, UserMessage } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, BookOpen, Send, Sparkles } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowDown, Send, X } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
+import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 import { OutboxCardView } from "../components/OutboxCardView";
 import { useToast } from "../components/toast";
-import { EmptyState, LogoMark, PageHeader, Spinner } from "../components/ui";
+import { LogoMark, Spinner, StatusDot } from "../components/ui";
 import { api } from "../lib/api";
 import { useBootstrap } from "../lib/auth";
+import { clearPendingHandoff, readPendingHandoff, type PendingHandoffItem } from "../lib/handoff";
 import { useRealtime } from "../lib/realtime";
-import { cn, formatTime, groupByDay } from "../lib/utils";
+import { formatTime, groupByDay } from "../lib/utils";
 
 type TimelineItem =
   | { kind: "user"; id: string; created_at: string; message: UserMessage }
   | { kind: "assistant"; id: string; created_at: string; card: OutboxCard };
 
-const SUGGESTIONS = [
-  "帮我回顾一下这周在回廊里记下的东西，有哪些值得继续推进？",
-  "把最近悬而未决的事情整理成三个下一步。",
-  "从现在开始，帮我留意关于产品方向的想法。",
-];
-
 const TypingDots = () => (
-  <div className="flex items-center gap-1 py-1">
+  <div className="flex items-center gap-1 py-1.5" aria-label="正在生成">
     {[0, 150, 300].map((delay) => (
       <span
         key={delay}
-        className="size-1.5 animate-bounce rounded-full bg-ink-faint"
+        className="size-1.5 animate-bounce rounded-full bg-muted-foreground/50"
         style={{ animationDelay: `${delay}ms` }}
       />
     ))}
-    <span className="ml-2 text-[11px] text-ink-faint">拾光正在整理…</span>
   </div>
 );
 
@@ -42,10 +38,13 @@ export const ChatPage = () => {
   const location = useLocation();
   const queryClient = useQueryClient();
   const [text, setText] = useState("");
+  const [handoffItems, setHandoffItems] = useState<PendingHandoffItem[]>(() =>
+    readPendingHandoff(),
+  );
   const [optimistic, setOptimistic] = useState<UserMessage[]>([]);
   const [showJump, setShowJump] = useState(false);
-  const endRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
+  const initialScrollRef = useRef(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   const history = useQuery({
@@ -80,20 +79,30 @@ export const ChatPage = () => {
   }, []);
 
   const send = useMutation({
-    mutationFn: async ({ content, tempId }: { content: string; tempId: string }) => {
+    mutationFn: async ({
+      content,
+      tempId,
+      handoffIds,
+    }: {
+      content: string;
+      tempId: string;
+      handoffIds: string[];
+    }) => {
       const result = await api.sendChat({
-        text: content,
+        ...(content ? { text: content } : {}),
+        ...(handoffIds.length > 0 ? { handoff_root_ids: handoffIds } : {}),
         client_event_id: crypto.randomUUID(),
       });
       return { result, tempId };
     },
-    onMutate: ({ content, tempId }) => {
+    onMutate: ({ content, tempId, handoffIds }) => {
+      const display = content || `想和你聊聊这 ${handoffIds.length} 条回廊记录。`;
       setOptimistic((current) => [
         ...current,
         {
           id: tempId,
           session_id: "main",
-          content,
+          content: display,
           created_at: new Date().toISOString(),
         },
       ]);
@@ -101,7 +110,10 @@ export const ChatPage = () => {
     },
     onSuccess: async (_data, variables) => {
       setText("");
+      setHandoffItems([]);
+      clearPendingHandoff();
       await queryClient.invalidateQueries({ queryKey: ["chat"] });
+      void queryClient.invalidateQueries({ queryKey: ["corridor"] });
       setOptimistic((current) => current.filter((item) => item.id !== variables.tempId));
     },
     onError: (error, variables) => {
@@ -138,107 +150,84 @@ export const ChatPage = () => {
   const waiting =
     send.isPending || (last?.kind === "user" && Date.now() - Date.parse(last.created_at) < 120_000);
 
-  useEffect(() => {
-    if (stickRef.current) endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [timeline.length, waiting]);
+  // 首次进入直接落到最新，避免从顶部平滑滑下；之后的新消息仍平滑跟随
+  useLayoutEffect(() => {
+    if (!history.data) return;
+    const bottom = document.documentElement.scrollHeight;
+    if (!initialScrollRef.current) {
+      initialScrollRef.current = true;
+      stickRef.current = true;
+      window.scrollTo({ top: bottom, behavior: "instant" });
+      return;
+    }
+    if (!stickRef.current) return;
+    window.scrollTo({ top: bottom, behavior: "smooth" });
+  }, [history.data, timeline.length, waiting, handoffItems.length]);
 
   const submit = () => {
     const content = text.trim();
-    if (!content || send.isPending) return;
-    send.mutate({ content, tempId: `temp_${crypto.randomUUID()}` });
+    const handoffIds = handoffItems.map((item) => item.id);
+    if ((!content && handoffIds.length === 0) || send.isPending) return;
+    send.mutate({ content, tempId: `temp_${crypto.randomUUID()}`, handoffIds });
+  };
+
+  const removeHandoff = () => {
+    setHandoffItems([]);
+    clearPendingHandoff();
+    requestAnimationFrame(() => inputRef.current?.focus());
   };
 
   return (
-    <div className="mx-auto max-w-3xl">
-      <PageHeader
-        eyebrow="Continuous Thread"
-        title="主对话"
-        description={`与 ${companionName} 的一条连续对话。没有会话列表，长期的事情交给后台任务。`}
-        actions={
-          <span className="chip bg-paper-card text-ink-mute">
-            <span
-              className={cn(
-                "size-1.5 rounded-full",
-                realtime.status === "online" ? "bg-moss" : "bg-ink-faint",
-              )}
-            />
-            {realtime.status === "online" ? "实时" : "重连中"}
-          </span>
-        }
-      />
+    <div>
+      <header className="mb-6 flex items-center gap-3">
+        <LogoMark size={26} />
+        <span className="text-[15px] font-semibold text-heading">{companionName}</span>
+        <StatusDot online={realtime.status === "online"} />
+      </header>
 
-      <div className="space-y-7">
+      <div className="space-y-8">
         {history.isPending && (
           <div className="flex justify-center py-16">
-            <Spinner className="text-ink-faint" />
+            <Spinner className="text-muted-foreground/50" />
           </div>
-        )}
-
-        {!history.isPending && timeline.length === 0 && (
-          <EmptyState
-            icon={<LogoMark size={44} />}
-            title={`${companionName} 已经在这里了`}
-            description="这是你们唯一的对话框。说点什么，或者从时光回廊挑几条线索交给它。"
-            action={
-              <div className="flex max-w-lg flex-wrap justify-center gap-2">
-                {SUGGESTIONS.map((suggestion) => (
-                  <button
-                    key={suggestion}
-                    type="button"
-                    className="rounded-full border border-line bg-paper-card/70 px-3.5 py-2 text-left text-xs leading-5 text-ink-soft transition-colors hover:border-line-strong hover:bg-paper-card"
-                    onClick={() => {
-                      setText(suggestion);
-                      inputRef.current?.focus();
-                    }}
-                  >
-                    {suggestion}
-                  </button>
-                ))}
-              </div>
-            }
-          />
         )}
 
         {groups.map((group) => (
           <section key={group.key}>
-            <div className="mb-4 flex items-center gap-3">
-              <span className="text-[11px] tracking-[0.16em] text-ink-faint">{group.label}</span>
-              <span className="h-px flex-1 bg-line/70" />
+            <div className="pt-6 pb-1">
+              <span className="text-[11px] tracking-[0.14em] text-muted-foreground/60 uppercase">
+                {group.label}
+              </span>
             </div>
             <div className="space-y-6">
               {group.items.map((item) =>
                 item.kind === "user" ? (
                   <div key={`user:${item.id}`} className="flex justify-end">
-                    <div className="max-w-[86%]">
-                      <div className="rounded-2xl rounded-br-md bg-ink px-4 py-2.5 text-[14px] leading-6 whitespace-pre-wrap text-paper-card">
-                        {item.message.content.startsWith("移交了") && (
-                          <span className="mb-1 flex items-center gap-1 text-[11px] text-amber-soft">
-                            <BookOpen size={11} /> 来自时光回廊
-                          </span>
-                        )}
+                    <div className="max-w-[84%]">
+                      <div className="rounded-[20px] rounded-br-[6px] bg-white/80 px-4 py-3 text-[14px] leading-6 whitespace-pre-wrap text-foreground">
                         {item.message.content}
                       </div>
-                      <div className="mt-1 text-right text-[10px] text-ink-faint">
+                      <div className="mt-1 pr-1 text-right text-[11px] text-muted-foreground/45">
                         {formatTime(item.created_at)}
                       </div>
                     </div>
                   </div>
                 ) : (
                   <div key={`card:${item.id}`} className="flex gap-3">
-                    <div className="mt-1 shrink-0">
-                      <LogoMark size={30} />
+                    <div className="mt-0.5 shrink-0">
+                      <LogoMark size={26} />
                     </div>
                     <div className="min-w-0 flex-1">
-                      <div className="mb-1.5 flex items-baseline gap-2">
-                        <span className="font-display text-sm font-semibold text-ink">
+                      <div className="mb-1 flex items-baseline gap-2">
+                        <span className="text-[13px] font-medium text-heading/80">
                           {companionName}
                         </span>
-                        <span className="text-[10px] text-ink-faint">
+                        <span className="text-[11px] text-muted-foreground/45">
                           {formatTime(item.created_at)}
                         </span>
                       </div>
                       {item.card.render_type === "text_bubble" ? (
-                        <div className="rounded-2xl rounded-tl-md border border-line/80 bg-paper-card/90 px-4 py-3 shadow-[var(--shadow-card)]">
+                        <div className="py-1">
                           <OutboxCardView card={item.card} />
                         </div>
                       ) : (
@@ -254,72 +243,78 @@ export const ChatPage = () => {
 
         {waiting && (
           <div className="flex gap-3">
-            <div className="mt-1 shrink-0">
-              <LogoMark size={30} />
+            <div className="mt-0.5 shrink-0">
+              <LogoMark size={26} />
             </div>
-            <div className="rounded-2xl rounded-tl-md border border-line/80 bg-paper-card/80 px-4 py-2">
-              <TypingDots />
-            </div>
+            <TypingDots />
           </div>
         )}
-
-        <div ref={endRef} />
       </div>
 
-      <div className="sticky bottom-20 z-10 mt-8 md:bottom-4">
-        {showJump && (
-          <button
-            type="button"
-            onClick={() => {
-              stickRef.current = true;
-              endRef.current?.scrollIntoView({ behavior: "smooth" });
-            }}
-            className="absolute -top-11 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full border border-line bg-paper-card px-3 py-1.5 text-[11px] text-ink-mute shadow-[var(--shadow-card)]"
-          >
-            <ArrowDown size={12} /> 回到最新
-          </button>
-        )}
-        <div className="card p-2.5 shadow-[var(--shadow-float)]">
-          <textarea
-            ref={inputRef}
-            value={text}
-            rows={2}
-            placeholder="和拾光说点什么…"
-            className="max-h-40 min-h-14 w-full resize-none bg-transparent px-2 py-1.5 text-[14px] leading-6 text-ink placeholder:text-ink-faint focus:outline-none"
-            onChange={(event) => setText(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-                event.preventDefault();
-                submit();
-              }
-            }}
-          />
-          <div className="flex items-center justify-between gap-2 px-1 pt-1">
-            <span className="hidden items-center gap-1 text-[10px] text-ink-faint sm:flex">
-              <Sparkles size={11} />
-              长任务会转到「任务」后台继续，不占这条对话
-            </span>
-            <div className="ml-auto flex items-center gap-2">
-              <span className="hidden text-[10px] text-ink-faint md:inline">Ctrl / ⌘ + Enter</span>
-              <button
-                type="button"
-                className="btn-primary size-9 rounded-full p-0"
+      <div className="fixed inset-x-0 bottom-24 z-30 px-4 sm:px-6 md:bottom-5">
+        <div className="relative mx-auto w-full max-w-[720px]">
+          {showJump && (
+            <Button
+              variant="secondary"
+              size="xs"
+              className="absolute -top-11 left-1/2 -translate-x-1/2 shadow-float"
+              onClick={() => {
+                stickRef.current = true;
+                window.scrollTo({
+                  top: document.documentElement.scrollHeight,
+                  behavior: "smooth",
+                });
+              }}
+            >
+              <ArrowDown size={12} /> 回到最新
+            </Button>
+          )}
+          {handoffItems.length > 0 && (
+            <div className="mb-1 flex items-center gap-3 px-1 py-1">
+              <span className="h-8 w-0.5 shrink-0 rounded-full bg-warm" />
+              <div className="min-w-0 flex-1 truncate text-[12px] leading-5 text-foreground/70">
+                {handoffItems[0]?.preview || "回廊记录"}
+                {handoffItems.length > 1 ? ` +${handoffItems.length - 1}` : ""}
+              </div>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                aria-label="移除回廊引用"
+                onClick={removeHandoff}
+              >
+                <X size={13} />
+              </Button>
+            </div>
+          )}
+          <div className="glass-panel-strong rounded-[26px] p-2 shadow-float">
+            <Textarea
+              ref={inputRef}
+              value={text}
+              rows={2}
+              placeholder={handoffItems.length > 0 ? "想聊什么？" : `和${companionName}说点什么…`}
+              className="max-h-40 min-h-14 resize-none border-0 bg-transparent px-3 py-2 text-[14px] leading-6 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
+              onChange={(event) => setText(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                  event.preventDefault();
+                  submit();
+                }
+              }}
+            />
+            <div className="flex justify-end px-2 pt-1">
+              <Button
+                size="icon"
+                className="size-9 rounded-full"
                 aria-label="发送"
-                disabled={!text.trim() || send.isPending}
+                disabled={(!text.trim() && handoffItems.length === 0) || send.isPending}
                 onClick={submit}
               >
                 {send.isPending ? <Spinner /> : <Send size={15} />}
-              </button>
+              </Button>
             </div>
           </div>
         </div>
       </div>
-
-      {history.data && history.data.messages.length > 0 && (
-        <p className="mt-4 text-center text-[10px] text-ink-faint">
-          已显示 {timeline.length} 条记录 · 更早的对话仍保存在服务端
-        </p>
-      )}
     </div>
   );
 };
