@@ -132,11 +132,17 @@ export const ContextPanel = ({ bootstrap, online }: { bootstrap: Bootstrap; onli
   return (
     <aside className="sticky top-3 hidden h-[calc(100dvh-24px)] min-w-0 lg:block">
       <div className="panel-sky flex h-full flex-col rounded-xl p-3 shadow-float">
-        <div className="flex shrink-0 items-center rounded-full border border-white/45 bg-white/42 p-1 backdrop-blur-xl">
+        <div
+          role="tablist"
+          aria-label="上下文面板"
+          className="flex shrink-0 items-center rounded-full border border-white/45 bg-white/42 p-1 backdrop-blur-xl"
+        >
           {tabs.map((item) => (
             <button
               key={item.id}
               type="button"
+              role="tab"
+              aria-selected={tab === item.id}
               onClick={() => setTab(item.id)}
               className={cn(
                 "min-w-0 flex-1 truncate rounded-full px-2 py-1.5 text-[13px] transition-all",
