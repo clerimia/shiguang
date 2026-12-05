@@ -542,7 +542,7 @@ export const CorridorPage = () => {
                     </div>
                   </div>
 
-                  <div className="min-w-0 flex-1">
+                  <div className="min-w-0 flex-1 pr-10 transition-[padding] md:pr-0 md:group-hover:pr-24">
                     {atom.reply_count > 0 && (
                       <button
                         type="button"
