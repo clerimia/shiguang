@@ -12,6 +12,7 @@ import { api } from "../lib/api";
 import { useBootstrap } from "../lib/auth";
 import { clearPendingHandoff, readPendingHandoff, type PendingHandoffItem } from "../lib/handoff";
 import { useRealtime } from "../lib/realtime";
+import { useImeComposition } from "../lib/use-ime-composition";
 import { formatTime, groupByDay } from "../lib/utils";
 
 type TimelineItem =
@@ -56,6 +57,7 @@ export const ChatPage = () => {
   const stickRef = useRef(true);
   const initialScrollRef = useRef(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const { compositionProps, isImeKeyEvent } = useImeComposition();
 
   const history = useQuery({
     queryKey: ["chat"],
@@ -340,9 +342,9 @@ export const ChatPage = () => {
               placeholder={handoffItems.length > 0 ? "想聊什么？" : `和${companionName}说点什么…`}
               className="max-h-40 min-h-10 resize-none overflow-hidden border-0 bg-transparent px-3 py-2 text-[14px] leading-6 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
               onChange={(event) => setText(event.target.value)}
+              {...compositionProps}
               onKeyDown={(event) => {
-                if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing)
-                  return;
+                if (event.key !== "Enter" || event.shiftKey || isImeKeyEvent(event)) return;
                 event.preventDefault();
                 submit();
               }}

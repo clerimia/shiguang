@@ -39,6 +39,7 @@ import {
   writePendingHandoff,
   type PendingHandoffItem,
 } from "../lib/handoff";
+import { useImeComposition } from "../lib/use-ime-composition";
 import { cn, firstLine, formatDate, formatTime, groupByDay } from "../lib/utils";
 
 interface UploadedImage {
@@ -200,13 +201,15 @@ export const CorridorPage = () => {
   const [deleteTarget, setDeleteTarget] = useState<CorridorAtom | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const { compositionProps, isImeKeyEvent } = useImeComposition();
+  const capturePendingRef = useRef(false);
   const stickRef = useRef(true);
   const initialScrollRef = useRef(false);
   const lastSelectedRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (text) localStorage.setItem("shiguang:corridor-draft", text);
-    else localStorage.removeItem("shiguang:corridor-draft");
+    else if (!capturePendingRef.current) localStorage.removeItem("shiguang:corridor-draft");
   }, [text]);
 
   useLayoutEffect(() => {
@@ -312,18 +315,21 @@ export const CorridorPage = () => {
           ),
         });
       }
+      capturePendingRef.current = true;
       setText("");
       setImage(null);
-      localStorage.removeItem("shiguang:corridor-draft");
       stickRef.current = true;
       inputRef.current?.focus();
       return { previous, input };
     },
     onSuccess: async () => {
+      capturePendingRef.current = false;
+      localStorage.removeItem("shiguang:corridor-draft");
       stickRef.current = true;
       await queryClient.invalidateQueries({ queryKey: ["corridor"] });
     },
     onError: (error, _input, context) => {
+      capturePendingRef.current = false;
       const key = ["corridor", deferredSearch] as const;
       if (context?.previous) queryClient.setQueryData(key, context.previous);
       if (context?.input) {
@@ -507,6 +513,7 @@ export const CorridorPage = () => {
             {group.items.map((atom) => {
               const isEditing = editingId === atom.id;
               const isSelected = selected.has(atom.id);
+              const isOptimistic = atom.id.startsWith("optimistic-");
               return (
                 <article
                   key={atom.id}
@@ -525,6 +532,7 @@ export const CorridorPage = () => {
                           ? "border-brand bg-brand text-brand-foreground"
                           : "border-foreground/25 text-transparent hover:border-foreground/50",
                       )}
+                      disabled={isOptimistic}
                       onClick={(event) => toggleSelect(atom.id, event.shiftKey)}
                     >
                       <Check size={10} aria-hidden="true" />
@@ -589,6 +597,7 @@ export const CorridorPage = () => {
                           aria-label="回应"
                           title="回应"
                           className="quick-action size-6 text-muted-foreground"
+                          disabled={isOptimistic}
                           onClick={() => navigate(`/corridor/${encodeURIComponent(atom.id)}`)}
                         >
                           <MessageSquare size={13} />
@@ -599,6 +608,7 @@ export const CorridorPage = () => {
                           aria-label="和拾光聊聊"
                           title="和拾光聊聊"
                           className="quick-action size-6 text-muted-foreground"
+                          disabled={isOptimistic}
                           onClick={() =>
                             queueHandoff([
                               {
@@ -624,6 +634,13 @@ export const CorridorPage = () => {
                           </DropdownMenuTrigger>
                           <DropdownMenuContent align="end">
                             <DropdownMenuItem
+                              disabled={isOptimistic}
+                              onSelect={() => navigate(`/corridor/${encodeURIComponent(atom.id)}`)}
+                            >
+                              <MessageSquare /> 回应
+                            </DropdownMenuItem>
+                            <DropdownMenuItem
+                              disabled={isOptimistic}
                               onSelect={() =>
                                 queueHandoff([
                                   {
@@ -670,6 +687,7 @@ export const CorridorPage = () => {
             placeholder="此刻在想什么？"
             className="max-h-44 min-h-10 resize-none overflow-hidden border-0 bg-transparent px-3 py-2 text-[14px] leading-6 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
             onChange={(event) => setText(event.target.value)}
+            {...compositionProps}
             onPaste={(event) => {
               const file = [...event.clipboardData.files].find((item) =>
                 item.type.startsWith("image/"),
@@ -679,7 +697,7 @@ export const CorridorPage = () => {
               void upload(file);
             }}
             onKeyDown={(event) => {
-              if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+              if (event.key !== "Enter" || event.shiftKey || isImeKeyEvent(event)) return;
               event.preventDefault();
               submitCapture();
             }}
@@ -769,7 +787,7 @@ export const CorridorPage = () => {
               onClick={() =>
                 queueHandoff(
                   atoms
-                    .filter((atom) => selected.has(atom.id))
+                    .filter((atom) => selected.has(atom.id) && !atom.id.startsWith("optimistic-"))
                     .map((atom) => ({
                       id: atom.id,
                       preview: firstLine(atom.content.trim() || "图片记录", 90),
