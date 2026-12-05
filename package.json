@@ -12,7 +12,7 @@
     "dev:api": "pnpm --filter @shiguang/api dev",
     "dev:web": "pnpm --filter @shiguang/web dev",
     "build": "pnpm --filter @shiguang/web build && pnpm --filter @shiguang/api build",
-    "deploy": "pnpm build && pnpm --filter @shiguang/api deploy",
+    "deploy": "pnpm build && pnpm --filter @shiguang/api run deploy",
     "typecheck": "pnpm -r typecheck",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
