@@ -679,29 +679,7 @@ export const CorridorPage = () => {
       </div>
 
       <div className="sticky bottom-24 z-30 mt-auto pt-6 md:bottom-4">
-        <div className="w-full rounded-[24px] border border-white/75 bg-white/90 p-2 shadow-float backdrop-blur-xl">
-          <Textarea
-            ref={inputRef}
-            value={text}
-            rows={1}
-            placeholder="此刻在想什么？"
-            className="max-h-44 min-h-10 resize-none overflow-hidden border-0 bg-transparent px-3 py-2 text-[14px] leading-6 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
-            onChange={(event) => setText(event.target.value)}
-            {...compositionProps}
-            onPaste={(event) => {
-              const file = [...event.clipboardData.files].find((item) =>
-                item.type.startsWith("image/"),
-              );
-              if (!file) return;
-              event.preventDefault();
-              void upload(file);
-            }}
-            onKeyDown={(event) => {
-              if (event.key !== "Enter" || event.shiftKey || isImeKeyEvent(event)) return;
-              event.preventDefault();
-              submitCapture();
-            }}
-          />
+        <div className="w-full rounded-[20px] border border-white/60 bg-white/80 p-1.5 shadow-float backdrop-blur-xl">
           {image && (
             <div className="relative mt-1 ml-1 inline-block">
               <img
@@ -721,38 +699,56 @@ export const CorridorPage = () => {
               </Button>
             </div>
           )}
-          <div className="flex items-center justify-between gap-2 px-2 pt-1">
-            <div className="flex items-center gap-1">
-              <input
-                ref={fileRef}
-                type="file"
-                accept="image/png,image/jpeg,image/webp,image/gif"
-                className="hidden"
-                onChange={(event) => void upload(event.target.files?.[0])}
-              />
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                aria-label="添加图片"
-                disabled={uploading}
-                onClick={() => fileRef.current?.click()}
-              >
-                {uploading ? (
-                  <Loader2 size={15} className="animate-spin" />
-                ) : (
-                  <ImagePlus size={15} />
-                )}
-              </Button>
-            </div>
+          <div className="flex items-end gap-1">
+            <input
+              ref={fileRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              className="hidden"
+              onChange={(event) => void upload(event.target.files?.[0])}
+            />
             <Button
               type="button"
-              size="sm"
+              variant="ghost"
+              size="icon-sm"
+              aria-label="添加图片"
+              disabled={uploading}
+              className="mb-0.5 rounded-full text-muted-foreground"
+              onClick={() => fileRef.current?.click()}
+            >
+              {uploading ? <Loader2 size={15} className="animate-spin" /> : <ImagePlus size={15} />}
+            </Button>
+            <Textarea
+              ref={inputRef}
+              value={text}
+              rows={1}
+              placeholder="此刻在想什么？"
+              className="max-h-44 min-h-9 flex-1 resize-none overflow-hidden border-0 bg-transparent px-2 py-1.5 text-[14px] leading-6 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
+              onChange={(event) => setText(event.target.value)}
+              {...compositionProps}
+              onPaste={(event) => {
+                const file = [...event.clipboardData.files].find((item) =>
+                  item.type.startsWith("image/"),
+                );
+                if (!file) return;
+                event.preventDefault();
+                void upload(file);
+              }}
+              onKeyDown={(event) => {
+                if (event.key !== "Enter" || event.shiftKey || isImeKeyEvent(event)) return;
+                event.preventDefault();
+                submitCapture();
+              }}
+            />
+            <Button
+              type="button"
+              size="icon-sm"
+              aria-label="记下"
               disabled={!canCapture}
               onClick={submitCapture}
-              className="gap-1"
+              className="mb-0.5 rounded-full"
             >
-              {capture.isPending ? <Spinner /> : <Check size={13} />} 记下
+              {capture.isPending ? <Spinner /> : <Send size={14} />}
             </Button>
           </div>
         </div>

@@ -84,7 +84,7 @@ const Splash = () => (
 const BootError = ({ onRetry }: { onRetry: () => void }) => (
   <div className="flex min-h-dvh flex-col items-center justify-center gap-4 px-6 text-center">
     <LogoMark size={36} />
-    <h1 className="text-base font-semibold text-heading">没能连接到时光服务</h1>
+    <h1 className="text-base font-medium text-heading">没能连接到时光服务</h1>
     <Button variant="secondary" onClick={onRetry}>
       重试
     </Button>
@@ -115,89 +115,92 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
   const isFeed = location.pathname === "/" || location.pathname === "/chat";
 
   return (
-    <div className="min-h-dvh">
-      <header className="sticky top-0 z-30 border-b border-border/60 bg-background/88 backdrop-blur-xl">
-        <div className="mx-auto flex h-12 w-full max-w-6xl items-center gap-2 px-4 md:px-6">
-          <Link to="/" className="shrink-0" aria-label="回到首页">
-            <Wordmark compact />
-          </Link>
-
-          <nav className="ml-5 hidden flex-1 items-center gap-0.5 md:flex" aria-label="主导航">
-            {NAV.map((item) => {
-              const active = item.match(location.pathname);
-              return (
-                <Link
-                  key={item.href}
-                  to={item.href}
-                  aria-current={active ? "page" : undefined}
-                  className={cn(
-                    "rounded-full px-3 py-1.5 text-[13px] transition-colors",
-                    active
-                      ? "bg-white text-heading shadow-soft"
-                      : "text-muted-foreground hover:bg-white/65 hover:text-foreground",
-                  )}
-                >
-                  {item.label}
-                </Link>
-              );
-            })}
-          </nav>
-
-          <div className="ml-auto flex items-center gap-2 md:ml-0">
-            <span className="inline-flex" title={online ? "实时连接正常" : "实时连接断开"}>
-              <StatusDot online={online} />
-            </span>
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  aria-label="账户与设置"
-                  className="rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-                >
-                  <Avatar className="size-7 ring-2 ring-white/60">
-                    <AvatarFallback className="text-[11px]">
-                      {companionName.slice(0, 1)}
-                    </AvatarFallback>
-                  </Avatar>
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="min-w-44">
-                <DropdownMenuLabel>{companionName}</DropdownMenuLabel>
-                <DropdownMenuItem onSelect={() => setSettingsOpen(true)}>
-                  <Settings /> 助手设置
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  variant="destructive"
-                  disabled={logout.isPending}
-                  onSelect={() => logout.mutate()}
-                >
-                  <LogOut /> 退出登录
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
-        </div>
-      </header>
-
-      <div className="mx-auto w-full max-w-6xl gap-5 px-4 sm:px-6 lg:grid lg:grid-cols-[minmax(0,1fr)_300px]">
+    <div className="min-h-dvh lg:p-3">
+      <div className="lg:grid lg:min-h-[calc(100dvh-24px)] lg:grid-cols-[minmax(0,1fr)_minmax(360px,34vw)] lg:gap-3">
         <main
           className={cn(
-            "mx-auto w-full max-w-3xl min-w-0 pt-5 md:pt-6 lg:mx-0 lg:max-w-none",
+            "min-w-0 px-4 sm:px-6 lg:px-0",
             isFeed ? "pb-48 md:pb-36" : "pb-16 md:pb-20",
           )}
         >
-          <div className="sr-only" aria-live="polite">
-            {activeItem.label}
-          </div>
-          <Suspense
-            fallback={
-              <div className="flex justify-center py-24">
-                <Spinner className="text-muted-foreground/50" />
+          <div className="mx-auto w-full max-w-[640px]">
+            <div className="flex items-center gap-2 pt-4 lg:pt-1">
+              <Link to="/" className="shrink-0" aria-label="回到首页">
+                <Wordmark compact />
+              </Link>
+
+              <nav
+                className="ml-2 hidden items-center rounded-full border border-white/45 bg-white/38 p-1 shadow-soft backdrop-blur-xl md:flex"
+                aria-label="主导航"
+              >
+                {NAV.map((item) => {
+                  const active = item.match(location.pathname);
+                  return (
+                    <Link
+                      key={item.href}
+                      to={item.href}
+                      aria-current={active ? "page" : undefined}
+                      className={cn(
+                        "rounded-full px-3 py-1.5 text-[12px] transition-colors",
+                        active
+                          ? "bg-white text-heading shadow-soft"
+                          : "text-muted-foreground hover:bg-white/60 hover:text-foreground",
+                      )}
+                    >
+                      {item.label}
+                    </Link>
+                  );
+                })}
+              </nav>
+
+              <div className="ml-auto flex items-center gap-2">
+                <span className="inline-flex" title={online ? "实时连接正常" : "实时连接断开"}>
+                  <StatusDot online={online} />
+                </span>
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      type="button"
+                      aria-label="账户与设置"
+                      className="rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+                    >
+                      <Avatar className="size-8 ring-2 ring-white/70">
+                        <AvatarFallback className="text-[11px]">
+                          {companionName.slice(0, 1)}
+                        </AvatarFallback>
+                      </Avatar>
+                    </button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="min-w-44">
+                    <DropdownMenuLabel>{companionName}</DropdownMenuLabel>
+                    <DropdownMenuItem onSelect={() => setSettingsOpen(true)}>
+                      <Settings /> 助手设置
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      variant="destructive"
+                      disabled={logout.isPending}
+                      onSelect={() => logout.mutate()}
+                    >
+                      <LogOut /> 退出登录
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
               </div>
-            }
-          >
-            <Outlet />
-          </Suspense>
+            </div>
+
+            <div className="sr-only" aria-live="polite">
+              {activeItem.label}
+            </div>
+            <Suspense
+              fallback={
+                <div className="flex justify-center py-24">
+                  <Spinner className="text-muted-foreground/50" />
+                </div>
+              }
+            >
+              <Outlet />
+            </Suspense>
+          </div>
         </main>
         <ContextPanel bootstrap={bootstrap} online={online} />
       </div>

@@ -334,30 +334,30 @@ export const ChatPage = () => {
               </Button>
             </div>
           )}
-          <div className="rounded-[24px] border border-white/75 bg-white/90 p-2 shadow-float backdrop-blur-xl">
-            <Textarea
-              ref={inputRef}
-              value={text}
-              rows={1}
-              placeholder={handoffItems.length > 0 ? "想聊什么？" : `和${companionName}说点什么…`}
-              className="max-h-40 min-h-10 resize-none overflow-hidden border-0 bg-transparent px-3 py-2 text-[14px] leading-6 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
-              onChange={(event) => setText(event.target.value)}
-              {...compositionProps}
-              onKeyDown={(event) => {
-                if (event.key !== "Enter" || event.shiftKey || isImeKeyEvent(event)) return;
-                event.preventDefault();
-                submit();
-              }}
-            />
-            <div className="flex justify-end px-2 pt-1">
+          <div className="rounded-[20px] border border-white/60 bg-white/80 p-1.5 shadow-float backdrop-blur-xl">
+            <div className="flex items-end gap-1">
+              <Textarea
+                ref={inputRef}
+                value={text}
+                rows={1}
+                placeholder={handoffItems.length > 0 ? "想聊什么？" : `和${companionName}聊天`}
+                className="max-h-40 min-h-9 flex-1 resize-none overflow-hidden border-0 bg-transparent px-3 py-1.5 text-[14px] leading-6 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
+                onChange={(event) => setText(event.target.value)}
+                {...compositionProps}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" || event.shiftKey || isImeKeyEvent(event)) return;
+                  event.preventDefault();
+                  submit();
+                }}
+              />
               <Button
-                size="icon"
-                className="size-9 rounded-full"
+                size="icon-sm"
+                className="mb-0.5 rounded-full"
                 aria-label="发送"
                 disabled={(!text.trim() && handoffItems.length === 0) || send.isPending}
                 onClick={submit}
               >
-                {send.isPending ? <Spinner /> : <Send size={15} />}
+                {send.isPending ? <Spinner /> : <Send size={14} />}
               </Button>
             </div>
           </div>

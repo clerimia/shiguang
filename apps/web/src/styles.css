@@ -8,13 +8,16 @@
   --radius: 0.875rem;
 
   /* Environment / surfaces — 低饱和蓝灰环境 + 半透明白玻璃 */
-  --background: #f3f7fb;
-  --background-gradient:
-    radial-gradient(58rem 36rem at 72% -14%, rgb(188 218 246 / 0.58), transparent 66%),
-    radial-gradient(52rem 38rem at 6% 108%, rgb(255 218 188 / 0.42), transparent 68%),
-    linear-gradient(180deg, #f3f8fc 0%, #f7f7f5 58%, #fbf3eb 100%);
-  --foreground: #303642;
-  --heading: #1c2330;
+  --background: #dddee3;
+  --background-gradient: linear-gradient(
+    145deg,
+    #e0e1e8 0%,
+    #d8dae1 35%,
+    #dddee3 65%,
+    #dbdce4 100%
+  );
+  --foreground: #3c3b41;
+  --heading: #2b2a31;
   --card: rgb(255 255 255 / 0.64);
   --card-foreground: #3c3b41;
   --popover: #fdfdfe;
@@ -24,7 +27,7 @@
   --secondary: rgb(52 52 81 / 0.07);
   --secondary-foreground: #3c3b41;
   --muted: rgb(52 52 81 / 0.045);
-  --muted-foreground: #626773;
+  --muted-foreground: #6e6d76;
   --accent: rgb(0 138 255 / 0.1);
   --accent-foreground: #0068c9;
   --destructive: #e5484d;
@@ -36,9 +39,9 @@
   --ring: rgb(60 59 65 / 0.26);
 
   /* 品牌与语义 */
-  --brand: #377ed7;
+  --brand: #008aff;
   --brand-foreground: #ffffff;
-  --brand-soft: #e9f3fd;
+  --brand-soft: #e6f4ff;
   --warm: #b8742a;
   --warm-soft: #f1e3cf;
   --warm-ink: #7a4c17;
@@ -51,8 +54,8 @@
   --info-soft: #e6f4ff;
 
   /* 玻璃与投影 */
-  --glass: rgb(255 255 255 / 0.76);
-  --glass-strong: rgb(255 255 255 / 0.92);
+  --glass: rgb(255 255 255 / 0.36);
+  --glass-strong: rgb(255 255 255 / 0.8);
   --glass-border: rgb(255 255 255 / 0.55);
   --overlay: rgb(45 45 52 / 0.26);
   --glass-shadow:
@@ -255,6 +258,16 @@
 }
 
 @layer components {
+  .panel-sky {
+    background: linear-gradient(
+      180deg,
+      rgb(172 205 236) 0%,
+      rgb(231 235 244) 61.54%,
+      rgb(255 221 185) 100%
+    );
+    border: 1px solid rgb(255 255 255 / 0.42);
+  }
+
   /* 漂浮层：面板、侧栏、顶栏 */
   .glass-panel {
     background: var(--glass);
