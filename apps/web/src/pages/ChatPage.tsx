@@ -65,6 +65,13 @@ export const ChatPage = () => {
 
   const companionName = bootstrap.data?.companion.name.trim() || "拾光";
 
+  useLayoutEffect(() => {
+    const element = inputRef.current;
+    if (!element) return;
+    element.style.height = "auto";
+    element.style.height = `${Math.min(Math.max(element.scrollHeight, 40), 160)}px`;
+  }, [text]);
+
   useEffect(() => {
     const params = new URLSearchParams(location.search);
     if (params.get("draft") !== "1") return;
@@ -218,7 +225,7 @@ export const ChatPage = () => {
   };
 
   return (
-    <div>
+    <div className="flex min-h-[calc(100dvh-18rem)] flex-col md:min-h-[calc(100dvh-14rem)]">
       <header className="mb-6 flex items-center gap-3">
         <LogoMark size={26} />
         <span className="text-[15px] font-semibold text-heading">{companionName}</span>
@@ -290,8 +297,8 @@ export const ChatPage = () => {
         )}
       </div>
 
-      <div className="fixed inset-x-0 bottom-24 z-30 px-4 sm:px-6 md:bottom-5">
-        <div className="relative mx-auto w-full max-w-[720px]">
+      <div className="sticky bottom-24 z-30 mt-auto pt-6 md:bottom-4">
+        <div className="relative w-full">
           {showJump && (
             <Button
               variant="secondary"
@@ -325,19 +332,19 @@ export const ChatPage = () => {
               </Button>
             </div>
           )}
-          <div className="glass-panel-strong rounded-[26px] p-2 shadow-float">
+          <div className="rounded-[24px] border border-white/75 bg-white/90 p-2 shadow-float backdrop-blur-xl">
             <Textarea
               ref={inputRef}
               value={text}
-              rows={2}
+              rows={1}
               placeholder={handoffItems.length > 0 ? "想聊什么？" : `和${companionName}说点什么…`}
-              className="max-h-40 min-h-14 resize-none border-0 bg-transparent px-3 py-2 text-[14px] leading-6 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
+              className="max-h-40 min-h-10 resize-none overflow-hidden border-0 bg-transparent px-3 py-2 text-[14px] leading-6 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
               onChange={(event) => setText(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-                  event.preventDefault();
-                  submit();
-                }
+                if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing)
+                  return;
+                event.preventDefault();
+                submit();
               }}
             />
             <div className="flex justify-end px-2 pt-1">

@@ -1,6 +1,22 @@
 import type { MemoryFile, MemoryRevision } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { BookOpen, Clock3, FileText, History, PenLine, Save, Trash2, X } from "lucide-react";
+import {
+  BookOpen,
+  Briefcase,
+  Clock3,
+  FileText,
+  FolderOpen,
+  GraduationCap,
+  HeartPulse,
+  History,
+  Home,
+  PenLine,
+  Plane,
+  Save,
+  Trash2,
+  Users,
+  X,
+} from "lucide-react";
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
@@ -13,6 +29,33 @@ import { cn, formatDateTime, shortPath, timeAgo } from "../lib/utils";
 
 const CORE_PATH = "MEMORY.md";
 const PROTECTED_PATHS = new Set([CORE_PATH, "instructions/instructions.md"]);
+
+const folderIcon = (name: string) => {
+  const key = name.toLowerCase();
+  if (/health|body|健康|身体/.test(key)) return HeartPulse;
+  if (/work|design|项目|工作|设计/.test(key)) return Briefcase;
+  if (/travel|trip|旅行|出行/.test(key)) return Plane;
+  if (/learn|study|学习|spanish/.test(key)) return GraduationCap;
+  if (/people|relation|关系|朋友/.test(key)) return Users;
+  if (/life|home|生活|家/.test(key)) return Home;
+  return FolderOpen;
+};
+
+const plainExcerpt = (value: string | undefined): string => {
+  if (!value?.trim()) return "还没有形成稳定摘要";
+  const plain = value
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/^[-*+]\s+/gm, "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[*_`>]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!plain || plain.includes("等待第一次整理") || plain.includes("尚未归纳")) {
+    return "开始记录后，这里会形成你的稳定摘要";
+  }
+  return plain.length > 150 ? `${plain.slice(0, 150)}…` : plain;
+};
 
 export const MemoriesPage = () => {
   const [params, setParams] = useSearchParams();
@@ -29,6 +72,10 @@ export const MemoriesPage = () => {
   const { toast } = useToast();
 
   const tree = useQuery({ queryKey: ["memories"], queryFn: api.memoryTree });
+  const coreMemory = useQuery({
+    queryKey: ["memory", CORE_PATH],
+    queryFn: () => api.memoryFile(CORE_PATH),
+  });
   const fileQuery = useQuery({
     queryKey: ["memory", path],
     queryFn: () => api.memoryFile(path),
@@ -84,19 +131,88 @@ export const MemoriesPage = () => {
   };
 
   const folders = tree.data?.folders ?? [];
+  const memoryFolders = folders.filter((folder) => folder.name !== "instructions");
 
   return (
     <div>
       <PageHeader title="活记忆" />
 
-      <div className="grid gap-8 md:grid-cols-[200px_minmax(0,1fr)]">
+      <section className="mb-5 rounded-[28px] border border-white/70 bg-white/68 p-5 shadow-soft backdrop-blur-xl">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <div className="text-[11px] font-medium tracking-[0.12em] text-accent-foreground uppercase">
+              我了解的你
+            </div>
+            <p className="mt-2 max-w-2xl text-[14px] leading-7 text-foreground/85">
+              {plainExcerpt(coreMemory.data?.content_md)}
+            </p>
+          </div>
+          {path !== CORE_PATH && (
+            <Button variant="secondary" size="sm" onClick={() => selectPath(CORE_PATH)}>
+              查看索引
+            </Button>
+          )}
+        </div>
+      </section>
+
+      {memoryFolders.length > 0 && (
+        <div className="mb-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+          {memoryFolders.map((folder) => {
+            const Icon = folderIcon(folder.name);
+            const firstPath = folder.files[0]?.path;
+            const active = folder.files.some((item) => item.path === path);
+            const latest = folder.files
+              .map((item) => item.updated_at)
+              .sort()
+              .at(-1);
+            return (
+              <button
+                key={folder.name}
+                type="button"
+                disabled={!firstPath}
+                className={cn(
+                  "rounded-[24px] border p-4 text-left shadow-soft backdrop-blur-xl transition-colors",
+                  active
+                    ? "border-brand/25 bg-brand-soft/75"
+                    : "border-white/70 bg-white/58 hover:bg-white/82",
+                )}
+                onClick={() => firstPath && selectPath(firstPath)}
+              >
+                <div className="flex items-center gap-3">
+                  <span className="flex size-10 items-center justify-center rounded-full bg-white/75 text-foreground/70">
+                    <Icon size={16} />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[14px] font-semibold text-heading">
+                      {folder.name}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-muted-foreground">
+                      {folder.files.length} 条{latest ? ` · ${timeAgo(latest)}` : ""}
+                    </div>
+                  </div>
+                </div>
+                <div className="mt-3 truncate text-[12px] text-muted-foreground">
+                  {folder.files
+                    .slice(0, 3)
+                    .map((item) => item.title)
+                    .join(" · ")}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      <div className="grid gap-5 md:grid-cols-[200px_minmax(0,1fr)]">
         <aside className="md:sticky md:top-20 md:self-start">
-          <div className="space-y-1">
+          <div className="space-y-1 rounded-[24px] border border-white/70 bg-white/52 p-2 shadow-soft backdrop-blur-xl">
             <button
               type="button"
               className={cn(
-                "flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-[13px] transition-colors",
-                path === CORE_PATH ? "text-heading" : "text-muted-foreground hover:text-foreground",
+                "flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] transition-colors",
+                path === CORE_PATH
+                  ? "bg-white text-heading shadow-soft"
+                  : "text-muted-foreground hover:bg-white/65 hover:text-foreground",
               )}
               onClick={() => selectPath(CORE_PATH)}
             >
@@ -120,10 +236,10 @@ export const MemoriesPage = () => {
                     key={item.path}
                     type="button"
                     className={cn(
-                      "flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-[13px] transition-colors",
+                      "flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] transition-colors",
                       path === item.path
-                        ? "text-heading"
-                        : "text-muted-foreground hover:text-foreground",
+                        ? "bg-white text-heading shadow-soft"
+                        : "text-muted-foreground hover:bg-white/65 hover:text-foreground",
                     )}
                     onClick={() => selectPath(item.path)}
                   >
@@ -136,7 +252,7 @@ export const MemoriesPage = () => {
           </div>
         </aside>
 
-        <section className="min-w-0">
+        <section className="min-w-0 rounded-[28px] border border-white/70 bg-white/58 p-5 shadow-soft backdrop-blur-xl">
           {fileQuery.isPending && (
             <div className="flex justify-center py-24">
               <Spinner className="text-muted-foreground/50" />

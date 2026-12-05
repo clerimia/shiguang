@@ -25,6 +25,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { CompanionDialog } from "./CompanionDialog";
+import { ContextPanel } from "./ContextPanel";
 import { useToast } from "./toast";
 import { LogoMark, Spinner, StatusDot, Wordmark } from "./ui";
 
@@ -115,13 +116,13 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
 
   return (
     <div className="min-h-dvh">
-      <header className="sticky top-0 z-30 bg-background/65 backdrop-blur-xl">
-        <div className="mx-auto flex h-14 w-full max-w-3xl items-center gap-2 px-4 md:px-6">
+      <header className="sticky top-0 z-30 border-b border-border/60 bg-background/88 backdrop-blur-xl">
+        <div className="mx-auto flex h-12 w-full max-w-6xl items-center gap-2 px-4 md:px-6">
           <Link to="/" className="shrink-0" aria-label="回到首页">
             <Wordmark compact />
           </Link>
 
-          <nav className="ml-4 hidden flex-1 items-center gap-1 md:flex" aria-label="主导航">
+          <nav className="ml-5 hidden flex-1 items-center gap-0.5 md:flex" aria-label="主导航">
             {NAV.map((item) => {
               const active = item.match(location.pathname);
               return (
@@ -130,10 +131,10 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
                   to={item.href}
                   aria-current={active ? "page" : undefined}
                   className={cn(
-                    "rounded-full px-3 py-2 text-[13px] transition-colors",
+                    "rounded-full px-3 py-1.5 text-[13px] transition-colors",
                     active
-                      ? "bg-white/80 text-heading shadow-soft"
-                      : "text-muted-foreground hover:bg-white/45 hover:text-foreground",
+                      ? "bg-white text-heading shadow-soft"
+                      : "text-muted-foreground hover:bg-white/65 hover:text-foreground",
                   )}
                 >
                   {item.label}
@@ -178,28 +179,31 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
         </div>
       </header>
 
-      <main
-        className={cn(
-          "mx-auto w-full max-w-3xl px-4 pt-8 sm:px-6 md:pt-10",
-          isFeed ? "pb-64 md:pb-52" : "pb-16 md:pb-20",
-        )}
-      >
-        <div className="sr-only" aria-live="polite">
-          {activeItem.label}
-        </div>
-        <Suspense
-          fallback={
-            <div className="flex justify-center py-24">
-              <Spinner className="text-muted-foreground/50" />
-            </div>
-          }
+      <div className="mx-auto w-full max-w-6xl gap-5 px-4 sm:px-6 lg:grid lg:grid-cols-[minmax(0,1fr)_300px]">
+        <main
+          className={cn(
+            "mx-auto w-full max-w-3xl min-w-0 pt-5 md:pt-6 lg:mx-0 lg:max-w-none",
+            isFeed ? "pb-48 md:pb-36" : "pb-16 md:pb-20",
+          )}
         >
-          <Outlet />
-        </Suspense>
-      </main>
+          <div className="sr-only" aria-live="polite">
+            {activeItem.label}
+          </div>
+          <Suspense
+            fallback={
+              <div className="flex justify-center py-24">
+                <Spinner className="text-muted-foreground/50" />
+              </div>
+            }
+          >
+            <Outlet />
+          </Suspense>
+        </main>
+        <ContextPanel bootstrap={bootstrap} online={online} />
+      </div>
 
       <nav className="safe-bottom fixed inset-x-3 bottom-3 z-30 md:hidden" aria-label="移动端导航">
-        <div className="glass-panel-strong flex items-center justify-around rounded-2xl px-1.5 py-1.5">
+        <div className="glass-panel-strong flex items-center justify-around rounded-full px-1.5 py-1.5">
           {NAV.map((item) => {
             const active = item.match(location.pathname);
             const Icon = item.icon;
@@ -209,8 +213,8 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
                 to={item.href}
                 aria-current={active ? "page" : undefined}
                 className={cn(
-                  "flex min-w-14 flex-col items-center gap-1 rounded-xl px-2 py-2 text-[11px] transition-colors",
-                  active ? "bg-white/80 text-heading shadow-soft" : "text-muted-foreground",
+                  "flex min-w-14 flex-col items-center gap-1 rounded-full px-2 py-1.5 text-[11px] transition-colors",
+                  active ? "bg-white text-heading shadow-soft" : "text-muted-foreground",
                 )}
               >
                 <Icon size={18} />

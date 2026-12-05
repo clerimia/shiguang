@@ -1,5 +1,11 @@
-import type { CorridorAtom } from "@shiguang/shared";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { CorridorAtom, CorridorListResponse } from "@shiguang/shared";
+import {
+  type InfiniteData,
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import {
   Check,
   ImagePlus,
@@ -40,23 +46,26 @@ interface UploadedImage {
   url: string;
 }
 
+type CorridorFeed = InfiniteData<CorridorListResponse, string | undefined>;
+type CaptureInput = { content: string; image: UploadedImage | null };
+
 const AtomBody = ({ atom }: { atom: CorridorAtom }) => (
   <>
     {atom.content && (
-      <p className="text-[15px] leading-7 whitespace-pre-wrap text-foreground/85">{atom.content}</p>
+      <p className="text-[15px] leading-6 whitespace-pre-wrap text-foreground/90">{atom.content}</p>
     )}
     {atom.image_url && (
       <a
         href={atom.image_url}
         target="_blank"
         rel="noreferrer"
-        className="mt-2 block overflow-hidden rounded-2xl border border-white/60 shadow-soft"
+        className="mt-2 block w-fit overflow-hidden rounded-xl border border-border/70 bg-white"
       >
         <img
           src={atom.image_url}
           alt="回廊图片"
           loading="lazy"
-          className="max-h-80 w-full object-cover"
+          className="max-h-64 max-w-full object-cover"
         />
       </a>
     )}
@@ -200,6 +209,13 @@ export const CorridorPage = () => {
     else localStorage.removeItem("shiguang:corridor-draft");
   }, [text]);
 
+  useLayoutEffect(() => {
+    const element = inputRef.current;
+    if (!element) return;
+    element.style.height = "auto";
+    element.style.height = `${Math.min(Math.max(element.scrollHeight, 40), 176)}px`;
+  }, [text]);
+
   const feed = useInfiniteQuery({
     queryKey: ["corridor", deferredSearch],
     queryFn: ({ pageParam }) =>
@@ -265,20 +281,59 @@ export const CorridorPage = () => {
   }, [selected.size, rootId]);
 
   const capture = useMutation({
-    mutationFn: () =>
+    mutationFn: (input: CaptureInput) =>
       api.createAtom({
-        content: text.trim(),
-        ...(image ? { image_r2_key: image.key } : {}),
+        content: input.content,
+        ...(input.image ? { image_r2_key: input.image.key } : {}),
         client_event_id: crypto.randomUUID(),
       }),
-    onSuccess: async () => {
+    onMutate: async (input) => {
+      const key = ["corridor", deferredSearch] as const;
+      await queryClient.cancelQueries({ queryKey: key });
+      const previous = queryClient.getQueryData<CorridorFeed>(key);
+      const now = new Date().toISOString();
+      const optimistic: CorridorAtom = {
+        id: `optimistic-${crypto.randomUUID()}`,
+        root_id: null,
+        content: input.content,
+        image_url: input.image?.url ?? null,
+        reply_count: 0,
+        is_handoff_linked: false,
+        created_at: now,
+        updated_at: now,
+      };
+      const matchesSearch =
+        !deferredSearch || input.content.toLowerCase().includes(deferredSearch.toLowerCase());
+      if (previous && matchesSearch) {
+        queryClient.setQueryData<CorridorFeed>(key, {
+          ...previous,
+          pages: previous.pages.map((page, index) =>
+            index === 0 ? { ...page, items: [optimistic, ...page.items] } : page,
+          ),
+        });
+      }
       setText("");
       setImage(null);
       localStorage.removeItem("shiguang:corridor-draft");
       stickRef.current = true;
+      inputRef.current?.focus();
+      return { previous, input };
+    },
+    onSuccess: async () => {
+      stickRef.current = true;
       await queryClient.invalidateQueries({ queryKey: ["corridor"] });
     },
-    onError: (error) => toast(error instanceof Error ? error.message : "记录失败", "error"),
+    onError: (error, _input, context) => {
+      const key = ["corridor", deferredSearch] as const;
+      if (context?.previous) queryClient.setQueryData(key, context.previous);
+      if (context?.input) {
+        setText((current) =>
+          current.trim() ? `${context.input.content}\n${current}` : context.input.content,
+        );
+        setImage((current) => current ?? context.input.image);
+      }
+      toast(error instanceof Error ? error.message : "记录失败", "error");
+    },
   });
 
   const queueHandoff = (items: PendingHandoffItem[]) => {
@@ -379,20 +434,25 @@ export const CorridorPage = () => {
 
   const canCapture = Boolean(text.trim() || image) && !capture.isPending && !uploading;
 
+  const submitCapture = () => {
+    if (!canCapture) return;
+    capture.mutate({ content: text.trim(), image });
+  };
+
   return (
-    <div>
-      <header className="mb-6 flex items-center gap-3">
-        <h1 className="text-[22px] leading-tight font-semibold tracking-[-0.02em] text-heading">
+    <div className="flex min-h-[calc(100dvh-18rem)] flex-col md:min-h-[calc(100dvh-14rem)]">
+      <header className="mb-3 flex items-center gap-3">
+        <h1 className="text-xl leading-tight font-semibold tracking-[-0.02em] text-heading">
           时光回廊
         </h1>
       </header>
 
-      <div className="mb-2 flex items-center gap-2 py-2">
-        <Search size={15} className="shrink-0 text-muted-foreground/50" />
+      <div className="mb-4 flex h-10 items-center gap-2 rounded-xl border border-input/80 bg-white/75 px-3 shadow-soft transition-colors focus-within:border-ring/40 focus-within:bg-white">
+        <Search size={15} className="shrink-0 text-muted-foreground/55" />
         <input
           value={search}
           placeholder="搜索回廊…"
-          className="w-full bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/50"
+          className="w-full bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/55"
           onChange={(event) => setSearch(event.target.value)}
         />
         {search && (
@@ -438,8 +498,8 @@ export const CorridorPage = () => {
 
         {groups.map((group) => (
           <section key={group.key}>
-            <div className="pt-6 pb-2">
-              <span className="text-[11px] font-medium tracking-[0.14em] text-muted-foreground/60 uppercase">
+            <div className="sticky top-12 z-10 -mx-2 bg-background/92 px-2 pt-4 pb-2 backdrop-blur-sm">
+              <span className="text-[11px] font-medium tracking-[0.12em] text-muted-foreground/70 uppercase">
                 {group.label}
               </span>
             </div>
@@ -448,8 +508,11 @@ export const CorridorPage = () => {
               const isEditing = editingId === atom.id;
               const isSelected = selected.has(atom.id);
               return (
-                <article key={atom.id} className="group flex gap-3 py-6">
-                  <div className="flex w-14 shrink-0 items-start gap-1 pt-1">
+                <article
+                  key={atom.id}
+                  className="group relative -mx-2 flex gap-3 rounded-xl px-2 py-2.5 transition-colors hover:bg-white/78"
+                >
+                  <div className="flex w-12 shrink-0 items-start gap-1 pt-0.5">
                     <button
                       type="button"
                       role="checkbox"
@@ -466,17 +529,21 @@ export const CorridorPage = () => {
                     >
                       <Check size={10} aria-hidden="true" />
                     </button>
-                    <div className="text-[11px] leading-4 text-muted-foreground/55 tabular-nums">
+                    <div className="pt-px text-[11px] leading-4 text-muted-foreground/60 tabular-nums">
                       {formatTime(atom.created_at)}
                     </div>
                   </div>
 
                   <div className="min-w-0 flex-1">
                     {atom.reply_count > 0 && (
-                      <div className="mb-2 inline-flex items-center gap-1.5 text-[11px] text-muted-foreground/60">
+                      <button
+                        type="button"
+                        className="mb-1 inline-flex items-center gap-1.5 rounded-full px-1.5 py-0.5 text-[11px] text-accent-foreground transition-colors hover:bg-brand-soft"
+                        onClick={() => navigate(`/corridor/${encodeURIComponent(atom.id)}`)}
+                      >
                         <MessageSquare size={11} />
                         {atom.reply_count} 条回复
-                      </div>
+                      </button>
                     )}
 
                     {isEditing ? (
@@ -515,20 +582,23 @@ export const CorridorPage = () => {
                     )}
 
                     {!isEditing && (
-                      <div className="reveal mt-2 flex items-center gap-1 text-muted-foreground">
+                      <div className="reveal absolute top-1 right-2 flex items-center gap-0.5 rounded-full border border-border/70 bg-white/95 px-1 py-0.5 text-muted-foreground shadow-soft">
                         <Button
                           variant="ghost"
-                          size="xs"
-                          className="text-muted-foreground"
+                          size="icon-xs"
+                          aria-label="回应"
+                          title="回应"
+                          className="quick-action size-6 text-muted-foreground"
                           onClick={() => navigate(`/corridor/${encodeURIComponent(atom.id)}`)}
                         >
-                          <MessageSquare size={12} />
-                          回应
+                          <MessageSquare size={13} />
                         </Button>
                         <Button
                           variant="ghost"
-                          size="xs"
-                          className="text-muted-foreground"
+                          size="icon-xs"
+                          aria-label="和拾光聊聊"
+                          title="和拾光聊聊"
+                          className="quick-action size-6 text-muted-foreground"
                           onClick={() =>
                             queueHandoff([
                               {
@@ -538,7 +608,7 @@ export const CorridorPage = () => {
                             ])
                           }
                         >
-                          <Sparkles size={11} /> 和拾光聊聊
+                          <Sparkles size={12} />
                         </Button>
                         <DropdownMenu>
                           <DropdownMenuTrigger asChild>
@@ -546,12 +616,25 @@ export const CorridorPage = () => {
                               variant="ghost"
                               size="icon-xs"
                               aria-label="更多操作"
-                              className="text-muted-foreground"
+                              title="更多操作"
+                              className="size-6 text-muted-foreground"
                             >
                               <MoreHorizontal size={14} />
                             </Button>
                           </DropdownMenuTrigger>
                           <DropdownMenuContent align="end">
+                            <DropdownMenuItem
+                              onSelect={() =>
+                                queueHandoff([
+                                  {
+                                    id: atom.id,
+                                    preview: firstLine(atom.content.trim() || "图片记录", 90),
+                                  },
+                                ])
+                              }
+                            >
+                              <Sparkles /> 和拾光聊聊
+                            </DropdownMenuItem>
                             <DropdownMenuItem
                               onSelect={() => {
                                 setEditingId(atom.id);
@@ -578,20 +661,27 @@ export const CorridorPage = () => {
         ))}
       </div>
 
-      <div className="fixed inset-x-0 bottom-24 z-30 px-4 sm:px-6 md:bottom-5">
-        <div className="glass-panel-strong mx-auto w-full max-w-[720px] rounded-[26px] p-2 shadow-float">
+      <div className="sticky bottom-24 z-30 mt-auto pt-6 md:bottom-4">
+        <div className="w-full rounded-[24px] border border-white/75 bg-white/90 p-2 shadow-float backdrop-blur-xl">
           <Textarea
             ref={inputRef}
             value={text}
-            rows={2}
+            rows={1}
             placeholder="此刻在想什么？"
-            className="max-h-44 min-h-14 resize-none border-0 bg-transparent px-3 py-2 text-[14px] leading-6 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
+            className="max-h-44 min-h-10 resize-none overflow-hidden border-0 bg-transparent px-3 py-2 text-[14px] leading-6 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
             onChange={(event) => setText(event.target.value)}
+            onPaste={(event) => {
+              const file = [...event.clipboardData.files].find((item) =>
+                item.type.startsWith("image/"),
+              );
+              if (!file) return;
+              event.preventDefault();
+              void upload(file);
+            }}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-                event.preventDefault();
-                if (canCapture) capture.mutate();
-              }
+              if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+              event.preventDefault();
+              submitCapture();
             }}
           />
           {image && (
@@ -641,7 +731,7 @@ export const CorridorPage = () => {
               type="button"
               size="sm"
               disabled={!canCapture}
-              onClick={() => capture.mutate()}
+              onClick={submitCapture}
               className="gap-1"
             >
               {capture.isPending ? <Spinner /> : <Check size={13} />} 记下
