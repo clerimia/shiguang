@@ -1,78 +1,89 @@
 import type { Bootstrap } from "@shiguang/shared";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   BookOpen,
-  ListChecks,
-  LogOut,
+  CalendarDays,
   MessageCircle,
-  Settings,
+  PanelRightClose,
   Sun,
-  Telescope,
 } from "lucide-react";
-import { Suspense, useState, type ComponentType } from "react";
+import { Suspense, useEffect, useMemo, useState, type ComponentType } from "react";
 import { Link, Navigate, Outlet, useLocation, useNavigate } from "react-router-dom";
-import { api } from "../lib/api";
 import { authErrorStatus, useBootstrap } from "../lib/auth";
-import { RealtimeProvider, useRealtime } from "../lib/realtime";
-import { cn } from "../lib/utils";
-import { Avatar, AvatarFallback } from "@/components/ui/avatar";
-import { Button } from "@/components/ui/button";
+import { RealtimeProvider } from "../lib/realtime";
 import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
+  DESKTOP_MEDIA_QUERY,
+  ShellActionsContext,
+  type ShellActions,
+} from "../lib/shell-actions";
+import { cn } from "../lib/utils";
+import { Button } from "@/components/ui/button";
+import { Resizable, ResizableHandle, ResizablePanel } from "@/components/ui/resizable";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { ChatPane } from "../pages/ChatPage";
+import { CorridorPage } from "../pages/CorridorPage";
 import { CompanionDialog } from "./CompanionDialog";
-import { useToast } from "./toast";
-import { LogoMark, Spinner, StatusDot, Wordmark } from "./ui";
+import { LogoMark, Spinner } from "./ui";
+
+type PanelTabKey = "briefing" | "corridor" | "memories";
 
 interface NavItem {
+  key: "chat" | PanelTabKey;
   href: string;
   label: string;
-  shortLabel: string;
   icon: ComponentType<{ size?: number; strokeWidth?: number; className?: string }>;
   match: (path: string) => boolean;
 }
 
-const NAV: NavItem[] = [
+const PANEL_TABS: Array<NavItem & { key: PanelTabKey }> = [
   {
+    key: "briefing",
+    href: "/briefing",
+    label: "简报",
+    icon: CalendarDays,
+    match: (path) => path.startsWith("/briefing"),
+  },
+  {
+    key: "corridor",
     href: "/",
-    label: "时光回廊",
-    shortLabel: "回廊",
+    label: "回廊",
     icon: Sun,
     match: (path) => path === "/" || path.startsWith("/corridor"),
   },
   {
-    href: "/chat",
-    label: "主对话",
-    shortLabel: "对话",
-    icon: MessageCircle,
-    match: (path) => path === "/chat",
-  },
-  {
-    href: "/tasks",
-    label: "任务",
-    shortLabel: "任务",
-    icon: ListChecks,
-    match: (path) => path.startsWith("/tasks"),
-  },
-  {
+    key: "memories",
     href: "/memories",
-    label: "活记忆",
-    shortLabel: "记忆",
+    label: "记忆",
     icon: BookOpen,
     match: (path) => path.startsWith("/memories"),
   },
-  {
-    href: "/inspector",
-    label: "透明视界",
-    shortLabel: "视界",
-    icon: Telescope,
-    match: (path) => path.startsWith("/inspector"),
-  },
 ];
+
+const MOBILE_NAV: NavItem[] = [
+  {
+    key: "chat",
+    href: "/chat",
+    label: "聊天",
+    icon: MessageCircle,
+    match: (path) => path === "/chat",
+  },
+  ...PANEL_TABS,
+];
+
+const useIsDesktop = (): boolean => {
+  const [desktop, setDesktop] = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia(DESKTOP_MEDIA_QUERY).matches : true,
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia(DESKTOP_MEDIA_QUERY);
+    const onChange = () => setDesktop(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  return desktop;
+};
 
 const Splash = () => (
   <div className="flex min-h-dvh items-center justify-center">
@@ -83,7 +94,7 @@ const Splash = () => (
 const BootError = ({ onRetry }: { onRetry: () => void }) => (
   <div className="flex min-h-dvh flex-col items-center justify-center gap-4 px-6 text-center">
     <LogoMark size={36} />
-    <h1 className="text-base font-semibold text-heading">没能连接到时光服务</h1>
+    <h1 className="text-base font-medium text-heading">没能连接到时光服务</h1>
     <Button variant="secondary" onClick={onRetry}>
       重试
     </Button>
@@ -94,149 +105,199 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
   const location = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { toast } = useToast();
-  const realtime = useRealtime();
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const isDesktop = useIsDesktop();
   const [onboardingOpen, setOnboardingOpen] = useState(bootstrap.needs_onboarding);
+  const [panelCollapsed, setPanelCollapsed] = useState(false);
 
-  const logout = useMutation({
-    mutationFn: api.logout,
-    onSuccess: () => {
-      queryClient.clear();
-      navigate("/login", { replace: true });
-    },
-    onError: () => toast("退出失败，请重试", "error"),
-  });
+  const isChatRoute = location.pathname === "/chat";
+  const isSettingsRoute = location.pathname.startsWith("/settings");
 
-  const companionName = bootstrap.companion.name.trim() || "未命名助手";
-  const online = realtime.status === "online";
-  const activeItem = NAV.find((item) => item.match(location.pathname)) ?? NAV[0]!;
-  const isFeed = location.pathname === "/" || location.pathname === "/chat";
+  const activePanelTab = isDesktop && isChatRoute
+    ? "corridor"
+    : (PANEL_TABS.find((item) => item.match(location.pathname))?.key ?? "");
+  const activeMobileNav =
+    MOBILE_NAV.find((item) => item.match(location.pathname)) ?? MOBILE_NAV[0]!;
+
+  const shellActions = useMemo<ShellActions>(
+    () => ({
+      openSettings: () => {
+        setPanelCollapsed(false);
+        const existingFrom =
+          location.state && typeof location.state === "object" && "from" in location.state
+            ? (location.state as { from?: unknown }).from
+            : undefined;
+        const from = isSettingsRoute
+          ? typeof existingFrom === "string" &&
+            existingFrom.startsWith("/") &&
+            !existingFrom.startsWith("/settings")
+            ? existingFrom
+            : isDesktop
+              ? "/"
+              : "/chat"
+          : isDesktop && isChatRoute
+            ? "/"
+            : `${location.pathname}${location.search}`;
+        navigate("/settings", { state: { from } });
+      },
+      openProfile: () => {
+        setPanelCollapsed(false);
+        navigate("/tasks");
+      },
+      openRightPanel: () => setPanelCollapsed(false),
+      panelCollapsed,
+      setPanelCollapsed,
+      isDesktop,
+    }),
+    [
+      navigate,
+      panelCollapsed,
+      isDesktop,
+      isSettingsRoute,
+      isChatRoute,
+      location.pathname,
+      location.search,
+      location.state,
+    ],
+  );
+
+  const rightContent = (
+    <Suspense
+      fallback={
+        <div className="flex h-full items-center justify-center py-24">
+          <Spinner className="text-muted-foreground/50" />
+        </div>
+      }
+    >
+      {isDesktop && isChatRoute ? <CorridorPage /> : <Outlet />}
+    </Suspense>
+  );
 
   return (
-    <div className="min-h-dvh">
-      <header className="sticky top-0 z-30 bg-background/65 backdrop-blur-xl">
-        <div className="mx-auto flex h-14 w-full max-w-3xl items-center gap-2 px-4 md:px-6">
-          <Link to="/" className="shrink-0" aria-label="回到首页">
-            <Wordmark compact />
-          </Link>
-
-          <nav className="ml-4 hidden flex-1 items-center gap-1 md:flex" aria-label="主导航">
-            {NAV.map((item) => {
-              const active = item.match(location.pathname);
-              return (
-                <Link
-                  key={item.href}
-                  to={item.href}
-                  aria-current={active ? "page" : undefined}
-                  className={cn(
-                    "rounded-full px-3 py-2 text-[13px] transition-colors",
-                    active
-                      ? "bg-white/80 text-heading shadow-soft"
-                      : "text-muted-foreground hover:bg-white/45 hover:text-foreground",
-                  )}
-                >
-                  {item.label}
-                </Link>
-              );
-            })}
-          </nav>
-
-          <div className="ml-auto flex items-center gap-2 md:ml-0">
-            <span className="inline-flex" title={online ? "实时连接正常" : "实时连接断开"}>
-              <StatusDot online={online} />
-            </span>
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  aria-label="账户与设置"
-                  className="rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-                >
-                  <Avatar className="size-7 ring-2 ring-white/60">
-                    <AvatarFallback className="text-[11px]">
-                      {companionName.slice(0, 1)}
-                    </AvatarFallback>
-                  </Avatar>
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="min-w-44">
-                <DropdownMenuLabel>{companionName}</DropdownMenuLabel>
-                <DropdownMenuItem onSelect={() => setSettingsOpen(true)}>
-                  <Settings /> 助手设置
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  variant="destructive"
-                  disabled={logout.isPending}
-                  onSelect={() => logout.mutate()}
-                >
-                  <LogOut /> 退出登录
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
-        </div>
-      </header>
-
-      <main
-        className={cn(
-          "mx-auto w-full max-w-3xl px-4 pt-8 sm:px-6 md:pt-10",
-          isFeed ? "pb-64 md:pb-52" : "pb-16 md:pb-20",
-        )}
-      >
-        <div className="sr-only" aria-live="polite">
-          {activeItem.label}
-        </div>
-        <Suspense
-          fallback={
-            <div className="flex justify-center py-24">
-              <Spinner className="text-muted-foreground/50" />
-            </div>
-          }
-        >
-          <Outlet />
-        </Suspense>
-      </main>
-
-      <nav className="safe-bottom fixed inset-x-3 bottom-3 z-30 md:hidden" aria-label="移动端导航">
-        <div className="glass-panel-strong flex items-center justify-around rounded-2xl px-1.5 py-1.5">
-          {NAV.map((item) => {
-            const active = item.match(location.pathname);
-            const Icon = item.icon;
-            return (
-              <Link
-                key={item.href}
-                to={item.href}
-                aria-current={active ? "page" : undefined}
-                className={cn(
-                  "flex min-w-14 flex-col items-center gap-1 rounded-xl px-2 py-2 text-[11px] transition-colors",
-                  active ? "bg-white/80 text-heading shadow-soft" : "text-muted-foreground",
-                )}
+    <ShellActionsContext.Provider value={shellActions}>
+      <div className="h-dvh overflow-hidden">
+        {isDesktop ? (
+          <div className="h-full p-3">
+            {panelCollapsed ? (
+              <div className="h-full min-h-0">
+                <ChatPane />
+              </div>
+            ) : (
+              <Resizable
+                autoSaveId="shiguang-desktop-shell"
+                orientation="horizontal"
+                className="h-full"
               >
-                <Icon size={18} />
-                <span>{item.shortLabel}</span>
-              </Link>
-            );
-          })}
-        </div>
-      </nav>
+                <ResizablePanel id="chat-pane" defaultSize={46} minSize="380px" maxSize="65%">
+                  <div className="h-full min-h-0">
+                    <ChatPane />
+                  </div>
+                </ResizablePanel>
 
-      <CompanionDialog
-        open={settingsOpen}
-        mode="settings"
-        companion={bootstrap.companion}
-        onClose={() => setSettingsOpen(false)}
-      />
-      <CompanionDialog
-        open={onboardingOpen && bootstrap.needs_onboarding}
-        mode="onboarding"
-        companion={bootstrap.companion}
-        onClose={() => {
-          setOnboardingOpen(false);
-          void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
-        }}
-      />
-    </div>
+                <ResizableHandle />
+
+                <ResizablePanel id="context-pane" defaultSize={54} minSize="360px">
+                  <section
+                    aria-label="上下文面板"
+                    className={cn(
+                      "relative flex h-full min-h-0 flex-col overflow-hidden rounded-[20px] border border-glass-border shadow-glass",
+                      isSettingsRoute ? "bg-modal-surface" : "today-panel",
+                    )}
+                  >
+                    {!isSettingsRoute && (
+                      <header className="relative z-20 flex shrink-0 items-center justify-center px-4 pt-3 pb-2">
+                        <Tabs
+                          value={activePanelTab}
+                          onValueChange={(next) => {
+                            const target = PANEL_TABS.find((item) => item.key === next);
+                            if (target) navigate(target.href);
+                          }}
+                        >
+                          <TabsList aria-label="面板切换">
+                            {PANEL_TABS.map((item) => (
+                              <TabsTrigger key={item.key} value={item.key}>
+                                {item.label}
+                              </TabsTrigger>
+                            ))}
+                          </TabsList>
+                        </Tabs>
+                        <button
+                          type="button"
+                          aria-label="收起右侧面板"
+                          onClick={() => setPanelCollapsed(true)}
+                          className="absolute right-4 flex size-8 items-center justify-center rounded-full border border-glass-border bg-white/75 text-foreground/75 shadow-soft backdrop-blur-md transition-colors hover:bg-white hover:text-heading"
+                        >
+                          <PanelRightClose size={15} />
+                        </button>
+                      </header>
+                    )}
+                    <main className="min-h-0 min-w-0 flex-1 overflow-hidden">
+                      <div className="sr-only" aria-live="polite">
+                        {PANEL_TABS.find((t) => t.key === activePanelTab)?.label ?? "详情"}
+                      </div>
+                      {rightContent}
+                    </main>
+                  </section>
+                </ResizablePanel>
+              </Resizable>
+            )}
+          </div>
+        ) : (
+          <div className="relative flex h-full flex-col overflow-hidden">
+            <main
+              className={cn(
+                "min-h-0 min-w-0 flex-1 overflow-hidden",
+                isSettingsRoute
+                  ? "bg-modal-surface"
+                  : !isChatRoute && "today-panel rounded-none",
+              )}
+            >
+              <div className="sr-only" aria-live="polite">
+                {activeMobileNav.label}
+              </div>
+              {rightContent}
+            </main>
+
+            {!isSettingsRoute && (
+              <nav
+                className="safe-bottom pointer-events-none absolute inset-x-0 bottom-0 z-30 px-3 sm:px-4"
+                aria-label="移动端导航"
+              >
+                <div className="floating-island single-col pointer-events-auto flex items-center justify-around rounded-full p-1">
+                  {MOBILE_NAV.map((item) => {
+                    const active = item.match(location.pathname);
+                    const Icon = item.icon;
+                    return (
+                      <Link
+                        key={item.href}
+                        to={item.href}
+                        aria-current={active ? "page" : undefined}
+                        className={cn(
+                          "flex min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-full px-2 py-1.5 text-[11px] font-medium transition-colors",
+                          active ? "bg-secondary/90 text-heading" : "text-muted-foreground",
+                        )}
+                      >
+                        <Icon size={18} />
+                        <span className="max-w-full truncate">{item.label}</span>
+                      </Link>
+                    );
+                  })}
+                </div>
+              </nav>
+            )}
+          </div>
+        )}
+
+        <CompanionDialog
+          open={onboardingOpen && bootstrap.needs_onboarding}
+          mode="onboarding"
+          companion={bootstrap.companion}
+          onClose={() => {
+            setOnboardingOpen(false);
+            void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
+          }}
+        />
+      </div>
+    </ShellActionsContext.Provider>
   );
 };
 

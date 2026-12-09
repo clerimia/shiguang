@@ -417,6 +417,29 @@ const MIGRATIONS: Migration[] = [
       );
     }
   },
+  (sql) => {
+    sql.exec(
+      `CREATE TABLE IF NOT EXISTS daily_briefings (
+        date TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        sections_json TEXT NOT NULL DEFAULT '[]',
+        highlights_json TEXT NOT NULL DEFAULT '[]',
+        pending_reminders_json TEXT NOT NULL DEFAULT '[]',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`,
+    );
+    sql.exec(
+      `CREATE TABLE IF NOT EXISTS companion_diaries (
+        date TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        content_md TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`,
+    );
+  },
 ];
 
 export const migrate = (sql: SqlStorage): void => {

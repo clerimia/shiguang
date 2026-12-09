@@ -1,8 +1,12 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearPendingHandoff,
+  consumeChatDraft,
+  emitChatDraft,
   mergePendingHandoff,
   readPendingHandoff,
+  subscribeChatDraft,
+  subscribePendingHandoff,
   writePendingHandoff,
   type PendingHandoffItem,
 } from "../lib/handoff";
@@ -42,5 +46,24 @@ describe("pending handoff", () => {
     expect(readPendingHandoff()).toEqual([]);
     sessionStorage.setItem("shiguang:pending-handoff", JSON.stringify([{ id: 1 }]));
     expect(readPendingHandoff()).toEqual([]);
+  });
+
+  it("notifies handoff and draft subscribers", () => {
+    const onHandoff = vi.fn();
+    const onDraft = vi.fn();
+    const unsubHandoff = subscribePendingHandoff(onHandoff);
+    const unsubDraft = subscribeChatDraft(onDraft);
+
+    writePendingHandoff([item("x")]);
+    clearPendingHandoff();
+    emitChatDraft("整理一下今天的安排");
+
+    expect(onHandoff).toHaveBeenCalledTimes(2);
+    expect(onDraft).toHaveBeenCalledWith("整理一下今天的安排");
+    expect(consumeChatDraft()).toBe("整理一下今天的安排");
+    expect(consumeChatDraft()).toBeNull();
+
+    unsubHandoff();
+    unsubDraft();
   });
 });

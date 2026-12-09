@@ -5,6 +5,7 @@ import { requireAuth, securityHeaders } from "./middleware";
 import { authRoutes } from "./routes/auth";
 import { chatRoutes } from "./routes/chat";
 import { corridorRoutes } from "./routes/corridor";
+import { dailyRoutes } from "./routes/daily";
 import { inspectorRoutes } from "./routes/inspector";
 import { mediaRoutes } from "./routes/media";
 import { memoryRoutes } from "./routes/memories";
@@ -19,6 +20,7 @@ app.use("/ws", requireAuth);
 
 app.route("/", authRoutes);
 app.route("/", corridorRoutes);
+app.route("/", dailyRoutes);
 app.route("/", chatRoutes);
 app.route("/", taskRoutes);
 app.route("/", memoryRoutes);

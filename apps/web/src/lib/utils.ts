@@ -165,5 +165,77 @@ export const sourceLabel = (source: string): string => {
 
 export const shortPath = (path: string): string => path.replace(/\.md$/, "");
 
+export const formatCompanionSince = (iso: string): string => {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "—";
+  return `${date.getFullYear()} 年 ${date.getMonth() + 1} 月 ${date.getDate()} 日`;
+};
+
+export type TimeBucketKey = "today" | "yesterday" | "week" | "earlier";
+
+const TIME_BUCKET_LABEL: Record<TimeBucketKey, string> = {
+  today: "今天",
+  yesterday: "昨天",
+  week: "近 7 天",
+  earlier: "更早",
+};
+
+const TIME_BUCKET_ORDER: TimeBucketKey[] = ["today", "yesterday", "week", "earlier"];
+
+export const groupByTimeBucket = <T>(
+  items: T[],
+  getIso: (item: T) => string,
+  now = Date.now(),
+): Array<{ key: TimeBucketKey; label: string; items: T[] }> => {
+  const todayDate = new Date(now);
+  const startOfToday = new Date(
+    todayDate.getFullYear(),
+    todayDate.getMonth(),
+    todayDate.getDate(),
+  ).getTime();
+  const startOfYesterday = startOfToday - 86_400_000;
+  const startOfWeek = startOfToday - 6 * 86_400_000;
+
+  const buckets = new Map<TimeBucketKey, T[]>(TIME_BUCKET_ORDER.map((key) => [key, []]));
+  for (const item of items) {
+    const time = Date.parse(getIso(item));
+    const bucket: TimeBucketKey =
+      Number.isNaN(time) || time < startOfWeek
+        ? "earlier"
+        : time >= startOfToday
+          ? "today"
+          : time >= startOfYesterday
+            ? "yesterday"
+            : "week";
+    buckets.get(bucket)?.push(item);
+  }
+
+  return TIME_BUCKET_ORDER.flatMap((key) => {
+    const list = buckets.get(key) ?? [];
+    return list.length > 0 ? [{ key, label: TIME_BUCKET_LABEL[key], items: list }] : [];
+  });
+};
+
+export const stripMarkdownPreview = (md: string, limit = 180): string => {
+  const cleaned = md
+    .replaceAll(/```[\s\S]*?```/g, " ")
+    .split("\n")
+    .map((line) =>
+      line
+        .replace(/^\s{0,3}#{1,6}\s+/, "")
+        .replace(/^\s*>\s?/, "")
+        .replace(/^\s*[-*+]\s+/, "")
+        .replace(/^\s*\d+\.\s+/, "")
+        .replaceAll(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+        .replaceAll(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+        .replaceAll(/[*_`~]/g, "")
+        .trim(),
+    )
+    .filter(Boolean)
+    .join("\n");
+  if (cleaned.length <= limit) return cleaned;
+  return `${cleaned.slice(0, limit - 1).trimEnd()}…`;
+};
+
 export const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));

@@ -3,9 +3,11 @@ import type {
   AcceptedResponse,
   ApprovalResolveRequest,
   Bootstrap,
+  BriefingListResponse,
   ChatHistoryResponse,
   ChatSendRequest,
   Companion,
+  CompanionDiary,
   CompanionUpdate,
   CorridorAtom,
   CorridorListResponse,
@@ -13,6 +15,9 @@ import type {
   CostTier,
   CreateAtomRequest,
   CreateTaskRequest,
+  DailyBriefing,
+  DiaryListResponse,
+  DiaryUpdateRequest,
   InspectorOverview,
   MemoryFile,
   MemorySaveRequest,
@@ -37,6 +42,7 @@ import type {
 } from "@shiguang/shared";
 import { newId, toIso } from "@shiguang/shared";
 import type { DreamingInput, DreamingResult } from "../agent/dreaming";
+import { generateCompanionDiary, generateDailyBriefing } from "../agent/daily";
 import { reflectDreaming } from "../agent/dreaming";
 import { createLlm } from "../agent/llm";
 import { COST_BUDGETS, modelNameFor, profileFor } from "../agent/profile";
@@ -54,7 +60,7 @@ import type { Env } from "../env";
 import { nextRunAt } from "../lib/cron";
 import { ApiError, conflict } from "../lib/errors";
 import { safeMemoryPath, truncate } from "../lib/text";
-import { nextDailyAt } from "../lib/time";
+import { nextDailyAt, localDateKey } from "../lib/time";
 import { sendEmail } from "../services/email";
 import { fetchPageText, searchWeb } from "../services/web";
 import { migrate, isFtsVirtual, seedDatabase } from "./schema";
@@ -77,6 +83,14 @@ import {
   markHandedOff,
   updateAtom,
 } from "./repos/corridor";
+import {
+  getDiary,
+  listBriefings as listBriefingRows,
+  listDiaries as listDiaryRows,
+  updateDiary,
+  upsertBriefing,
+  upsertDiary,
+} from "./repos/daily";
 import {
   countPendingEvents,
   dropPendingEvents,
@@ -294,6 +308,92 @@ export class UserHub extends DurableObject<Env> {
       }
     }
     return this.readProfileSettings();
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Daily briefings & companion diaries                              */
+  /* ---------------------------------------------------------------- */
+
+  async listBriefings(): Promise<BriefingListResponse> {
+    await this.ready;
+    const companion = getCompanion(this.sql);
+    const preference = getSetting(this.sql, "briefing_preference") ?? "";
+    const items = listBriefingRows(this.sql, 14);
+    return {
+      briefing_time: companion.briefing_time,
+      preference,
+      items,
+    };
+  }
+
+  async updateBriefingPreference(preference: string): Promise<{ preference: string }> {
+    await this.ready;
+    setSetting(this.sql, "briefing_preference", preference, Date.now());
+    return { preference };
+  }
+
+  async generateBriefing(date?: string): Promise<{ briefing: DailyBriefing }> {
+    await this.ready;
+    const now = Date.now();
+    const targetDate = date ?? localDateKey(this.timezone, now);
+    const companion = getCompanion(this.sql);
+    const preference = getSetting(this.sql, "briefing_preference") ?? "";
+    const recentAtoms = listAtoms(this.sql, { limit: 25, ftsVirtual: this.ftsVirtual }).items;
+    const tasks = listTasks(this.sql);
+    const routines = listRoutines(this.sql);
+    const memoryIndex = getMemoryFile(this.sql, MEMORY_INDEX_PATH)?.content_md ?? "";
+    const llm = createLlm(this.env);
+    const generated = await generateDailyBriefing(llm, {
+      date: targetDate,
+      companionName: companion.name.trim() || "拾光",
+      focusAreas: companion.focus_areas,
+      preference,
+      recentAtoms,
+      tasks,
+      routines,
+      memoryIndex,
+    });
+    const briefing = upsertBriefing(this.sql, generated, now);
+    return { briefing };
+  }
+
+  async listDiaries(): Promise<DiaryListResponse> {
+    await this.ready;
+    return { items: listDiaryRows(this.sql, 30) };
+  }
+
+  async readDiary(date: string): Promise<CompanionDiary | null> {
+    await this.ready;
+    return getDiary(this.sql, date);
+  }
+
+  async generateDiary(date?: string): Promise<{ diary: CompanionDiary }> {
+    await this.ready;
+    const now = Date.now();
+    const targetDate = date ?? localDateKey(this.timezone, now);
+    const companion = getCompanion(this.sql);
+    const recentAtoms = listAtoms(this.sql, { limit: 30, ftsVirtual: this.ftsVirtual }).items;
+    const chatUserMessages = listUserMessages(this.sql, "main", null, 30);
+    const chatOutboxMessages = listTimeline(this.sql, null, 30);
+    const tasks = listTasks(this.sql);
+    const memoryIndex = getMemoryFile(this.sql, MEMORY_INDEX_PATH)?.content_md ?? "";
+    const llm = createLlm(this.env);
+    const generated = await generateCompanionDiary(llm, {
+      date: targetDate,
+      companionName: companion.name.trim() || "拾光",
+      recentAtoms,
+      chatUserMessages,
+      chatOutboxMessages,
+      tasks,
+      memoryIndex,
+    });
+    const diary = upsertDiary(this.sql, generated, now);
+    return { diary };
+  }
+
+  async saveDiary(date: string, patch: DiaryUpdateRequest): Promise<CompanionDiary | null> {
+    await this.ready;
+    return updateDiary(this.sql, date, patch, Date.now());
   }
 
   /* ---------------------------------------------------------------- */
@@ -982,6 +1082,30 @@ export class UserHub extends DurableObject<Env> {
       console.warn("[shiguang] dreaming skipped conflicting memory files", conflicts);
     }
     if (result.briefing) {
+      const normalizedDate = /^\d{4}-\d{2}-\d{2}$/.test(result.briefing.date)
+        ? result.briefing.date
+        : localDateKey(this.timezone, now);
+      upsertBriefing(
+        this.sql,
+        {
+          date: normalizedDate,
+          title: "早间简报",
+          summary: result.briefing.highlights[0] ?? "",
+          sections: [
+            {
+              tag: "今日要点",
+              title: result.briefing.highlights[0] ?? "早间简报",
+              items: result.briefing.highlights.map((item) => ({ title: item })),
+              ...(result.briefing.pending_reminders[0]?.suggested_prompt
+                ? { suggested_prompt: result.briefing.pending_reminders[0].suggested_prompt }
+                : {}),
+            },
+          ],
+          highlights: result.briefing.highlights,
+          pending_reminders: result.briefing.pending_reminders,
+        },
+        now,
+      );
       this.postMessage({
         channel: "chat",
         parts: [{ type: "briefing", ...result.briefing }],

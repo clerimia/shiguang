@@ -4,8 +4,12 @@ import { Navigate, useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
 import { useBootstrap } from "../lib/auth";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  PasswordInput,
+  PasswordInputControl,
+  PasswordInputToggle,
+} from "@/components/ui/password-input";
 import { Spinner, Wordmark } from "../components/ui";
 
 export const LoginPage = () => {
@@ -29,7 +33,7 @@ export const LoginPage = () => {
       <div className="w-full max-w-sm">
         <Wordmark />
         <form
-          className="mt-10"
+          className="mt-8"
           onSubmit={(event) => {
             event.preventDefault();
             if (passcode.trim()) login.mutate();
@@ -38,18 +42,22 @@ export const LoginPage = () => {
           <Label htmlFor="passcode" className="mb-2">
             登录口令
           </Label>
-          <Input
-            id="passcode"
-            type="password"
-            autoFocus
-            autoComplete="current-password"
-            className="h-11 bg-white/70 text-base tracking-[0.2em]"
-            placeholder="••••••••"
+          <PasswordInput
             value={passcode}
-            onChange={(event) => setPasscode(event.target.value)}
-          />
+            autoComplete="current-password"
+            className="h-11 bg-white/80 text-base"
+            onValueChange={setPasscode}
+          >
+            <PasswordInputControl
+              id="passcode"
+              autoFocus
+              placeholder="••••••••"
+              className="tracking-[0.2em]"
+            />
+            <PasswordInputToggle />
+          </PasswordInput>
           {login.isError && (
-            <p className="mt-2 text-[13px] text-destructive">
+            <p className="mt-2 text-xs text-destructive">
               {login.error instanceof Error ? login.error.message : "登录失败"}
             </p>
           )}

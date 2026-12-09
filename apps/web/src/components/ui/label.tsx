@@ -1,13 +1,12 @@
-import * as React from "react";
-import * as LabelPrimitive from "@radix-ui/react-label";
+import { Label as BaseLabel } from "@ui-sdk/react/label";
+import type * as React from "react";
 import { cn } from "@/lib/utils";
 
-function Label({ className, ...props }: React.ComponentProps<typeof LabelPrimitive.Root>) {
+function Label({ className, ...props }: React.ComponentProps<typeof BaseLabel>) {
   return (
-    <LabelPrimitive.Root
-      data-slot="label"
+    <BaseLabel
       className={cn(
-        "flex items-center gap-2 text-xs leading-none font-medium text-foreground/75 select-none group-data-[disabled=true]:pointer-events-none group-data-[disabled=true]:opacity-50 peer-disabled:cursor-not-allowed peer-disabled:opacity-50",
+        "flex items-center gap-2 text-[12px] leading-4 font-medium text-foreground/80 select-none peer-disabled:cursor-not-allowed peer-disabled:opacity-45",
         className,
       )}
       {...props}

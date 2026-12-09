@@ -3,7 +3,7 @@
 拾光（ShiGuang）的 **agent 索引**。先读这一页，再按链接进入具体文档；这里不重复细节。
 
 - 产品：单人、常驻、零打扰的个人智能体；回廊捕获 → 主对话 / 任务 → 记忆 → 透明视界。
-- 技术：pnpm monorepo；React 19 + Vite + Tailwind 4 + shadcn/ui；Cloudflare Worker + Durable Object（SQLite）+ 可选 Workflows；Zod 共享契约。
+- 技术：pnpm monorepo；React 19 + Vite + Tailwind 4 + `@ui-sdk/react` / `@ui-sdk/core`；Cloudflare Worker + Durable Object（SQLite）+ 可选 Workflows；Zod 共享契约。
 - 运行模型：Anthropic《Building always-on agents》的 Inbox / Timers / Worker / Memory / Permissions / Outbox 循环。
 
 ---
@@ -25,12 +25,12 @@
 
 来自 [DESIGN.md](DESIGN.md) §2，任何前端改动都必须遵守：
 
-- **单一线性的信息流**：全站一个内容列（桌面 `max-w-3xl`），没有左侧栏、没有并列面板；回廊与主对话都是「旧 → 新」的流，底部固定 Composer。
-- **禁止大框套小框**，禁止嵌套卡片与多余分割线。
+- **桌面双栏 · 移动单列**：桌面（≥960px）左栏永久主对话（居中悬浮头像直达助手主页 + 右上角搜索/设置）+ Resizable 分界线 + 右栏天空到日落渐变面板（`简报 / 回廊 / 记忆` 胶囊 3-Tab）；助手主页 `/tasks` 内含 `动态 / 定时 / 日记` 三段切换；设置页 `/settings` 收纳账号、助手、简报、模型、透明视界与快捷键；单列模式（<960px）的顶栏、消息流、输入框与底部 4-Tab 悬浮胶囊导航（`聊天 / 简报 / 回廊 / 记忆`）统一使用 `.single-col` + `px-3 sm:px-4` 全程自然铺满并等宽齐平。
+- **禁止大框套小框**，禁止卡片嵌套卡片与多余分割线（右栏内容与助手消息可用单层 `.today-card` / `--bubble-assistant`）。
 - **禁止标语、副标题、次级标签和解释性描述文字**。
 - **用排版对齐和间距区分内容层级**，不靠文字解释界面。
-- 玻璃只用于漂浮层（顶栏、弹窗、Sheet、Composer）；状态用「圆点 + 文字」，不用徽章。
-- 设计令牌只在 `apps/web/src/styles.css` 定义；组件用 `cn()`，不写第二套 Button/Dialog，不直接写十六进制色。
+- 玻璃（`backdrop-filter`）只用于漂浮层（胶囊 Tab、弹窗、Drawer、Composer、菜单）；状态用「圆点 + 文字」，不用装饰徽章；字重仅用 400 / 500。
+- 设计令牌只在 `apps/web/src/styles.css` 定义；组件用 `@ui-sdk/react` + `@ui-sdk/core` + `cva` + `cn()`，不写第二套交互原语，不直接写十六进制色（Logo SVG 除外）。
 
 ---
 
@@ -71,11 +71,11 @@ apps/
     src/services/           邮件、网页读取、搜索
     test/                   Miniflare 集成测试
   web/                      React PWA
-    src/pages/              回廊 / 主对话 / 任务 / 记忆 / 视界 / 登录
+    src/pages/              简报 / 回廊 / 主对话 / 助手主页（动态·定时·日记） / 记忆 / 设置（含视界） / 登录
     src/components/         布局、Outbox 卡片、审批、组合 UI
-      ui/                   shadcn/ui 基础组件
+      ui/                   @ui-sdk/react + cva 封装基础组件
+    src/primitives/         @ui-sdk/core 自定义行为原语
     src/lib/                API client、实时连接、handoff、工具函数
-    components.json         shadcn 配置
 packages/
   shared/                   Zod 契约与领域类型
 docs/
@@ -103,7 +103,10 @@ CLAUDE.md                   指向本索引
 | 执行剖面                 | `apps/api/src/agent/profile.ts`                                                     |
 | Agent prompt             | `apps/api/src/agent/prompts.ts`                                                     |
 | 共享契约                 | `packages/shared/src/contracts.ts`                                                  |
+| 简报与日记               | `apps/api/src/durable/repos/daily.ts`、`apps/api/src/agent/daily.ts`、`apps/api/src/http/routes/daily.ts` |
 | 设计令牌                 | `apps/web/src/styles.css`                                                           |
+| 行为原语与基础组件       | `apps/web/src/primitives/`、`apps/web/src/components/ui/`                           |
+| 双栏 Shell               | `apps/web/src/components/Layout.tsx`                                                |
 | 应用级 UI 组合           | `apps/web/src/components/ui.tsx`                                                    |
 | part 渲染器              | `apps/web/src/components/MessageView.tsx`                                           |
 | 回廊 → 对话引用          | `apps/web/src/lib/handoff.ts`、`apps/web/src/pages/ChatPage.tsx`                    |
@@ -126,12 +129,13 @@ CLAUDE.md                   指向本索引
 
 ## 7. 改前端时的最小清单
 
-1. 读 [DESIGN.md](DESIGN.md) §2 的硬性约束与 §6 对应页面模式。
-2. 复用 `components/ui/` 的 shadcn 组件；新增变体而不是复制组件。
-3. 不加标语/副标题/解释句，不加卡片嵌套与分割线；用间距和对齐。
-4. 令牌只从 `styles.css` 取；不写 hex。
-5. 跑 `pnpm --filter @shiguang/web typecheck`、`pnpm lint`、`pnpm test:web`、`pnpm --filter @shiguang/web build`。
-6. 在 1440×900 与 375×812 下走查；确认没有空状态解释文字与横向溢出。
+1. **ui-sdk 规范**：before using ui-sdk, follow the `ui-sdk` skill if it's installed, and read `apps/web/node_modules/@ui-sdk/react/docs/llms.txt`. To build a new component, also search `apps/web/node_modules/@ui-sdk/react/docs/core.md` by heading, and read `rendering.md` next to it.
+2. 读 [DESIGN.md](DESIGN.md) §2 的硬性约束与 §6 对应页面模式。
+3. 复用 `components/ui/` 的 `@ui-sdk/react` 封装组件与 `primitives/` 原语；新增变体而不是复制组件。
+4. 不加标语/副标题/解释句，不加卡片嵌套与分割线；用间距和对齐；字重仅 400 / 500。
+5. 令牌只从 `styles.css` 取；不写 hex（Logo SVG 除外）。
+6. 跑 `pnpm --filter @shiguang/web typecheck`、`pnpm lint`、`pnpm test:web`、`pnpm --filter @shiguang/web build`。
+7. 在 1440×900、960×768 与 375×812 下走查；确认没有空状态解释文字与横向溢出。
 
 ---
 

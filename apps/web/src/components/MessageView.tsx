@@ -1,9 +1,11 @@
 import type { MessagePart, OutboxMessage } from "@shiguang/shared";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Check, CircleHelp, ListChecks, X } from "lucide-react";
+import { Check, ChevronRight, CircleHelp, ListChecks, Sparkles, X } from "lucide-react";
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
+import { emitChatDraft } from "../lib/handoff";
+import { DESKTOP_MEDIA_QUERY } from "../lib/shell-actions";
 import { cn, firstLine, formatDateTime, shortPath } from "../lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -17,9 +19,9 @@ const TextPart = ({ part }: { part: Extract<MessagePart, { type: "text" }> }) =>
   const sources = part.source_thread_ids ?? [];
   return (
     <div className="min-w-0">
-      <Markdown content={part.text} className="text-[15px] leading-7" />
+      <Markdown content={part.text} className="text-[15px] leading-[22px]" />
       {sources.length > 0 && (
-        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground/50">
+        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
           <Link
             to={`/corridor/${encodeURIComponent(sources[0]!)}`}
             className="hover:text-foreground hover:underline"
@@ -32,34 +34,61 @@ const TextPart = ({ part }: { part: Extract<MessagePart, { type: "text" }> }) =>
   );
 };
 
-const TaskStatusPart = ({ part }: { part: Extract<MessagePart, { type: "task_status" }> }) => (
-  <Link to={`/tasks/${encodeURIComponent(part.task_id)}`} className="group block py-1">
-    <div className="flex items-start gap-3">
-      <ListChecks size={16} className="mt-0.5 shrink-0 text-muted-foreground/50" />
-      <div className="min-w-0 flex-1">
-        <div className="text-[15px] font-semibold text-heading">{part.title}</div>
-        {part.summary && (
-          <p className="mt-1 line-clamp-2 text-[13px] leading-5 text-muted-foreground">
-            {part.summary}
-          </p>
-        )}
-      </div>
-      <StatusPill status={part.status} className="shrink-0 pt-0.5" />
+const TaskStatusPart = ({ part }: { part: Extract<MessagePart, { type: "task_status" }> }) => {
+  const showStatus = part.status === "running" || part.status === "waiting_approval";
+  const href = `/tasks/${encodeURIComponent(part.task_id)}`;
+  return (
+    <div className="space-y-1.5 py-0.5">
+      <Link
+        to={href}
+        className="group flex items-start gap-3 rounded-2xl bg-muted/75 px-3.5 py-3 transition-colors hover:bg-muted"
+      >
+        <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-xl bg-white text-muted-foreground shadow-soft">
+          <ListChecks size={15} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="text-[14px] leading-5 font-medium text-heading group-hover:text-brand">
+            {part.title}
+          </div>
+          {part.summary && (
+            <p className="mt-1 line-clamp-2 text-[13px] leading-[18px] text-muted-foreground">
+              {part.summary}
+            </p>
+          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-2 pt-0.5">
+          {showStatus && <StatusPill status={part.status} />}
+          <ChevronRight
+            size={15}
+            className="text-muted-foreground/70 transition-transform group-hover:translate-x-0.5"
+          />
+        </div>
+      </Link>
+      <Link
+        to={href}
+        className="inline-flex items-center gap-1 pl-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+      >
+        <Sparkles size={11} className="shrink-0 text-warm" />
+        <span className="truncate">来自任务：{part.title} · 继续追问</span>
+        <ChevronRight size={11} className="shrink-0" />
+      </Link>
     </div>
-  </Link>
-);
+  );
+};
 
 const BriefingPart = ({ part }: { part: Extract<MessagePart, { type: "briefing" }> }) => {
   const navigate = useNavigate();
   const openPrompt = (prompt: string) => {
-    sessionStorage.setItem("shiguang:chat-draft", prompt);
-    navigate("/chat?draft=1");
+    emitChatDraft(prompt);
+    if (!window.matchMedia(DESKTOP_MEDIA_QUERY).matches) {
+      navigate("/chat?draft=1");
+    }
   };
   return (
-    <div className="py-1">
+    <div className="py-0.5">
       <div className="mb-2 flex items-baseline gap-2">
-        <span className="text-[14px] font-semibold text-heading">晨间简报</span>
-        <span className="text-[11px] text-muted-foreground/50">{part.date}</span>
+        <span className="text-[14px] font-medium text-heading">晨间简报</span>
+        <span className="text-[11px] text-muted-foreground">{part.date}</span>
       </div>
       <div className="space-y-2">
         {part.highlights.length > 0 ? (
@@ -67,10 +96,10 @@ const BriefingPart = ({ part }: { part: Extract<MessagePart, { type: "briefing" 
             {part.highlights.map((line, index) => (
               <li
                 key={`${index}-${line}`}
-                className="flex gap-3 text-[14px] leading-6 text-foreground/80"
+                className="flex gap-2.5 text-[14px] leading-5 text-foreground"
               >
-                <span className="mt-2 size-1 shrink-0 rounded-full bg-warm" />
-                {line}
+                <span className="mt-2 size-1.5 shrink-0 rounded-full bg-warm" />
+                <span>{line}</span>
               </li>
             ))}
           </ul>
@@ -78,13 +107,13 @@ const BriefingPart = ({ part }: { part: Extract<MessagePart, { type: "briefing" 
           <p className="text-sm text-muted-foreground">—</p>
         )}
         {part.pending_reminders.length > 0 && (
-          <div className="space-y-0.5 pt-1">
+          <div className="flex flex-wrap gap-1.5 pt-1">
             {part.pending_reminders.map((item) => (
               <button
                 key={item.title}
                 type="button"
                 onClick={() => openPrompt(item.suggested_prompt)}
-                className="block w-full text-left text-sm text-foreground/70 transition-colors hover:text-foreground"
+                className="inline-flex h-[30px] items-center rounded-full border border-border-strong bg-secondary px-3 text-xs text-foreground transition-colors hover:bg-brand-soft hover:text-info"
               >
                 {item.title}
               </button>
@@ -97,31 +126,33 @@ const BriefingPart = ({ part }: { part: Extract<MessagePart, { type: "briefing" 
 };
 
 const MemoryUpdatePart = ({ part }: { part: Extract<MessagePart, { type: "memory_update" }> }) => (
-  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground/50">
+  <div className="flex flex-col gap-1">
     {part.paths.map((path) => (
       <Link
         key={path}
         to={`/memories?path=${encodeURIComponent(path)}`}
-        className="hover:text-foreground hover:underline"
+        className="inline-flex w-fit items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
       >
-        {shortPath(path)}
+        <Sparkles size={12} className="shrink-0 text-warm" />
+        <span>记忆已更新：{shortPath(path)}</span>
+        <ChevronRight size={12} className="shrink-0" />
       </Link>
     ))}
   </div>
 );
 
 const QuestionPart = ({ part }: { part: Extract<MessagePart, { type: "question" }> }) => (
-  <div className="py-1">
+  <div className="py-0.5">
     <div className="flex items-start gap-2">
-      <CircleHelp size={15} className="mt-0.5 shrink-0 text-muted-foreground/50" />
-      <p className="text-[14px] leading-6 text-foreground/85">{part.text}</p>
+      <CircleHelp size={15} className="mt-0.5 shrink-0 text-muted-foreground" />
+      <p className="text-[14px] leading-5 text-foreground">{part.text}</p>
     </div>
     {part.options && part.options.length > 0 && (
-      <div className="mt-2 flex flex-wrap gap-2 pl-6">
+      <div className="mt-2 flex flex-wrap gap-1.5 pl-6">
         {part.options.map((option) => (
           <span
             key={option}
-            className="rounded-full border border-border px-3 py-1 text-[12px] text-muted-foreground"
+            className="inline-flex h-[30px] items-center rounded-full border border-border-strong px-3 text-xs text-muted-foreground"
           >
             {option}
           </span>
@@ -156,13 +187,13 @@ const ApprovalPart = ({ part }: { part: Extract<MessagePart, { type: "approval_r
   });
 
   return (
-    <div className="py-1">
-      <div className="mb-2 flex items-center gap-2">
-        <span className="text-[14px] font-semibold text-heading">需要你的确认</span>
-        <code className="font-mono text-[11px] text-muted-foreground/60">{part.tool_name}</code>
+    <div className="py-0.5">
+      <div className="mb-2.5 flex items-center gap-2">
+        <span className="text-[14px] font-medium text-heading">需要你的确认</span>
+        <code className="font-mono text-[11px] text-muted-foreground">{part.tool_name}</code>
         <StatusPill status={part.status} className="ml-auto" />
       </div>
-      <div className="space-y-2">
+      <div className="space-y-2.5">
         {part.editable_fields.map((field) => (
           <div key={field.key}>
             <Label className="mb-1" htmlFor={`approval-field-${field.key}`}>
@@ -171,7 +202,7 @@ const ApprovalPart = ({ part }: { part: Extract<MessagePart, { type: "approval_r
             {field.type === "textarea" ? (
               <Textarea
                 id={`approval-field-${field.key}`}
-                className="min-h-24 bg-white/70"
+                className="min-h-24 bg-muted"
                 value={fields[field.key] ?? ""}
                 disabled={resolved || mutation.isPending}
                 onChange={(event) =>
@@ -181,7 +212,7 @@ const ApprovalPart = ({ part }: { part: Extract<MessagePart, { type: "approval_r
             ) : (
               <Input
                 id={`approval-field-${field.key}`}
-                className="bg-white/70"
+                className="bg-muted"
                 type={field.type === "datetime" ? "datetime-local" : "text"}
                 value={fields[field.key] ?? ""}
                 disabled={resolved || mutation.isPending}
@@ -202,6 +233,7 @@ const ApprovalPart = ({ part }: { part: Extract<MessagePart, { type: "approval_r
           ) : (
             <>
               <Button
+                variant="brand"
                 size="sm"
                 disabled={mutation.isPending}
                 onClick={() => mutation.mutate("approve")}
@@ -216,7 +248,7 @@ const ApprovalPart = ({ part }: { part: Extract<MessagePart, { type: "approval_r
               >
                 <X size={14} /> 拒绝
               </Button>
-              <span className="ml-auto text-[11px] text-muted-foreground/40">
+              <span className="ml-auto text-[11px] text-muted-foreground">
                 {formatDateTime(part.expires_at)}
               </span>
             </>

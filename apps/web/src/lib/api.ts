@@ -2,15 +2,20 @@ import type {
   AcceptedResponse,
   ApprovalResolveRequest,
   Bootstrap,
+  BriefingListResponse,
   ChatHistoryResponse,
   ChatSendRequest,
   Companion,
+  CompanionDiary,
   CompanionUpdate,
   CorridorAtom,
   CorridorListResponse,
   CorridorThread,
   CreateAtomRequest,
   CreateTaskRequest,
+  DailyBriefing,
+  DiaryListResponse,
+  DiaryUpdateRequest,
   InspectorOverview,
   MemoryFile,
   MemoryTree,
@@ -177,6 +182,31 @@ export const api = {
   triggerDreaming: () =>
     request<{ accepted: boolean; workflow_id: string | null }>("/api/inspector/dreaming/trigger", {
       method: "POST",
+    }),
+
+  briefings: () => request<BriefingListResponse>("/api/briefings"),
+  updateBriefingPreference: (preference: string) =>
+    request<{ preference: string }>("/api/briefings/preference", {
+      method: "PUT",
+      body: { preference },
+    }),
+  generateBriefing: (date?: string) =>
+    request<{ briefing: DailyBriefing }>("/api/briefings/generate", {
+      method: "POST",
+      body: date ? { date } : {},
+    }),
+
+  diaries: () => request<DiaryListResponse>("/api/diaries"),
+  diary: (date: string) => request<CompanionDiary>(`/api/diaries/${encodeURIComponent(date)}`),
+  generateDiary: (date?: string) =>
+    request<{ diary: CompanionDiary }>("/api/diaries/generate", {
+      method: "POST",
+      body: date ? { date } : {},
+    }),
+  updateDiary: (date: string, input: DiaryUpdateRequest) =>
+    request<CompanionDiary>(`/api/diaries/${encodeURIComponent(date)}`, {
+      method: "PUT",
+      body: input,
     }),
 
   uploadImage: (file: File) => {

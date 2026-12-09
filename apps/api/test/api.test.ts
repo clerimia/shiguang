@@ -709,7 +709,7 @@ describe("schema migration", () => {
     expect(outcome.session?.trigger_type).toBe("system");
     expect(outcome.messages).toHaveLength(1);
     expect(outcome.messages[0]?.session_id).toBe("legacy-run");
-    expect(outcome.versions).toEqual([1, 2, 3]);
+    expect(outcome.versions).toEqual([1, 2, 3, 4]);
     expect(outcome.foreignKeyTarget).toBe("sessions");
   });
 
@@ -737,7 +737,7 @@ describe("schema migration", () => {
         now,
       );
 
-      sql.exec("DELETE FROM schema_migrations WHERE version = 3");
+      sql.exec("DELETE FROM schema_migrations WHERE version >= 3");
       migrate(sql);
 
       const read = (path: string): { content_md: string; version: number } =>
@@ -761,5 +761,75 @@ describe("schema migration", () => {
 
     expect(outcome.handEdited.content_md).toBe("- 我自己写的规矩，不该被动。\n");
     expect(outcome.handEdited.version).toBe(4);
+  });
+});
+
+describe("daily briefings and diaries", () => {
+  it("saves briefing preference, generates briefings, and manages diaries", async () => {
+    const cookie = await login();
+
+    await api("/api/corridor/atoms", cookie, {
+      method: "POST",
+      body: JSON.stringify({ content: "今天要推进毕业设计选题与开题" }),
+    });
+
+    const prefRes = await api("/api/briefings/preference", cookie, {
+      method: "PUT",
+      body: JSON.stringify({ preference: "只留最重要的两三件事" }),
+    });
+    expect(prefRes.status).toBe(200);
+    expect(((await prefRes.json()) as { preference: string }).preference).toBe("只留最重要的两三件事");
+
+    const genBriefing = await api("/api/briefings/generate", cookie, {
+      method: "POST",
+      body: JSON.stringify({ date: "2026-12-09" }),
+    });
+    expect(genBriefing.status).toBe(201);
+    const briefingBody = (await genBriefing.json()) as {
+      briefing: { date: string; sections: Array<{ tag: string; title: string }> };
+    };
+    expect(briefingBody.briefing.date).toBe("2026-12-09");
+    expect(briefingBody.briefing.sections.length).toBeGreaterThan(0);
+
+    const listBriefings = await api("/api/briefings", cookie);
+    expect(listBriefings.status).toBe(200);
+    const listData = (await listBriefings.json()) as {
+      preference: string;
+      items: Array<{ date: string }>;
+    };
+    expect(listData.preference).toBe("只留最重要的两三件事");
+    expect(listData.items.some((item) => item.date === "2026-12-09")).toBe(true);
+
+    const genDiary = await api("/api/diaries/generate", cookie, {
+      method: "POST",
+      body: JSON.stringify({ date: "2026-12-09" }),
+    });
+    expect(genDiary.status).toBe(201);
+    const diaryBody = (await genDiary.json()) as {
+      diary: { date: string; title: string; content_md: string };
+    };
+    expect(diaryBody.diary.date).toBe("2026-12-09");
+    expect(diaryBody.diary.content_md.length).toBeGreaterThan(0);
+
+    const listDiaries = await api("/api/diaries", cookie);
+    expect(listDiaries.status).toBe(200);
+    expect(
+      ((await listDiaries.json()) as { items: Array<{ date: string }> }).items.some(
+        (d) => d.date === "2026-12-09",
+      ),
+    ).toBe(true);
+
+    const updatedDiary = await api("/api/diaries/2026-12-09", cookie, {
+      method: "PUT",
+      body: JSON.stringify({ title: "修改后的标题", content_md: "更新后的日记正文" }),
+    });
+    expect(updatedDiary.status).toBe(200);
+    const updatedData = (await updatedDiary.json()) as { title: string; content_md: string };
+    expect(updatedData.title).toBe("修改后的标题");
+    expect(updatedData.content_md).toBe("更新后的日记正文");
+
+    const readOne = await api("/api/diaries/2026-12-09", cookie);
+    expect(readOne.status).toBe(200);
+    expect(((await readOne.json()) as { title: string }).title).toBe("修改后的标题");
   });
 });

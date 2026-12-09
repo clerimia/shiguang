@@ -1,26 +1,249 @@
-import type { MemoryFile, MemoryRevision } from "@shiguang/shared";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { BookOpen, Clock3, FileText, History, PenLine, Save, Trash2, X } from "lucide-react";
+import type { MemoryFile, MemoryFolder, MemoryRevision } from "@shiguang/shared";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  BookMarked,
+  BookOpen,
+  ChevronLeft,
+  ChevronRight,
+  Clock3,
+  Folder,
+  History,
+  PenLine,
+  Save,
+  Trash2,
+  X,
+} from "lucide-react";
+import { useShortcut } from "@ui-sdk/react/shortcuts";
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 import { DiffView } from "../components/DiffView";
 import { Markdown } from "../components/Markdown";
 import { useToast } from "../components/toast";
-import { EmptyState, Modal, PageHeader, Spinner } from "../components/ui";
+import { ConfirmDialog, EmptyState, Modal, Spinner } from "../components/ui";
 import { ApiRequestError, api } from "../lib/api";
-import { cn, formatDateTime, shortPath, timeAgo } from "../lib/utils";
+import { formatDateTime, shortPath, stripMarkdownPreview, timeAgo } from "../lib/utils";
 
 const CORE_PATH = "MEMORY.md";
 const PROTECTED_PATHS = new Set([CORE_PATH, "instructions/instructions.md"]);
 
+const folderLabel = (name: string): string => (name === "instructions" ? "行为准则" : name);
+
+const CircleIconButton = ({
+  label,
+  onClick,
+  disabled,
+  destructive,
+  children,
+}: {
+  label: string;
+  onClick: () => void;
+  disabled?: boolean;
+  destructive?: boolean;
+  children: React.ReactNode;
+}) => (
+  <button
+    type="button"
+    aria-label={label}
+    disabled={disabled}
+    onClick={onClick}
+    className={
+      destructive
+        ? "flex size-9 items-center justify-center rounded-full border border-glass-border bg-white/80 text-muted-foreground shadow-soft backdrop-blur-md transition-colors hover:bg-white hover:text-destructive disabled:opacity-45"
+        : "flex size-9 items-center justify-center rounded-full border border-glass-border bg-white/80 text-foreground shadow-soft backdrop-blur-md transition-colors hover:bg-white disabled:opacity-45"
+    }
+  >
+    {children}
+  </button>
+);
+
+const MemoryHomeView = ({
+  folders,
+  treePending,
+  onOpenFile,
+  onOpenFolder,
+}: {
+  folders: MemoryFolder[];
+  treePending: boolean;
+  onOpenFile: (path: string) => void;
+  onOpenFolder: (folder: string) => void;
+}) => {
+  const coreQuery = useQuery({
+    queryKey: ["memory", CORE_PATH],
+    queryFn: () => api.memoryFile(CORE_PATH),
+  });
+  const coreFile = coreQuery.data;
+
+  return (
+    <div className="scroll-pad-nav h-full min-h-0 overflow-y-auto px-3 pt-2 sm:px-4">
+      <div className="single-col">
+        <h1 className="mb-4 text-[20px] leading-7 font-medium tracking-[-0.02em] text-heading">
+          记忆
+        </h1>
+
+      <button
+        type="button"
+        onClick={() => onOpenFile(CORE_PATH)}
+        className="w-full rounded-[24px] bg-white/85 p-5 text-left shadow-lg transition-colors hover:bg-white/95"
+      >
+        <div className="flex items-center justify-between gap-3">
+          <span className="flex min-w-0 items-center gap-2.5">
+            <span className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-warm-soft text-warm-ink">
+              <BookOpen size={16} />
+            </span>
+            <span className="truncate text-[16px] leading-6 font-medium text-heading">
+              {coreFile?.title || "记忆索引"}
+            </span>
+          </span>
+          <ChevronRight size={16} className="shrink-0 text-muted-foreground" />
+        </div>
+
+        <div className="mt-1.5 text-[11px] text-muted-foreground">
+          {coreFile ? `更新于 ${timeAgo(coreFile.updated_at)}` : "MEMORY.md"}
+        </div>
+
+        <div className="my-3 border-t border-border" />
+
+        {coreQuery.isPending ? (
+          <div className="flex justify-center py-6">
+            <Spinner className="text-muted-foreground/50" />
+          </div>
+        ) : (
+          <p className="mask-fade-b line-clamp-4 min-h-16 text-[13px] leading-5 whitespace-pre-line text-foreground/80">
+            {coreFile?.content_md.trim()
+              ? stripMarkdownPreview(coreFile.content_md, 220)
+              : "暂无内容"}
+          </p>
+        )}
+      </button>
+
+      <div className="mt-6 mb-3 text-[12px] font-medium text-muted-foreground">全部</div>
+
+      {treePending && (
+        <div className="flex justify-center py-8">
+          <Spinner className="text-muted-foreground/50" />
+        </div>
+      )}
+
+      {!treePending && folders.length === 0 && (
+        <EmptyState title="还没有分类记忆" className="py-10" />
+      )}
+
+      <div className="grid grid-cols-2 gap-3">
+        {folders.map((folder) => (
+          <button
+            key={folder.name}
+            type="button"
+            onClick={() => onOpenFolder(folder.name)}
+            className="flex min-h-[108px] flex-col justify-between rounded-[20px] bg-white/75 p-4 text-left shadow-lg transition-colors hover:bg-white/90"
+          >
+            <span className="flex size-8 items-center justify-center rounded-xl bg-secondary/70 text-foreground/80">
+              {folder.name === "instructions" ? <BookMarked size={16} /> : <Folder size={16} />}
+            </span>
+            <div className="min-w-0 pt-3">
+              <div className="truncate text-[14px] leading-5 font-medium text-heading">
+                {folderLabel(folder.name)}
+              </div>
+              <div className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
+                {folder.files.length} 项
+              </div>
+            </div>
+          </button>
+        ))}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const MemoryFolderView = ({
+  folderName,
+  folder,
+  onBack,
+  onOpenFile,
+}: {
+  folderName: string;
+  folder: MemoryFolder | undefined;
+  onBack: () => void;
+  onOpenFile: (path: string) => void;
+}) => {
+  const files = folder?.files ?? [];
+  const previewTargets = files.slice(0, 20);
+  const fileQueries = useQueries({
+    queries: previewTargets.map((item) => ({
+      queryKey: ["memory", item.path],
+      queryFn: () => api.memoryFile(item.path),
+      staleTime: 60_000,
+    })),
+  });
+
+  return (
+    <div className="scroll-pad-nav h-full min-h-0 overflow-y-auto px-3 pt-2 sm:px-4">
+      <div className="single-col">
+        <header className="mb-5 flex items-center gap-3">
+        <CircleIconButton label="返回记忆首页" onClick={onBack}>
+          <ChevronLeft size={17} />
+        </CircleIconButton>
+        <h1 className="min-w-0 truncate text-[18px] leading-7 font-medium text-heading">
+          {folderLabel(folderName)}
+        </h1>
+      </header>
+
+      {files.length === 0 ? (
+        <EmptyState
+          title="这个文件夹还是空的"
+          action={
+            <Button variant="secondary" size="sm" onClick={onBack}>
+              回到全部记忆
+            </Button>
+          }
+        />
+      ) : (
+        <div className="grid grid-cols-2 gap-3">
+          {files.map((item, index) => {
+            const loaded = index < previewTargets.length ? fileQueries[index]?.data : undefined;
+            const preview = loaded?.content_md.trim()
+              ? stripMarkdownPreview(loaded.content_md, 160)
+              : "";
+            return (
+              <button
+                key={item.path}
+                type="button"
+                onClick={() => onOpenFile(item.path)}
+                className="flex h-[196px] flex-col rounded-[20px] bg-white/85 p-4 text-left shadow-lg transition-colors hover:bg-white/95"
+              >
+                <div className="line-clamp-2 text-[14px] leading-5 font-medium text-heading">
+                  {item.title || shortPath(item.path)}
+                </div>
+                <div className="mt-1 shrink-0 text-[11px] text-muted-foreground">
+                  更新于 {timeAgo(item.updated_at)}
+                </div>
+                <div className="my-2.5 shrink-0 border-t border-border" />
+                <p className="mask-fade-b min-h-0 flex-1 overflow-hidden text-[12px] leading-[18px] whitespace-pre-line text-foreground/75">
+                  {preview || "…"}
+                </p>
+              </button>
+            );
+          })}
+        </div>
+      )}
+      </div>
+    </div>
+  );
+};
+
 export const MemoriesPage = () => {
   const [params, setParams] = useSearchParams();
-  const path = params.get("path") ?? CORE_PATH;
+  const path = params.get("path");
+  const folderParam = params.get("folder");
+  const fromFolder = params.get("from");
+
   const [editing, setEditing] = useState(false);
   const [content, setContent] = useState("");
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [conflictOpen, setConflictOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [diffTarget, setDiffTarget] = useState<{
     path: string;
     revision: MemoryRevision;
@@ -30,21 +253,39 @@ export const MemoriesPage = () => {
 
   const tree = useQuery({ queryKey: ["memories"], queryFn: api.memoryTree });
   const fileQuery = useQuery({
-    queryKey: ["memory", path],
-    queryFn: () => api.memoryFile(path),
+    queryKey: ["memory", path ?? ""],
+    queryFn: () => api.memoryFile(path!),
     enabled: Boolean(path),
   });
   const file = fileQuery.data;
   const dirty = Boolean(file && content !== file.content_md);
-  const protectedFile = PROTECTED_PATHS.has(path);
+  const protectedFile = Boolean(path && PROTECTED_PATHS.has(path));
 
   useEffect(() => {
     setEditing(false);
+    setHistoryOpen(false);
   }, [path]);
 
   useEffect(() => {
     if (file && !editing) setContent(file.content_md);
   }, [file, editing]);
+
+  const navigateHome = () => setParams({}, { replace: false });
+  const navigateFolder = (name: string) => setParams({ folder: name }, { replace: false });
+  const navigateFile = (nextPath: string, from?: string) => {
+    if (from) setParams({ path: nextPath, from }, { replace: false });
+    else setParams({ path: nextPath }, { replace: false });
+  };
+
+  const backTargetFolder = fromFolder || (file && file.folder && file.path !== CORE_PATH ? file.folder : "");
+
+  const navigateBackFromFile = () => {
+    if (backTargetFolder) {
+      setParams({ folder: backTargetFolder }, { replace: true });
+    } else {
+      setParams({}, { replace: true });
+    }
+  };
 
   const save = useMutation({
     mutationFn: () => {
@@ -52,7 +293,9 @@ export const MemoriesPage = () => {
       return api.saveMemory(file.path, content, file.version);
     },
     onSuccess: async (result) => {
-      queryClient.setQueryData<MemoryFile>(["memory", path], result.file);
+      if (path) {
+        queryClient.setQueryData<MemoryFile>(["memory", path], result.file);
+      }
       setEditing(false);
       await queryClient.invalidateQueries({ queryKey: ["memories"] });
       toast("记忆已保存", "success");
@@ -60,7 +303,7 @@ export const MemoriesPage = () => {
     onError: async (error) => {
       if (error instanceof ApiRequestError && error.status === 409) {
         setConflictOpen(true);
-        await queryClient.invalidateQueries({ queryKey: ["memory", path] });
+        if (path) await queryClient.invalidateQueries({ queryKey: ["memory", path] });
         void queryClient.invalidateQueries({ queryKey: ["memories"] });
         return;
       }
@@ -69,226 +312,208 @@ export const MemoriesPage = () => {
   });
 
   const remove = useMutation({
-    mutationFn: () => api.deleteMemory(path),
+    mutationFn: () => api.deleteMemory(path!),
     onSuccess: async () => {
       setDeleteOpen(false);
-      setParams({ path: CORE_PATH }, { replace: true });
+      navigateBackFromFile();
       await queryClient.invalidateQueries({ queryKey: ["memories"] });
       toast("记忆文件已删除", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "删除失败", "error"),
   });
 
-  const selectPath = (next: string) => {
-    setParams({ path: next }, { replace: true });
-  };
+  useShortcut(
+    "mod+s",
+    () => {
+      save.mutate();
+    },
+    {
+      when: () => editing && dirty && !save.isPending,
+      allowInInput: true,
+      description: "保存记忆",
+    },
+  );
 
   const folders = tree.data?.folders ?? [];
 
+  if (!path && folderParam) {
+    const activeFolder = folders.find((f) => f.name === folderParam);
+    return (
+      <MemoryFolderView
+        folderName={folderParam}
+        folder={activeFolder}
+        onBack={navigateHome}
+        onOpenFile={(nextPath) => navigateFile(nextPath, folderParam)}
+      />
+    );
+  }
+
+  if (!path) {
+    return (
+      <MemoryHomeView
+        folders={folders}
+        treePending={tree.isPending}
+        onOpenFile={(nextPath) => navigateFile(nextPath)}
+        onOpenFolder={(name) => navigateFolder(name)}
+      />
+    );
+  }
+
   return (
-    <div>
-      <PageHeader title="活记忆" />
+    <div className="scroll-pad-nav h-full min-h-0 overflow-y-auto px-3 pt-2 sm:px-4">
+      <div className="single-col">
+        <header className="mb-4 flex items-center justify-between gap-3">
+        <CircleIconButton label="返回" onClick={navigateBackFromFile}>
+          <ChevronLeft size={17} />
+        </CircleIconButton>
 
-      <div className="grid gap-8 md:grid-cols-[200px_minmax(0,1fr)]">
-        <aside className="md:sticky md:top-20 md:self-start">
-          <div className="space-y-1">
-            <button
-              type="button"
-              className={cn(
-                "flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-[13px] transition-colors",
-                path === CORE_PATH ? "text-heading" : "text-muted-foreground hover:text-foreground",
-              )}
-              onClick={() => selectPath(CORE_PATH)}
-            >
-              <BookOpen size={14} className="shrink-0 text-warm/70" />
-              <span className="truncate">记忆索引</span>
-            </button>
-
-            {tree.isPending && (
-              <div className="flex justify-center py-4">
-                <Spinner className="text-muted-foreground/50" />
-              </div>
-            )}
-
-            {folders.map((folder) => (
-              <div key={folder.name} className="pt-3">
-                <div className="px-3 pb-1 text-[11px] tracking-[0.12em] text-muted-foreground/50 uppercase">
-                  {folder.name === "instructions" ? "行为准则" : folder.name}
-                </div>
-                {folder.files.map((item) => (
-                  <button
-                    key={item.path}
-                    type="button"
-                    className={cn(
-                      "flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-[13px] transition-colors",
-                      path === item.path
-                        ? "text-heading"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                    onClick={() => selectPath(item.path)}
-                  >
-                    <FileText size={13} className="shrink-0 text-muted-foreground/40" />
-                    <span className="truncate">{item.title}</span>
-                  </button>
-                ))}
-              </div>
-            ))}
-          </div>
-        </aside>
-
-        <section className="min-w-0">
-          {fileQuery.isPending && (
-            <div className="flex justify-center py-24">
-              <Spinner className="text-muted-foreground/50" />
-            </div>
-          )}
-
-          {fileQuery.isError && (
-            <EmptyState
-              title="找不到这个记忆文件"
-              action={
-                <Button variant="secondary" size="sm" onClick={() => selectPath(CORE_PATH)}>
-                  回到记忆索引
+        {file && (
+          <div className="flex items-center gap-2">
+            {editing ? (
+              <>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    setEditing(false);
+                    setContent(file.content_md);
+                  }}
+                >
+                  <X size={13} /> 取消
                 </Button>
-              }
-            />
-          )}
-
-          {file && (
-            <div>
-              <header className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <h2 className="truncate text-[18px] font-semibold text-heading">
-                    {file.title || shortPath(file.path)}
-                  </h2>
-                  <div className="mt-1 text-[11px] text-muted-foreground/50">
-                    {file.path} · v{file.version} · {timeAgo(file.updated_at)}
-                  </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground/50">
-                    <span>
-                      来源{" "}
-                      {file.source
-                        ? `${file.source.actor}${file.source.run_id ? ` · ${file.source.run_id}` : ""}`
-                        : "未知"}
-                    </span>
-                    <span>被 {file.references.length} 次运行引用</span>
-                  </div>
-                </div>
-                <div className="flex shrink-0 items-center gap-1">
-                  {editing ? (
-                    <>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => {
-                          setEditing(false);
-                          setContent(file.content_md);
-                        }}
-                      >
-                        <X size={13} /> 取消
-                      </Button>
-                      <Button
-                        size="sm"
-                        disabled={!dirty || save.isPending}
-                        onClick={() => save.mutate()}
-                      >
-                        {save.isPending ? <Spinner /> : <Save size={13} />} 保存
-                      </Button>
-                    </>
-                  ) : (
-                    <>
-                      <Button variant="secondary" size="sm" onClick={() => setEditing(true)}>
-                        <PenLine size={13} /> 编辑
-                      </Button>
-                      {!protectedFile && (
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          aria-label="删除文件"
-                          className="text-muted-foreground hover:text-destructive"
-                          onClick={() => setDeleteOpen(true)}
-                        >
-                          <Trash2 size={14} />
-                        </Button>
-                      )}
-                    </>
-                  )}
-                </div>
-              </header>
-
-              <div className="mt-6">
-                {editing ? (
-                  <textarea
-                    value={content}
-                    spellCheck={false}
-                    className="min-h-[46vh] w-full resize-y rounded-xl border border-input bg-white/70 px-4 py-3 font-mono text-sm leading-6 text-foreground outline-none focus-visible:border-ring/50 focus-visible:bg-white"
-                    onChange={(event) => setContent(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "s" && (event.metaKey || event.ctrlKey)) {
-                        event.preventDefault();
-                        if (dirty && !save.isPending) save.mutate();
-                      }
-                    }}
-                  />
-                ) : (
-                  <article className="min-h-40">
-                    {file.content_md.trim() ? (
-                      <Markdown content={file.content_md} />
-                    ) : (
-                      <p className="text-sm text-muted-foreground/50">空</p>
-                    )}
-                  </article>
+                <Button
+                  variant="brand"
+                  size="sm"
+                  disabled={!dirty || save.isPending}
+                  onClick={() => save.mutate()}
+                >
+                  {save.isPending ? <Spinner /> : <Save size={13} />} 保存
+                </Button>
+              </>
+            ) : (
+              <>
+                {file.revisions.length > 0 && (
+                  <CircleIconButton label="历史版本" onClick={() => setHistoryOpen(true)}>
+                    <History size={15} />
+                  </CircleIconButton>
                 )}
-              </div>
+                <CircleIconButton label="编辑记忆" onClick={() => setEditing(true)}>
+                  <PenLine size={15} />
+                </CircleIconButton>
+                {!protectedFile && (
+                  <CircleIconButton
+                    label="删除文件"
+                    destructive
+                    onClick={() => setDeleteOpen(true)}
+                  >
+                    <Trash2 size={15} />
+                  </CircleIconButton>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </header>
 
-              {file.revisions.length > 0 && (
-                <div className="mt-10">
-                  <h3 className="mb-2 flex items-center gap-2 text-[11px] tracking-[0.14em] text-muted-foreground/50 uppercase">
-                    <History size={12} /> 历史版本
-                  </h3>
-                  <div className="space-y-1">
-                    {file.revisions.slice(0, 6).map((revision) => (
-                      <button
-                        key={revision.id}
-                        type="button"
-                        className="flex w-full items-center gap-2 py-2 text-left text-[12px] text-muted-foreground/60 transition-colors hover:text-foreground"
-                        onClick={() => setDiffTarget({ path: file.path, revision })}
-                      >
-                        <Clock3 size={11} />
-                        {formatDateTime(revision.created_at)}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+      {fileQuery.isPending && (
+        <div className="flex justify-center py-16">
+          <Spinner className="text-muted-foreground/50" />
+        </div>
+      )}
+
+      {fileQuery.isError && (
+        <EmptyState
+          title="找不到这个记忆文件"
+          action={
+            <Button variant="secondary" size="sm" onClick={navigateHome}>
+              回到记忆首页
+            </Button>
+          }
+        />
+      )}
+
+      {file && (
+        <div className="rounded-[24px] bg-white/85 p-5 shadow-lg">
+          <h1 className="text-[18px] leading-7 font-medium text-heading">
+            {file.title || shortPath(file.path)}
+          </h1>
+          <div className="mt-1 text-[11px] text-muted-foreground">
+            {file.path} · v{file.version} · {timeAgo(file.updated_at)}
+          </div>
+          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+            <span>
+              来源{" "}
+              {file.source
+                ? `${file.source.actor}${file.source.run_id ? ` · ${file.source.run_id}` : ""}`
+                : "未知"}
+            </span>
+            <span>被 {file.references.length} 次运行引用</span>
+          </div>
+
+          <div className="my-4 border-t border-border" />
+
+          {editing ? (
+            <Textarea
+              value={content}
+              spellCheck={false}
+              className="min-h-[45vh] resize-y rounded-2xl bg-muted px-4 py-3 font-mono text-sm leading-6 focus-visible:bg-white"
+              onChange={(event) => setContent(event.target.value)}
+            />
+          ) : (
+            <article className="min-h-32">
+              {file.content_md.trim() ? (
+                <Markdown content={file.content_md} />
+              ) : (
+                <p className="text-sm text-muted-foreground">空</p>
               )}
-            </div>
+            </article>
           )}
-        </section>
+        </div>
+      )}
       </div>
 
       <Modal
-        open={deleteOpen}
-        onClose={() => setDeleteOpen(false)}
-        title="删除这个记忆文件？"
+        open={historyOpen}
+        onClose={() => setHistoryOpen(false)}
+        title="历史版本"
         footer={
-          <>
-            <Button variant="ghost" onClick={() => setDeleteOpen(false)}>
-              取消
-            </Button>
-            <Button
-              variant="destructive"
-              disabled={remove.isPending}
-              onClick={() => remove.mutate()}
-            >
-              {remove.isPending ? <Spinner /> : null} 删除
-            </Button>
-          </>
+          <Button variant="ghost" onClick={() => setHistoryOpen(false)}>
+            关闭
+          </Button>
         }
       >
-        <p className="text-sm leading-6 text-foreground/70">
-          「{file?.title || path}」会从活记忆中移除。
-        </p>
+        {file && (
+          <div className="divide-y divide-border rounded-2xl bg-white shadow-soft">
+            {file.revisions.map((revision) => (
+              <button
+                key={revision.id}
+                type="button"
+                className="flex w-full items-center justify-between gap-2 px-4 py-3 text-left text-[13px] text-foreground transition-colors hover:bg-muted"
+                onClick={() => {
+                  setHistoryOpen(false);
+                  setDiffTarget({ path: file.path, revision });
+                }}
+              >
+                <span className="flex items-center gap-2">
+                  <Clock3 size={14} className="text-muted-foreground" />
+                  {formatDateTime(revision.created_at)}
+                </span>
+                <ChevronRight size={14} className="text-muted-foreground" />
+              </button>
+            ))}
+          </div>
+        )}
       </Modal>
+
+      <ConfirmDialog
+        open={deleteOpen}
+        onClose={() => setDeleteOpen(false)}
+        onConfirm={() => remove.mutate()}
+        title="删除这个记忆文件？"
+        description={`「${file?.title || path}」会从活记忆中移除。`}
+        confirmLabel="删除"
+        pending={remove.isPending}
+      />
 
       <Modal
         open={conflictOpen}
@@ -311,7 +536,7 @@ export const MemoriesPage = () => {
           </>
         }
       >
-        <p className="text-sm leading-6 text-foreground/70">这次保存没有写入。</p>
+        <p className="text-sm leading-6 text-foreground">这次保存没有写入。</p>
       </Modal>
 
       <Modal

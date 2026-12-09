@@ -1,3 +1,4 @@
+@import "@ui-sdk/core/layer.css";
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "@fontsource-variable/figtree";
@@ -5,60 +6,101 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
-  --radius: 0.875rem;
+  --radius: 0.75rem;
 
-  /* Environment / surfaces — 低饱和蓝灰环境 + 半透明白玻璃 */
+  /* Environment / surfaces — Today.ai 三层色彩：低饱和蓝灰环境 + 玻璃层 + 内容层 */
   --background: #dddee3;
-  --background-gradient:
-    radial-gradient(72rem 48rem at 88% -12%, rgb(172 205 236 / 0.55), transparent 62%),
-    radial-gradient(56rem 40rem at -8% 108%, rgb(255 221 185 / 0.4), transparent 64%),
-    linear-gradient(145deg, #e2e3e9 0%, #d8dae1 38%, #dddee3 66%, #dbdce4 100%);
+  --background-gradient: linear-gradient(
+    145deg,
+    #e0e1e8 0%,
+    #d8dae1 35%,
+    #dddee3 65%,
+    #dbdce4 100%
+  );
+  --panel-gradient: linear-gradient(
+    180deg,
+    rgb(172 205 236) 0%,
+    rgb(231 235 244) 61.54%,
+    rgb(255 221 185) 100%
+  );
+
   --foreground: #3c3b41;
   --heading: #2b2a31;
-  --card: rgb(255 255 255 / 0.64);
+  --card: rgb(255 255 255 / 0.36);
+  --card-surface: rgb(255 255 255 / 0.78);
   --card-foreground: #3c3b41;
-  --popover: #fdfdfe;
+  --popover: rgb(255 255 255 / 0.92);
   --popover-foreground: #3c3b41;
+  --modal-surface: #f7f7f7;
   --primary: #3c3b41;
   --primary-foreground: #ffffff;
-  --secondary: rgb(52 52 81 / 0.07);
+  --secondary: rgb(52 52 81 / 0.08);
   --secondary-foreground: #3c3b41;
-  --muted: rgb(52 52 81 / 0.045);
+  --muted: rgb(52 52 81 / 0.04);
   --muted-foreground: #5c5b63;
   --accent: rgb(0 138 255 / 0.1);
   --accent-foreground: #0068c9;
   --destructive: #e5484d;
   --destructive-foreground: #ffffff;
-  --border: rgb(60 59 65 / 0.08);
-  --border-strong: rgb(60 59 65 / 0.14);
+  --border: rgb(0 0 0 / 0.05);
+  --border-strong: rgb(60 59 65 / 0.12);
   --wire: rgb(60 59 65 / 0.22);
   --input: rgb(60 59 65 / 0.13);
-  --ring: rgb(60 59 65 / 0.26);
+  --ring: rgb(60 59 65 / 0.3);
+  --overlay: rgb(0 0 0 / 0.3);
+
+  /* 对话与控件专用语义色 */
+  --bubble-user: #e9e9eb;
+  --bubble-assistant: #ffffff;
+  --composer-send: #262626;
+  --segmented-track: rgb(118 118 128 / 0.12);
 
   /* 品牌与语义 */
   --brand: #008aff;
+  --brand-cta: #03a9f4;
+  --brand-switch: #007aff;
+  --brand-light: #66b8ff;
   --brand-foreground: #ffffff;
   --brand-soft: #e6f4ff;
+  --violet: #8b5cf6;
   --warm: #b8742a;
   --warm-soft: #f1e3cf;
   --warm-ink: #7a4c17;
   --success: #1f8a57;
   --success-soft: #e9f9ee;
   --warning: #9a6a1c;
-  --warning-soft: #fff4d6;
+  --warning-soft: #fff7d6;
   --danger-soft: #feecee;
   --info: #0068c9;
   --info-soft: #e6f4ff;
 
   /* 玻璃与投影 */
-  --glass: rgb(255 255 255 / 0.62);
-  --glass-strong: rgb(255 255 255 / 0.82);
-  --glass-border: rgb(255 255 255 / 0.55);
-  --overlay: rgb(45 45 52 / 0.26);
+  --glass: rgb(255 255 255 / 0.36);
+  --glass-strong: rgb(255 255 255 / 0.8);
+  --glass-border: rgb(255 255 255 / 0.45);
+  --glass-inset-shadow: inset 0 1px 1px rgb(255 255 255 / 0.25);
   --glass-shadow:
-    inset 0 1px 1px rgb(255 255 255 / 0.55), 0 18px 50px -28px rgb(60 59 65 / 0.32),
+    inset 0 1px 1px rgb(255 255 255 / 0.45), -4px 8px 28px rgb(104 104 104 / 0.04),
     0 2px 8px rgb(100 100 100 / 0.06);
-  --float-shadow: 0 32px 70px -32px rgb(60 59 65 / 0.45), 0 2px 12px rgb(100 100 100 / 0.08);
+  --float-shadow: 0 12px 40px rgb(60 59 65 / 0.12), 0 2px 8px rgb(100 100 100 / 0.06);
+
+  /* 模糊与动效 */
+  --blur-sm: 8px;
+  --blur-md: 12px;
+  --blur-lg: 20px;
+  --blur-xl: 32px;
+  --duration-fast: 150ms;
+  --duration-base: 200ms;
+  --duration-slow: 300ms;
+
+  /* 悬浮浮岛底部偏移（<960px 避开移动端底栏；>=960px 贴近视口底边） */
+  --composer-bottom: calc(max(env(safe-area-inset-bottom), 0.625rem) + 4.25rem);
+}
+
+@media (min-width: 960px) {
+  :root {
+    --composer-bottom: 0.75rem;
+  }
 }
 
 @theme inline {
@@ -75,9 +117,11 @@
   --color-foreground: var(--foreground);
   --color-heading: var(--heading);
   --color-card: var(--card);
+  --color-card-surface: var(--card-surface);
   --color-card-foreground: var(--card-foreground);
   --color-popover: var(--popover);
   --color-popover-foreground: var(--popover-foreground);
+  --color-modal-surface: var(--modal-surface);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
   --color-secondary: var(--secondary);
@@ -93,10 +137,20 @@
   --color-wire: var(--wire);
   --color-input: var(--input);
   --color-ring: var(--ring);
+  --color-overlay: var(--overlay);
+
+  --color-bubble-user: var(--bubble-user);
+  --color-bubble-assistant: var(--bubble-assistant);
+  --color-composer-send: var(--composer-send);
+  --color-segmented-track: var(--segmented-track);
 
   --color-brand: var(--brand);
+  --color-brand-cta: var(--brand-cta);
+  --color-brand-switch: var(--brand-switch);
+  --color-brand-light: var(--brand-light);
   --color-brand-foreground: var(--brand-foreground);
   --color-brand-soft: var(--brand-soft);
+  --color-violet: var(--violet);
   --color-warm: var(--warm);
   --color-warm-soft: var(--warm-soft);
   --color-warm-ink: var(--warm-ink);
@@ -111,32 +165,33 @@
   --color-glass: var(--glass);
   --color-glass-strong: var(--glass-strong);
   --color-glass-border: var(--glass-border);
-  --color-overlay: var(--overlay);
 
-  --radius-xs: 0.25rem;
-  --radius-sm: calc(var(--radius) - 0.375rem);
-  --radius-md: calc(var(--radius) - 0.25rem);
-  --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 0.25rem);
-  --radius-2xl: calc(var(--radius) + 0.5rem);
-  --radius-3xl: calc(var(--radius) + 1rem);
-  --radius-4xl: calc(var(--radius) + 1.5rem);
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --radius-2xl: 16px;
+  --radius-3xl: 24px;
+  --radius-4xl: 32px;
 
   --shadow-glass: var(--glass-shadow);
   --shadow-float: var(--float-shadow);
-  --shadow-soft: 0 1px 2px rgb(60 59 65 / 0.05), 0 8px 24px -18px rgb(60 59 65 / 0.22);
+  --shadow-soft: 0 1px 2px rgb(60 59 65 / 0.06);
+  --shadow-md: 0 2px 8px rgb(100 100 100 / 0.06);
+  --shadow-lg: -4px 8px 28px rgb(104 104 104 / 0.04), 0 2px 8px rgb(100 100 100 / 0.06);
 
   --ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
   --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
 
-  --animate-rise: rise 0.4s cubic-bezier(0.22, 1, 0.36, 1) both;
-  --animate-fade: fade 0.25s ease-out both;
+  --animate-rise: rise 0.2s cubic-bezier(0.4, 0, 0.2, 1) both;
+  --animate-fade: fade 0.2s ease-out both;
   --animate-breathe: breathe 1.8s ease-in-out infinite;
 
   @keyframes rise {
     from {
       opacity: 0;
-      transform: translateY(10px);
+      transform: translateY(8px);
     }
     to {
       opacity: 1;
@@ -220,7 +275,7 @@
     text-rendering: optimizeLegibility;
   }
 
-  /* 图标统一细线：字形尺寸由组件决定，描边全站一致 */
+  /* 图标统一细线：描边全站一致 */
   .lucide {
     stroke-width: 1.5;
   }
@@ -240,6 +295,63 @@
     scrollbar-color: rgb(60 59 65 / 0.18) transparent;
   }
 
+  /* @ui-sdk/react 弹层与抽屉基础结构定位 */
+  [data-slot="drawer-viewport"] {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    pointer-events: none;
+  }
+
+  [data-slot="drawer-viewport"][data-side="top"] {
+    justify-content: flex-start;
+  }
+
+  [data-slot="drawer-viewport"]:is([data-side="left"], [data-side="right"]) {
+    flex-direction: row;
+  }
+
+  [data-slot="drawer-viewport"][data-side="left"] > * {
+    margin-right: auto;
+  }
+
+  [data-slot="drawer-viewport"][data-side="right"] > * {
+    margin-left: auto;
+  }
+
+  [data-slot="drawer-viewport"] > * {
+    pointer-events: auto;
+  }
+
+  [data-slot="drawer-backdrop"][data-hidden] {
+    display: none;
+  }
+
+  [data-slot="toast-region"] {
+    position: fixed;
+    inset: auto;
+    bottom: 1rem;
+    left: 50%;
+    z-index: 50;
+    width: min(22rem, calc(100vw - 2rem));
+    translate: -50%;
+    border: 0;
+    background: transparent;
+    padding: 0;
+  }
+
+  [data-slot="toast-list"] {
+    display: flex;
+    flex-direction: column-reverse;
+    gap: 8px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     html {
       scroll-behavior: auto;
@@ -255,25 +367,56 @@
 }
 
 @layer components {
-  /* 漂浮层：面板、侧栏、顶栏 */
+  /* 漂浮玻璃层：顶栏、胶囊 Tab、Composer、浮层 */
   .glass-panel {
     background: var(--glass);
     border: 1px solid var(--glass-border);
     box-shadow: var(--glass-shadow);
-    backdrop-filter: blur(22px) saturate(1.45);
-    -webkit-backdrop-filter: blur(22px) saturate(1.45);
+    backdrop-filter: blur(var(--blur-lg)) saturate(1.4);
+    -webkit-backdrop-filter: blur(var(--blur-lg)) saturate(1.4);
   }
 
   .glass-panel-strong {
     background: var(--glass-strong);
     border: 1px solid var(--glass-border);
     box-shadow: var(--glass-shadow);
-    backdrop-filter: blur(26px) saturate(1.5);
-    -webkit-backdrop-filter: blur(26px) saturate(1.5);
+    backdrop-filter: blur(var(--blur-lg)) saturate(1.45);
+    -webkit-backdrop-filter: blur(var(--blur-lg)) saturate(1.45);
+  }
+
+  .floating-island {
+    background: rgb(255 255 255 / 0.84);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--float-shadow);
+    backdrop-filter: blur(var(--blur-xl)) saturate(1.5);
+    -webkit-backdrop-filter: blur(var(--blur-xl)) saturate(1.5);
+  }
+
+  @supports not (backdrop-filter: blur(1px)) {
+    .glass-panel,
+    .glass-panel-strong,
+    .floating-island {
+      background: var(--bubble-assistant);
+    }
+  }
+
+  /* Today.ai 右侧内容面板：天空 → 日落渐变 */
+  .today-panel {
+    background: var(--panel-gradient);
+    border-radius: var(--radius-xl);
+    overscroll-behavior: contain;
+  }
+
+  /* 右栏单层内容卡片（无 backdrop-filter，不嵌套） */
+  .today-card {
+    background: var(--card-surface);
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-xl);
+    box-shadow: var(--shadow-lg);
   }
 
   .hairline {
-    border-color: rgb(60 59 65 / 0.08);
+    border-color: var(--border);
   }
 
   .text-balance {
@@ -281,7 +424,8 @@
   }
 
   .prose-shiguang {
-    @apply text-[15px] leading-7 text-foreground/85;
+    @apply text-[15px] leading-[22px] text-foreground;
+    overflow-wrap: anywhere;
   }
 
   .prose-shiguang > *:first-child {
@@ -295,7 +439,7 @@
   .prose-shiguang h1,
   .prose-shiguang h2,
   .prose-shiguang h3 {
-    @apply mt-5 mb-2 font-semibold tracking-tight text-heading;
+    @apply mt-4 mb-2 font-medium tracking-tight text-heading;
   }
 
   .prose-shiguang h1 {
@@ -311,15 +455,15 @@
   }
 
   .prose-shiguang p {
-    @apply my-3;
+    @apply my-2;
   }
 
   .prose-shiguang ul {
-    @apply my-3 list-disc pl-5;
+    @apply my-2 list-disc pl-5;
   }
 
   .prose-shiguang ol {
-    @apply my-3 list-decimal pl-5;
+    @apply my-2 list-decimal pl-5;
   }
 
   .prose-shiguang li {
@@ -327,15 +471,15 @@
   }
 
   .prose-shiguang strong {
-    @apply font-medium text-foreground;
+    @apply font-medium text-heading;
   }
 
   .prose-shiguang code {
-    @apply rounded-md bg-secondary px-1.5 py-0.5 font-mono text-[13px] text-foreground/80;
+    @apply rounded-md bg-secondary px-1.5 py-0.5 font-mono text-[13px] text-foreground;
   }
 
   .prose-shiguang pre {
-    @apply my-3 overflow-x-auto rounded-xl bg-[#2d2d31] px-4 py-3 text-[13px] text-white/90;
+    @apply my-3 overflow-x-auto rounded-xl bg-primary px-4 py-3 text-[13px] text-primary-foreground;
   }
 
   .prose-shiguang pre code {
@@ -360,13 +504,43 @@
   }
 
   .prose-shiguang hr {
-    @apply my-5 border-border;
+    @apply my-4 border-border;
   }
 }
 
 @layer utilities {
+  .single-col {
+    width: 100%;
+  }
+
+  .floating-composer-wrap {
+    position: absolute;
+    inset-inline: 0;
+    bottom: var(--composer-bottom);
+    z-index: 20;
+    pointer-events: none;
+  }
+
+  .scroll-pad-island {
+    padding-bottom: calc(max(env(safe-area-inset-bottom), 0.625rem) + 9rem);
+  }
+
+  .scroll-pad-nav {
+    padding-bottom: calc(max(env(safe-area-inset-bottom), 0.625rem) + 5.25rem);
+  }
+
+  @media (min-width: 960px) {
+    .scroll-pad-island {
+      padding-bottom: 5.5rem;
+    }
+
+    .scroll-pad-nav {
+      padding-bottom: 2rem;
+    }
+  }
+
   .safe-bottom {
-    padding-bottom: max(env(safe-area-inset-bottom), 0.5rem);
+    padding-bottom: max(env(safe-area-inset-bottom), 0.625rem);
   }
 
   .no-scrollbar {
@@ -426,6 +600,7 @@
     .group:hover .select-check,
     .group:focus-within .select-check,
     .selecting .select-check,
+    [data-selecting] .select-check,
     .select-check[data-selected="true"] {
       opacity: 1;
     }

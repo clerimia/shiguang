@@ -1,5 +1,5 @@
-import * as React from "react";
-import * as SeparatorPrimitive from "@radix-ui/react-separator";
+import { Separator as BaseSeparator } from "@ui-sdk/react/separator";
+import type * as React from "react";
 import { cn } from "@/lib/utils";
 
 function Separator({
@@ -7,10 +7,9 @@ function Separator({
   orientation = "horizontal",
   decorative = true,
   ...props
-}: React.ComponentProps<typeof SeparatorPrimitive.Root>) {
+}: React.ComponentProps<typeof BaseSeparator>) {
   return (
-    <SeparatorPrimitive.Root
-      data-slot="separator"
+    <BaseSeparator
       decorative={decorative}
       orientation={orientation}
       className={cn(

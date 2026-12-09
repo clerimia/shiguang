@@ -1,6 +1,6 @@
+import { toast as sdkToast } from "@ui-sdk/react/toast";
 import { createContext, useCallback, useContext, type ReactNode } from "react";
-import { toast as sonnerToast } from "sonner";
-import { Toaster } from "@/components/ui/sonner";
+import { Toaster } from "@/components/ui/toast";
 
 type Tone = "default" | "error" | "success";
 
@@ -12,9 +12,9 @@ export const useToast = () => useContext(ToastContext);
 
 export const ToastProvider = ({ children }: { children: ReactNode }) => {
   const toast = useCallback((message: string, tone: Tone = "default") => {
-    if (tone === "error") sonnerToast.error(message);
-    else if (tone === "success") sonnerToast.success(message);
-    else sonnerToast(message);
+    if (tone === "error") sdkToast.error(message);
+    else if (tone === "success") sdkToast.success(message);
+    else sdkToast(message);
   }, []);
 
   return (

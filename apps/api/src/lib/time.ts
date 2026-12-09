@@ -30,3 +30,9 @@ export const nextDailyAt = (
   }
   return candidate;
 };
+
+/** Local calendar date key (`YYYY-MM-DD`) in a given IANA timezone. */
+export const localDateKey = (timezone: string, atMs = Date.now()): string => {
+  const offset = offsetMinutes(timezone, atMs);
+  return new Date(atMs + offset * 60_000).toISOString().slice(0, 10);
+};
