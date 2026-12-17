@@ -238,7 +238,10 @@ const createTestHarness = async (options: HarnessTestOptions = {}) => {
         id: `routine_${createdRoutines.length + 1}`,
         title: draft.title,
         prompt: draft.instruction,
-        crons: draft.times.length > 0 ? draft.times.map((t) => `0 ${Number(t.split(":")[0])} * * *`) : [draft.cronExpr ?? ""],
+        crons:
+          draft.times.length > 0
+            ? draft.times.map((t) => `0 ${Number(t.split(":")[0])} * * *`)
+            : [draft.cronExpr ?? ""],
         times: draft.times,
         timezone: draft.timezone,
         status: "active",
@@ -250,7 +253,8 @@ const createTestHarness = async (options: HarnessTestOptions = {}) => {
       createdRoutines.push(routine);
       return {
         routine,
-        scheduleLabel: draft.times.length > 0 ? `每天 ${draft.times.join("、")}` : (draft.cronExpr ?? ""),
+        scheduleLabel:
+          draft.times.length > 0 ? `每天 ${draft.times.join("、")}` : (draft.cronExpr ?? ""),
         nextRuns: ["2026-12-02T00:13:00.000Z"],
       };
     },
@@ -403,8 +407,18 @@ describe("ShiguangExtension runtime loop", () => {
   it("merges multiple parts from one run into one OutboxMessage", async () => {
     const env = await createTestHarness({
       scriptedTurns: [
-        { toolCall: { name: "memory_write", arguments: { path: "notes/a.md", content_md: "内容 A" } } },
-        { toolCall: { name: "memory_write", arguments: { path: "notes/b.md", content_md: "内容 B" } } },
+        {
+          toolCall: {
+            name: "memory_write",
+            arguments: { path: "notes/a.md", content_md: "内容 A" },
+          },
+        },
+        {
+          toolCall: {
+            name: "memory_write",
+            arguments: { path: "notes/b.md", content_md: "内容 B" },
+          },
+        },
         {
           toolCall: {
             name: "report_result",
@@ -466,7 +480,12 @@ describe("ShiguangExtension runtime loop", () => {
     const env = await createTestHarness({
       scriptedTurns: [
         { toolCall: { name: "report_result", arguments: { kind: "success" } } },
-        { toolCall: { name: "report_result", arguments: { kind: "success", summary: "查完了，不必打扰" } } },
+        {
+          toolCall: {
+            name: "report_result",
+            arguments: { kind: "success", summary: "查完了，不必打扰" },
+          },
+        },
       ],
     });
     try {
@@ -488,7 +507,9 @@ describe("ShiguangExtension runtime loop", () => {
       inTimeline: false,
       notifyToTimeline: true,
       scriptedTurns: [
-        { toolCall: { name: "report_result", arguments: { kind: "success", summary: "只有摘要" } } },
+        {
+          toolCall: { name: "report_result", arguments: { kind: "success", summary: "只有摘要" } },
+        },
       ],
     });
     try {
@@ -639,7 +660,7 @@ describe("pure-fetch pi-ai providers", () => {
                 tool_calls: [
                   {
                     id: "tc_1",
-                    function: { name: "corridor_search", arguments: "{\"query\":\"体检\"}" },
+                    function: { name: "corridor_search", arguments: '{"query":"体检"}' },
                   },
                 ],
               },

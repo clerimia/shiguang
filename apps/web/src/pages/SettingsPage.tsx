@@ -28,13 +28,7 @@ import { useBootstrap } from "../lib/auth";
 import { useShellActions } from "../lib/shell-actions";
 import { InspectorPage } from "./InspectorPage";
 
-type SettingsSection =
-  | "account"
-  | "companion"
-  | "briefing"
-  | "model"
-  | "inspector"
-  | "shortcuts";
+type SettingsSection = "account" | "companion" | "briefing" | "model" | "inspector" | "shortcuts";
 
 const SECTION_TITLE: Record<SettingsSection, string> = {
   account: "账号与安全",
@@ -169,9 +163,7 @@ export const SettingsPage = () => {
   const [focusAreasDraft, setFocusAreasDraft] = useState<string[]>(companion?.focus_areas ?? []);
   const [focusInput, setFocusInput] = useState("");
 
-  const [briefingTimeDraft, setBriefingTimeDraft] = useState(
-    companion?.briefing_time ?? "07:30",
-  );
+  const [briefingTimeDraft, setBriefingTimeDraft] = useState(companion?.briefing_time ?? "07:30");
   const [prefDraft, setPrefDraft] = useState("");
 
   const [modelTier, setModelTier] = useState<ModelTier | null>(null);

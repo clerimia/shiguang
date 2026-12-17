@@ -16,13 +16,12 @@ function Avatar({ className, ...props }: React.ComponentProps<typeof BaseAvatar>
 }
 
 function AvatarImage({ className, ...props }: React.ComponentProps<typeof BaseAvatarImage>) {
-  return <BaseAvatarImage className={cn("aspect-square size-full object-cover", className)} {...props} />;
+  return (
+    <BaseAvatarImage className={cn("aspect-square size-full object-cover", className)} {...props} />
+  );
 }
 
-function AvatarFallback({
-  className,
-  ...props
-}: React.ComponentProps<typeof BaseAvatarFallback>) {
+function AvatarFallback({ className, ...props }: React.ComponentProps<typeof BaseAvatarFallback>) {
   return (
     <BaseAvatarFallback
       className={cn(

@@ -64,9 +64,7 @@ export const DiaryDetailPage = () => {
     onError: (error) => toast(error instanceof Error ? error.message : "生成失败", "error"),
   });
 
-  const dirty = Boolean(
-    diary && (title.trim() !== diary.title || content !== diary.content_md),
-  );
+  const dirty = Boolean(diary && (title.trim() !== diary.title || content !== diary.content_md));
 
   useShortcut(
     "mod+s",
@@ -172,9 +170,7 @@ export const DiaryDetailPage = () => {
                 className="mt-2 bg-muted text-[17px] font-medium"
               />
             ) : (
-              <h1 className="mt-1 text-[20px] leading-7 font-medium text-heading">
-                {diary.title}
-              </h1>
+              <h1 className="mt-1 text-[20px] leading-7 font-medium text-heading">{diary.title}</h1>
             )}
 
             <div className="my-4 border-t border-border" />

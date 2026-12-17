@@ -240,18 +240,11 @@ export const dueTimers = async (db: SqliteExecutor, now: number): Promise<TimerR
     now,
   );
 
-export const markTimerDone = async (
-  db: SqliteExecutor,
-  id: string,
-  now: number,
-): Promise<void> => {
+export const markTimerDone = async (db: SqliteExecutor, id: string, now: number): Promise<void> => {
   await db.run(`UPDATE timers SET status = 'done', updated_at = ? WHERE id = ?`, now, id);
 };
 
-export const listActiveTimers = async (
-  db: SqliteExecutor,
-  limit = 20,
-): Promise<TimerRecord[]> => {
+export const listActiveTimers = async (db: SqliteExecutor, limit = 20): Promise<TimerRecord[]> => {
   const rows = await db.all<TimerRow>(
     `SELECT * FROM timers WHERE status = 'pending' ORDER BY due_at ASC LIMIT ?`,
     limit,

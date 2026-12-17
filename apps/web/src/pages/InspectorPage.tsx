@@ -128,9 +128,7 @@ const Wire = ({
       className,
     )}
   >
-    <span
-      className={cn("bg-wire", axis === "y" ? "h-full w-px" : "h-full w-px @[560px]:hidden")}
-    />
+    <span className={cn("bg-wire", axis === "y" ? "h-full w-px" : "h-full w-px @[560px]:hidden")} />
     {axis === "y-to-x" && <span className="hidden h-px w-full bg-wire @[560px]:block" />}
 
     {axis === "y" ? (
@@ -265,10 +263,7 @@ const PrimitiveNode = ({
             "border-heading bg-heading text-primary-foreground shadow-md",
             active ? "ring-2 ring-brand/40" : "hover:brightness-110",
           )
-        : cn(
-            "today-card hover:bg-white/90",
-            active && "border-brand/50 bg-white/95",
-          ),
+        : cn("today-card hover:bg-white/90", active && "border-brand/50 bg-white/95"),
       className,
     )}
   >
@@ -408,7 +403,10 @@ const InboxDetail = ({ data }: { data: InspectorOverview }) => {
           </div>
           <Collapsible className="mt-1">
             <CollapsibleTrigger className="text-[11px] text-muted-foreground hover:text-foreground">
-              <ChevronRight size={11} className="transition-transform group-data-[open]:rotate-90" />
+              <ChevronRight
+                size={11}
+                className="transition-transform group-data-[open]:rotate-90"
+              />
               payload
             </CollapsibleTrigger>
             <CollapsiblePanel>
@@ -484,7 +482,10 @@ const MemoryDetail = ({ data }: { data: InspectorOverview }) => {
           {diff.files.map((file) => (
             <Collapsible key={file.path} className="mt-2">
               <CollapsibleTrigger className="text-xs text-foreground hover:text-brand">
-                <ChevronRight size={12} className="transition-transform group-data-[open]:rotate-90" />
+                <ChevronRight
+                  size={12}
+                  className="transition-transform group-data-[open]:rotate-90"
+                />
                 {file.path}
               </CollapsibleTrigger>
               <CollapsiblePanel className="mt-2">
@@ -613,7 +614,9 @@ const InspectorMap = ({
           icon={<Clock size={14} />}
           value={String(data.active_timers.length)}
           hint={
-            nextTimer ? `${timeUntil(nextTimer.due_at)} · ${statusLabel(nextTimer.kind)}` : "暂无定时"
+            nextTimer
+              ? `${timeUntil(nextTimer.due_at)} · ${statusLabel(nextTimer.kind)}`
+              : "暂无定时"
           }
           active={active === "timers"}
           onSelect={() => onSelect("timers")}

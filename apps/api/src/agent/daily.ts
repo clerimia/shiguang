@@ -120,9 +120,7 @@ const buildMockBriefing = (input: DailyBriefingInput): GeneratedBriefing => {
       })),
       ...recentDone.slice(0, 3 - Math.min(3, openTasks.length)).map((task) => ({
         title: truncate(task.title, 48),
-        detail: task.conclusion?.summary
-          ? truncate(task.conclusion.summary, 64)
-          : "已完成",
+        detail: task.conclusion?.summary ? truncate(task.conclusion.summary, 64) : "已完成",
       })),
     ];
     sections.push({
@@ -294,7 +292,8 @@ const sanitizeBriefing = (raw: unknown, fallbackDate: string): GeneratedBriefing
             }))
         : [];
       sections.push({
-        tag: typeof sec.tag === "string" && sec.tag.trim() ? truncate(sec.tag.trim(), 20) : "今日关注",
+        tag:
+          typeof sec.tag === "string" && sec.tag.trim() ? truncate(sec.tag.trim(), 20) : "今日关注",
         title: truncate(sec.title.trim(), 80),
         ...(typeof sec.summary === "string" && sec.summary.trim()
           ? { summary: truncate(sec.summary.trim(), 160) }
@@ -330,7 +329,7 @@ const sanitizeBriefing = (raw: unknown, fallbackDate: string): GeneratedBriefing
     summary:
       typeof record.summary === "string" && record.summary.trim()
         ? truncate(record.summary.trim(), 160)
-        : highlights[0] ?? "",
+        : (highlights[0] ?? ""),
     sections,
     highlights,
     pending_reminders,

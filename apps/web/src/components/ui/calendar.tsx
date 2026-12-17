@@ -104,10 +104,7 @@ function CalendarGrid({
   ...props
 }: Omit<React.ComponentProps<typeof BaseCalendarGrid>, "className"> & { className?: string }) {
   return (
-    <BaseCalendarGrid
-      className={cn("w-full table-fixed border-collapse", className)}
-      {...props}
-    />
+    <BaseCalendarGrid className={cn("w-full table-fixed border-collapse", className)} {...props} />
   );
 }
 

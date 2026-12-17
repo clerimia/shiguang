@@ -27,7 +27,7 @@ function DropdownMenuContent({
     <MenuContent
       sideOffset={sideOffset}
       className={cn(
-        "z-30 min-w-[9.5rem] overflow-hidden rounded-xl border border-glass-border bg-popover p-1 text-foreground shadow-float backdrop-blur-md outline-none animate-fade",
+        "z-30 min-w-[9.5rem] animate-fade overflow-hidden rounded-xl border border-glass-border bg-popover p-1 text-foreground shadow-float backdrop-blur-md outline-none",
         className,
       )}
       {...props}
@@ -51,7 +51,7 @@ function DropdownMenuItem({
       value={value ?? fallbackId}
       destructive={variant === "destructive"}
       className={cn(
-        "relative flex h-8 cursor-default items-center gap-2 rounded-lg px-2.5 text-[13px] outline-none select-none data-[highlighted]:bg-secondary data-[disabled]:pointer-events-none data-[disabled]:opacity-45 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0",
+        "relative flex h-8 cursor-default items-center gap-2 rounded-lg px-2.5 text-[13px] outline-none select-none data-[disabled]:pointer-events-none data-[disabled]:opacity-45 data-[highlighted]:bg-secondary [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0",
         variant === "destructive" &&
           "text-destructive data-[highlighted]:bg-danger-soft data-[highlighted]:text-destructive",
         className,
@@ -65,10 +65,7 @@ function DropdownMenuGroup(props: React.ComponentProps<typeof MenuGroup>) {
   return <MenuGroup {...props} />;
 }
 
-function DropdownMenuLabel({
-  className,
-  ...props
-}: React.ComponentProps<"div">) {
+function DropdownMenuLabel({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="menu-label"

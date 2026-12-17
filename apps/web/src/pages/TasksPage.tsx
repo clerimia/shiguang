@@ -366,7 +366,9 @@ export const TasksPage = ({ defaultTab = "activity" }: { defaultTab?: SubTab }) 
                         </span>
                       </span>
                       <span className="flex shrink-0 items-center gap-2 text-[12px] text-muted-foreground">
-                        <span>{routine.status === "ended" ? "已结束" : routineSchedule(routine)}</span>
+                        <span>
+                          {routine.status === "ended" ? "已结束" : routineSchedule(routine)}
+                        </span>
                         <ChevronRight
                           size={15}
                           className="text-muted-foreground/60 transition-transform group-hover:translate-x-0.5"
@@ -399,11 +401,7 @@ export const TasksPage = ({ defaultTab = "activity" }: { defaultTab?: SubTab }) 
             )}
 
             {!diaries.isPending && diaryItems.length === 0 && (
-              <EmptyState
-                icon={<BookHeart size={26} />}
-                title="还没有日记"
-                className="py-12"
-              />
+              <EmptyState icon={<BookHeart size={26} />} title="还没有日记" className="py-12" />
             )}
 
             {diaryItems.map((diary) => {

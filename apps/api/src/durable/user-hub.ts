@@ -553,9 +553,8 @@ export class UserHub extends DurableObject<Env> {
     const targetDate = date ?? localDateKey(this.timezone, now);
     const companion = await getCompanion(this.db);
     const preference = (await getSetting(this.db, "briefing_preference")) ?? "";
-    const recentAtoms = (
-      await listAtoms(this.db, { limit: 25, ftsVirtual: this.ftsVirtual })
-    ).items;
+    const recentAtoms = (await listAtoms(this.db, { limit: 25, ftsVirtual: this.ftsVirtual }))
+      .items;
     const tasks = await listTasks(this.db);
     const routines = await listRoutines(this.db);
     const memoryIndex = (await getMemoryFile(this.db, MEMORY_INDEX_PATH))?.content_md ?? "";
@@ -595,9 +594,8 @@ export class UserHub extends DurableObject<Env> {
     const now = this.now();
     const targetDate = date ?? localDateKey(this.timezone, now);
     const companion = await getCompanion(this.db);
-    const recentAtoms = (
-      await listAtoms(this.db, { limit: 30, ftsVirtual: this.ftsVirtual })
-    ).items;
+    const recentAtoms = (await listAtoms(this.db, { limit: 30, ftsVirtual: this.ftsVirtual }))
+      .items;
     const chatUserMessages = await this.readUserMessages(ROOT_CONVERSATION_ID, "main", null, 30);
     const chatOutboxMessages = await listTimeline(this.db, null, 30);
     const tasks = await listTasks(this.db);
@@ -887,9 +885,7 @@ export class UserHub extends DurableObject<Env> {
 
     const signalPayload = {
       approved: input.decision === "approve",
-      ...(cleanEdited && Object.keys(cleanEdited).length > 0
-        ? { edited_params: cleanEdited }
-        : {}),
+      ...(cleanEdited && Object.keys(cleanEdited).length > 0 ? { edited_params: cleanEdited } : {}),
     };
 
     await this.syncAlarm(true);
@@ -1073,18 +1069,19 @@ export class UserHub extends DurableObject<Env> {
     });
   }
 
-  private async readTaskSteps(conversationId: number | null, fallbackCreatedAt: number): Promise<TaskStep[]> {
+  private async readTaskSteps(
+    conversationId: number | null,
+    fallbackCreatedAt: number,
+  ): Promise<TaskStep[]> {
     if (conversationId === null) return [];
-    const conv = await this.harness.conversation(conversationId as ConversationId, BACKGROUND_CONTEXT);
+    const conv = await this.harness.conversation(
+      conversationId as ConversationId,
+      BACKGROUND_CONTEXT,
+    );
     if (!conv) return [];
     const steps: TaskStep[] = [];
     const completedCallIds = new Set<string>();
-    const entries = await conv.entries(
-      { order: "ascending" },
-      200,
-      undefined,
-      BACKGROUND_CONTEXT,
-    );
+    const entries = await conv.entries({ order: "ascending" }, 200, undefined, BACKGROUND_CONTEXT);
     for (const entry of entries.items) {
       if (!ToolResultEntry.is(entry)) continue;
       const msg = entry.model?.[0] as ToolResultMessage | undefined;

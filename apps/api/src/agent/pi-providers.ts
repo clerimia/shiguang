@@ -824,7 +824,13 @@ export const createLightweightOpenAiProvider = (
 ): Provider<Api> => {
   const baseUrl = trimBase(options.baseUrl ?? "https://api.openai.com/v1");
   const models = buildCatalog(
-    ["gpt-4.1-mini", "claude-haiku-4-5", "claude-sonnet-5-5", "claude-opus-4-1", ...(options.modelIds ?? [])],
+    [
+      "gpt-4.1-mini",
+      "claude-haiku-4-5",
+      "claude-sonnet-5-5",
+      "claude-opus-4-1",
+      ...(options.modelIds ?? []),
+    ],
     (id) => ({
       id,
       name: id,
@@ -969,7 +975,9 @@ export const createLightweightOpenAiProvider = (
   });
 };
 
-export const isMockEnv = (env: Pick<Env, "LLM_PROVIDER" | "LLM_BASE_URL" | "LLM_API_KEY" | "ANTHROPIC_API_KEY">): boolean => {
+export const isMockEnv = (
+  env: Pick<Env, "LLM_PROVIDER" | "LLM_BASE_URL" | "LLM_API_KEY" | "ANTHROPIC_API_KEY">,
+): boolean => {
   const provider = env.LLM_PROVIDER?.trim().toLowerCase();
   if (provider === "mock") return true;
   if (

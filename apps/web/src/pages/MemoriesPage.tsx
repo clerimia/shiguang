@@ -82,75 +82,75 @@ const MemoryHomeView = ({
           记忆
         </h1>
 
-      <button
-        type="button"
-        onClick={() => onOpenFile(CORE_PATH)}
-        className="w-full rounded-[24px] bg-white/85 p-5 text-left shadow-lg transition-colors hover:bg-white/95"
-      >
-        <div className="flex items-center justify-between gap-3">
-          <span className="flex min-w-0 items-center gap-2.5">
-            <span className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-warm-soft text-warm-ink">
-              <BookOpen size={16} />
+        <button
+          type="button"
+          onClick={() => onOpenFile(CORE_PATH)}
+          className="w-full rounded-[24px] bg-white/85 p-5 text-left shadow-lg transition-colors hover:bg-white/95"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <span className="flex min-w-0 items-center gap-2.5">
+              <span className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-warm-soft text-warm-ink">
+                <BookOpen size={16} />
+              </span>
+              <span className="truncate text-[16px] leading-6 font-medium text-heading">
+                {coreFile?.title || "记忆索引"}
+              </span>
             </span>
-            <span className="truncate text-[16px] leading-6 font-medium text-heading">
-              {coreFile?.title || "记忆索引"}
-            </span>
-          </span>
-          <ChevronRight size={16} className="shrink-0 text-muted-foreground" />
-        </div>
+            <ChevronRight size={16} className="shrink-0 text-muted-foreground" />
+          </div>
 
-        <div className="mt-1.5 text-[11px] text-muted-foreground">
-          {coreFile ? `更新于 ${timeAgo(coreFile.updated_at)}` : "MEMORY.md"}
-        </div>
+          <div className="mt-1.5 text-[11px] text-muted-foreground">
+            {coreFile ? `更新于 ${timeAgo(coreFile.updated_at)}` : "MEMORY.md"}
+          </div>
 
-        <div className="my-3 border-t border-border" />
+          <div className="my-3 border-t border-border" />
 
-        {coreQuery.isPending ? (
-          <div className="flex justify-center py-6">
+          {coreQuery.isPending ? (
+            <div className="flex justify-center py-6">
+              <Spinner className="text-muted-foreground/50" />
+            </div>
+          ) : (
+            <p className="mask-fade-b line-clamp-4 min-h-16 text-[13px] leading-5 whitespace-pre-line text-foreground/80">
+              {coreFile?.content_md.trim()
+                ? stripMarkdownPreview(coreFile.content_md, 220)
+                : "暂无内容"}
+            </p>
+          )}
+        </button>
+
+        <div className="mt-6 mb-3 text-[12px] font-medium text-muted-foreground">全部</div>
+
+        {treePending && (
+          <div className="flex justify-center py-8">
             <Spinner className="text-muted-foreground/50" />
           </div>
-        ) : (
-          <p className="mask-fade-b line-clamp-4 min-h-16 text-[13px] leading-5 whitespace-pre-line text-foreground/80">
-            {coreFile?.content_md.trim()
-              ? stripMarkdownPreview(coreFile.content_md, 220)
-              : "暂无内容"}
-          </p>
         )}
-      </button>
 
-      <div className="mt-6 mb-3 text-[12px] font-medium text-muted-foreground">全部</div>
+        {!treePending && folders.length === 0 && (
+          <EmptyState title="还没有分类记忆" className="py-10" />
+        )}
 
-      {treePending && (
-        <div className="flex justify-center py-8">
-          <Spinner className="text-muted-foreground/50" />
-        </div>
-      )}
-
-      {!treePending && folders.length === 0 && (
-        <EmptyState title="还没有分类记忆" className="py-10" />
-      )}
-
-      <div className="grid grid-cols-2 gap-3">
-        {folders.map((folder) => (
-          <button
-            key={folder.name}
-            type="button"
-            onClick={() => onOpenFolder(folder.name)}
-            className="flex min-h-[108px] flex-col justify-between rounded-[20px] bg-white/75 p-4 text-left shadow-lg transition-colors hover:bg-white/90"
-          >
-            <span className="flex size-8 items-center justify-center rounded-xl bg-secondary/70 text-foreground/80">
-              {folder.name === "instructions" ? <BookMarked size={16} /> : <Folder size={16} />}
-            </span>
-            <div className="min-w-0 pt-3">
-              <div className="truncate text-[14px] leading-5 font-medium text-heading">
-                {folderLabel(folder.name)}
+        <div className="grid grid-cols-2 gap-3">
+          {folders.map((folder) => (
+            <button
+              key={folder.name}
+              type="button"
+              onClick={() => onOpenFolder(folder.name)}
+              className="flex min-h-[108px] flex-col justify-between rounded-[20px] bg-white/75 p-4 text-left shadow-lg transition-colors hover:bg-white/90"
+            >
+              <span className="flex size-8 items-center justify-center rounded-xl bg-secondary/70 text-foreground/80">
+                {folder.name === "instructions" ? <BookMarked size={16} /> : <Folder size={16} />}
+              </span>
+              <div className="min-w-0 pt-3">
+                <div className="truncate text-[14px] leading-5 font-medium text-heading">
+                  {folderLabel(folder.name)}
+                </div>
+                <div className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
+                  {folder.files.length} 项
+                </div>
               </div>
-              <div className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
-                {folder.files.length} 项
-              </div>
-            </div>
-          </button>
-        ))}
+            </button>
+          ))}
         </div>
       </div>
     </div>
@@ -182,52 +182,52 @@ const MemoryFolderView = ({
     <div className="scroll-pad-nav h-full min-h-0 overflow-y-auto px-3 pt-2 sm:px-4">
       <div className="single-col">
         <header className="mb-5 flex items-center gap-3">
-        <CircleIconButton label="返回记忆首页" onClick={onBack}>
-          <ChevronLeft size={17} />
-        </CircleIconButton>
-        <h1 className="min-w-0 truncate text-[18px] leading-7 font-medium text-heading">
-          {folderLabel(folderName)}
-        </h1>
-      </header>
+          <CircleIconButton label="返回记忆首页" onClick={onBack}>
+            <ChevronLeft size={17} />
+          </CircleIconButton>
+          <h1 className="min-w-0 truncate text-[18px] leading-7 font-medium text-heading">
+            {folderLabel(folderName)}
+          </h1>
+        </header>
 
-      {files.length === 0 ? (
-        <EmptyState
-          title="这个文件夹还是空的"
-          action={
-            <Button variant="secondary" size="sm" onClick={onBack}>
-              回到全部记忆
-            </Button>
-          }
-        />
-      ) : (
-        <div className="grid grid-cols-2 gap-3">
-          {files.map((item, index) => {
-            const loaded = index < previewTargets.length ? fileQueries[index]?.data : undefined;
-            const preview = loaded?.content_md.trim()
-              ? stripMarkdownPreview(loaded.content_md, 160)
-              : "";
-            return (
-              <button
-                key={item.path}
-                type="button"
-                onClick={() => onOpenFile(item.path)}
-                className="flex h-[196px] flex-col rounded-[20px] bg-white/85 p-4 text-left shadow-lg transition-colors hover:bg-white/95"
-              >
-                <div className="line-clamp-2 text-[14px] leading-5 font-medium text-heading">
-                  {item.title || shortPath(item.path)}
-                </div>
-                <div className="mt-1 shrink-0 text-[11px] text-muted-foreground">
-                  更新于 {timeAgo(item.updated_at)}
-                </div>
-                <div className="my-2.5 shrink-0 border-t border-border" />
-                <p className="mask-fade-b min-h-0 flex-1 overflow-hidden text-[12px] leading-[18px] whitespace-pre-line text-foreground/75">
-                  {preview || "…"}
-                </p>
-              </button>
-            );
-          })}
-        </div>
-      )}
+        {files.length === 0 ? (
+          <EmptyState
+            title="这个文件夹还是空的"
+            action={
+              <Button variant="secondary" size="sm" onClick={onBack}>
+                回到全部记忆
+              </Button>
+            }
+          />
+        ) : (
+          <div className="grid grid-cols-2 gap-3">
+            {files.map((item, index) => {
+              const loaded = index < previewTargets.length ? fileQueries[index]?.data : undefined;
+              const preview = loaded?.content_md.trim()
+                ? stripMarkdownPreview(loaded.content_md, 160)
+                : "";
+              return (
+                <button
+                  key={item.path}
+                  type="button"
+                  onClick={() => onOpenFile(item.path)}
+                  className="flex h-[196px] flex-col rounded-[20px] bg-white/85 p-4 text-left shadow-lg transition-colors hover:bg-white/95"
+                >
+                  <div className="line-clamp-2 text-[14px] leading-5 font-medium text-heading">
+                    {item.title || shortPath(item.path)}
+                  </div>
+                  <div className="mt-1 shrink-0 text-[11px] text-muted-foreground">
+                    更新于 {timeAgo(item.updated_at)}
+                  </div>
+                  <div className="my-2.5 shrink-0 border-t border-border" />
+                  <p className="mask-fade-b min-h-0 flex-1 overflow-hidden text-[12px] leading-[18px] whitespace-pre-line text-foreground/75">
+                    {preview || "…"}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -277,7 +277,8 @@ export const MemoriesPage = () => {
     else setParams({ path: nextPath }, { replace: false });
   };
 
-  const backTargetFolder = fromFolder || (file && file.folder && file.path !== CORE_PATH ? file.folder : "");
+  const backTargetFolder =
+    fromFolder || (file && file.folder && file.path !== CORE_PATH ? file.folder : "");
 
   const navigateBackFromFile = () => {
     if (backTargetFolder) {
@@ -363,113 +364,113 @@ export const MemoriesPage = () => {
     <div className="scroll-pad-nav h-full min-h-0 overflow-y-auto px-3 pt-2 sm:px-4">
       <div className="single-col">
         <header className="mb-4 flex items-center justify-between gap-3">
-        <CircleIconButton label="返回" onClick={navigateBackFromFile}>
-          <ChevronLeft size={17} />
-        </CircleIconButton>
+          <CircleIconButton label="返回" onClick={navigateBackFromFile}>
+            <ChevronLeft size={17} />
+          </CircleIconButton>
+
+          {file && (
+            <div className="flex items-center gap-2">
+              {editing ? (
+                <>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      setEditing(false);
+                      setContent(file.content_md);
+                    }}
+                  >
+                    <X size={13} /> 取消
+                  </Button>
+                  <Button
+                    variant="brand"
+                    size="sm"
+                    disabled={!dirty || save.isPending}
+                    onClick={() => save.mutate()}
+                  >
+                    {save.isPending ? <Spinner /> : <Save size={13} />} 保存
+                  </Button>
+                </>
+              ) : (
+                <>
+                  {file.revisions.length > 0 && (
+                    <CircleIconButton label="历史版本" onClick={() => setHistoryOpen(true)}>
+                      <History size={15} />
+                    </CircleIconButton>
+                  )}
+                  <CircleIconButton label="编辑记忆" onClick={() => setEditing(true)}>
+                    <PenLine size={15} />
+                  </CircleIconButton>
+                  {!protectedFile && (
+                    <CircleIconButton
+                      label="删除文件"
+                      destructive
+                      onClick={() => setDeleteOpen(true)}
+                    >
+                      <Trash2 size={15} />
+                    </CircleIconButton>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+        </header>
+
+        {fileQuery.isPending && (
+          <div className="flex justify-center py-16">
+            <Spinner className="text-muted-foreground/50" />
+          </div>
+        )}
+
+        {fileQuery.isError && (
+          <EmptyState
+            title="找不到这个记忆文件"
+            action={
+              <Button variant="secondary" size="sm" onClick={navigateHome}>
+                回到记忆首页
+              </Button>
+            }
+          />
+        )}
 
         {file && (
-          <div className="flex items-center gap-2">
+          <div className="rounded-[24px] bg-white/85 p-5 shadow-lg">
+            <h1 className="text-[18px] leading-7 font-medium text-heading">
+              {file.title || shortPath(file.path)}
+            </h1>
+            <div className="mt-1 text-[11px] text-muted-foreground">
+              {file.path} · v{file.version} · {timeAgo(file.updated_at)}
+            </div>
+            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+              <span>
+                来源{" "}
+                {file.source
+                  ? `${file.source.actor}${file.source.run_id ? ` · ${file.source.run_id}` : ""}`
+                  : "未知"}
+              </span>
+              <span>被 {file.references.length} 次运行引用</span>
+            </div>
+
+            <div className="my-4 border-t border-border" />
+
             {editing ? (
-              <>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => {
-                    setEditing(false);
-                    setContent(file.content_md);
-                  }}
-                >
-                  <X size={13} /> 取消
-                </Button>
-                <Button
-                  variant="brand"
-                  size="sm"
-                  disabled={!dirty || save.isPending}
-                  onClick={() => save.mutate()}
-                >
-                  {save.isPending ? <Spinner /> : <Save size={13} />} 保存
-                </Button>
-              </>
+              <Textarea
+                value={content}
+                spellCheck={false}
+                className="min-h-[45vh] resize-y rounded-2xl bg-muted px-4 py-3 font-mono text-sm leading-6 focus-visible:bg-white"
+                onChange={(event) => setContent(event.target.value)}
+              />
             ) : (
-              <>
-                {file.revisions.length > 0 && (
-                  <CircleIconButton label="历史版本" onClick={() => setHistoryOpen(true)}>
-                    <History size={15} />
-                  </CircleIconButton>
+              <article className="min-h-32">
+                {file.content_md.trim() ? (
+                  <Markdown content={file.content_md} />
+                ) : (
+                  <p className="text-sm text-muted-foreground">空</p>
                 )}
-                <CircleIconButton label="编辑记忆" onClick={() => setEditing(true)}>
-                  <PenLine size={15} />
-                </CircleIconButton>
-                {!protectedFile && (
-                  <CircleIconButton
-                    label="删除文件"
-                    destructive
-                    onClick={() => setDeleteOpen(true)}
-                  >
-                    <Trash2 size={15} />
-                  </CircleIconButton>
-                )}
-              </>
+              </article>
             )}
           </div>
         )}
-      </header>
-
-      {fileQuery.isPending && (
-        <div className="flex justify-center py-16">
-          <Spinner className="text-muted-foreground/50" />
-        </div>
-      )}
-
-      {fileQuery.isError && (
-        <EmptyState
-          title="找不到这个记忆文件"
-          action={
-            <Button variant="secondary" size="sm" onClick={navigateHome}>
-              回到记忆首页
-            </Button>
-          }
-        />
-      )}
-
-      {file && (
-        <div className="rounded-[24px] bg-white/85 p-5 shadow-lg">
-          <h1 className="text-[18px] leading-7 font-medium text-heading">
-            {file.title || shortPath(file.path)}
-          </h1>
-          <div className="mt-1 text-[11px] text-muted-foreground">
-            {file.path} · v{file.version} · {timeAgo(file.updated_at)}
-          </div>
-          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
-            <span>
-              来源{" "}
-              {file.source
-                ? `${file.source.actor}${file.source.run_id ? ` · ${file.source.run_id}` : ""}`
-                : "未知"}
-            </span>
-            <span>被 {file.references.length} 次运行引用</span>
-          </div>
-
-          <div className="my-4 border-t border-border" />
-
-          {editing ? (
-            <Textarea
-              value={content}
-              spellCheck={false}
-              className="min-h-[45vh] resize-y rounded-2xl bg-muted px-4 py-3 font-mono text-sm leading-6 focus-visible:bg-white"
-              onChange={(event) => setContent(event.target.value)}
-            />
-          ) : (
-            <article className="min-h-32">
-              {file.content_md.trim() ? (
-                <Markdown content={file.content_md} />
-              ) : (
-                <p className="text-sm text-muted-foreground">空</p>
-              )}
-            </article>
-          )}
-        </div>
-      )}
       </div>
 
       <Modal

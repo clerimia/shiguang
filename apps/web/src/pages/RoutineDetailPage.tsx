@@ -209,7 +209,9 @@ export const RoutineDetailPage = () => {
                   className="group flex items-center justify-between gap-3 px-4 py-3 text-[13px] transition-colors hover:bg-white"
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="truncate font-medium text-heading">{run.summary || run.title}</div>
+                    <div className="truncate font-medium text-heading">
+                      {run.summary || run.title}
+                    </div>
                     <div className="mt-0.5 text-[11px] text-muted-foreground">
                       {formatDateTime(run.started_at)}
                     </div>

@@ -204,11 +204,7 @@ export const updateAtom = async (
   return mapAtom((await getAtomRow(db, id))!);
 };
 
-export const deleteAtom = async (
-  db: SqliteExecutor,
-  id: string,
-  now: number,
-): Promise<boolean> => {
+export const deleteAtom = async (db: SqliteExecutor, id: string, now: number): Promise<boolean> => {
   const row = await getAtomRow(db, id);
   if (!row || row.deleted_at !== null) return false;
   if (row.root_id === null) {

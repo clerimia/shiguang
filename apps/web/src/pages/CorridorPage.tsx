@@ -457,7 +457,7 @@ export const CorridorPage = () => {
         </div>
 
         {searchOpen && (
-          <div className="pointer-events-auto mx-auto flex h-10 w-full max-w-[420px] items-center gap-2 rounded-full border border-glass-border bg-white/90 px-3.5 shadow-float backdrop-blur-xl animate-fade">
+          <div className="pointer-events-auto mx-auto flex h-10 w-full max-w-[420px] animate-fade items-center gap-2 rounded-full border border-glass-border bg-white/90 px-3.5 shadow-float backdrop-blur-xl">
             <Search size={14} className="shrink-0 text-muted-foreground" />
             <input
               ref={searchInputRef}
@@ -528,169 +528,167 @@ export const CorridorPage = () => {
           )}
 
           <div className="space-y-4">
-          {groups.map((group) => (
-            <section key={group.key}>
-              <div className="px-1 pb-2">
-                <span className="text-[12px] font-medium text-muted-foreground">
-                  {group.label}
-                </span>
-              </div>
+            {groups.map((group) => (
+              <section key={group.key}>
+                <div className="px-1 pb-2">
+                  <span className="text-[12px] font-medium text-muted-foreground">
+                    {group.label}
+                  </span>
+                </div>
 
-              <div className="space-y-2.5">
-                {group.items.map((atom) => {
-                  const isEditing = editingId === atom.id;
-                  const isSelected = selectedSet.has(atom.id);
-                  return (
-                    <article
-                      key={atom.id}
-                      className={cn(
-                        "today-card group rounded-[20px] px-4 py-3.5 transition-colors hover:bg-white/95",
-                        isSelected && "border-brand/50 bg-white",
-                      )}
-                    >
-                      <div className="mb-1.5 flex h-6 items-center justify-between gap-2">
-                        <span className="text-[11px] leading-4 text-muted-foreground tabular-nums">
-                          {formatTime(atom.created_at)}
-                        </span>
+                <div className="space-y-2.5">
+                  {group.items.map((atom) => {
+                    const isEditing = editingId === atom.id;
+                    const isSelected = selectedSet.has(atom.id);
+                    return (
+                      <article
+                        key={atom.id}
+                        className={cn(
+                          "today-card group rounded-[20px] px-4 py-3.5 transition-colors hover:bg-white/95",
+                          isSelected && "border-brand/50 bg-white",
+                        )}
+                      >
+                        <div className="mb-1.5 flex h-6 items-center justify-between gap-2">
+                          <span className="text-[11px] leading-4 text-muted-foreground tabular-nums">
+                            {formatTime(atom.created_at)}
+                          </span>
 
-                        <div className="flex items-center gap-1.5">
-                          {!isEditing && (
-                            <div className="reveal flex items-center gap-0.5 text-muted-foreground">
-                              <Button
-                                variant="ghost"
-                                size="icon-xs"
-                                title="回应"
-                                aria-label="回应"
-                                className="size-6 rounded-full text-muted-foreground hover:text-heading"
-                                onClick={() => navigate(`/corridor/${encodeURIComponent(atom.id)}`)}
-                              >
-                                <MessageSquare size={13} />
-                              </Button>
-                              <Button
-                                variant="ghost"
-                                size="xs"
-                                aria-label="和拾光聊聊"
-                                className="h-6 gap-1 rounded-full px-2 text-[11px] text-muted-foreground hover:text-heading"
-                                onClick={() =>
-                                  queueHandoff([
-                                    {
-                                      id: atom.id,
-                                      preview: firstLine(atom.content.trim() || "图片记录", 90),
-                                    },
-                                  ])
-                                }
-                              >
-                                <Sparkles size={11} /> 聊聊
-                              </Button>
-                              <DropdownMenu>
-                                <DropdownMenuTrigger
-                                  render={
-                                    <Button
-                                      variant="ghost"
-                                      size="icon-xs"
-                                      aria-label="更多操作"
-                                      className="size-6 rounded-full text-muted-foreground hover:text-heading"
-                                    >
-                                      <MoreHorizontal size={14} />
-                                    </Button>
+                          <div className="flex items-center gap-1.5">
+                            {!isEditing && (
+                              <div className="reveal flex items-center gap-0.5 text-muted-foreground">
+                                <Button
+                                  variant="ghost"
+                                  size="icon-xs"
+                                  title="回应"
+                                  aria-label="回应"
+                                  className="size-6 rounded-full text-muted-foreground hover:text-heading"
+                                  onClick={() =>
+                                    navigate(`/corridor/${encodeURIComponent(atom.id)}`)
                                   }
-                                />
-                                <DropdownMenuContent align="end">
-                                  <DropdownMenuItem
-                                    value="edit"
-                                    onSelect={() => {
-                                      setEditingId(atom.id);
-                                      setEditText(atom.content);
-                                    }}
-                                  >
-                                    <Pencil /> 编辑
-                                  </DropdownMenuItem>
-                                  <DropdownMenuItem
-                                    value="delete"
-                                    variant="destructive"
-                                    onSelect={() => setDeleteTarget(atom)}
-                                  >
-                                    <Trash2 /> 删除
-                                  </DropdownMenuItem>
-                                </DropdownMenuContent>
-                              </DropdownMenu>
-                            </div>
-                          )}
-
-                          <CorridorSelectionCheck
-                            value={atom.id}
-                            aria-label={isSelected ? "取消选择这条记录" : "选择这条记录"}
-                            className={cn(
-                              "select-check relative flex size-[18px] shrink-0 items-center justify-center rounded-full border transition-colors after:absolute after:-inset-2 after:content-['']",
-                              isSelected
-                                ? "border-brand bg-brand text-brand-foreground"
-                                : "border-foreground/25 text-transparent hover:border-foreground/50",
+                                >
+                                  <MessageSquare size={13} />
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="xs"
+                                  aria-label="和拾光聊聊"
+                                  className="h-6 gap-1 rounded-full px-2 text-[11px] text-muted-foreground hover:text-heading"
+                                  onClick={() =>
+                                    queueHandoff([
+                                      {
+                                        id: atom.id,
+                                        preview: firstLine(atom.content.trim() || "图片记录", 90),
+                                      },
+                                    ])
+                                  }
+                                >
+                                  <Sparkles size={11} /> 聊聊
+                                </Button>
+                                <DropdownMenu>
+                                  <DropdownMenuTrigger
+                                    render={
+                                      <Button
+                                        variant="ghost"
+                                        size="icon-xs"
+                                        aria-label="更多操作"
+                                        className="size-6 rounded-full text-muted-foreground hover:text-heading"
+                                      >
+                                        <MoreHorizontal size={14} />
+                                      </Button>
+                                    }
+                                  />
+                                  <DropdownMenuContent align="end">
+                                    <DropdownMenuItem
+                                      value="edit"
+                                      onSelect={() => {
+                                        setEditingId(atom.id);
+                                        setEditText(atom.content);
+                                      }}
+                                    >
+                                      <Pencil /> 编辑
+                                    </DropdownMenuItem>
+                                    <DropdownMenuItem
+                                      value="delete"
+                                      variant="destructive"
+                                      onSelect={() => setDeleteTarget(atom)}
+                                    >
+                                      <Trash2 /> 删除
+                                    </DropdownMenuItem>
+                                  </DropdownMenuContent>
+                                </DropdownMenu>
+                              </div>
                             )}
-                          >
-                            <Check size={10} aria-hidden="true" />
-                          </CorridorSelectionCheck>
-                        </div>
-                      </div>
 
-                      {isEditing ? (
-                        <div>
-                          <Textarea
-                            value={editText}
-                            rows={3}
-                            autoFocus
-                            submitShortcut="mod+enter"
-                            onSubmit={() => {
-                              if (editText.trim() && !update.isPending) {
-                                update.mutate({ id: atom.id, content: editText.trim() });
-                              }
-                            }}
-                            className="min-h-24 resize-y bg-white"
-                            onChange={(event) => setEditText(event.target.value)}
-                            onKeyDown={(event) => {
-                              if (event.key === "Escape") setEditingId(null);
-                            }}
-                          />
-                          <div className="mt-2 flex justify-end gap-2">
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => setEditingId(null)}
+                            <CorridorSelectionCheck
+                              value={atom.id}
+                              aria-label={isSelected ? "取消选择这条记录" : "选择这条记录"}
+                              className={cn(
+                                "select-check relative flex size-[18px] shrink-0 items-center justify-center rounded-full border transition-colors after:absolute after:-inset-2 after:content-['']",
+                                isSelected
+                                  ? "border-brand bg-brand text-brand-foreground"
+                                  : "border-foreground/25 text-transparent hover:border-foreground/50",
+                              )}
                             >
-                              取消
-                            </Button>
-                            <Button
-                              variant="brand"
-                              size="sm"
-                              disabled={!editText.trim() || update.isPending}
-                              onClick={() =>
-                                update.mutate({ id: atom.id, content: editText.trim() })
-                              }
-                            >
-                              保存
-                            </Button>
+                              <Check size={10} aria-hidden="true" />
+                            </CorridorSelectionCheck>
                           </div>
                         </div>
-                      ) : (
-                        <AtomBody atom={atom} />
-                      )}
 
-                      {atom.reply_count > 0 && !isEditing && (
-                        <button
-                          type="button"
-                          onClick={() => navigate(`/corridor/${encodeURIComponent(atom.id)}`)}
-                          className="mt-2.5 inline-flex items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-heading"
-                        >
-                          <MessageSquare size={11} />
-                          <span>{atom.reply_count} 条回复</span>
-                          <ChevronRight size={11} />
-                        </button>
-                      )}
-                    </article>
-                  );
-                })}
-              </div>
-            </section>
-          ))}
+                        {isEditing ? (
+                          <div>
+                            <Textarea
+                              value={editText}
+                              rows={3}
+                              autoFocus
+                              submitShortcut="mod+enter"
+                              onSubmit={() => {
+                                if (editText.trim() && !update.isPending) {
+                                  update.mutate({ id: atom.id, content: editText.trim() });
+                                }
+                              }}
+                              className="min-h-24 resize-y bg-white"
+                              onChange={(event) => setEditText(event.target.value)}
+                              onKeyDown={(event) => {
+                                if (event.key === "Escape") setEditingId(null);
+                              }}
+                            />
+                            <div className="mt-2 flex justify-end gap-2">
+                              <Button variant="ghost" size="sm" onClick={() => setEditingId(null)}>
+                                取消
+                              </Button>
+                              <Button
+                                variant="brand"
+                                size="sm"
+                                disabled={!editText.trim() || update.isPending}
+                                onClick={() =>
+                                  update.mutate({ id: atom.id, content: editText.trim() })
+                                }
+                              >
+                                保存
+                              </Button>
+                            </div>
+                          </div>
+                        ) : (
+                          <AtomBody atom={atom} />
+                        )}
+
+                        {atom.reply_count > 0 && !isEditing && (
+                          <button
+                            type="button"
+                            onClick={() => navigate(`/corridor/${encodeURIComponent(atom.id)}`)}
+                            className="mt-2.5 inline-flex items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-heading"
+                          >
+                            <MessageSquare size={11} />
+                            <span>{atom.reply_count} 条回复</span>
+                            <ChevronRight size={11} />
+                          </button>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              </section>
+            ))}
           </div>
         </div>
       </div>
@@ -728,68 +726,72 @@ export const CorridorPage = () => {
           </CorridorSelectionToolbar>
 
           <div className="floating-island pointer-events-auto rounded-[26px] p-1.5">
-          {image && (
-            <div className="relative mt-1 mb-2 inline-block">
-              <img
-                src={image.url}
-                alt="待记录的图片"
-                className="max-h-32 rounded-xl border border-glass-border object-cover"
+            {image && (
+              <div className="relative mt-1 mb-2 inline-block">
+                <img
+                  src={image.url}
+                  alt="待记录的图片"
+                  className="max-h-32 rounded-xl border border-glass-border object-cover"
+                />
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="icon-xs"
+                  aria-label="移除图片"
+                  className="absolute -top-2 -right-2 rounded-full"
+                  onClick={() => setImage(null)}
+                >
+                  <X size={12} />
+                </Button>
+              </div>
+            )}
+            <div className="flex items-end gap-2">
+              <input
+                ref={fileRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                className="hidden"
+                onChange={(event) => void upload(event.target.files?.[0])}
               />
               <Button
                 type="button"
-                variant="secondary"
+                variant="ghost"
                 size="icon-xs"
-                aria-label="移除图片"
-                className="absolute -top-2 -right-2 rounded-full"
-                onClick={() => setImage(null)}
+                aria-label="添加图片"
+                disabled={uploading}
+                onClick={() => fileRef.current?.click()}
+                className="mb-0.5 shrink-0 rounded-full"
               >
-                <X size={12} />
+                {uploading ? (
+                  <Loader2 size={15} className="animate-spin" />
+                ) : (
+                  <ImagePlus size={15} />
+                )}
+              </Button>
+              <Textarea
+                ref={inputRef}
+                value={text}
+                rows={1}
+                autoResize
+                submitShortcut="mod+enter"
+                onSubmit={() => {
+                  if (canCapture) capture.mutate();
+                }}
+                placeholder="此刻在想什么？"
+                className="max-h-36 min-h-8 flex-1 resize-none border-0 bg-transparent px-0 py-1.5 text-[14px] leading-5 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
+                onChange={(event) => setText(event.target.value)}
+              />
+              <Button
+                type="button"
+                size="sm"
+                disabled={!canCapture}
+                onClick={() => capture.mutate()}
+                className="mb-0.5 shrink-0 gap-1"
+              >
+                {capture.isPending ? <Spinner /> : <Check size={13} />} 记下
               </Button>
             </div>
-          )}
-          <div className="flex items-end gap-2">
-            <input
-              ref={fileRef}
-              type="file"
-              accept="image/png,image/jpeg,image/webp,image/gif"
-              className="hidden"
-              onChange={(event) => void upload(event.target.files?.[0])}
-            />
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              aria-label="添加图片"
-              disabled={uploading}
-              onClick={() => fileRef.current?.click()}
-              className="mb-0.5 shrink-0 rounded-full"
-            >
-              {uploading ? <Loader2 size={15} className="animate-spin" /> : <ImagePlus size={15} />}
-            </Button>
-            <Textarea
-              ref={inputRef}
-              value={text}
-              rows={1}
-              autoResize
-              submitShortcut="mod+enter"
-              onSubmit={() => {
-                if (canCapture) capture.mutate();
-              }}
-              placeholder="此刻在想什么？"
-              className="max-h-36 min-h-8 flex-1 resize-none border-0 bg-transparent px-0 py-1.5 text-[14px] leading-5 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
-              onChange={(event) => setText(event.target.value)}
-            />
-            <Button
-              type="button"
-              size="sm"
-              disabled={!canCapture}
-              onClick={() => capture.mutate()}
-              className="mb-0.5 shrink-0 gap-1"
-            >
-              {capture.isPending ? <Spinner /> : <Check size={13} />} 记下
-            </Button>
           </div>
-        </div>
         </div>
       </div>
 
@@ -798,7 +800,9 @@ export const CorridorPage = () => {
           rootId={rootId}
           onClose={() => navigate("/")}
           onHandoff={(atom) =>
-            queueHandoff([{ id: atom.id, preview: firstLine(atom.content.trim() || "图片记录", 90) }])
+            queueHandoff([
+              { id: atom.id, preview: firstLine(atom.content.trim() || "图片记录", 90) },
+            ])
           }
         />
       )}

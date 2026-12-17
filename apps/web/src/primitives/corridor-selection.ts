@@ -1,9 +1,4 @@
-import {
-  createChange,
-  createSelection,
-  definePrimitive,
-  type ChangeDetails,
-} from "@ui-sdk/core";
+import { createChange, createSelection, definePrimitive, type ChangeDetails } from "@ui-sdk/core";
 
 export type CorridorSelectionReason = "item-press" | "clear" | "select-all" | "imperative";
 

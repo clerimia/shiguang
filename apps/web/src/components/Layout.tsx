@@ -1,21 +1,11 @@
 import type { Bootstrap } from "@shiguang/shared";
 import { useQueryClient } from "@tanstack/react-query";
-import {
-  BookOpen,
-  CalendarDays,
-  MessageCircle,
-  PanelRightClose,
-  Sun,
-} from "lucide-react";
+import { BookOpen, CalendarDays, MessageCircle, PanelRightClose, Sun } from "lucide-react";
 import { Suspense, useEffect, useMemo, useState, type ComponentType } from "react";
 import { Link, Navigate, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { authErrorStatus, useBootstrap } from "../lib/auth";
 import { RealtimeProvider } from "../lib/realtime";
-import {
-  DESKTOP_MEDIA_QUERY,
-  ShellActionsContext,
-  type ShellActions,
-} from "../lib/shell-actions";
+import { DESKTOP_MEDIA_QUERY, ShellActionsContext, type ShellActions } from "../lib/shell-actions";
 import { cn } from "../lib/utils";
 import { Button } from "@/components/ui/button";
 import { Resizable, ResizableHandle, ResizablePanel } from "@/components/ui/resizable";
@@ -112,9 +102,10 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
   const isChatRoute = location.pathname === "/chat";
   const isSettingsRoute = location.pathname.startsWith("/settings");
 
-  const activePanelTab = isDesktop && isChatRoute
-    ? "corridor"
-    : (PANEL_TABS.find((item) => item.match(location.pathname))?.key ?? "");
+  const activePanelTab =
+    isDesktop && isChatRoute
+      ? "corridor"
+      : (PANEL_TABS.find((item) => item.match(location.pathname))?.key ?? "");
   const activeMobileNav =
     MOBILE_NAV.find((item) => item.match(location.pathname)) ?? MOBILE_NAV[0]!;
 
@@ -246,9 +237,7 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
             <main
               className={cn(
                 "min-h-0 min-w-0 flex-1 overflow-hidden",
-                isSettingsRoute
-                  ? "bg-modal-surface"
-                  : !isChatRoute && "today-panel rounded-none",
+                isSettingsRoute ? "bg-modal-surface" : !isChatRoute && "today-panel rounded-none",
               )}
             >
               <div className="sr-only" aria-live="polite">

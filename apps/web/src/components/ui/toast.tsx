@@ -4,7 +4,7 @@ import { AlertCircle, CheckCircle2, X } from "lucide-react";
 export const Toaster = () => (
   <ToastRegion side="bottom" align="center" aria-label="通知" className="bottom-6">
     {(item) => (
-      <Toast className="glass-panel-strong flex items-center gap-2.5 rounded-2xl px-4 py-2.5 text-sm text-foreground shadow-float animate-rise">
+      <Toast className="glass-panel-strong flex animate-rise items-center gap-2.5 rounded-2xl px-4 py-2.5 text-sm text-foreground shadow-float">
         {item.type === "success" && <CheckCircle2 size={15} className="shrink-0 text-success" />}
         {item.type === "error" && <AlertCircle size={15} className="shrink-0 text-destructive" />}
         <div className="min-w-0 flex-1">

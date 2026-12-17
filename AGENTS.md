@@ -91,25 +91,25 @@ CLAUDE.md                   指向本索引
 
 ## 5. 关键实现位置
 
-| 主题                     | 位置                                                                                |
-| ------------------------ | ----------------------------------------------------------------------------------- |
-| 事件 Inbox / Worker 循环 | `apps/api/src/durable/user-hub.ts`（`sendChat`、`drainSession`、`runSessionNow`）   |
-| Inbox repo               | `apps/api/src/durable/repos/inbox.ts`                                               |
-| Timers / Routines        | `apps/api/src/durable/repos/routines.ts`、`apps/api/src/lib/cron.ts`                |
-| Memory / Dreaming        | `apps/api/src/durable/repos/memory.ts`、`apps/api/src/agent/dreaming.ts`            |
-| Permissions / 审批       | `apps/api/src/durable/repos/approvals.ts`、`agent/tools.ts`                         |
-| Outbox / 实时推送        | `apps/api/src/durable/repos/outbox.ts`、`packages/shared/src/contracts.ts`（WS 帧） |
-| part 协议 / 消息血缘     | `packages/shared/src/contracts.ts`、`apps/api/src/agent/runner.ts`（投递规则）      |
-| 执行剖面                 | `apps/api/src/agent/profile.ts`                                                     |
-| Agent prompt             | `apps/api/src/agent/prompts.ts`                                                     |
-| 共享契约                 | `packages/shared/src/contracts.ts`                                                  |
+| 主题                     | 位置                                                                                                      |
+| ------------------------ | --------------------------------------------------------------------------------------------------------- |
+| 事件 Inbox / Worker 循环 | `apps/api/src/durable/user-hub.ts`（`sendChat`、`drainSession`、`runSessionNow`）                         |
+| Inbox repo               | `apps/api/src/durable/repos/inbox.ts`                                                                     |
+| Timers / Routines        | `apps/api/src/durable/repos/routines.ts`、`apps/api/src/lib/cron.ts`                                      |
+| Memory / Dreaming        | `apps/api/src/durable/repos/memory.ts`、`apps/api/src/agent/dreaming.ts`                                  |
+| Permissions / 审批       | `apps/api/src/durable/repos/approvals.ts`、`agent/tools.ts`                                               |
+| Outbox / 实时推送        | `apps/api/src/durable/repos/outbox.ts`、`packages/shared/src/contracts.ts`（WS 帧）                       |
+| part 协议 / 消息血缘     | `packages/shared/src/contracts.ts`、`apps/api/src/agent/runner.ts`（投递规则）                            |
+| 执行剖面                 | `apps/api/src/agent/profile.ts`                                                                           |
+| Agent prompt             | `apps/api/src/agent/prompts.ts`                                                                           |
+| 共享契约                 | `packages/shared/src/contracts.ts`                                                                        |
 | 简报与日记               | `apps/api/src/durable/repos/daily.ts`、`apps/api/src/agent/daily.ts`、`apps/api/src/http/routes/daily.ts` |
-| 设计令牌                 | `apps/web/src/styles.css`                                                           |
-| 行为原语与基础组件       | `apps/web/src/primitives/`、`apps/web/src/components/ui/`                           |
-| 双栏 Shell               | `apps/web/src/components/Layout.tsx`                                                |
-| 应用级 UI 组合           | `apps/web/src/components/ui.tsx`                                                    |
-| part 渲染器              | `apps/web/src/components/MessageView.tsx`                                           |
-| 回廊 → 对话引用          | `apps/web/src/lib/handoff.ts`、`apps/web/src/pages/ChatPage.tsx`                    |
+| 设计令牌                 | `apps/web/src/styles.css`                                                                                 |
+| 行为原语与基础组件       | `apps/web/src/primitives/`、`apps/web/src/components/ui/`                                                 |
+| 双栏 Shell               | `apps/web/src/components/Layout.tsx`                                                                      |
+| 应用级 UI 组合           | `apps/web/src/components/ui.tsx`                                                                          |
+| part 渲染器              | `apps/web/src/components/MessageView.tsx`                                                                 |
+| 回廊 → 对话引用          | `apps/web/src/lib/handoff.ts`、`apps/web/src/pages/ChatPage.tsx`                                          |
 
 ---
 

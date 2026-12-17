@@ -32,9 +32,7 @@ dailyRoutes.put("/api/briefings/preference", async (c) => {
 
 dailyRoutes.post("/api/briefings/generate", async (c) => {
   const raw = await c.req.text();
-  const body = raw.trim()
-    ? briefingGenerateRequestSchema.parse(JSON.parse(raw))
-    : {};
+  const body = raw.trim() ? briefingGenerateRequestSchema.parse(JSON.parse(raw)) : {};
   const result = await getHub(c.env).generateBriefing(body.date);
   return c.json(result, 201);
 });
@@ -46,9 +44,7 @@ dailyRoutes.get("/api/diaries", async (c) => {
 
 dailyRoutes.post("/api/diaries/generate", async (c) => {
   const raw = await c.req.text();
-  const body = raw.trim()
-    ? diaryGenerateRequestSchema.parse(JSON.parse(raw))
-    : {};
+  const body = raw.trim() ? diaryGenerateRequestSchema.parse(JSON.parse(raw)) : {};
   const result = await getHub(c.env).generateDiary(body.date);
   return c.json(result, 201);
 });

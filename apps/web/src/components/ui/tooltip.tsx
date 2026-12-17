@@ -23,7 +23,7 @@ function TooltipContent({
     <BaseTooltipContent
       sideOffset={sideOffset}
       className={cn(
-        "z-60 w-fit rounded-lg bg-primary px-2.5 py-1 text-[11px] text-primary-foreground shadow-float animate-fade",
+        "z-60 w-fit animate-fade rounded-lg bg-primary px-2.5 py-1 text-[11px] text-primary-foreground shadow-float",
         className,
       )}
       {...props}

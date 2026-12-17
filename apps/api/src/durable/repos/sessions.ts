@@ -232,11 +232,7 @@ export const recordConclusion = async (
   );
 };
 
-export const markTaskSeen = async (
-  db: SqliteExecutor,
-  id: string,
-  now: number,
-): Promise<void> => {
+export const markTaskSeen = async (db: SqliteExecutor, id: string, now: number): Promise<void> => {
   await db.run(`UPDATE sessions SET seen_at = ? WHERE id = ?`, now, id);
 };
 

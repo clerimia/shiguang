@@ -177,10 +177,7 @@ export const getMemoryTree = async (db: SqliteExecutor): Promise<MemoryTree> => 
   };
 };
 
-export const getMemoryRow = async (
-  db: SqliteExecutor,
-  path: string,
-): Promise<MemoryRow | null> =>
+export const getMemoryRow = async (db: SqliteExecutor, path: string): Promise<MemoryRow | null> =>
   (await db.get<MemoryRow>(`SELECT * FROM memory_files WHERE path = ?`, path)) ?? null;
 
 export const getMemoryFile = async (

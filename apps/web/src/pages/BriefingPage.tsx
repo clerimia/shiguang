@@ -41,8 +41,7 @@ export const BriefingPage = () => {
 
   const data = query.data;
   const items = data?.items ?? [];
-  const activeBriefing =
-    items.find((item) => item.date === selectedDate) ?? items[0] ?? null;
+  const activeBriefing = items.find((item) => item.date === selectedDate) ?? items[0] ?? null;
 
   useEffect(() => {
     if (!prefOpen && data) {

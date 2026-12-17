@@ -102,56 +102,56 @@ export const RoutineSetupPage = () => {
       <div className="scroll-pad-island min-h-0 flex-1 overflow-y-auto px-3 py-2 sm:px-4">
         <div className="single-col">
           <header className="mb-5 flex items-center gap-3">
-          <Link
-            to="/tasks?tab=routines"
-            aria-label="返回"
-            className="flex size-9 items-center justify-center rounded-full border border-glass-border bg-white/80 text-foreground shadow-soft backdrop-blur-md transition-colors hover:bg-white"
-          >
-            <ChevronLeft size={17} />
-          </Link>
-          <h1 className="text-[18px] leading-7 font-medium text-heading">创建定时任务</h1>
-        </header>
+            <Link
+              to="/tasks?tab=routines"
+              aria-label="返回"
+              className="flex size-9 items-center justify-center rounded-full border border-glass-border bg-white/80 text-foreground shadow-soft backdrop-blur-md transition-colors hover:bg-white"
+            >
+              <ChevronLeft size={17} />
+            </Link>
+            <h1 className="text-[18px] leading-7 font-medium text-heading">创建定时任务</h1>
+          </header>
 
-        <div className="space-y-4 pb-4">
-          {detail.isPending && (
-            <div className="flex justify-center py-16">
-              <Spinner className="text-muted-foreground/50" />
-            </div>
-          )}
+          <div className="space-y-4 pb-4">
+            {detail.isPending && (
+              <div className="flex justify-center py-16">
+                <Spinner className="text-muted-foreground/50" />
+              </div>
+            )}
 
-          {!id && entries.length === 0 && (
-            <div className="flex flex-col items-center justify-center py-16 text-center">
-              <span className="flex size-12 items-center justify-center rounded-2xl bg-white/85 text-heading shadow-soft">
-                <Clock size={22} />
-              </span>
-              <p className="mt-4 text-[15px] font-medium text-heading">告诉我你想定时做什么</p>
-            </div>
-          )}
+            {!id && entries.length === 0 && (
+              <div className="flex flex-col items-center justify-center py-16 text-center">
+                <span className="flex size-12 items-center justify-center rounded-2xl bg-white/85 text-heading shadow-soft">
+                  <Clock size={22} />
+                </span>
+                <p className="mt-4 text-[15px] font-medium text-heading">告诉我你想定时做什么</p>
+              </div>
+            )}
 
-          {entries.map((entry) =>
-            entry.kind === "user" ? (
-              <div key={`u:${entry.id}`} className="flex justify-end">
-                <div className="max-w-[82%] min-w-0">
-                  <div className="rounded-[20px] rounded-br-[6px] bg-bubble-user px-3.5 py-2.5 text-[14px] leading-5 whitespace-pre-wrap text-foreground">
-                    {entry.content}
-                  </div>
-                  <div className="mt-1 pr-1 text-right text-[11px] text-muted-foreground">
-                    {formatTime(entry.created_at)}
+            {entries.map((entry) =>
+              entry.kind === "user" ? (
+                <div key={`u:${entry.id}`} className="flex justify-end">
+                  <div className="max-w-[82%] min-w-0">
+                    <div className="rounded-[20px] rounded-br-[6px] bg-bubble-user px-3.5 py-2.5 text-[14px] leading-5 whitespace-pre-wrap text-foreground">
+                      {entry.content}
+                    </div>
+                    <div className="mt-1 pr-1 text-right text-[11px] text-muted-foreground">
+                      {formatTime(entry.created_at)}
+                    </div>
                   </div>
                 </div>
-              </div>
-            ) : (
-              <div key={`a:${entry.id}`} className="flex justify-start">
-                <div className="max-w-[92%] min-w-0">
-                  <div className="rounded-[18px] rounded-bl-[6px] bg-bubble-assistant px-4 py-3 shadow-soft">
-                    <MessageView message={entry.message} />
-                  </div>
-                  <div className="mt-1 pl-1 text-[11px] text-muted-foreground">
-                    {formatTime(entry.created_at)} · 内容由 AI 生成
+              ) : (
+                <div key={`a:${entry.id}`} className="flex justify-start">
+                  <div className="max-w-[92%] min-w-0">
+                    <div className="rounded-[18px] rounded-bl-[6px] bg-bubble-assistant px-4 py-3 shadow-soft">
+                      <MessageView message={entry.message} />
+                    </div>
+                    <div className="mt-1 pl-1 text-[11px] text-muted-foreground">
+                      {formatTime(entry.created_at)} · 内容由 AI 生成
+                    </div>
                   </div>
                 </div>
-              </div>
-            ),
+              ),
             )}
           </div>
         </div>
@@ -160,46 +160,46 @@ export const RoutineSetupPage = () => {
       <div className="floating-composer-wrap px-3 sm:px-4">
         <div className="single-col">
           {!id && entries.length === 0 && (
-          <div className="pointer-events-auto mb-2.5 flex flex-wrap gap-1.5">
-            {QUICK_SUGGESTIONS.map((item) => (
-              <button
-                key={item}
-                type="button"
-                onClick={() => setText(item)}
-                className="rounded-full border border-glass-border bg-white/75 px-3 py-1.5 text-xs text-foreground shadow-soft backdrop-blur-md transition-colors hover:bg-white"
-              >
-                {item}
-              </button>
-            ))}
-          </div>
-        )}
+            <div className="pointer-events-auto mb-2.5 flex flex-wrap gap-1.5">
+              {QUICK_SUGGESTIONS.map((item) => (
+                <button
+                  key={item}
+                  type="button"
+                  onClick={() => setText(item)}
+                  className="rounded-full border border-glass-border bg-white/75 px-3 py-1.5 text-xs text-foreground shadow-soft backdrop-blur-md transition-colors hover:bg-white"
+                >
+                  {item}
+                </button>
+              ))}
+            </div>
+          )}
 
-        <div className="floating-island pointer-events-auto flex items-end gap-2 rounded-[26px] p-1.5">
-          <Textarea
-            value={text}
-            rows={1}
-            autoResize
-            submitShortcut="mod+enter"
-            onSubmit={submit}
-            placeholder="每天早上八点提醒我看看今天的回廊"
-            className="max-h-32 min-h-9 flex-1 resize-none border-0 bg-transparent px-2.5 py-2 text-[14px] leading-5 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
-            onChange={(event) => setText(event.target.value)}
-          />
-          <button
-            type="button"
-            aria-label="发送"
-            disabled={!canSend}
-            onClick={submit}
-            className={cn(
-              "flex size-9 shrink-0 items-center justify-center rounded-full transition-all",
-              canSend
-                ? "bg-composer-send text-white hover:brightness-110"
-                : "bg-secondary text-muted-foreground/50",
-            )}
-          >
-            {pending ? <Spinner /> : <ArrowUp size={17} />}
-          </button>
-        </div>
+          <div className="floating-island pointer-events-auto flex items-end gap-2 rounded-[26px] p-1.5">
+            <Textarea
+              value={text}
+              rows={1}
+              autoResize
+              submitShortcut="mod+enter"
+              onSubmit={submit}
+              placeholder="每天早上八点提醒我看看今天的回廊"
+              className="max-h-32 min-h-9 flex-1 resize-none border-0 bg-transparent px-2.5 py-2 text-[14px] leading-5 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
+              onChange={(event) => setText(event.target.value)}
+            />
+            <button
+              type="button"
+              aria-label="发送"
+              disabled={!canSend}
+              onClick={submit}
+              className={cn(
+                "flex size-9 shrink-0 items-center justify-center rounded-full transition-all",
+                canSend
+                  ? "bg-composer-send text-white hover:brightness-110"
+                  : "bg-secondary text-muted-foreground/50",
+              )}
+            >
+              {pending ? <Spinner /> : <ArrowUp size={17} />}
+            </button>
+          </div>
         </div>
       </div>
     </div>

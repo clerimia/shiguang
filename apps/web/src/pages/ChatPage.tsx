@@ -65,8 +65,7 @@ const matchesMessageQuery = (item: TimelineItem, query: string): boolean => {
         return part.text.toLowerCase().includes(query);
       case "task_status":
         return (
-          part.title.toLowerCase().includes(query) ||
-          part.summary.toLowerCase().includes(query)
+          part.title.toLowerCase().includes(query) || part.summary.toLowerCase().includes(query)
         );
       case "briefing":
         return (
@@ -314,13 +313,16 @@ export const ChatPane = () => {
     <div className="relative flex h-full min-h-0 flex-col">
       <header className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-col gap-2.5 bg-gradient-to-b from-background/95 via-background/70 to-transparent px-3 pt-3 pb-5 sm:px-4">
         <div className="single-col flex items-start justify-between">
-          <div className={cn("shrink-0", showExpandPanel ? "w-[120px]" : "w-20")} aria-hidden="true" />
+          <div
+            className={cn("shrink-0", showExpandPanel ? "w-[120px]" : "w-20")}
+            aria-hidden="true"
+          />
 
           <button
             type="button"
             aria-label={`打开${companionName}主页`}
             onClick={() => shell?.openProfile()}
-            className="pointer-events-auto flex flex-col items-center rounded-2xl px-2 py-0.5 outline-none transition-transform hover:scale-[1.03] focus-visible:ring-2 focus-visible:ring-ring"
+            className="pointer-events-auto flex flex-col items-center rounded-2xl px-2 py-0.5 transition-transform outline-none hover:scale-[1.03] focus-visible:ring-2 focus-visible:ring-ring"
           >
             <span className="relative flex size-11 items-center justify-center rounded-full border border-glass-border bg-white shadow-md">
               <LogoMark size={24} />
@@ -332,9 +334,7 @@ export const ChatPane = () => {
                 )}
               />
             </span>
-            <span className="mt-1 block text-[12px] font-medium text-heading">
-              {companionName}
-            </span>
+            <span className="mt-1 block text-[12px] font-medium text-heading">{companionName}</span>
           </button>
 
           <div className="pointer-events-auto flex items-center gap-2 pt-1">
@@ -371,7 +371,7 @@ export const ChatPane = () => {
         </div>
 
         {searchOpen && (
-          <div className="pointer-events-auto mx-auto flex h-10 w-full max-w-[420px] items-center gap-2 rounded-full border border-glass-border bg-white/90 px-3.5 shadow-float backdrop-blur-xl animate-fade">
+          <div className="pointer-events-auto mx-auto flex h-10 w-full max-w-[420px] animate-fade items-center gap-2 rounded-full border border-glass-border bg-white/90 px-3.5 shadow-float backdrop-blur-xl">
             <Search size={14} className="shrink-0 text-muted-foreground" />
             <input
               ref={searchInputRef}

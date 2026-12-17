@@ -185,9 +185,7 @@ export interface ShiguangHost {
     lastEntryId: number | undefined,
   ) => Promise<ShiguangUserInputData[]>;
   getCompanion(): Promise<Companion>;
-  getSystemMemory(
-    sessionId: string,
-  ): Promise<{ instructions: string; memoryIndex: string }>;
+  getSystemMemory(sessionId: string): Promise<{ instructions: string; memoryIndex: string }>;
   getActiveTasks(): Promise<ActiveTaskSummary[]>;
 
   searchCorridor(query: string, limit: number): Promise<CorridorAtom[]>;
@@ -240,11 +238,7 @@ export interface ShiguangHost {
     scheduleLabel: string;
     nextRuns: string[];
   }>;
-  listTasks(filter: {
-    status?: TaskStatus;
-    source?: TaskSource;
-    limit?: number;
-  }): Promise<
+  listTasks(filter: { status?: TaskStatus; source?: TaskSource; limit?: number }): Promise<
     Array<{
       id: string;
       title: string;
@@ -292,11 +286,7 @@ export interface ShiguangHost {
     status: "approved" | "rejected" | "expired",
   ): Promise<void>;
   updateSessionStatus(sessionId: string, status: TaskStatus, now: number): Promise<void>;
-  saveTaskConclusion(
-    sessionId: string,
-    conclusion: RunConclusion,
-    now: number,
-  ): Promise<void>;
+  saveTaskConclusion(sessionId: string, conclusion: RunConclusion, now: number): Promise<void>;
   syncTaskParts(taskId: string): Promise<void>;
   recordRunTrace(input: {
     id: string;
@@ -548,7 +538,9 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
           [file.path]: file.version,
         };
       });
-      return textResult(`# ${file.title}（版本 ${file.version}）\n\n${truncate(file.content_md, 14_000)}`);
+      return textResult(
+        `# ${file.title}（版本 ${file.version}）\n\n${truncate(file.content_md, 14_000)}`,
+      );
     },
   });
 
@@ -774,8 +766,12 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
     parameters: obj({
       title: str({ description: "任务名称" }),
       instruction: str({ description: "每次醒来要做什么" }),
-      times: opt(arr(str(), { description: "每天的触发时刻，24 小时制 HH:mm，例如 ['08:13','21:13']" })),
-      cron_expr: opt(str({ description: "无法用固定时刻表达时使用的 cron 表达式，与 times 二选一" })),
+      times: opt(
+        arr(str(), { description: "每天的触发时刻，24 小时制 HH:mm，例如 ['08:13','21:13']" }),
+      ),
+      cron_expr: opt(
+        str({ description: "无法用固定时刻表达时使用的 cron 表达式，与 times 二选一" }),
+      ),
       timezone: opt(str({ description: "时区，默认 Asia/Shanghai" })),
       once: opt(bool({ description: "是否只跑一次" })),
       confirm: opt(bool({ description: "用户确认后才传 true" })),
@@ -845,7 +841,9 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       });
       if (tasks.length === 0) return textResult("没有符合条件的事情。");
       return textResult(
-        tasks.map((task) => `- [${task.status}] ${task.title}（${task.id}）：${task.summary}`).join("\n"),
+        tasks
+          .map((task) => `- [${task.status}] ${task.title}（${task.id}）：${task.summary}`)
+          .join("\n"),
       );
     },
   });
@@ -1026,70 +1024,79 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
     },
   });
 
-  const coreSection = section("shiguang_core", async (input, context) => {
-    const meta = await readMeta(
-      { snapshot: input.read.snapshot.bind(input.read), conversationId: input.conversationId },
-      context,
-    );
-    const [companion, { instructions }] = await Promise.all([
-      host.getCompanion(),
-      host.getSystemMemory(meta.sessionId),
-    ]);
-    return buildCorePromptSection({
-      companion,
-      instructions,
-      session: {
-        id: meta.sessionId,
-        kind: meta.kind,
-        title: meta.title,
-        status: "running",
-        source: meta.source,
-      },
-    });
-  }, { tag: false });
+  const coreSection = section(
+    "shiguang_core",
+    async (input, context) => {
+      const meta = await readMeta(
+        { snapshot: input.read.snapshot.bind(input.read), conversationId: input.conversationId },
+        context,
+      );
+      const [companion, { instructions }] = await Promise.all([
+        host.getCompanion(),
+        host.getSystemMemory(meta.sessionId),
+      ]);
+      return buildCorePromptSection({
+        companion,
+        instructions,
+        session: {
+          id: meta.sessionId,
+          kind: meta.kind,
+          title: meta.title,
+          status: "running",
+          source: meta.source,
+        },
+      });
+    },
+    { tag: false },
+  );
 
-  const contextSection = section("shiguang_context", async (input, context) => {
-    const meta = await readMeta(
-      { snapshot: input.read.snapshot.bind(input.read), conversationId: input.conversationId },
-      context,
-    );
-    const [{ memoryIndex }, activeTasks, live] = await Promise.all([
-      host.getSystemMemory(meta.sessionId),
-      host.getActiveTasks(),
-      input.read.snapshot(LiveDoc, input.conversationId, context),
-    ]);
-    const runInputs =
-      host.readRunInputs && live?.run?.first !== undefined
-        ? await host.readRunInputs(input.conversationId, live.run.first, undefined)
-        : [];
-    const formattedTriggers = formatTriggerLines(runInputs);
-    return buildContextPromptSection({
-      memoryIndex,
-      activeTasks,
-      session: {
-        id: meta.sessionId,
-        kind: meta.kind,
-        title: meta.title,
-        status: "running",
-        source: meta.source,
-      },
-      triggerLines:
-        formattedTriggers.length > 0
-          ? formattedTriggers
-          : live?.run
-            ? [`- 运行回合：${meta.triggerSource}`]
-            : [`- 会话触发：${meta.triggerSource}`],
-      now: host.now?.() ?? Date.now(),
-      timezone: meta.timezone,
-    });
-  }, { tag: false });
+  const contextSection = section(
+    "shiguang_context",
+    async (input, context) => {
+      const meta = await readMeta(
+        { snapshot: input.read.snapshot.bind(input.read), conversationId: input.conversationId },
+        context,
+      );
+      const [{ memoryIndex }, activeTasks, live] = await Promise.all([
+        host.getSystemMemory(meta.sessionId),
+        host.getActiveTasks(),
+        input.read.snapshot(LiveDoc, input.conversationId, context),
+      ]);
+      const runInputs =
+        host.readRunInputs && live?.run?.first !== undefined
+          ? await host.readRunInputs(input.conversationId, live.run.first, undefined)
+          : [];
+      const formattedTriggers = formatTriggerLines(runInputs);
+      return buildContextPromptSection({
+        memoryIndex,
+        activeTasks,
+        session: {
+          id: meta.sessionId,
+          kind: meta.kind,
+          title: meta.title,
+          status: "running",
+          source: meta.source,
+        },
+        triggerLines:
+          formattedTriggers.length > 0
+            ? formattedTriggers
+            : live?.run
+              ? [`- 运行回合：${meta.triggerSource}`]
+              : [`- 会话触发：${meta.triggerSource}`],
+        now: host.now?.() ?? Date.now(),
+        timezone: meta.timezone,
+      });
+    },
+    { tag: false },
+  );
 
   const toolHooks = hook(ToolTask, {
     beforeTool: async (call, api, context) => {
       if (call.name !== "send_email") return undefined;
 
       const to = typeof call.arguments.to === "string" ? call.arguments.to.trim() : "";
-      const subject = typeof call.arguments.subject === "string" ? call.arguments.subject.trim() : "";
+      const subject =
+        typeof call.arguments.subject === "string" ? call.arguments.subject.trim() : "";
       const body = typeof call.arguments.body === "string" ? call.arguments.body : "";
       if (!to || !subject || !body) {
         return { block: "收件人、主题与正文都不能为空。" };
@@ -1369,7 +1376,10 @@ export const ALL_SHIGUANG_TOOL_NAMES = [
   "report_result",
 ] as const;
 
-export const toolsForSet = (toolSet: ToolSet, allTools: readonly ToolRegistration[]): ToolRegistration[] => {
+export const toolsForSet = (
+  toolSet: ToolSet,
+  allTools: readonly ToolRegistration[],
+): ToolRegistration[] => {
   const allowed = new Set(TOOL_SETS[toolSet]);
   return allTools.filter((tool) => allowed.has(tool.name));
 };

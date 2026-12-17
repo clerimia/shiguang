@@ -376,7 +376,9 @@ const MIGRATIONS: Migration[] = [
         `CREATE INDEX IF NOT EXISTS idx_messages_session ON session_messages(session_id, created_at)`,
       );
     }
-    await db.exec(`CREATE INDEX IF NOT EXISTS idx_sessions_kind ON sessions(kind, created_at DESC)`);
+    await db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_sessions_kind ON sessions(kind, created_at DESC)`,
+    );
 
     await db.exec(OUTBOX_V2);
     const legacyRows = await db.all<LegacyOutboxRow>(`SELECT * FROM outbox`);
@@ -400,7 +402,9 @@ const MIGRATIONS: Migration[] = [
     await db.exec(
       `CREATE INDEX IF NOT EXISTS idx_outbox_channel ON outbox(target_channel, created_at DESC)`,
     );
-    await db.exec(`CREATE INDEX IF NOT EXISTS idx_outbox_notified ON outbox(notified, created_at DESC)`);
+    await db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_outbox_notified ON outbox(notified, created_at DESC)`,
+    );
 
     await db.exec(ROUTINES_V2);
     await db.exec(
@@ -479,9 +483,7 @@ const MIGRATIONS: Migration[] = [
       "conversation_id",
       `ALTER TABLE sessions ADD COLUMN conversation_id INTEGER`,
     );
-    await db.exec(
-      `CREATE INDEX IF NOT EXISTS idx_sessions_conv ON sessions(conversation_id)`,
-    );
+    await db.exec(`CREATE INDEX IF NOT EXISTS idx_sessions_conv ON sessions(conversation_id)`);
 
     await addColumnIfMissing(
       db,

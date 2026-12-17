@@ -65,10 +65,7 @@ export interface UpsertBriefingInput {
   pending_reminders: Array<{ title: string; suggested_prompt: string }>;
 }
 
-export const listBriefings = async (
-  db: SqliteExecutor,
-  limit = 14,
-): Promise<DailyBriefing[]> => {
+export const listBriefings = async (db: SqliteExecutor, limit = 14): Promise<DailyBriefing[]> => {
   const rows = await db.all<BriefingRow>(
     `SELECT * FROM daily_briefings ORDER BY date DESC LIMIT ?`,
     limit,
@@ -120,7 +117,10 @@ export const listDiaries = async (db: SqliteExecutor, limit = 30): Promise<Compa
   return rows.map(mapDiary);
 };
 
-export const getDiary = async (db: SqliteExecutor, date: string): Promise<CompanionDiary | null> => {
+export const getDiary = async (
+  db: SqliteExecutor,
+  date: string,
+): Promise<CompanionDiary | null> => {
   const row = await db.get<DiaryRow>(`SELECT * FROM companion_diaries WHERE date = ?`, date);
   return row ? mapDiary(row) : null;
 };

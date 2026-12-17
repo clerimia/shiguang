@@ -59,7 +59,11 @@ function PasswordInputToggle({
     >
       {children ??
         ((state) =>
-          state.visible ? <EyeOff size={15} aria-hidden="true" /> : <Eye size={15} aria-hidden="true" />)}
+          state.visible ? (
+            <EyeOff size={15} aria-hidden="true" />
+          ) : (
+            <Eye size={15} aria-hidden="true" />
+          ))}
     </BasePasswordInputToggle>
   );
 }

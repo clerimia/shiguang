@@ -55,10 +55,7 @@ export const createApprovalIfAbsent = async (
   return inserted > 0;
 };
 
-export const getApprovalRow = async (
-  db: SqliteExecutor,
-  id: string,
-): Promise<ApprovalRow | null> =>
+export const getApprovalRow = async (db: SqliteExecutor, id: string): Promise<ApprovalRow | null> =>
   (await db.get<ApprovalRow>(`SELECT * FROM approvals WHERE id = ?`, id)) ?? null;
 
 export const resolveApprovalRow = async (
@@ -141,10 +138,7 @@ export const nextPendingApprovalExpiryAt = async (db: SqliteExecutor): Promise<n
   return row?.next ?? null;
 };
 
-export const expireApprovals = async (
-  db: SqliteExecutor,
-  now: number,
-): Promise<ApprovalRow[]> => {
+export const expireApprovals = async (db: SqliteExecutor, now: number): Promise<ApprovalRow[]> => {
   const rows = await db.all<ApprovalRow>(
     `SELECT * FROM approvals WHERE status = 'pending' AND expires_at <= ?`,
     now,

@@ -17,7 +17,9 @@ function ResizablePanel({
   className,
   ...props
 }: Omit<React.ComponentProps<typeof BaseResizablePanel>, "className"> & { className?: string }) {
-  return <BaseResizablePanel className={cn("min-h-0 min-w-0 overflow-hidden", className)} {...props} />;
+  return (
+    <BaseResizablePanel className={cn("min-h-0 min-w-0 overflow-hidden", className)} {...props} />
+  );
 }
 
 function ResizableHandle({

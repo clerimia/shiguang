@@ -55,7 +55,7 @@ function DialogContent({
       <DialogBackdrop />
       <BaseDialogContent
         className={cn(
-          "fixed inset-0 z-40 m-auto grid h-fit max-h-[85dvh] w-[calc(100%-2rem)] max-w-[540px] gap-4 rounded-2xl border border-glass-border bg-modal-surface p-6 text-sm text-foreground shadow-float outline-none animate-rise",
+          "fixed inset-0 z-40 m-auto grid h-fit max-h-[85dvh] w-[calc(100%-2rem)] max-w-[540px] animate-rise gap-4 rounded-2xl border border-glass-border bg-modal-surface p-6 text-sm text-foreground shadow-float outline-none",
           className,
         )}
         {...props}

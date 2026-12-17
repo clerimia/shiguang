@@ -704,7 +704,10 @@ describe("dreaming fork and memory guard", () => {
         { tool: "memory_read", args: { path: "notes/weekly.md" } },
         {
           tool: "memory_write",
-          args: { path: "notes/weekly.md", content_md: "# 本周记录\n\n周一开始整理\n- 夜间归纳要点" },
+          args: {
+            path: "notes/weekly.md",
+            content_md: "# 本周记录\n\n周一开始整理\n- 夜间归纳要点",
+          },
         },
         {
           tool: "memory_write",
@@ -932,9 +935,7 @@ describe("schema migration", () => {
         "SELECT * FROM sessions WHERE id = 'legacy-run'",
       );
       const versions = (
-        await db.all<{ version: number }>(
-          "SELECT version FROM schema_migrations ORDER BY version",
-        )
+        await db.all<{ version: number }>("SELECT version FROM schema_migrations ORDER BY version")
       ).map((row) => row.version);
       const remainingLegacyTables = await db.all<{ name: string }>(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session_messages', 'event_inbox')",
@@ -1029,7 +1030,9 @@ describe("daily briefings and diaries", () => {
       body: JSON.stringify({ preference: "只留最重要的两三件事" }),
     });
     expect(prefRes.status).toBe(200);
-    expect(((await prefRes.json()) as { preference: string }).preference).toBe("只留最重要的两三件事");
+    expect(((await prefRes.json()) as { preference: string }).preference).toBe(
+      "只留最重要的两三件事",
+    );
 
     const genBriefing = await api("/api/briefings/generate", cookie, {
       method: "POST",
@@ -1132,8 +1135,7 @@ describe("corridor zero-wakeup and handoff", () => {
       (message) =>
         message.lineage.trigger_type === "corridor_handoff" &&
         message.parts.some(
-          (part) =>
-            part.type === "text" && (part.text ?? "").includes("已收到你从回廊移交的线索"),
+          (part) => part.type === "text" && (part.text ?? "").includes("已收到你从回廊移交的线索"),
         ),
     );
     expect(replyMsg.lineage.trigger_source).toBe("handoff");
@@ -1172,9 +1174,9 @@ describe("chat idempotency and silent vs spoken report_result", () => {
     );
 
     const afterSpoken = await readHistory(cookie);
-    expect(
-      afterSpoken.user_messages.filter((item) => item.content === payload.text),
-    ).toHaveLength(1);
+    expect(afterSpoken.user_messages.filter((item) => item.content === payload.text)).toHaveLength(
+      1,
+    );
 
     const beforeSilentOutboxCount = afterSpoken.messages.length;
     const silentSummary = `静默结论-${crypto.randomUUID().slice(0, 8)}`;
@@ -1261,12 +1263,12 @@ describe("send_email HITL approval flow", () => {
       ).json()) as InspectorOverviewPayload;
       return (postEvictionOverview.sleeping_tasks ?? []).some((t) => t.status === "sleeping");
     });
-    expect(
-      postEvictionOverview.pending_approvals.filter((a) => a.id === approvalId),
-    ).toHaveLength(1);
-    expect(
-      (postEvictionOverview.sleeping_tasks ?? []).some((t) => t.status === "sleeping"),
-    ).toBe(true);
+    expect(postEvictionOverview.pending_approvals.filter((a) => a.id === approvalId)).toHaveLength(
+      1,
+    );
+    expect((postEvictionOverview.sleeping_tasks ?? []).some((t) => t.status === "sleeping")).toBe(
+      true,
+    );
 
     const postEvictionHistory = await readHistory(cookie);
     expect(
@@ -1418,7 +1420,8 @@ describe("send_email HITL approval flow", () => {
         (overview.sleeping_tasks ?? []).length === 0 &&
         overview.outbox_recent.some((msg) =>
           msg.parts.some(
-            (part) => part.type === "text" && (part.text ?? "").includes("邮件审批已过期，没有发出"),
+            (part) =>
+              part.type === "text" && (part.text ?? "").includes("邮件审批已过期，没有发出"),
           ),
         )
       );
@@ -1479,8 +1482,8 @@ describe("merged alarm, task controls, and shared SerialQueue concurrency", () =
       const routinesDone = tasks.filter((t) => t.source === "routine_schedule");
       return Boolean(
         followUp?.status === "done" &&
-          routinesDone.length >= 2 &&
-          routinesDone.every((t) => t.status === "done"),
+        routinesDone.length >= 2 &&
+        routinesDone.every((t) => t.status === "done"),
       );
     });
 
@@ -1520,9 +1523,9 @@ describe("merged alarm, task controls, and shared SerialQueue concurrency", () =
     const cancelRes = await api(`/api/tasks/${task.id}/cancel`, cookie, { method: "POST" });
     expect(cancelRes.status).toBe(200);
 
-    const afterCancel = (await (
-      await api(`/api/tasks/${task.id}`, cookie)
-    ).json()) as { task: TaskRow };
+    const afterCancel = (await (await api(`/api/tasks/${task.id}`, cookie)).json()) as {
+      task: TaskRow;
+    };
     expect(afterCancel.task.status).toBe("cancelled");
 
     const doneTaskRes = await api("/api/tasks", cookie, {
@@ -1577,7 +1580,9 @@ describe("merged alarm, task controls, and shared SerialQueue concurrency", () =
             .catch(() => undefined),
         ]);
 
-        const ok = await db.get<{ value: string }>("SELECT value FROM settings WHERE key = 'conc_ok'");
+        const ok = await db.get<{ value: string }>(
+          "SELECT value FROM settings WHERE key = 'conc_ok'",
+        );
         const rolled = await db.get<{ value: string }>(
           "SELECT value FROM settings WHERE key = 'conc_rollback'",
         );

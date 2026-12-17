@@ -143,8 +143,7 @@ export const Modal = ({
   footer?: ReactNode;
   size?: "sm" | "md" | "lg";
 }) => {
-  const width =
-    size === "sm" ? "max-w-sm" : size === "lg" ? "max-w-[720px]" : "max-w-[520px]";
+  const width = size === "sm" ? "max-w-sm" : size === "lg" ? "max-w-[720px]" : "max-w-[520px]";
 
   return (
     <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
