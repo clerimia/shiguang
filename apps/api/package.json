@@ -15,6 +15,10 @@
     "cf-typegen": "wrangler types"
   },
   "dependencies": {
+    "@earendil-works/chord": "1.10.0",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-durable": "1.10.0",
+    "@earendil-works/pi-schema": "1.10.0",
     "@shiguang/shared": "workspace:*",
     "croner": "^11.0.1",
     "hono": "^4.13.21",

@@ -14,6 +14,9 @@ export default defineConfig({
           TIMEZONE: "Asia/Shanghai",
           EMAIL_PROVIDER: "mock",
         },
+        durableObjects: {
+          PI_POC_HUB: { className: "PiDurablePocHub", useSQLite: true },
+        },
       },
     }),
   ],

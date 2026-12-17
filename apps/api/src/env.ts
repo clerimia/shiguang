@@ -1,4 +1,5 @@
 import type { UserHub } from "./durable/user-hub";
+import type { PiDurablePocHub } from "./poc/pi-durable-hub";
 
 /**
  * Minimal structural types for Cloudflare Workflows bindings. Wrangler exposes
@@ -17,6 +18,7 @@ export interface WorkflowBinding {
 
 export interface Env {
   USER_HUB: DurableObjectNamespace<UserHub>;
+  PI_POC_HUB?: DurableObjectNamespace<PiDurablePocHub>;
   MEDIA: R2Bucket;
   ASSETS: Fetcher;
   TASK_WORKFLOW?: WorkflowBinding;

@@ -1,10 +1,11 @@
 import { UserHub } from "./durable/user-hub";
 import type { Env } from "./env";
 import { app } from "./http/app";
+import { PiDurablePocHub } from "./poc/pi-durable-hub";
 import { DreamingWorkflow } from "./workflows/dreaming-workflow";
 import { TaskWorkflow } from "./workflows/task-workflow";
 
-export { UserHub, TaskWorkflow, DreamingWorkflow };
+export { UserHub, TaskWorkflow, DreamingWorkflow, PiDurablePocHub };
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
