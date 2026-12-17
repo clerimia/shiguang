@@ -87,24 +87,23 @@ export const corridorSelection = definePrimitive({
         },
       },
     }),
-    check: slot<{ itemId: string }, { selected: boolean }>({
-      props: { itemId: "string" },
+    check: slot<{ value: string }, { selected: boolean }>({
+      props: { value: "key" },
       role: "checkbox",
       focus: "native",
       state: (_state, { props, api }) => ({
-        selected: api.isSelected(props.itemId),
+        selected: api.isSelected(props.value),
       }),
       attrs: (_state, { props, api }) => {
-        const selected = api.isSelected(props.itemId);
+        const selected = api.isSelected(props.value);
         return {
           type: "button",
-          role: "checkbox",
           "aria-checked": selected ? "true" : "false",
           "data-selected": selected ? "true" : "false",
         };
       },
       press: ({ api, props }, event) => {
-        api.toggleItem(props.itemId, event);
+        api.toggleItem(props.value, event);
       },
     }),
     toolbar: slot<object, { count: number; total: number; allSelected: boolean }>({

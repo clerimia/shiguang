@@ -103,7 +103,7 @@ export const api = {
   updateCompanion: (update: CompanionUpdate) =>
     request<Companion>("/api/companion", { method: "PUT", body: update }),
 
-  listAtoms: (params: { q?: string; cursor?: string; limit?: number }) =>
+  listAtoms: (params: { q?: string; from?: string; to?: string; cursor?: string; limit?: number }) =>
     request<CorridorListResponse>(`/api/corridor/atoms${qs(params)}`),
   createAtom: (input: CreateAtomRequest) =>
     request<CorridorAtom>("/api/corridor/atoms", { method: "POST", body: input }),

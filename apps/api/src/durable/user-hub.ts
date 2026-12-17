@@ -633,6 +633,8 @@ export class UserHub extends DurableObject<Env> {
 
   async listCorridorAtoms(input: {
     q?: string;
+    from?: string;
+    to?: string;
     cursor?: string;
     limit?: number;
   }): Promise<CorridorListResponse> {

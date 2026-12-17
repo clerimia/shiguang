@@ -1,6 +1,7 @@
 import type { CorridorAtom } from "@shiguang/shared";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  CalendarDays,
   Check,
   ChevronRight,
   ImagePlus,
@@ -17,12 +18,14 @@ import {
 import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
+import { Calendar } from "@/components/ui/calendar";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
 import {
@@ -42,7 +45,7 @@ import {
   type PendingHandoffItem,
 } from "../lib/handoff";
 import { DESKTOP_MEDIA_QUERY } from "../lib/shell-actions";
-import { cn, firstLine, formatDate, formatTime, groupByDay } from "../lib/utils";
+import { cn, dayKey, dayLabel, firstLine, formatDate, formatTime, groupByDay } from "../lib/utils";
 
 interface UploadedImage {
   key: string;
@@ -194,6 +197,10 @@ export const CorridorPage = () => {
   const [image, setImage] = useState<UploadedImage | null>(null);
   const [uploading, setUploading] = useState(false);
   const [search, setSearch] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [calendarOpen, setCalendarOpen] = useState(false);
+  const [selectedDate, setSelectedDate] = useState<string | null>(null);
+  const [seenDates, setSeenDates] = useState<Set<string>>(() => new Set());
   const deferredSearch = useDeferredValue(search.trim());
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -201,20 +208,37 @@ export const CorridorPage = () => {
   const [deleteTarget, setDeleteTarget] = useState<CorridorAtom | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
   const initialScrollRef = useRef(false);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    requestAnimationFrame(() => searchInputRef.current?.focus());
+  }, [searchOpen]);
 
   useEffect(() => {
     if (text) localStorage.setItem("shiguang:corridor-draft", text);
     else localStorage.removeItem("shiguang:corridor-draft");
   }, [text]);
 
+  const dateRange = useMemo(() => {
+    if (!selectedDate) return null;
+    const [year, month, day] = selectedDate.split("-").map(Number);
+    if (!year || !month || !day) return null;
+    return {
+      from: new Date(year, month - 1, day, 0, 0, 0, 0).toISOString(),
+      to: new Date(year, month - 1, day + 1, 0, 0, 0, 0).toISOString(),
+    };
+  }, [selectedDate]);
+
   const feed = useInfiniteQuery({
-    queryKey: ["corridor", deferredSearch],
+    queryKey: ["corridor", deferredSearch, selectedDate],
     queryFn: ({ pageParam }) =>
       api.listAtoms({
         ...(deferredSearch ? { q: deferredSearch } : {}),
+        ...(dateRange ?? {}),
         ...(pageParam ? { cursor: pageParam } : {}),
         limit: 30,
       }),
@@ -228,6 +252,22 @@ export const CorridorPage = () => {
   const groups = useMemo(() => groupByDay(ordered), [ordered]);
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const lastId = ordered.at(-1)?.id;
+
+  useEffect(() => {
+    const nextDates = atoms.map((atom) => dayKey(atom.created_at));
+    setSeenDates((current) => {
+      if (!deferredSearch && !selectedDate) {
+        if (nextDates.length === current.size && nextDates.every((date) => current.has(date))) {
+          return current;
+        }
+        return new Set(nextDates);
+      }
+      if (nextDates.every((date) => current.has(date))) return current;
+      const next = new Set(current);
+      for (const date of nextDates) next.add(date);
+      return next;
+    });
+  }, [atoms, deferredSearch, selectedDate]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -250,7 +290,7 @@ export const CorridorPage = () => {
 
   useEffect(() => {
     setSelectedIds([]);
-  }, [deferredSearch]);
+  }, [deferredSearch, selectedDate]);
 
   useEffect(() => {
     const available = new Set(atoms.map((atom) => atom.id));
@@ -332,36 +372,133 @@ export const CorridorPage = () => {
       onValueChange={(next) => setSelectedIds(next)}
       className="relative flex h-full min-h-0 flex-col"
     >
-      <div className="shrink-0 px-3 pt-1 pb-2 sm:px-4">
-        <div className="single-col">
-          <div className="flex h-10 items-center gap-2 rounded-full border border-glass-border bg-white/65 px-4 shadow-soft">
+      <header className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-col gap-2 px-3 pt-2 pb-3 sm:px-4">
+        <div className="single-col flex items-center justify-end gap-2">
+          {selectedDate && (
+            <span className="pointer-events-auto inline-flex h-8 items-center gap-1 rounded-full border border-glass-border bg-white/85 px-2.5 text-[12px] text-heading shadow-soft backdrop-blur-md">
+              <span className="tabular-nums">{dayLabel(selectedDate)}</span>
+              <button
+                type="button"
+                aria-label="清除日期筛选"
+                onClick={() => setSelectedDate(null)}
+                className="flex size-4 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-secondary hover:text-heading"
+              >
+                <X size={11} />
+              </button>
+            </span>
+          )}
+
+          <button
+            type="button"
+            aria-label="搜索回廊"
+            aria-expanded={searchOpen}
+            onClick={() => setSearchOpen((prev) => !prev)}
+            className={cn(
+              "pointer-events-auto flex size-9 items-center justify-center rounded-full border border-glass-border bg-white/80 text-foreground shadow-soft backdrop-blur-md transition-colors hover:bg-white",
+              (searchOpen || Boolean(deferredSearch)) && "bg-white text-brand",
+            )}
+          >
+            <Search size={15} />
+          </button>
+
+          <Popover open={calendarOpen} onOpenChange={setCalendarOpen}>
+            <PopoverTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label="按日期筛选"
+                  className={cn(
+                    "pointer-events-auto flex size-9 items-center justify-center rounded-full border border-glass-border bg-white/80 text-foreground shadow-soft backdrop-blur-md transition-colors hover:bg-white",
+                    (calendarOpen || Boolean(selectedDate)) && "bg-white text-brand",
+                  )}
+                >
+                  <CalendarDays size={15} />
+                </button>
+              }
+            />
+            <PopoverContent align="end" sideOffset={8} className="w-[268px] p-3">
+              <Calendar
+                mode="single"
+                deselectable
+                value={selectedDate}
+                markedDates={seenDates}
+                onValueChange={(next) => {
+                  setSelectedDate(typeof next === "string" ? next : null);
+                  setCalendarOpen(false);
+                }}
+              />
+              <div className="mt-1 flex items-center justify-between border-t border-border pt-2">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => {
+                    setSelectedDate(dayKey(new Date().toISOString()));
+                    setCalendarOpen(false);
+                  }}
+                >
+                  今天
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={!selectedDate}
+                  onClick={() => {
+                    setSelectedDate(null);
+                    setCalendarOpen(false);
+                  }}
+                >
+                  清除
+                </Button>
+              </div>
+            </PopoverContent>
+          </Popover>
+        </div>
+
+        {searchOpen && (
+          <div className="pointer-events-auto mx-auto flex h-10 w-full max-w-[420px] items-center gap-2 rounded-full border border-glass-border bg-white/90 px-3.5 shadow-float backdrop-blur-xl animate-fade">
             <Search size={14} className="shrink-0 text-muted-foreground" />
             <input
+              ref={searchInputRef}
               value={search}
               placeholder="搜索回廊…"
-              className="w-full min-w-0 bg-transparent text-[13px] text-foreground outline-none placeholder:text-muted-foreground"
+              className="min-w-0 flex-1 bg-transparent text-[13px] text-foreground outline-none placeholder:text-muted-foreground"
               onChange={(event) => setSearch(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") setSearchOpen(false);
+              }}
             />
+            {feed.isFetching && <Spinner className="shrink-0 text-muted-foreground/60" />}
             {search && (
-              <Button
+              <button
                 type="button"
-                variant="ghost"
-                size="icon-xs"
                 aria-label="清除搜索"
                 onClick={() => setSearch("")}
+                className="flex size-6 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
               >
                 <X size={12} />
-              </Button>
+              </button>
             )}
-            {feed.isFetching && <Spinner className="shrink-0 text-muted-foreground/60" />}
+            <button
+              type="button"
+              aria-label="关闭搜索"
+              onClick={() => setSearchOpen(false)}
+              className="flex size-6 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+            >
+              <X size={13} />
+            </button>
           </div>
-        </div>
-      </div>
+        )}
+      </header>
 
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="scroll-pad-island min-h-0 flex-1 overflow-y-auto px-3 sm:px-4"
+        className={cn(
+          "scroll-pad-island min-h-0 flex-1 overflow-y-auto px-3 sm:px-4",
+          searchOpen ? "pt-26" : "pt-14",
+        )}
       >
         <div className="single-col">
           {feed.isPending && (
@@ -372,7 +509,7 @@ export const CorridorPage = () => {
 
           {!feed.isPending && atoms.length === 0 && (
             <p className="py-20 text-center text-sm text-muted-foreground">
-              {deferredSearch ? "没有匹配记录" : "暂无记录"}
+              {deferredSearch || selectedDate ? "没有匹配记录" : "暂无记录"}
             </p>
           )}
 
@@ -481,7 +618,7 @@ export const CorridorPage = () => {
                           )}
 
                           <CorridorSelectionCheck
-                            itemId={atom.id}
+                            value={atom.id}
                             aria-label={isSelected ? "取消选择这条记录" : "选择这条记录"}
                             className={cn(
                               "select-check relative flex size-[18px] shrink-0 items-center justify-center rounded-full border transition-colors after:absolute after:-inset-2 after:content-['']",

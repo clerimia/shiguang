@@ -129,6 +129,8 @@ export type UpdateAtomRequest = z.infer<typeof updateAtomSchema>;
 
 export const corridorListQuerySchema = z.object({
   q: z.string().trim().max(200).optional(),
+  from: isoTimestampSchema.optional(),
+  to: isoTimestampSchema.optional(),
   cursor: isoTimestampSchema.optional(),
   limit: z.coerce.number().int().min(1).max(100).optional(),
 });

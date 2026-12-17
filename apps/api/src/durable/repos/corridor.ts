@@ -41,6 +41,8 @@ const removeFts = async (db: SqliteExecutor, id: string): Promise<void> => {
 
 export interface CorridorListInput {
   q?: string;
+  from?: string;
+  to?: string;
   cursor?: string;
   limit?: number;
   ftsVirtual: boolean;
@@ -52,6 +54,8 @@ export const listAtoms = async (
 ): Promise<{ items: CorridorAtom[]; next_cursor: string | null }> => {
   const limit = Math.min(Math.max(input.limit ?? 30, 1), 100);
   const cursorMs = input.cursor ? Date.parse(input.cursor) : null;
+  const fromMs = input.from ? Date.parse(input.from) : NaN;
+  const toMs = input.to ? Date.parse(input.to) : NaN;
   const query = input.q?.trim() ?? "";
 
   const select = `SELECT a.*,
@@ -69,6 +73,14 @@ export const listAtoms = async (
     if (cursorMs !== null) {
       where += ` AND a.created_at < ?`;
       params.push(cursorMs);
+    }
+    if (!Number.isNaN(fromMs)) {
+      where += ` AND a.created_at >= ?`;
+      params.push(fromMs);
+    }
+    if (!Number.isNaN(toMs)) {
+      where += ` AND a.created_at < ?`;
+      params.push(toMs);
     }
     if (searchClause) {
       where += ` AND ${searchClause}`;

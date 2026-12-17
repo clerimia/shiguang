@@ -30,7 +30,7 @@ function PopoverContent({
     <BasePopoverContent
       sideOffset={sideOffset}
       className={cn(
-        "z-30 flex max-w-80 flex-col gap-2 rounded-xl border border-glass-border bg-popover p-3 text-sm text-foreground shadow-float backdrop-blur-md outline-none animate-fade",
+        "pointer-events-auto z-30 flex max-w-80 flex-col gap-2 rounded-xl border border-glass-border bg-popover p-3 text-sm text-foreground shadow-float backdrop-blur-md outline-none animate-fade",
         className,
       )}
       {...props}
