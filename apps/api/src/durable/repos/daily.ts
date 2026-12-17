@@ -5,8 +5,9 @@ import type {
   DiaryUpdateRequest,
 } from "@shiguang/shared";
 import { toIso } from "@shiguang/shared";
+import type { SqliteExecutor } from "../sqlite";
 
-interface BriefingRow extends Record<string, SqlStorageValue> {
+interface BriefingRow {
   date: string;
   title: string;
   summary: string;
@@ -17,7 +18,7 @@ interface BriefingRow extends Record<string, SqlStorageValue> {
   updated_at: number;
 }
 
-interface DiaryRow extends Record<string, SqlStorageValue> {
+interface DiaryRow {
   date: string;
   title: string;
   content_md: string;
@@ -64,25 +65,31 @@ export interface UpsertBriefingInput {
   pending_reminders: Array<{ title: string; suggested_prompt: string }>;
 }
 
-export const listBriefings = (sql: SqlStorage, limit = 14): DailyBriefing[] =>
-  sql
-    .exec<BriefingRow>(`SELECT * FROM daily_briefings ORDER BY date DESC LIMIT ?`, limit)
-    .toArray()
-    .map(mapBriefing);
+export const listBriefings = async (
+  db: SqliteExecutor,
+  limit = 14,
+): Promise<DailyBriefing[]> => {
+  const rows = await db.all<BriefingRow>(
+    `SELECT * FROM daily_briefings ORDER BY date DESC LIMIT ?`,
+    limit,
+  );
+  return rows.map(mapBriefing);
+};
 
-export const getBriefing = (sql: SqlStorage, date: string): DailyBriefing | null => {
-  const row = sql
-    .exec<BriefingRow>(`SELECT * FROM daily_briefings WHERE date = ?`, date)
-    .toArray()[0];
+export const getBriefing = async (
+  db: SqliteExecutor,
+  date: string,
+): Promise<DailyBriefing | null> => {
+  const row = await db.get<BriefingRow>(`SELECT * FROM daily_briefings WHERE date = ?`, date);
   return row ? mapBriefing(row) : null;
 };
 
-export const upsertBriefing = (
-  sql: SqlStorage,
+export const upsertBriefing = async (
+  db: SqliteExecutor,
   input: UpsertBriefingInput,
   now: number,
-): DailyBriefing => {
-  sql.exec(
+): Promise<DailyBriefing> => {
+  await db.run(
     `INSERT INTO daily_briefings
       (date, title, summary, sections_json, highlights_json, pending_reminders_json, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -102,28 +109,28 @@ export const upsertBriefing = (
     now,
     now,
   );
-  return getBriefing(sql, input.date)!;
+  return (await getBriefing(db, input.date))!;
 };
 
-export const listDiaries = (sql: SqlStorage, limit = 30): CompanionDiary[] =>
-  sql
-    .exec<DiaryRow>(`SELECT * FROM companion_diaries ORDER BY date DESC LIMIT ?`, limit)
-    .toArray()
-    .map(mapDiary);
+export const listDiaries = async (db: SqliteExecutor, limit = 30): Promise<CompanionDiary[]> => {
+  const rows = await db.all<DiaryRow>(
+    `SELECT * FROM companion_diaries ORDER BY date DESC LIMIT ?`,
+    limit,
+  );
+  return rows.map(mapDiary);
+};
 
-export const getDiary = (sql: SqlStorage, date: string): CompanionDiary | null => {
-  const row = sql
-    .exec<DiaryRow>(`SELECT * FROM companion_diaries WHERE date = ?`, date)
-    .toArray()[0];
+export const getDiary = async (db: SqliteExecutor, date: string): Promise<CompanionDiary | null> => {
+  const row = await db.get<DiaryRow>(`SELECT * FROM companion_diaries WHERE date = ?`, date);
   return row ? mapDiary(row) : null;
 };
 
-export const upsertDiary = (
-  sql: SqlStorage,
+export const upsertDiary = async (
+  db: SqliteExecutor,
   input: { date: string; title: string; content_md: string },
   now: number,
-): CompanionDiary => {
-  sql.exec(
+): Promise<CompanionDiary> => {
+  await db.run(
     `INSERT INTO companion_diaries (date, title, content_md, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(date) DO UPDATE SET
@@ -136,23 +143,23 @@ export const upsertDiary = (
     now,
     now,
   );
-  return getDiary(sql, input.date)!;
+  return (await getDiary(db, input.date))!;
 };
 
-export const updateDiary = (
-  sql: SqlStorage,
+export const updateDiary = async (
+  db: SqliteExecutor,
   date: string,
   patch: DiaryUpdateRequest,
   now: number,
-): CompanionDiary | null => {
-  const existing = getDiary(sql, date);
+): Promise<CompanionDiary | null> => {
+  const existing = await getDiary(db, date);
   if (!existing) return null;
-  sql.exec(
+  await db.run(
     `UPDATE companion_diaries SET title = ?, content_md = ?, updated_at = ? WHERE date = ?`,
     patch.title ?? existing.title,
     patch.content_md,
     now,
     date,
   );
-  return getDiary(sql, date);
+  return getDiary(db, date);
 };

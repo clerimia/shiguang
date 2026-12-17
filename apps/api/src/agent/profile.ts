@@ -68,7 +68,15 @@ export const TOOL_SETS: Record<ToolSet, string[]> = {
     "create_routine",
     "report_result",
   ],
-  dreaming: [],
+  dreaming: [
+    "corridor_search",
+    "memory_list",
+    "memory_read",
+    "memory_write",
+    "memory_delete",
+    "publish_briefing",
+    "report_result",
+  ],
 };
 
 /** Default profile per session kind; a routine run is a task with its own budget. */
@@ -93,7 +101,7 @@ const DEFAULTS: Record<SessionKind, ExecutionProfile> = {
   },
   dreaming: {
     model_tier: "deep",
-    cost_tier: "economy",
+    cost_tier: "standard",
     context_baseline: "self_contained",
     tool_set: "dreaming",
   },
@@ -121,6 +129,11 @@ export const profileFor = (input: {
     tool_set: base.tool_set,
   };
 };
+
+export const maxTurnsFor = (profile: ExecutionProfile): number =>
+  profile.tool_set === "dreaming"
+    ? Math.max(COST_BUDGETS[profile.cost_tier].maxSteps, 8)
+    : COST_BUDGETS[profile.cost_tier].maxSteps;
 
 export const modelNameFor = (
   tier: ModelTier,

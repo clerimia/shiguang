@@ -1,3 +1,5 @@
+import type { Models } from "@earendil-works/pi-ai/models";
+import type { ModelRef } from "@earendil-works/pi-durable";
 import type {
   BriefingSection,
   CorridorAtom,
@@ -7,7 +9,13 @@ import type {
   UserMessage,
 } from "@shiguang/shared";
 import { truncate } from "../lib/text";
-import type { LlmAdapter } from "./types";
+import { completeSimpleText } from "./pi-providers";
+
+export interface DailyLlmContext {
+  models: Models;
+  modelRef: ModelRef;
+  isMock: boolean;
+}
 
 export interface DailyBriefingInput {
   date: string;
@@ -344,7 +352,7 @@ const sanitizeDiary = (raw: unknown, fallbackDate: string): GeneratedDiary | nul
 };
 
 export const generateDailyBriefing = async (
-  llm: LlmAdapter,
+  llm: DailyLlmContext,
   input: DailyBriefingInput,
 ): Promise<GeneratedBriefing> => {
   if (llm.isMock) return buildMockBriefing(input);
@@ -370,12 +378,13 @@ export const generateDailyBriefing = async (
       })),
       memory_index: truncate(input.memoryIndex, 2000),
     };
-    const turn = await llm.complete({
-      system: BRIEFING_SYSTEM,
-      messages: [{ role: "user", content: JSON.stringify(payload) }],
-      tools: [],
-    });
-    const parsed = sanitizeBriefing(extractJson(turn.text), input.date);
+    const text = await completeSimpleText(
+      llm.models,
+      llm.modelRef,
+      BRIEFING_SYSTEM,
+      JSON.stringify(payload),
+    );
+    const parsed = sanitizeBriefing(extractJson(text), input.date);
     return parsed ?? buildMockBriefing(input);
   } catch (error) {
     console.warn("[shiguang] generateDailyBriefing fallback to deterministic summary", error);
@@ -384,7 +393,7 @@ export const generateDailyBriefing = async (
 };
 
 export const generateCompanionDiary = async (
-  llm: LlmAdapter,
+  llm: DailyLlmContext,
   input: CompanionDiaryInput,
 ): Promise<GeneratedDiary> => {
   if (llm.isMock) return buildMockDiary(input);
@@ -407,12 +416,13 @@ export const generateCompanionDiary = async (
       })),
       memory_index: truncate(input.memoryIndex, 1500),
     };
-    const turn = await llm.complete({
-      system: DIARY_SYSTEM,
-      messages: [{ role: "user", content: JSON.stringify(payload) }],
-      tools: [],
-    });
-    const parsed = sanitizeDiary(extractJson(turn.text), input.date);
+    const text = await completeSimpleText(
+      llm.models,
+      llm.modelRef,
+      DIARY_SYSTEM,
+      JSON.stringify(payload),
+    );
+    const parsed = sanitizeDiary(extractJson(text), input.date);
     return parsed ?? buildMockDiary(input);
   } catch (error) {
     console.warn("[shiguang] generateCompanionDiary fallback to deterministic summary", error);

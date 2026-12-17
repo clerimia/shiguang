@@ -1,4 +1,27 @@
 import { DurableObject } from "cloudflare:workers";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { copyJson } from "@earendil-works/chord/json";
+import type { ToolResultMessage } from "@earendil-works/pi-ai";
+import {
+  configure,
+  createRegistry,
+  Harness,
+  InboxDoc,
+  LiveDoc,
+  ROOT_CONVERSATION_ID,
+  ToolResultEntry,
+  type ConversationId,
+  type DocumentCommitChange,
+  type Extension,
+  type Harness as HarnessType,
+  type LiveState,
+  type ModelRef,
+  type RunFailure,
+  type TaskId,
+  type Wake,
+} from "@earendil-works/pi-durable";
+import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import type {
   AcceptedResponse,
   ApprovalResolveRequest,
@@ -18,7 +41,9 @@ import type {
   DailyBriefing,
   DiaryListResponse,
   DiaryUpdateRequest,
+  InboxEvent,
   InspectorOverview,
+  InspectorRuntimeTask,
   MemoryFile,
   MemorySaveRequest,
   MemoryTree,
@@ -36,41 +61,44 @@ import type {
   TaskDetail,
   TaskReplyRequest,
   TaskStatus,
-  TriggerType,
+  TaskStep,
   UpdateAtomRequest,
+  UserMessage,
   WsFrame,
 } from "@shiguang/shared";
 import { newId, toIso } from "@shiguang/shared";
-import type { DreamingInput, DreamingResult } from "../agent/dreaming";
 import { generateCompanionDiary, generateDailyBriefing } from "../agent/daily";
-import { reflectDreaming } from "../agent/dreaming";
-import { createLlm } from "../agent/llm";
-import { COST_BUDGETS, modelNameFor, profileFor } from "../agent/profile";
-import { runAgent } from "../agent/runner";
-import type {
-  AgentEvent,
-  AgentMessage,
-  AgentPort,
-  ApprovalRecord,
-  DeliveryTarget,
-  RoutineDraft,
-  ToolCall,
-} from "../agent/types";
+import { buildDreamingUserPrompt } from "../agent/dreaming";
+import {
+  AnchorEntry,
+  createShiguangExtension,
+  EmailApprovalSignal,
+  ShiguangSessionMetaDoc,
+  toolsForSet,
+  UserInputEntry,
+  type ShiguangHost,
+  type ShiguangUserInputData,
+} from "../agent/pi-extension";
+import { createShiguangModels, isMockEnv, resolveModelRef } from "../agent/pi-providers";
+import { maxTurnsFor, profileFor } from "../agent/profile";
 import type { Env } from "../env";
 import { nextRunAt } from "../lib/cron";
 import { ApiError, conflict } from "../lib/errors";
 import { safeMemoryPath, truncate } from "../lib/text";
-import { nextDailyAt, localDateKey } from "../lib/time";
+import { localDateKey, nextDailyAt } from "../lib/time";
 import { sendEmail } from "../services/email";
 import { fetchPageText, searchWeb } from "../services/web";
-import { migrate, isFtsVirtual, seedDatabase } from "./schema";
 import {
   countPendingApprovals,
-  createApproval,
+  createApprovalIfAbsent,
   expireApprovals,
   getApprovalRow,
   listPendingApprovals,
+  listPendingApprovalsForSession,
+  nextPendingApprovalExpiryAt,
+  recordApprovalExecution,
   resolveApprovalRow,
+  type ApprovalExecutionResult,
 } from "./repos/approvals";
 import {
   corridorAtomsSince,
@@ -82,6 +110,7 @@ import {
   listAtoms,
   markHandedOff,
   updateAtom,
+  type HandoffBundleItem,
 } from "./repos/corridor";
 import {
   getDiary,
@@ -92,22 +121,12 @@ import {
   upsertDiary,
 } from "./repos/daily";
 import {
-  countPendingEvents,
-  dropPendingEvents,
-  enqueueEvent,
-  listRecentEvents,
-  markEventsDone,
-  markEventsFailed,
-  nextPendingEventAt,
-  resetStuckEvents,
-  takePendingEvents,
-} from "./repos/inbox";
-import {
   deleteMemoryFile,
   getMemoryFile,
   getMemoryRow,
   getMemoryTree,
   INSTRUCTIONS_PATH,
+  latestRevisionTimestampForRun,
   listMemoryFiles,
   MEMORY_INDEX_PATH,
   memoryRevisionsForRun,
@@ -116,13 +135,14 @@ import {
   writeMemoryFileByAgent,
 } from "./repos/memory";
 import {
-  appendOutboxMessage,
+  appendOutboxMessageIdempotent,
   countPendingOutbox,
   listOutbox,
   listRecentOutbox,
   listTimeline,
   markOutboxSent,
   updateApprovalPart,
+  updateTaskStatusParts,
 } from "./repos/outbox";
 import {
   createFollowUpTimer,
@@ -141,32 +161,25 @@ import {
   updateRoutine,
 } from "./repos/routines";
 import {
-  appendMessage,
-  appendUserMessage,
   countActiveTasks,
   createSession,
-  getRecentMessages,
   getSession,
-  getSteps,
+  getSessionByConversationId,
   getTask,
   latestDreamingRunIds,
-  listRunTraces,
   listRoutineRuns,
+  listRunTraces,
+  listSessionIdByConversationMap,
   listTasks,
-  listUserMessages,
   markTaskSeen,
   recordConclusion,
   recordRunTrace,
-  recordStep,
-  setSessionWorkflow,
+  reopenWaitingSession,
+  setSessionConversationId,
   startTurn,
   statusSummary,
   taskConclusionsSince,
-  turnInput,
   updateSessionStatus,
-  type StoredAssistantContent,
-  type StoredToolContent,
-  type StoredUserContent,
 } from "./repos/sessions";
 import {
   deleteSetting,
@@ -176,34 +189,9 @@ import {
   setSetting,
   updateCompanion,
 } from "./repos/settings";
+import { isFtsVirtual, migrate, seedDatabase } from "./schema";
 
 const IMAGE_KEY_PATTERN = /^media\/[A-Za-z0-9._-]+$/;
-
-const TRIGGER_BY_EVENT: Record<string, { type: TriggerType; source: string }> = {
-  "chat.message": { type: "user_message", source: "chat" },
-  handoff: { type: "corridor_handoff", source: "handoff" },
-  "task.start": { type: "background_task", source: "agent_delegation" },
-  "task.reply": { type: "user_message", source: "task_reply" },
-  "routine.run": { type: "routine_schedule", source: "routine" },
-  "timer.followup": { type: "follow_up_timer", source: "timer" },
-  "routine.setup": { type: "user_message", source: "routine_setup" },
-};
-
-const parsePayload = (json: string): Record<string, unknown> => {
-  try {
-    return JSON.parse(json) as Record<string, unknown>;
-  } catch {
-    return {};
-  }
-};
-
-const parseStored = <T>(json: string, fallback: T): T => {
-  try {
-    return JSON.parse(json) as T;
-  } catch {
-    return fallback;
-  }
-};
 
 const cronForTime = (time: string): string => {
   const [hour = "0", minute = "0"] = time.split(":");
@@ -213,25 +201,149 @@ const cronForTime = (time: string): string => {
 const scheduleLabel = (times: string[], crons: string[]): string =>
   times.length > 0 ? `每天 ${times.join("、")}` : (crons[0] ?? "未指定");
 
+const formatHandoffContext = (bundles: HandoffBundleItem[]): string =>
+  bundles
+    .map((bundle, index) => {
+      const replies = bundle.replies
+        .map((reply) => `  - ${reply.created_at} ${reply.content}`)
+        .join("\n");
+      const neighbors = bundle.neighbors
+        .map((neighbor) => `  - ${neighbor.created_at} ${neighbor.content}`)
+        .join("\n");
+      return [
+        `【线索 ${index + 1} · ${bundle.root.created_at}】`,
+        bundle.root.content,
+        replies ? `  线程回复：\n${replies}` : "",
+        neighbors ? `  前后邻近切片：\n${neighbors}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+    })
+    .join("\n\n");
+
+const extractToolResultText = (message: ToolResultMessage): string =>
+  message.content
+    .filter((block): block is { type: "text"; text: string } => block.type === "text")
+    .map((block) => block.text)
+    .join("\n");
+
+interface RawSubmissionRow {
+  id: number;
+  conversation_id: number;
+  status: string;
+  record: string;
+  entry_timestamp: number | null;
+}
+
 export class UserHub extends DurableObject<Env> {
-  private readonly sql: SqlStorage;
+  private db!: DurableObjectSqliteDatabase;
+  private harness!: HarnessType;
+  private models!: ReturnType<typeof createShiguangModels>;
+  private extension!: Extension;
   private ftsVirtual = false;
-  private readonly locks = new Map<string, Promise<void>>();
+  private alarmQueue: Promise<void> = Promise.resolve();
+  private clockOffsetMs = 0;
+  private readonly handledFailures = new Set<number>();
+  private quiescentWaiters: Array<() => void> = [];
   private readonly ready: Promise<void>;
+
+  private readonly now = (): number => Date.now() + this.clockOffsetMs;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.sql = ctx.storage.sql;
     this.ready = this.ctx.blockConcurrencyWhile(async () => {
-      const now = Date.now();
-      migrate(this.sql);
-      seedDatabase(this.sql, now);
-      this.ftsVirtual = isFtsVirtual(this.sql);
-      resetStuckEvents(this.sql, now - 5 * 60_000, now);
-      if (getSetting(this.sql, "next_dreaming_at") === null) {
-        setSetting(this.sql, "next_dreaming_at", this.nextBriefingAt(now), now);
+      const fallback = Date.now() + 60_000;
+      const currentAlarm = await this.ctx.storage.getAlarm();
+      if (currentAlarm === null || currentAlarm > fallback) {
+        await this.ctx.storage.setAlarm(fallback);
       }
-      await this.scheduleNextAlarm();
+
+      // Single DurableObjectSqliteDatabase instance; business tables and pi_ tables
+      // share one SerialQueue via WeakMap<storage, SerialQueue>.
+      this.db = new DurableObjectSqliteDatabase(this.ctx.storage);
+      const now = this.now();
+      await migrate(this.db);
+      await seedDatabase(this.db, now);
+      this.ftsVirtual = await isFtsVirtual(this.db);
+
+      if ((await getSetting(this.db, "next_dreaming_at")) === null) {
+        await setSetting(this.db, "next_dreaming_at", await this.nextBriefingAt(now), now);
+      }
+
+      const piStorage = await SqliteStorage.open(this.db, { prefix: "pi_" });
+      this.models = createShiguangModels(this.env);
+      this.extension = createShiguangExtension(this.createHost());
+      const registry = createRegistry();
+      registry.install(this.extension);
+
+      this.harness = await Harness.open(
+        piStorage,
+        {
+          models: this.models,
+          registry,
+          settings: () => ({
+            toolExecution: "sequential",
+            afterFailedRun: "continue",
+          }),
+          now: this.now,
+          onWake: (wake) => {
+            if (!wake.active) {
+              this.notifyQuiescent();
+            }
+            if (!this.harness) return;
+            void this.syncAlarm(undefined, wake).catch((error) => {
+              console.error("[shiguang] syncAlarm failed", error);
+              this.ctx.abort("Alarm write failed");
+            });
+          },
+          onReport: (report) => {
+            console.error("[shiguang] harness report", report);
+            if (report.kind === "storage_failed") {
+              this.notifyQuiescent();
+            }
+          },
+        },
+        BACKGROUND_CONTEXT,
+      );
+
+      this.harness.observeCommits({
+        advance: (publication) => {
+          queueMicrotask(() => {
+            if (this.harness && !this.harness.wake().active) {
+              this.notifyQuiescent();
+            }
+          });
+          for (const change of publication.changes) {
+            if (
+              change.type === "document" &&
+              change.kind === "change" &&
+              change.record.kind === "pi.live" &&
+              change.conversationId !== undefined
+            ) {
+              const docChange = change as Extract<DocumentCommitChange, { kind: "change" }>;
+              const live = docChange.value as unknown as LiveState;
+              const failure = live.runFailure;
+              if (
+                failure &&
+                failure.reason !== "aborted" &&
+                failure.reason !== "reset" &&
+                failure.reason !== "nothing_to_answer" &&
+                !this.handledFailures.has(Number(failure.taskId))
+              ) {
+                this.handledFailures.add(Number(failure.taskId));
+                this.ctx.waitUntil(
+                  this.handleRunFailure(Number(docChange.conversationId!), failure),
+                );
+              }
+            }
+          }
+        },
+        end: () => {},
+      });
+
+      await this.ensureRootConversation();
+      await this.syncAlarm();
+      this.harness.resume();
     });
   }
 
@@ -239,13 +351,110 @@ export class UserHub extends DurableObject<Env> {
     return this.env.TIMEZONE?.trim() || "Asia/Shanghai";
   }
 
-  private get useWorkflows(): boolean {
-    return this.env.USE_WORKFLOWS !== "false";
+  private async nextBriefingAt(from: number): Promise<number> {
+    const companion = await getCompanion(this.db);
+    const [hour = "3", minute = "0"] = companion.briefing_time.split(":");
+    return nextDailyAt(Number(hour), Number(minute), this.timezone, from);
   }
 
-  private nextBriefingAt(from: number): number {
-    const [hour = "3", minute = "0"] = getCompanion(this.sql).briefing_time.split(":");
-    return nextDailyAt(Number(hour), Number(minute), this.timezone, from);
+  private notifyQuiescent(): void {
+    const waiters = this.quiescentWaiters;
+    this.quiescentWaiters = [];
+    for (const resolve of waiters) resolve();
+  }
+
+  private waitUntilQuiescent(): Promise<void> {
+    if (!this.harness.wake().active) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      this.quiescentWaiters.push(resolve);
+      if (!this.harness.wake().active) this.notifyQuiescent();
+    });
+  }
+
+  private syncAlarm(overrideActive?: boolean, wakeSnapshot?: Wake): Promise<void> {
+    const next = this.alarmQueue
+      .catch(() => undefined)
+      .then(async () => {
+        const now = this.now();
+        const wake = wakeSnapshot ?? this.harness?.wake() ?? { active: false };
+        const isActive = overrideActive ?? wake.active;
+        const piHeartbeat = isActive ? now + 60_000 : undefined;
+        const nextDreaming = await getSettingNumber(this.db, "next_dreaming_at", 0);
+        const candidates = [
+          piHeartbeat,
+          wake.at,
+          await nextTimerAt(this.db),
+          await nextRoutineRunAt(this.db),
+          nextDreaming > 0 ? nextDreaming : undefined,
+          await nextPendingApprovalExpiryAt(this.db),
+        ].filter((value): value is number => value !== undefined && value !== null && value > 0);
+
+        if (candidates.length === 0) {
+          await this.ctx.storage.deleteAlarm();
+          return;
+        }
+        const earliest = Math.min(...candidates);
+        const wallTarget = Math.max(earliest - this.clockOffsetMs, Date.now() + 1_000);
+        await this.ctx.storage.setAlarm(wallTarget);
+      });
+    this.alarmQueue = next;
+    return next;
+  }
+
+  private async resolveAgentConfig(
+    kind: Parameters<typeof profileFor>[0]["kind"],
+    source: Task["source"],
+  ) {
+    const settings = await this.readProfileSettingsInternal();
+    const profile = profileFor({
+      kind,
+      source,
+      ...(settings.model_tier ? { modelTier: settings.model_tier } : {}),
+      ...(settings.cost_tier ? { costTier: settings.cost_tier } : {}),
+    });
+    const modelRef: ModelRef = resolveModelRef(this.env, profile.model_tier);
+    const tools = toolsForSet(profile.tool_set, this.extension.tools ?? []);
+    const maxTurns = maxTurnsFor(profile);
+    return {
+      profile,
+      modelRef,
+      agentChange: {
+        model: modelRef,
+        tools,
+        maxTurns,
+      },
+    };
+  }
+
+  private async ensureRootConversation(): Promise<void> {
+    const { profile, agentChange } = await this.resolveAgentConfig("main_chat", "user_request");
+    const root = await this.harness.root(BACKGROUND_CONTEXT, {
+      agent: agentChange,
+      init: async (tx, convId) => {
+        const meta = await tx.doc(ShiguangSessionMetaDoc, convId);
+        meta.sessionId = "main";
+        meta.kind = "main_chat";
+        meta.source = "user_request";
+        meta.title = "主对话";
+        meta.channel = "chat";
+        meta.inTimeline = true;
+        meta.notifyToTimeline = true;
+        meta.turnId = null;
+        meta.triggerType = "user_message";
+        meta.triggerSource = "chat";
+        meta.originMessageId = null;
+        meta.sourceThreadIds = [];
+        meta.routineId = null;
+        meta.profileModelTier = profile.model_tier;
+        meta.profileCostTier = profile.cost_tier;
+        meta.toolSet = profile.tool_set;
+        meta.timezone = this.timezone;
+      },
+    });
+    const mainSession = await getSession(this.db, "main");
+    if (mainSession && mainSession.conversation_id !== Number(root.id)) {
+      await setSessionConversationId(this.db, "main", Number(root.id), this.now());
+    }
   }
 
   /* ---------------------------------------------------------------- */
@@ -254,24 +463,26 @@ export class UserHub extends DurableObject<Env> {
 
   async bootstrap(): Promise<Bootstrap> {
     await this.ready;
-    const companion = getCompanion(this.sql);
+    const companion = await getCompanion(this.db);
     return {
       companion,
       needs_onboarding: companion.name.trim().length === 0,
-      server_time: toIso(Date.now())!,
+      server_time: toIso(this.now())!,
     };
   }
 
   async readCompanion(): Promise<Companion> {
     await this.ready;
-    return getCompanion(this.sql);
+    return getCompanion(this.db);
   }
 
   async saveCompanion(update: CompanionUpdate): Promise<Companion> {
     await this.ready;
-    const companion = updateCompanion(this.sql, update, Date.now());
+    const now = this.now();
+    const companion = await updateCompanion(this.db, update, now);
     if (update.briefing_time !== undefined) {
-      setSetting(this.sql, "next_dreaming_at", this.nextBriefingAt(Date.now()), Date.now());
+      await setSetting(this.db, "next_dreaming_at", await this.nextBriefingAt(now), now);
+      await this.syncAlarm();
     }
     return companion;
   }
@@ -280,34 +491,38 @@ export class UserHub extends DurableObject<Env> {
   /* Execution profile settings                                       */
   /* ---------------------------------------------------------------- */
 
-  async readProfileSettings(): Promise<ProfileSettingsResponse> {
-    await this.ready;
-    const modelTier = getSetting(this.sql, "profile_model_tier");
-    const costTier = getSetting(this.sql, "profile_cost_tier");
+  private async readProfileSettingsInternal(): Promise<ProfileSettingsResponse> {
+    const modelTier = await getSetting(this.db, "profile_model_tier");
+    const costTier = await getSetting(this.db, "profile_cost_tier");
     return {
       model_tier: (modelTier as ModelTier | null) ?? null,
       cost_tier: (costTier as CostTier | null) ?? null,
     };
   }
 
+  async readProfileSettings(): Promise<ProfileSettingsResponse> {
+    await this.ready;
+    return this.readProfileSettingsInternal();
+  }
+
   async saveProfileSettings(update: ProfileSettings): Promise<ProfileSettingsResponse> {
     await this.ready;
-    const now = Date.now();
+    const now = this.now();
     if (update.model_tier !== undefined) {
       if (update.model_tier === null) {
-        deleteSetting(this.sql, "profile_model_tier");
+        await deleteSetting(this.db, "profile_model_tier");
       } else {
-        setSetting(this.sql, "profile_model_tier", update.model_tier, now);
+        await setSetting(this.db, "profile_model_tier", update.model_tier, now);
       }
     }
     if (update.cost_tier !== undefined) {
       if (update.cost_tier === null) {
-        deleteSetting(this.sql, "profile_cost_tier");
+        await deleteSetting(this.db, "profile_cost_tier");
       } else {
-        setSetting(this.sql, "profile_cost_tier", update.cost_tier, now);
+        await setSetting(this.db, "profile_cost_tier", update.cost_tier, now);
       }
     }
-    return this.readProfileSettings();
+    return this.readProfileSettingsInternal();
   }
 
   /* ---------------------------------------------------------------- */
@@ -316,9 +531,9 @@ export class UserHub extends DurableObject<Env> {
 
   async listBriefings(): Promise<BriefingListResponse> {
     await this.ready;
-    const companion = getCompanion(this.sql);
-    const preference = getSetting(this.sql, "briefing_preference") ?? "";
-    const items = listBriefingRows(this.sql, 14);
+    const companion = await getCompanion(this.db);
+    const preference = (await getSetting(this.db, "briefing_preference")) ?? "";
+    const items = await listBriefingRows(this.db, 14);
     return {
       briefing_time: companion.briefing_time,
       preference,
@@ -328,72 +543,88 @@ export class UserHub extends DurableObject<Env> {
 
   async updateBriefingPreference(preference: string): Promise<{ preference: string }> {
     await this.ready;
-    setSetting(this.sql, "briefing_preference", preference, Date.now());
+    await setSetting(this.db, "briefing_preference", preference, this.now());
     return { preference };
   }
 
   async generateBriefing(date?: string): Promise<{ briefing: DailyBriefing }> {
     await this.ready;
-    const now = Date.now();
+    const now = this.now();
     const targetDate = date ?? localDateKey(this.timezone, now);
-    const companion = getCompanion(this.sql);
-    const preference = getSetting(this.sql, "briefing_preference") ?? "";
-    const recentAtoms = listAtoms(this.sql, { limit: 25, ftsVirtual: this.ftsVirtual }).items;
-    const tasks = listTasks(this.sql);
-    const routines = listRoutines(this.sql);
-    const memoryIndex = getMemoryFile(this.sql, MEMORY_INDEX_PATH)?.content_md ?? "";
-    const llm = createLlm(this.env);
-    const generated = await generateDailyBriefing(llm, {
-      date: targetDate,
-      companionName: companion.name.trim() || "拾光",
-      focusAreas: companion.focus_areas,
-      preference,
-      recentAtoms,
-      tasks,
-      routines,
-      memoryIndex,
-    });
-    const briefing = upsertBriefing(this.sql, generated, now);
+    const companion = await getCompanion(this.db);
+    const preference = (await getSetting(this.db, "briefing_preference")) ?? "";
+    const recentAtoms = (
+      await listAtoms(this.db, { limit: 25, ftsVirtual: this.ftsVirtual })
+    ).items;
+    const tasks = await listTasks(this.db);
+    const routines = await listRoutines(this.db);
+    const memoryIndex = (await getMemoryFile(this.db, MEMORY_INDEX_PATH))?.content_md ?? "";
+    const generated = await generateDailyBriefing(
+      {
+        models: this.models,
+        modelRef: resolveModelRef(this.env, "balanced"),
+        isMock: isMockEnv(this.env),
+      },
+      {
+        date: targetDate,
+        companionName: companion.name.trim() || "拾光",
+        focusAreas: companion.focus_areas,
+        preference,
+        recentAtoms,
+        tasks,
+        routines,
+        memoryIndex,
+      },
+    );
+    const briefing = await upsertBriefing(this.db, generated, now);
     return { briefing };
   }
 
   async listDiaries(): Promise<DiaryListResponse> {
     await this.ready;
-    return { items: listDiaryRows(this.sql, 30) };
+    return { items: await listDiaryRows(this.db, 30) };
   }
 
   async readDiary(date: string): Promise<CompanionDiary | null> {
     await this.ready;
-    return getDiary(this.sql, date);
+    return getDiary(this.db, date);
   }
 
   async generateDiary(date?: string): Promise<{ diary: CompanionDiary }> {
     await this.ready;
-    const now = Date.now();
+    const now = this.now();
     const targetDate = date ?? localDateKey(this.timezone, now);
-    const companion = getCompanion(this.sql);
-    const recentAtoms = listAtoms(this.sql, { limit: 30, ftsVirtual: this.ftsVirtual }).items;
-    const chatUserMessages = listUserMessages(this.sql, "main", null, 30);
-    const chatOutboxMessages = listTimeline(this.sql, null, 30);
-    const tasks = listTasks(this.sql);
-    const memoryIndex = getMemoryFile(this.sql, MEMORY_INDEX_PATH)?.content_md ?? "";
-    const llm = createLlm(this.env);
-    const generated = await generateCompanionDiary(llm, {
-      date: targetDate,
-      companionName: companion.name.trim() || "拾光",
-      recentAtoms,
-      chatUserMessages,
-      chatOutboxMessages,
-      tasks,
-      memoryIndex,
-    });
-    const diary = upsertDiary(this.sql, generated, now);
+    const companion = await getCompanion(this.db);
+    const recentAtoms = (
+      await listAtoms(this.db, { limit: 30, ftsVirtual: this.ftsVirtual })
+    ).items;
+    const chatUserMessages = await this.readUserMessages(ROOT_CONVERSATION_ID, "main", null, 30);
+    const chatOutboxMessages = await listTimeline(this.db, null, 30);
+    const tasks = await listTasks(this.db);
+    const memoryIndex = (await getMemoryFile(this.db, MEMORY_INDEX_PATH))?.content_md ?? "";
+    const generated = await generateCompanionDiary(
+      {
+        models: this.models,
+        modelRef: resolveModelRef(this.env, "balanced"),
+        isMock: isMockEnv(this.env),
+      },
+      {
+        date: targetDate,
+        companionName: companion.name.trim() || "拾光",
+        recentAtoms,
+        chatUserMessages,
+        chatOutboxMessages,
+        tasks,
+        memoryIndex,
+      },
+    );
+    const diary = await upsertDiary(this.db, generated, now);
     return { diary };
   }
 
   async saveDiary(date: string, patch: DiaryUpdateRequest): Promise<CompanionDiary | null> {
     await this.ready;
-    return updateDiary(this.sql, date, patch, Date.now());
+    return updateDiary(this.db, date, patch, this.now());
   }
 
   /* ---------------------------------------------------------------- */
@@ -406,7 +637,7 @@ export class UserHub extends DurableObject<Env> {
     limit?: number;
   }): Promise<CorridorListResponse> {
     await this.ready;
-    return listAtoms(this.sql, { ...input, ftsVirtual: this.ftsVirtual });
+    return listAtoms(this.db, { ...input, ftsVirtual: this.ftsVirtual });
   }
 
   async createCorridorAtom(input: CreateAtomRequest): Promise<CorridorAtom> {
@@ -415,27 +646,27 @@ export class UserHub extends DurableObject<Env> {
     const content = input.content?.trim() ?? "";
     if (!content && !input.image_r2_key) throw new ApiError(400, "EMPTY_ATOM", "内容不能为空");
     return createAtom(
-      this.sql,
+      this.db,
       { content, ...(input.image_r2_key ? { imageR2Key: input.image_r2_key } : {}) },
-      Date.now(),
+      this.now(),
     );
   }
 
   async updateCorridorAtom(id: string, input: UpdateAtomRequest): Promise<CorridorAtom | null> {
     await this.ready;
-    const atom = updateAtom(this.sql, id, input.content.trim(), Date.now());
+    const atom = await updateAtom(this.db, id, input.content.trim(), this.now());
     if (!atom) throw new ApiError(404, "NOT_FOUND", "记录不存在或已删除");
     return atom;
   }
 
   async deleteCorridorAtom(id: string): Promise<boolean> {
     await this.ready;
-    return deleteAtom(this.sql, id, Date.now());
+    return deleteAtom(this.db, id, this.now());
   }
 
   async readThread(rootId: string): Promise<CorridorThread | null> {
     await this.ready;
-    return getThread(this.sql, rootId);
+    return getThread(this.db, rootId);
   }
 
   async createThreadReply(rootId: string, input: CreateAtomRequest): Promise<CorridorAtom> {
@@ -443,11 +674,11 @@ export class UserHub extends DurableObject<Env> {
     this.assertImageKey(input.image_r2_key);
     const content = input.content?.trim() ?? "";
     if (!content && !input.image_r2_key) throw new ApiError(400, "EMPTY_REPLY", "内容不能为空");
-    const reply = createReply(
-      this.sql,
+    const reply = await createReply(
+      this.db,
       rootId,
       { content, ...(input.image_r2_key ? { imageR2Key: input.image_r2_key } : {}) },
-      Date.now(),
+      this.now(),
     );
     if (!reply) throw new ApiError(404, "NOT_FOUND", "线索不存在");
     return reply;
@@ -463,12 +694,67 @@ export class UserHub extends DurableObject<Env> {
   /* Main chat & approvals                                            */
   /* ---------------------------------------------------------------- */
 
+  private async readUserMessages(
+    conversationId: ConversationId,
+    sessionId: string,
+    beforeMs: number | null,
+    limit: number,
+  ): Promise<UserMessage[]> {
+    const conv = await this.harness.conversation(conversationId, BACKGROUND_CONTEXT);
+    if (!conv) return [];
+    const seen = new Map<string, { createdAt: number; msg: UserMessage }>();
+    const page = await conv.entries(
+      { order: "descending" },
+      Math.max(limit * 4, 120),
+      undefined,
+      BACKGROUND_CONTEXT,
+    );
+    for (const entry of page.items) {
+      if (!UserInputEntry.is(entry)) continue;
+      const data = entry.data;
+      if (beforeMs !== null && data.created_at >= beforeMs) continue;
+      seen.set(data.message_id, {
+        createdAt: data.created_at,
+        msg: {
+          id: data.message_id,
+          session_id: sessionId,
+          content: data.display,
+          turn_id: data.turn_id,
+          created_at: toIso(data.created_at)!,
+        },
+      });
+    }
+    const inbox = await this.harness.snapshot(InboxDoc, conversationId, BACKGROUND_CONTEXT);
+    for (const item of inbox?.items ?? []) {
+      if (item.mode === "write" || item.entry?.kind !== UserInputEntry.kind) continue;
+      const data = item.entry.data as ShiguangUserInputData | undefined;
+      if (!data) continue;
+      if (beforeMs !== null && data.created_at >= beforeMs) continue;
+      if (!seen.has(data.message_id)) {
+        seen.set(data.message_id, {
+          createdAt: data.created_at,
+          msg: {
+            id: data.message_id,
+            session_id: sessionId,
+            content: data.display,
+            turn_id: data.turn_id,
+            created_at: toIso(data.created_at)!,
+          },
+        });
+      }
+    }
+    return [...seen.values()]
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .slice(-limit)
+      .map((item) => item.msg);
+  }
+
   async getChatHistory(input: { cursor?: string; limit?: number }): Promise<ChatHistoryResponse> {
     await this.ready;
     const before = input.cursor ? Date.parse(input.cursor) : null;
     const limit = Math.min(Math.max(input.limit ?? 30, 1), 100);
-    const messages = listTimeline(this.sql, before, limit);
-    const userMessages = listUserMessages(this.sql, "main", before, limit);
+    const messages = await listTimeline(this.db, before, limit);
+    const userMessages = await this.readUserMessages(ROOT_CONVERSATION_ID, "main", before, limit);
     const stamps = [...messages, ...userMessages].map((item) => Date.parse(item.created_at));
     const nextCursor =
       (messages.length === limit || userMessages.length === limit) && stamps.length > 0
@@ -484,29 +770,83 @@ export class UserHub extends DurableObject<Env> {
     if (!text && handoffIds.length === 0) {
       throw new ApiError(400, "EMPTY_MESSAGE", "消息不能为空");
     }
-    const now = Date.now();
-    const handoff = handoffIds.length > 0 ? getHandoffBundle(this.sql, handoffIds) : [];
+
+    const now = this.now();
+    const requestId = `chat:${input.client_event_id ?? newId("client")}`;
+    const handoff = handoffIds.length > 0 ? await getHandoffBundle(this.db, handoffIds) : [];
     const turnId = newId("turn");
-    const queued = enqueueEvent(
-      this.sql,
-      {
-        idempotencyKey: `chat:${input.client_event_id ?? newId("client")}`,
-        targetSessionId: "main",
-        eventType: handoffIds.length > 0 ? "handoff" : "chat.message",
-        payload: { text, handoff_root_ids: handoffIds, handoff, turn_id: turnId },
-      },
-      now,
-    );
-    if (!queued.inserted) {
-      return { accepted: true, event_id: queued.id, session_id: "main" };
-    }
+    const userMessageId = newId("msg");
     const display = text || `想和你聊聊这 ${handoffIds.length} 条回廊记录。`;
-    const message = appendUserMessage(this.sql, "main", display, turnId, now);
-    startTurn(this.sql, "main", turnId, message.id, now);
-    if (handoffIds.length > 0) markHandedOff(this.sql, handoffIds, now);
-    this.kick("main");
-    await this.scheduleNextAlarm();
-    return { accepted: true, event_id: queued.id, session_id: "main" };
+    const modelContent =
+      handoff.length > 0
+        ? `${display}\n\n以下是用户本次移交的时光回廊完整线程与前后邻近切片（只读事实源）：\n\n${formatHandoffContext(handoff)}`
+        : display;
+    const triggerType = handoffIds.length > 0 ? "corridor_handoff" : "user_message";
+    const triggerSource = handoffIds.length > 0 ? "handoff" : "chat";
+    const inputData: ShiguangUserInputData = {
+      message_id: userMessageId,
+      display,
+      turn_id: turnId,
+      trigger_type: triggerType,
+      trigger_source: triggerSource,
+      origin_message_id: userMessageId,
+      source_thread_ids: handoffIds,
+      created_at: now,
+    };
+
+    const { profile, agentChange } = await this.resolveAgentConfig("main_chat", "user_request");
+    const root = await this.harness.root(BACKGROUND_CONTEXT);
+
+    await this.syncAlarm(true);
+    const result = await this.harness.commit(async (tx) => {
+      const existing = await tx.submissionByRequest(root.id, requestId);
+      if (existing) {
+        return { inserted: false as const, submissionId: Number(existing.id) };
+      }
+      const submissionId = await root.admit(tx, {
+        type: "input",
+        requestId,
+        content: modelContent,
+        whenBusy: "followUp",
+        entry: {
+          kind: UserInputEntry.kind,
+          data: copyJson(inputData, { omitUndefinedProperties: true }),
+        },
+      });
+      await configure(tx, root.id, agentChange);
+      const meta = await tx.doc(ShiguangSessionMetaDoc, root.id);
+      meta.sessionId = "main";
+      meta.kind = "main_chat";
+      meta.source = "user_request";
+      meta.title = "主对话";
+      meta.channel = "chat";
+      meta.inTimeline = true;
+      meta.notifyToTimeline = true;
+      meta.turnId = turnId;
+      meta.triggerType = triggerType;
+      meta.triggerSource = triggerSource;
+      meta.originMessageId = userMessageId;
+      meta.sourceThreadIds = handoffIds;
+      meta.profileModelTier = profile.model_tier;
+      meta.profileCostTier = profile.cost_tier;
+      meta.toolSet = profile.tool_set;
+      meta.timezone = this.timezone;
+      return { inserted: true as const, submissionId: Number(submissionId) };
+    }, BACKGROUND_CONTEXT);
+
+    if (result.inserted) {
+      await startTurn(this.db, "main", turnId, userMessageId, now);
+      if (handoffIds.length > 0) await markHandedOff(this.db, handoffIds, now);
+      this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm()));
+    } else {
+      await this.syncAlarm();
+    }
+
+    return {
+      accepted: true,
+      event_id: `sub_${result.submissionId}`,
+      session_id: "main",
+    };
   }
 
   async resolveApproval(
@@ -514,45 +854,76 @@ export class UserHub extends DurableObject<Env> {
     input: ApprovalResolveRequest,
   ): Promise<AcceptedResponse & { workflow_id: string | null }> {
     await this.ready;
-    const approval = getApprovalRow(this.sql, approvalId);
+    const approval = await getApprovalRow(this.db, approvalId);
     if (!approval) throw new ApiError(404, "NOT_FOUND", "审批不存在");
     if (approval.status !== "pending") {
       throw conflict("该审批已经处理或已过期");
     }
-    const now = Date.now();
+    const now = this.now();
     if (approval.expires_at <= now) {
-      resolveApprovalRow(this.sql, approvalId, "rejected", now);
-      updateApprovalPart(this.sql, approvalId, "expired");
+      await resolveApprovalRow(this.db, approvalId, "expired", now);
+      await updateApprovalPart(this.db, approvalId, "expired");
+      await this.syncAlarm(true);
+      this.harness.resume();
+      this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm()));
       throw conflict("审批已超过 48 小时有效期");
     }
-    const status = input.decision === "approve" ? "approved" : "rejected";
-    resolveApprovalRow(this.sql, approvalId, status, now);
-    updateApprovalPart(this.sql, approvalId, status);
-    const session = getSession(this.sql, approval.session_id);
-    if (session && session.kind !== "main_chat" && session.status === "waiting_approval") {
-      updateSessionStatus(this.sql, session.id, "running", now);
+    if (approval.tool_task_id === null) {
+      throw new ApiError(500, "MISSING_TASK", "审批关联的任务标识缺失");
     }
-    const queued = enqueueEvent(
-      this.sql,
-      {
-        idempotencyKey: `approval:${approvalId}:${status}`,
-        targetSessionId: approval.session_id,
-        eventType: "approval.resolved",
-        payload: {
-          approval_id: approvalId,
-          decision: status === "approved" ? "approve" : "reject",
-          edited_params: input.edited_params ?? {},
-        },
-      },
-      now,
+
+    const status = input.decision === "approve" ? "approved" : "rejected";
+    const cleanEdited = input.edited_params
+      ? {
+          ...(input.edited_params.to !== undefined ? { to: input.edited_params.to } : {}),
+          ...(input.edited_params.subject !== undefined
+            ? { subject: input.edited_params.subject }
+            : {}),
+          ...(input.edited_params.body !== undefined ? { body: input.edited_params.body } : {}),
+        }
+      : undefined;
+
+    const signalPayload = {
+      approved: input.decision === "approve",
+      ...(cleanEdited && Object.keys(cleanEdited).length > 0
+        ? { edited_params: cleanEdited }
+        : {}),
+    };
+
+    await this.syncAlarm(true);
+    const signalResult = await this.harness.signal(
+      approval.tool_task_id as TaskId,
+      EmailApprovalSignal,
+      approvalId,
+      signalPayload,
+      BACKGROUND_CONTEXT,
     );
-    this.kick(approval.session_id);
-    await this.scheduleNextAlarm();
+    if (signalResult !== "delivered") {
+      await this.syncAlarm();
+      throw conflict(`该审批当前无法唤醒（${signalResult}）`);
+    }
+
+    await resolveApprovalRow(
+      this.db,
+      approvalId,
+      status,
+      now,
+      cleanEdited && Object.keys(cleanEdited).length > 0 ? cleanEdited : null,
+    );
+    await updateApprovalPart(this.db, approvalId, status);
+    const session = await getSession(this.db, approval.session_id);
+    if (session && session.kind !== "main_chat") {
+      if (await reopenWaitingSession(this.db, session.id, now)) {
+        await this.syncTaskParts(session.id);
+      }
+    }
+
+    this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm()));
     return {
       accepted: true,
-      event_id: queued.id,
+      event_id: approvalId,
       session_id: approval.session_id,
-      workflow_id: approval.workflow_id,
+      workflow_id: null,
     };
   }
 
@@ -564,158 +935,288 @@ export class UserHub extends DurableObject<Env> {
     filter: { status?: TaskStatus; source?: Task["source"] } = {},
   ): Promise<Task[]> {
     await this.ready;
-    return listTasks(this.sql, filter);
+    return listTasks(this.db, filter);
+  }
+
+  private async launchTaskConversation(input: {
+    title: string;
+    prompt: string;
+    source: Task["source"];
+    routineId?: string | null;
+    turnId?: string | null;
+    originMessageId?: string | null;
+    triggerType?: MessageLineage["trigger_type"];
+    triggerSource?: string;
+    requestId: string;
+    postInitialStatusCard: boolean;
+  }): Promise<Task> {
+    const now = this.now();
+    const turnId = input.turnId ?? newId("turn");
+    const triggerType =
+      input.triggerType ??
+      (input.source === "routine_schedule"
+        ? "routine_schedule"
+        : input.source === "follow_up_timer"
+          ? "follow_up_timer"
+          : "background_task");
+    const triggerSource = input.triggerSource ?? input.source;
+
+    const session = await createSession(
+      this.db,
+      {
+        kind: "task",
+        title: input.title,
+        source: input.source,
+        routineId: input.routineId ?? null,
+        turnId,
+        originMessageId: input.originMessageId ?? null,
+        triggerType,
+        triggerSource,
+      },
+      now,
+    );
+
+    const { profile, agentChange } = await this.resolveAgentConfig("task", input.source);
+    await this.syncAlarm(true);
+    const conv = await this.harness.createConversation(
+      {
+        ownership: { kind: "ownerless" },
+        agent: agentChange,
+        init: async (tx, convId) => {
+          const meta = await tx.doc(ShiguangSessionMetaDoc, convId);
+          meta.sessionId = session.id;
+          meta.kind = "task";
+          meta.source = input.source;
+          meta.title = input.title;
+          meta.channel = `task:${session.id}`;
+          meta.inTimeline = false;
+          meta.notifyToTimeline = true;
+          meta.turnId = turnId;
+          meta.triggerType = triggerType;
+          meta.triggerSource = triggerSource;
+          meta.originMessageId = input.originMessageId ?? null;
+          meta.sourceThreadIds = [];
+          meta.routineId = input.routineId ?? null;
+          meta.profileModelTier = profile.model_tier;
+          meta.profileCostTier = profile.cost_tier;
+          meta.toolSet = profile.tool_set;
+          meta.timezone = this.timezone;
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+    await setSessionConversationId(this.db, session.id, Number(conv.id), now);
+
+    if (input.postInitialStatusCard) {
+      await this.postMessage({
+        channel: "chat",
+        parts: [
+          {
+            type: "task_status",
+            task_id: session.id,
+            title: input.title,
+            status: "running",
+            summary: `${input.source === "agent_delegation" ? "由助手拆解" : "手动创建"} · ${truncate(input.prompt, 60)}`,
+          },
+        ],
+        notified: true,
+        isFinal: true,
+        lineage: {
+          turn_id: turnId,
+          trigger_type: triggerType,
+          trigger_source: triggerSource,
+          origin_message_id: input.originMessageId ?? null,
+          is_final: true,
+        },
+        runAnswerId: `task-init:${session.id}`,
+      });
+    }
+
+    const userMsgId = newId("msg");
+    const inputData: ShiguangUserInputData = {
+      message_id: userMsgId,
+      display: input.prompt,
+      turn_id: turnId,
+      trigger_type: triggerType,
+      trigger_source: triggerSource,
+      origin_message_id: input.originMessageId ?? null,
+      source_thread_ids: [],
+      created_at: now,
+    };
+
+    await conv.submit(
+      {
+        type: "input",
+        requestId: input.requestId,
+        content: input.prompt,
+        entry: {
+          kind: UserInputEntry.kind,
+          data: copyJson(inputData, { omitUndefinedProperties: true }),
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+    this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm()));
+    return (await getTask(this.db, session.id))!;
   }
 
   async createTask(input: CreateTaskRequest): Promise<Task> {
     await this.ready;
-    const task = this.createTaskSession(input.title.trim(), input.prompt.trim(), "user_request");
-    void this.spawnTask(task.id);
-    await this.scheduleNextAlarm();
-    return task;
+    return this.launchTaskConversation({
+      title: input.title.trim(),
+      prompt: input.prompt.trim(),
+      source: "user_request",
+      requestId: `task:${input.client_event_id ?? newId("client")}`,
+      postInitialStatusCard: true,
+    });
+  }
+
+  private async readTaskSteps(conversationId: number | null, fallbackCreatedAt: number): Promise<TaskStep[]> {
+    if (conversationId === null) return [];
+    const conv = await this.harness.conversation(conversationId as ConversationId, BACKGROUND_CONTEXT);
+    if (!conv) return [];
+    const steps: TaskStep[] = [];
+    const completedCallIds = new Set<string>();
+    const entries = await conv.entries(
+      { order: "ascending" },
+      200,
+      undefined,
+      BACKGROUND_CONTEXT,
+    );
+    for (const entry of entries.items) {
+      if (!ToolResultEntry.is(entry)) continue;
+      const msg = entry.model?.[0] as ToolResultMessage | undefined;
+      if (!msg) continue;
+      completedCallIds.add(msg.toolCallId);
+      steps.push({
+        id: `step_${entry.id}`,
+        step_name: msg.toolName,
+        status: msg.isError ? "failed" : "done",
+        detail: truncate(extractToolResultText(msg), 240),
+        created_at: toIso(msg.timestamp || fallbackCreatedAt)!,
+      });
+    }
+    const live = await this.harness.snapshot(
+      LiveDoc,
+      conversationId as ConversationId,
+      BACKGROUND_CONTEXT,
+    );
+    for (const slot of live?.tools ?? []) {
+      if (completedCallIds.has(slot.callId)) continue;
+      steps.push({
+        id: `slot_${slot.callId}`,
+        step_name: slot.name,
+        status: "started",
+        detail: slot.status === "sleeping" ? "等待确认" : "执行中",
+        created_at: toIso(fallbackCreatedAt)!,
+      });
+    }
+    return steps;
   }
 
   async taskDetail(id: string): Promise<TaskDetail | null> {
     await this.ready;
-    const task = getTask(this.sql, id);
-    if (!task) return null;
-    markTaskSeen(this.sql, id, Date.now());
+    const session = await getSession(this.db, id);
+    if (!session || session.kind !== "task") return null;
+    await markTaskSeen(this.db, id, this.now());
+    const task = (await getTask(this.db, id))!;
+    const steps = await this.readTaskSteps(session.conversation_id, session.created_at);
+    const messages = await listOutbox(this.db, `task:${id}`, null, 80);
+    const userMessages =
+      session.conversation_id !== null
+        ? await this.readUserMessages(session.conversation_id as ConversationId, id, null, 80)
+        : [];
     return {
       task,
-      steps: getSteps(this.sql, id),
-      messages: listOutbox(this.sql, `task:${id}`, null, 80),
-      user_messages: listUserMessages(this.sql, id, null, 80),
+      steps,
+      messages,
+      user_messages: userMessages,
     };
   }
 
   async replyToTask(id: string, input: TaskReplyRequest): Promise<AcceptedResponse> {
     await this.ready;
-    const session = getSession(this.sql, id);
+    const session = await getSession(this.db, id);
     if (!session || session.kind !== "task") {
       throw new ApiError(404, "NOT_FOUND", "任务不存在");
     }
     if (session.status === "cancelled") throw conflict("任务已中止，无法继续");
-    const now = Date.now();
-    const queued = enqueueEvent(
-      this.sql,
-      {
-        idempotencyKey: `task-reply:${input.client_event_id ?? newId("client")}`,
-        targetSessionId: id,
-        eventType: "task.reply",
-        payload: { text: input.text },
-      },
-      now,
-    );
-    if (!queued.inserted) {
-      return { accepted: true, event_id: queued.id, session_id: id };
+    if (session.conversation_id === null) {
+      throw new ApiError(500, "MISSING_CONVERSATION", "任务会话未绑定对话");
     }
-    appendUserMessage(this.sql, id, input.text, session.turn_id, now);
-    updateSessionStatus(this.sql, id, "running", now);
-    this.syncTaskParts(id);
-    this.kick(id);
-    await this.scheduleNextAlarm();
-    return { accepted: true, event_id: queued.id, session_id: id };
+
+    const now = this.now();
+    const requestId = `task-reply:${input.client_event_id ?? newId("client")}`;
+    const conv = await this.harness.conversation(
+      session.conversation_id as ConversationId,
+      BACKGROUND_CONTEXT,
+    );
+    if (!conv) throw new ApiError(404, "NOT_FOUND", "任务对话不存在");
+
+    const userMsgId = newId("msg");
+    const turnId = session.turn_id ?? newId("turn");
+    const inputData: ShiguangUserInputData = {
+      message_id: userMsgId,
+      display: input.text,
+      turn_id: turnId,
+      trigger_type: "user_message",
+      trigger_source: "task_reply",
+      origin_message_id: session.origin_message_id,
+      source_thread_ids: [],
+      created_at: now,
+    };
+
+    await this.syncAlarm(true);
+    const { inserted, submissionId } = await this.harness.commit(async (tx) => {
+      const existing = await tx.submissionByRequest(conv.id, requestId);
+      if (existing) {
+        return { inserted: false as const, submissionId: Number(existing.id) };
+      }
+      const idNum = await conv.admit(tx, {
+        type: "input",
+        requestId,
+        content: input.text,
+        whenBusy: "steer",
+        entry: {
+          kind: UserInputEntry.kind,
+          data: copyJson(inputData, { omitUndefinedProperties: true }),
+        },
+      });
+      return { inserted: true as const, submissionId: Number(idNum) };
+    }, BACKGROUND_CONTEXT);
+
+    if (inserted) {
+      await updateSessionStatus(this.db, id, "running", now);
+      await this.syncTaskParts(id);
+      this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm()));
+    } else {
+      await this.syncAlarm();
+    }
+
+    return { accepted: true, event_id: `sub_${submissionId}`, session_id: id };
   }
 
   async cancelTask(id: string): Promise<boolean> {
     await this.ready;
-    const session = getSession(this.sql, id);
+    const session = await getSession(this.db, id);
     if (!session || session.kind !== "task") return false;
     if (session.status === "done" || session.status === "cancelled") return false;
-    const now = Date.now();
-    updateSessionStatus(this.sql, id, "cancelled", now);
-    dropPendingEvents(this.sql, id, now);
-    for (const approval of this.sql
-      .exec<{ id: string }>(
-        `SELECT id FROM approvals WHERE session_id = ? AND status = 'pending'`,
-        id,
-      )
-      .toArray()) {
-      resolveApprovalRow(this.sql, approval.id, "rejected", now);
-      updateApprovalPart(this.sql, approval.id, "expired");
+    const now = this.now();
+    await updateSessionStatus(this.db, id, "cancelled", now);
+    if (session.conversation_id !== null) {
+      const conv = await this.harness.conversation(
+        session.conversation_id as ConversationId,
+        BACKGROUND_CONTEXT,
+      );
+      await conv?.abort(BACKGROUND_CONTEXT);
     }
-    this.syncTaskParts(id);
-    await this.scheduleNextAlarm();
+    for (const approval of await listPendingApprovalsForSession(this.db, id)) {
+      await resolveApprovalRow(this.db, approval.id, "rejected", now);
+      await updateApprovalPart(this.db, approval.id, "expired");
+    }
+    await this.syncTaskParts(id);
+    await this.syncAlarm();
     return true;
-  }
-
-  private createTaskSession(
-    title: string,
-    prompt: string,
-    source: Task["source"],
-    lineage?: { turnId: string | null; originMessageId: string | null },
-  ): Task {
-    const now = Date.now();
-    const session = createSession(
-      this.sql,
-      {
-        kind: "task",
-        title,
-        source,
-        turnId: lineage?.turnId ?? null,
-        originMessageId: lineage?.originMessageId ?? null,
-        triggerType: source === "routine_schedule" ? "routine_schedule" : "background_task",
-        triggerSource: source,
-      },
-      now,
-    );
-    appendUserMessage(this.sql, session.id, prompt, session.turn_id, now);
-    this.postMessage({
-      channel: "chat",
-      parts: [
-        {
-          type: "task_status",
-          task_id: session.id,
-          title,
-          status: "running",
-          summary: `${source === "agent_delegation" ? "由助手拆解" : "手动创建"} · ${truncate(prompt, 60)}`,
-        },
-      ],
-      notified: true,
-      isFinal: true,
-      lineage: {
-        turn_id: lineage?.turnId ?? newId("turn"),
-        trigger_type: "background_task",
-        trigger_source: source,
-        origin_message_id: lineage?.originMessageId ?? null,
-        is_final: true,
-      },
-    });
-    enqueueEvent(
-      this.sql,
-      {
-        idempotencyKey: `task:${session.id}:start`,
-        targetSessionId: session.id,
-        eventType: "task.start",
-        payload: { title, prompt },
-      },
-      now,
-    );
-    return getTask(this.sql, session.id)!;
-  }
-
-  private async spawnTask(taskId: string): Promise<void> {
-    await this.ready;
-    const session = getSession(this.sql, taskId);
-    if (!session || session.status === "cancelled") return;
-    if (this.useWorkflows && this.env.TASK_WORKFLOW) {
-      try {
-        const instance = await this.env.TASK_WORKFLOW.create({
-          id: taskId,
-          params: { sessionId: taskId },
-        });
-        setSessionWorkflow(this.sql, taskId, instance.id ?? taskId, Date.now());
-        return;
-      } catch (error) {
-        console.error("[shiguang] workflow dispatch failed, falling back inline", error);
-      }
-    }
-    this.kick(taskId);
-  }
-
-  async runSessionNow(sessionId: string): Promise<void> {
-    await this.ready;
-    await this.drainSession(sessionId);
   }
 
   /* ---------------------------------------------------------------- */
@@ -724,14 +1225,14 @@ export class UserHub extends DurableObject<Env> {
 
   async listRoutineItems(): Promise<Routine[]> {
     await this.ready;
-    return listRoutines(this.sql);
+    return listRoutines(this.db);
   }
 
   async routineDetail(id: string): Promise<RoutineDetail | null> {
     await this.ready;
-    const routine = listRoutines(this.sql).find((item) => item.id === id);
+    const routine = (await listRoutines(this.db)).find((item) => item.id === id);
     if (!routine) return null;
-    const runs = listRoutineRuns(this.sql, id).map((task) => ({
+    const runs = (await listRoutineRuns(this.db, id)).map((task) => ({
       task_id: task.id,
       title: task.title,
       status: task.status,
@@ -744,9 +1245,8 @@ export class UserHub extends DurableObject<Env> {
 
   async createRoutineItem(input: RoutineCreateRequest): Promise<Routine> {
     await this.ready;
-    const now = Date.now();
-    const routine = createRoutine(
-      this.sql,
+    const routine = await createRoutine(
+      this.db,
       {
         title: input.title.trim(),
         prompt: input.prompt.trim(),
@@ -754,16 +1254,16 @@ export class UserHub extends DurableObject<Env> {
         times: [],
         timezone: this.timezone,
       },
-      now,
+      this.now(),
     );
-    await this.scheduleNextAlarm();
+    await this.syncAlarm();
     return routine;
   }
 
   async updateRoutineItem(id: string, input: RoutineUpdateRequest): Promise<Routine | null> {
     await this.ready;
-    const routine = updateRoutine(
-      this.sql,
+    const routine = await updateRoutine(
+      this.db,
       id,
       {
         ...(input.title !== undefined ? { title: input.title } : {}),
@@ -771,16 +1271,16 @@ export class UserHub extends DurableObject<Env> {
         ...(input.cron_expr !== undefined ? { crons: [input.cron_expr], times: [] } : {}),
         ...(input.status !== undefined ? { status: input.status } : {}),
       },
-      Date.now(),
+      this.now(),
     );
-    await this.scheduleNextAlarm();
+    await this.syncAlarm();
     return routine;
   }
 
   async deleteRoutineItem(id: string): Promise<boolean> {
     await this.ready;
-    const deleted = deleteRoutine(this.sql, id, Date.now());
-    await this.scheduleNextAlarm();
+    const deleted = await deleteRoutine(this.db, id, this.now());
+    await this.syncAlarm();
     return deleted;
   }
 
@@ -790,32 +1290,74 @@ export class UserHub extends DurableObject<Env> {
 
   async startRoutineSetup(request: string): Promise<RoutineSetupSession> {
     await this.ready;
-    const now = Date.now();
-    const session = createSession(
-      this.sql,
+    const now = this.now();
+    const turnId = newId("turn");
+    const session = await createSession(
+      this.db,
       {
         kind: "routine_setup",
         title: "安排周期任务",
+        turnId,
         triggerType: "user_message",
         triggerSource: "routine_setup",
       },
       now,
     );
-    const turnId = newId("turn");
-    const message = appendUserMessage(this.sql, session.id, request, turnId, now);
-    startTurn(this.sql, session.id, turnId, message.id, now);
-    enqueueEvent(
-      this.sql,
+    const { profile, agentChange } = await this.resolveAgentConfig("routine_setup", "user_request");
+    await this.syncAlarm(true);
+    const conv = await this.harness.createConversation(
       {
-        idempotencyKey: `routine-setup:${session.id}:start`,
-        targetSessionId: session.id,
-        eventType: "routine.setup",
-        payload: { text: request, turn_id: turnId },
+        ownership: { kind: "ownerless" },
+        agent: agentChange,
+        init: async (tx, convId) => {
+          const meta = await tx.doc(ShiguangSessionMetaDoc, convId);
+          meta.sessionId = session.id;
+          meta.kind = "routine_setup";
+          meta.source = "user_request";
+          meta.title = "安排周期任务";
+          meta.channel = `setup:${session.id}`;
+          meta.inTimeline = false;
+          meta.notifyToTimeline = false;
+          meta.turnId = turnId;
+          meta.triggerType = "user_message";
+          meta.triggerSource = "routine_setup";
+          meta.originMessageId = null;
+          meta.sourceThreadIds = [];
+          meta.routineId = null;
+          meta.profileModelTier = profile.model_tier;
+          meta.profileCostTier = profile.cost_tier;
+          meta.toolSet = profile.tool_set;
+          meta.timezone = this.timezone;
+        },
       },
-      now,
+      BACKGROUND_CONTEXT,
     );
-    this.kick(session.id);
-    await this.scheduleNextAlarm();
+    await setSessionConversationId(this.db, session.id, Number(conv.id), now);
+
+    const userMsgId = newId("msg");
+    const inputData: ShiguangUserInputData = {
+      message_id: userMsgId,
+      display: request,
+      turn_id: turnId,
+      trigger_type: "user_message",
+      trigger_source: "routine_setup",
+      origin_message_id: userMsgId,
+      source_thread_ids: [],
+      created_at: now,
+    };
+    await conv.submit(
+      {
+        type: "input",
+        requestId: `routine-setup:${session.id}:start`,
+        content: request,
+        entry: {
+          kind: UserInputEntry.kind,
+          data: copyJson(inputData, { omitUndefinedProperties: true }),
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+    this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm()));
     return {
       id: session.id,
       title: session.title,
@@ -827,11 +1369,15 @@ export class UserHub extends DurableObject<Env> {
   async routineSetupDetail(id: string): Promise<{
     session: RoutineSetupSession;
     messages: OutboxMessage[];
-    user_messages: ReturnType<typeof listUserMessages>;
+    user_messages: UserMessage[];
   } | null> {
     await this.ready;
-    const session = getSession(this.sql, id);
+    const session = await getSession(this.db, id);
     if (!session || session.kind !== "routine_setup") return null;
+    const userMessages =
+      session.conversation_id !== null
+        ? await this.readUserMessages(session.conversation_id as ConversationId, id, null, 80)
+        : [];
     return {
       session: {
         id: session.id,
@@ -839,35 +1385,53 @@ export class UserHub extends DurableObject<Env> {
         status: session.status,
         created_at: toIso(session.created_at)!,
       },
-      messages: listOutbox(this.sql, `setup:${id}`, null, 80),
-      user_messages: listUserMessages(this.sql, id, null, 80),
+      messages: await listOutbox(this.db, `setup:${id}`, null, 80),
+      user_messages: userMessages,
     };
   }
 
   async replyRoutineSetup(id: string, text: string): Promise<AcceptedResponse> {
     await this.ready;
-    const session = getSession(this.sql, id);
-    if (!session || session.kind !== "routine_setup") {
+    const session = await getSession(this.db, id);
+    if (!session || session.kind !== "routine_setup" || session.conversation_id === null) {
       throw new ApiError(404, "NOT_FOUND", "会话不存在");
     }
-    const now = Date.now();
-    const queued = enqueueEvent(
-      this.sql,
-      {
-        idempotencyKey: `routine-setup:${id}:${newId("client")}`,
-        targetSessionId: id,
-        eventType: "routine.setup",
-        payload: { text },
-      },
-      now,
+    const conv = await this.harness.conversation(
+      session.conversation_id as ConversationId,
+      BACKGROUND_CONTEXT,
     );
-    if (!queued.inserted) {
-      return { accepted: true, event_id: queued.id, session_id: id };
-    }
-    appendUserMessage(this.sql, id, text, session.turn_id, now);
-    this.kick(id);
-    await this.scheduleNextAlarm();
-    return { accepted: true, event_id: queued.id, session_id: id };
+    if (!conv) throw new ApiError(404, "NOT_FOUND", "会话不存在");
+
+    const now = this.now();
+    const userMsgId = newId("msg");
+    const turnId = session.turn_id ?? newId("turn");
+    const inputData: ShiguangUserInputData = {
+      message_id: userMsgId,
+      display: text,
+      turn_id: turnId,
+      trigger_type: "user_message",
+      trigger_source: "routine_setup",
+      origin_message_id: userMsgId,
+      source_thread_ids: [],
+      created_at: now,
+    };
+
+    await this.syncAlarm(true);
+    const sub = await conv.submit(
+      {
+        type: "input",
+        requestId: `routine-setup:${id}:${newId("client")}`,
+        content: text,
+        whenBusy: "followUp",
+        entry: {
+          kind: UserInputEntry.kind,
+          data: copyJson(inputData, { omitUndefinedProperties: true }),
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+    this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm()));
+    return { accepted: true, event_id: `sub_${Number(sub.id)}`, session_id: id };
   }
 
   /* ---------------------------------------------------------------- */
@@ -876,13 +1440,13 @@ export class UserHub extends DurableObject<Env> {
 
   async memoryTree(): Promise<MemoryTree> {
     await this.ready;
-    return getMemoryTree(this.sql);
+    return getMemoryTree(this.db);
   }
 
   async memoryFile(path: string): Promise<MemoryFile | null> {
     await this.ready;
     const safePath = safeMemoryPath(path);
-    return getMemoryFile(this.sql, safePath);
+    return getMemoryFile(this.db, safePath);
   }
 
   async saveMemory(
@@ -890,10 +1454,10 @@ export class UserHub extends DurableObject<Env> {
   ): Promise<{ ok: true; file: MemoryFile } | { ok: false; conflict: MemoryFile }> {
     await this.ready;
     const path = safeMemoryPath(input.path);
-    const result = saveMemoryFileByUser(
-      this.sql,
+    const result = await saveMemoryFileByUser(
+      this.db,
       { path, contentMd: input.content_md, expectedVersion: input.expected_version },
-      Date.now(),
+      this.now(),
     );
     return "conflict" in result
       ? { ok: false, conflict: result.conflict }
@@ -906,34 +1470,137 @@ export class UserHub extends DurableObject<Env> {
     if (safePath === MEMORY_INDEX_PATH || safePath === INSTRUCTIONS_PATH) {
       throw new ApiError(400, "PROTECTED_FILE", "核心记忆文件不能删除，可以编辑");
     }
-    return deleteMemoryFile(this.sql, safePath, "user", null, Date.now()).status === "deleted";
+    return (
+      (await deleteMemoryFile(this.db, safePath, "user", null, this.now())).status === "deleted"
+    );
   }
 
   /* ---------------------------------------------------------------- */
   /* Inspector & Dreaming                                             */
   /* ---------------------------------------------------------------- */
 
-  async inspectorOverview(limit = 20): Promise<InspectorOverview> {
-    await this.ready;
-    const runIds = latestDreamingRunIds(this.sql, 5);
-    const latestDiffs = runIds.map((runId) => {
-      const created = this.sql
-        .exec<{ created_at: number }>(
-          `SELECT MAX(created_at) AS created_at FROM memory_revisions WHERE source_run_id = ?`,
-          runId,
-        )
-        .toArray()[0]?.created_at;
+  private async listRecentSubmissionsAsInbox(
+    limit: number,
+    sessionMap: Map<number, string>,
+  ): Promise<InboxEvent[]> {
+    const rows = await this.db.all<RawSubmissionRow>(
+      `SELECT s.id, s.conversation_id, s.status, s.record,
+              COALESCE(
+                CAST(json_extract(e.record, '$.data.created_at') AS INTEGER),
+                CAST(json_extract(e.record, '$.model[0].timestamp') AS INTEGER)
+              ) AS entry_timestamp
+         FROM pi_submissions s
+         LEFT JOIN pi_entries e ON e.id = json_extract(s.record, '$.entry')
+        ORDER BY s.id DESC
+        LIMIT ?`,
+      limit,
+    );
+    const now = this.now();
+    return rows.map((row) => {
+      let parsed: {
+        type?: string;
+        requestId?: string;
+        reason?: string;
+      } = {};
+      try {
+        parsed = JSON.parse(row.record) as typeof parsed;
+      } catch {
+        parsed = {};
+      }
+      const mappedStatus: InboxEvent["status"] =
+        row.status === "queued"
+          ? "pending"
+          : row.status === "placed"
+            ? "processing"
+            : row.status === "done"
+              ? "done"
+              : parsed.reason === "aborted" || parsed.reason === "stale"
+                ? "dropped"
+                : "failed";
       return {
-        run_id: runId,
-        created_at: toIso(created ?? Date.now())!,
-        files: memoryRevisionsForRun(this.sql, runId),
+        id: `sub_${row.id}`,
+        target_session_id: sessionMap.get(row.conversation_id) ?? `conv_${row.conversation_id}`,
+        event_type:
+          parsed.type === "write"
+            ? "entry.write"
+            : parsed.type === "continue"
+              ? "run.continue"
+              : "chat.input",
+        status: mappedStatus,
+        attempts: 0,
+        payload: {
+          type: parsed.type ?? "input",
+          ...(parsed.requestId ? { request_id: parsed.requestId } : {}),
+          ...(parsed.reason ? { reason: parsed.reason } : {}),
+        },
+        created_at: toIso(row.entry_timestamp ?? now)!,
       };
     });
+  }
+
+  async inspectorOverview(limit = 20): Promise<InspectorOverview> {
+    await this.ready;
+    const [sessionMap, inspected, runIds] = await Promise.all([
+      listSessionIdByConversationMap(this.db),
+      this.harness.inspect(BACKGROUND_CONTEXT),
+      latestDreamingRunIds(this.db, 5),
+    ]);
+
+    const latestDiffs = await Promise.all(
+      runIds.map(async (runId) => {
+        const created = await latestRevisionTimestampForRun(this.db, runId);
+        return {
+          run_id: runId,
+          created_at: toIso(created ?? this.now())!,
+          files: await memoryRevisionsForRun(this.db, runId),
+        };
+      }),
+    );
+
+    // Per T1/T2 specification: sleeping status MUST read `record.state.status === "sleeping"`,
+    // because `item.state.kind` turns to `"pending"` once `until <= now` before `resume()` runs.
+    const sleepingTasks: InspectorRuntimeTask[] = inspected.tasks
+      .filter((item) => item.record.state.status === "sleeping")
+      .map((item) => {
+        const sleepUntil =
+          item.record.state.status === "sleeping" ? item.record.state.until : undefined;
+        return {
+          task_id: Number(item.record.id),
+          conversation_id: Number(item.record.conversationId),
+          session_id: sessionMap.get(Number(item.record.conversationId)) ?? null,
+          kind: item.record.kind,
+          status: item.record.state.status,
+          until: sleepUntil !== undefined ? toIso(sleepUntil) : null,
+        };
+      });
+
+    const [
+      inboxRecent,
+      activeTimers,
+      outboxRecent,
+      pendingApprovalRows,
+      runTraces,
+      pendingOutbox,
+      pendingApprovals,
+      activeTasks,
+      memoryFiles,
+    ] = await Promise.all([
+      this.listRecentSubmissionsAsInbox(limit, sessionMap),
+      listActiveTimers(this.db, limit),
+      listRecentOutbox(this.db, limit),
+      listPendingApprovals(this.db, limit),
+      listRunTraces(this.db, limit),
+      countPendingOutbox(this.db),
+      countPendingApprovals(this.db),
+      countActiveTasks(this.db),
+      listMemoryFiles(this.db),
+    ]);
+
     return {
-      inbox_recent: listRecentEvents(this.sql, limit),
-      active_timers: listActiveTimers(this.sql, limit),
-      outbox_recent: listRecentOutbox(this.sql, limit),
-      pending_approvals: listPendingApprovals(this.sql, limit).map((row) => ({
+      inbox_recent: inboxRecent,
+      active_timers: activeTimers,
+      outbox_recent: outboxRecent,
+      pending_approvals: pendingApprovalRows.map((row) => ({
         id: row.id,
         session_id: row.session_id,
         session_kind:
@@ -943,217 +1610,143 @@ export class UserHub extends DurableObject<Env> {
         expires_at: toIso(row.expires_at)!,
         created_at: toIso(row.created_at)!,
       })),
-      run_traces: listRunTraces(this.sql, limit),
+      run_traces: runTraces,
       latest_dreaming_diffs: latestDiffs,
+      sleeping_tasks: sleepingTasks,
       stats: {
-        pending_events: countPendingEvents(this.sql),
-        pending_outbox: countPendingOutbox(this.sql),
-        pending_approvals: countPendingApprovals(this.sql),
-        active_tasks: countActiveTasks(this.sql),
-        memory_files: listMemoryFiles(this.sql).length,
+        pending_events: inspected.submissions.length,
+        pending_outbox: pendingOutbox,
+        pending_approvals: pendingApprovals,
+        active_tasks: activeTasks,
+        memory_files: memoryFiles.length,
       },
     };
   }
 
-  async triggerDreaming(): Promise<{ accepted: true; workflow_id: string | null }> {
+  async triggerDreaming(options?: {
+    prompt?: string;
+  }): Promise<{ accepted: true; workflow_id: string | null }> {
     await this.ready;
-    const { workflowId } = await this.startDreaming();
-    return { accepted: true, workflow_id: workflowId };
+    await this.startDreaming("manual", options?.prompt);
+    return { accepted: true, workflow_id: null };
   }
 
-  private async startDreaming(): Promise<{ sessionId: string; workflowId: string | null }> {
-    const now = Date.now();
+  private async startDreaming(triggerSource: string, customPrompt?: string): Promise<string> {
+    const now = this.now();
     const sessionId = newId("dreaming");
-    createSession(
-      this.sql,
+    const turnId = newId("turn");
+
+    const watermark = await getSettingNumber(this.db, "dreaming_watermark", 0);
+    const [newAtoms, taskConclusions, memoryFiles] = await Promise.all([
+      corridorAtomsSince(this.db, watermark, 200),
+      taskConclusionsSince(this.db, watermark, 20),
+      listMemoryFiles(this.db),
+    ]);
+
+    const prompt =
+      customPrompt ??
+      buildDreamingUserPrompt({
+        newAtoms,
+        taskConclusions,
+        memoryFiles,
+        watermarkLabel: watermark > 0 ? toIso(watermark) : null,
+        timezone: this.timezone,
+        now,
+      });
+
+    const root = await this.harness.root(BACKGROUND_CONTEXT);
+    const latest = await root.entries({ order: "descending" }, 1, undefined, BACKGROUND_CONTEXT);
+    let forkAt = latest.items[0]?.id;
+    if (forkAt === undefined) {
+      const anchor = await root.submit(
+        {
+          type: "write",
+          entry: {
+            kind: AnchorEntry.kind,
+            data: { created_at: now },
+          },
+        },
+        BACKGROUND_CONTEXT,
+      );
+      const settled = await anchor.wait(BACKGROUND_CONTEXT);
+      if (settled.status !== "done" || settled.entry === undefined) {
+        throw new Error("无法在主对话建立 Dreaming 分叉锚点");
+      }
+      forkAt = settled.entry;
+    }
+
+    await createSession(
+      this.db,
       {
         id: sessionId,
         kind: "dreaming",
         title: "Dreaming 记忆整理",
+        turnId,
         triggerType: "dreaming",
-        triggerSource: "scheduler",
+        triggerSource,
       },
       now,
     );
-    if (this.useWorkflows && this.env.DREAMING_WORKFLOW) {
-      try {
-        const instance = await this.env.DREAMING_WORKFLOW.create({
-          id: sessionId,
-          params: { sessionId },
-        });
-        setSessionWorkflow(this.sql, sessionId, instance.id ?? sessionId, now);
-        return { sessionId, workflowId: instance.id ?? sessionId };
-      } catch (error) {
-        console.error("[shiguang] dreaming workflow dispatch failed, falling back inline", error);
-      }
-    }
-    enqueueEvent(
-      this.sql,
-      {
-        idempotencyKey: `dreaming:${sessionId}`,
-        targetSessionId: sessionId,
-        eventType: "dreaming.trigger",
-        payload: {},
-      },
-      now,
-    );
-    this.kick(sessionId);
-    await this.scheduleNextAlarm();
-    return { sessionId, workflowId: null };
-  }
 
-  async dreamingGather(sessionId: string): Promise<{
-    sessionId: string;
-    gatheredAt: number;
-    input: DreamingInput;
-  }> {
-    await this.ready;
-    const session = getSession(this.sql, sessionId);
-    if (!session) throw new Error("Dreaming session 不存在");
-    const now = Date.now();
-    const watermark = getSettingNumber(this.sql, "dreaming_watermark", 0);
-    const atoms = corridorAtomsSince(this.sql, watermark, 200);
-    const conclusions = taskConclusionsSince(this.sql, watermark, 20);
-    const memoryFiles = listMemoryFiles(this.sql)
-      .filter((file) => !file.path.startsWith("instructions/"))
-      .map((file) => getMemoryRow(this.sql, file.path))
-      .filter((row): row is NonNullable<typeof row> => Boolean(row))
-      .map((row) => ({
-        path: row.path,
-        title: row.title,
-        content_md: row.content_md,
-        version: row.version,
-      }));
-    return {
-      sessionId,
-      gatheredAt: now,
-      input: {
-        newAtoms: atoms,
-        taskConclusions: conclusions.map((item) => `${item.title}：${item.text}`),
-        memoryFiles,
-        watermarkLabel: watermark > 0 ? toIso(watermark) : null,
-        now,
+    const { profile, agentChange } = await this.resolveAgentConfig("dreaming", "user_request");
+    await this.syncAlarm(true);
+
+    const dreamConv = await root.fork(
+      forkAt,
+      {
+        ownership: { kind: "ownerless" },
+        agent: agentChange,
+        init: async (tx, convId) => {
+          const meta = await tx.doc(ShiguangSessionMetaDoc, convId);
+          meta.sessionId = sessionId;
+          meta.kind = "dreaming";
+          meta.source = "user_request";
+          meta.title = "Dreaming 记忆整理";
+          meta.channel = `dreaming:${sessionId}`;
+          meta.inTimeline = false;
+          meta.notifyToTimeline = false;
+          meta.turnId = turnId;
+          meta.triggerType = "dreaming";
+          meta.triggerSource = triggerSource;
+          meta.originMessageId = null;
+          meta.sourceThreadIds = [];
+          meta.routineId = null;
+          meta.profileModelTier = profile.model_tier;
+          meta.profileCostTier = profile.cost_tier;
+          meta.toolSet = profile.tool_set;
+          meta.timezone = this.timezone;
+        },
       },
+      BACKGROUND_CONTEXT,
+    );
+    await setSessionConversationId(this.db, sessionId, Number(dreamConv.id), now);
+
+    const inputData: ShiguangUserInputData = {
+      message_id: newId("msg"),
+      display: "夜间 Dreaming 记忆整理",
+      turn_id: turnId,
+      trigger_type: "dreaming",
+      trigger_source: triggerSource,
+      origin_message_id: null,
+      source_thread_ids: [],
+      created_at: now,
     };
-  }
 
-  async dreamingCommit(
-    sessionId: string,
-    result: DreamingResult,
-    tokensUsed = 0,
-  ): Promise<{ changed: number; conflicts: string[] }> {
-    await this.ready;
-    const now = Date.now();
-    let changed = 0;
-    const conflicts: string[] = [];
-    for (const file of result.files) {
-      const expected = result.base_versions[file.path];
-      const existing = getMemoryRow(this.sql, file.path);
-      if (existing && expected === undefined) {
-        conflicts.push(file.path);
-        continue;
-      }
-      const outcome = writeMemoryFileByAgent(
-        this.sql,
-        {
-          path: file.path,
-          content_md: file.content_md,
-          ...(file.title ? { title: file.title } : {}),
-          expected_version: expected ?? null,
-        },
-        "dreaming",
-        sessionId,
-        now,
-      );
-      if (outcome.status === "written") changed += 1;
-      else if (outcome.status === "conflict") conflicts.push(file.path);
-    }
-    for (const path of result.deletes) {
-      const expected = result.base_versions[path];
-      if (expected === undefined) {
-        conflicts.push(path);
-        continue;
-      }
-      const outcome = deleteMemoryFile(this.sql, path, "dreaming", sessionId, now, expected);
-      if (outcome.status === "deleted") changed += 1;
-      else if (outcome.status === "conflict") conflicts.push(path);
-    }
-    if (conflicts.length > 0) {
-      console.warn("[shiguang] dreaming skipped conflicting memory files", conflicts);
-    }
-    if (result.briefing) {
-      const normalizedDate = /^\d{4}-\d{2}-\d{2}$/.test(result.briefing.date)
-        ? result.briefing.date
-        : localDateKey(this.timezone, now);
-      upsertBriefing(
-        this.sql,
-        {
-          date: normalizedDate,
-          title: "早间简报",
-          summary: result.briefing.highlights[0] ?? "",
-          sections: [
-            {
-              tag: "今日要点",
-              title: result.briefing.highlights[0] ?? "早间简报",
-              items: result.briefing.highlights.map((item) => ({ title: item })),
-              ...(result.briefing.pending_reminders[0]?.suggested_prompt
-                ? { suggested_prompt: result.briefing.pending_reminders[0].suggested_prompt }
-                : {}),
-            },
-          ],
-          highlights: result.briefing.highlights,
-          pending_reminders: result.briefing.pending_reminders,
-        },
-        now,
-      );
-      this.postMessage({
-        channel: "chat",
-        parts: [{ type: "briefing", ...result.briefing }],
-        notified: true,
-        isFinal: true,
-        lineage: {
-          turn_id: newId("turn"),
-          trigger_type: "dreaming",
-          trigger_source: "scheduler",
-          origin_message_id: null,
-          is_final: true,
-        },
-      });
-    }
-    setSetting(this.sql, "dreaming_watermark", now, now);
-    const session = getSession(this.sql, sessionId);
-    recordRunTrace(
-      this.sql,
+    await dreamConv.submit(
       {
-        sessionId,
-        triggerSource: "dreaming",
-        batchedEventCount: 0,
-        durationMs: session ? Math.max(0, now - session.created_at) : 0,
-        tokensUsed,
-        outcome: result.briefing ? "sent" : "silent",
-        productionKind: "success",
+        type: "input",
+        requestId: `dreaming:${sessionId}`,
+        content: prompt,
+        entry: {
+          kind: UserInputEntry.kind,
+          data: copyJson(inputData, { omitUndefinedProperties: true }),
+        },
       },
-      now,
+      BACKGROUND_CONTEXT,
     );
-    updateSessionStatus(this.sql, sessionId, "done", now);
-    this.broadcast({
-      type: "dreaming.completed",
-      run_id: sessionId,
-      changed_files_count: changed,
-    });
-    return { changed, conflicts };
-  }
 
-  private async runDreamingInline(sessionId: string): Promise<void> {
-    try {
-      const gathered = await this.dreamingGather(sessionId);
-      const llm = createLlm(this.env);
-      const result = await reflectDreaming(llm, gathered.input);
-      await this.dreamingCommit(sessionId, result);
-    } catch (error) {
-      console.error("[shiguang] inline dreaming failed", error);
-      updateSessionStatus(this.sql, sessionId, "failed", Date.now());
-    }
+    this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm()));
+    return sessionId;
   }
 
   /* ---------------------------------------------------------------- */
@@ -1205,246 +1798,220 @@ export class UserHub extends DurableObject<Env> {
   }
 
   /* ---------------------------------------------------------------- */
-  /* Scheduling                                                       */
+  /* Scheduling & Clock                                               */
   /* ---------------------------------------------------------------- */
+
+  async advanceClock(deltaMs: number): Promise<number> {
+    await this.ready;
+    this.clockOffsetMs += deltaMs;
+    return this.now();
+  }
 
   override async alarm(): Promise<void> {
     await this.ready;
-    const now = Date.now();
+    await this.syncAlarm(true);
+    const now = this.now();
 
-    for (const approval of expireApprovals(this.sql, now)) {
-      updateApprovalPart(this.sql, approval.id, "expired");
-      const session = getSession(this.sql, approval.session_id);
-      if (session && session.kind !== "main_chat" && session.status === "waiting_approval") {
-        updateSessionStatus(this.sql, session.id, "failed", now);
-        this.syncTaskParts(session.id);
-      }
+    for (const approval of await expireApprovals(this.db, now)) {
+      await updateApprovalPart(this.db, approval.id, "expired");
     }
 
-    for (const timer of dueTimers(this.sql, now)) {
-      const session = createSession(
-        this.sql,
-        {
-          kind: "task",
-          title: `跟进：${truncate(timer.note ?? "定时提醒", 40)}`,
-          source: "follow_up_timer",
-          turnId: newId("turn"),
-          triggerType: "follow_up_timer",
-          triggerSource: "timer",
-        },
-        now,
-      );
-      appendUserMessage(
-        this.sql,
-        session.id,
-        `[跟进闹钟] ${timer.note ?? "到点了"}`,
-        session.turn_id,
-        now,
-      );
-      enqueueEvent(
-        this.sql,
-        {
-          idempotencyKey: `timer:${timer.id}`,
-          targetSessionId: session.id,
-          eventType: "timer.followup",
-          payload: { timer_id: timer.id, note: timer.note ?? "" },
-        },
-        now,
-      );
-      markTimerDone(this.sql, timer.id, now);
-      this.kick(session.id);
+    for (const timer of await dueTimers(this.db, now)) {
+      await this.launchTaskConversation({
+        title: `跟进：${truncate(timer.note ?? "定时提醒", 40)}`,
+        prompt: `[跟进闹钟] ${timer.note ?? "到点了"}`,
+        source: "follow_up_timer",
+        triggerType: "follow_up_timer",
+        triggerSource: "timer",
+        requestId: `timer:${timer.id}`,
+        postInitialStatusCard: false,
+      });
+      await markTimerDone(this.db, timer.id, now);
     }
 
-    for (const routine of routinesDue(this.sql, now)) {
-      const session = createSession(
-        this.sql,
-        {
-          kind: "task",
-          title: routine.title,
-          source: "routine_schedule",
-          routineId: routine.id,
-          turnId: newId("turn"),
-          triggerType: "routine_schedule",
-          triggerSource: routine.id,
-        },
-        now,
-      );
-      appendUserMessage(this.sql, session.id, routine.prompt, session.turn_id, now);
-      enqueueEvent(
-        this.sql,
-        {
-          idempotencyKey: `routine:${routine.id}:${routine.next_run_at ?? now}`,
-          targetSessionId: session.id,
-          eventType: "routine.run",
-          payload: { routine_id: routine.id, title: routine.title, prompt: routine.prompt },
-        },
-        now,
-      );
+    for (const routine of await routinesDue(this.db, now)) {
+      await this.launchTaskConversation({
+        title: routine.title,
+        prompt: routine.prompt,
+        source: "routine_schedule",
+        routineId: routine.id,
+        triggerType: "routine_schedule",
+        triggerSource: routine.id,
+        requestId: `routine:${routine.id}:${routine.next_run_at ?? now}`,
+        postInitialStatusCard: false,
+      });
       const next = routine.once
         ? null
         : earliestRunAt(routine.crons, new Date(now), routine.timezone);
       if (routine.once) {
-        markRoutineEnded(this.sql, routine.id, now);
+        await markRoutineEnded(this.db, routine.id, now);
       } else {
-        markRoutineScheduled(this.sql, routine.id, next, now);
+        await markRoutineScheduled(this.db, routine.id, next, now);
       }
-      this.kick(session.id);
     }
 
-    const nextDreaming = getSettingNumber(this.sql, "next_dreaming_at", 0);
+    const nextDreaming = await getSettingNumber(this.db, "next_dreaming_at", 0);
     if (nextDreaming > 0 && nextDreaming <= now) {
-      setSetting(this.sql, "next_dreaming_at", this.nextBriefingAt(now), now);
-      await this.startDreaming();
+      await setSetting(this.db, "next_dreaming_at", await this.nextBriefingAt(now), now);
+      await this.startDreaming("scheduler");
     }
 
-    resetStuckEvents(this.sql, now - 5 * 60_000, now);
-    await this.scheduleNextAlarm();
-  }
-
-  private async scheduleNextAlarm(): Promise<void> {
-    const now = Date.now();
-    const candidates = [
-      nextTimerAt(this.sql),
-      nextRoutineRunAt(this.sql),
-      getSettingNumber(this.sql, "next_dreaming_at", 0) || null,
-      nextPendingEventAt(this.sql),
-    ].filter((value): value is number => value !== null && value > 0);
-    if (candidates.length === 0) {
-      await this.ctx.storage.deleteAlarm();
-      return;
-    }
-    await this.ctx.storage.setAlarm(Math.max(Math.min(...candidates), now + 1_000));
+    this.harness.resume();
+    await this.syncAlarm();
+    this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm()));
   }
 
   /* ---------------------------------------------------------------- */
-  /* Run engine                                                       */
+  /* Run Failure & Outbox Projection                                  */
   /* ---------------------------------------------------------------- */
 
-  private kick(sessionId: string): void {
-    const previous = this.locks.get(sessionId) ?? Promise.resolve();
-    const next = previous.catch(() => undefined).then(() => this.drainSession(sessionId));
-    this.locks.set(sessionId, next);
-    this.ctx.waitUntil(
-      next.finally(() => {
-        if (this.locks.get(sessionId) === next) this.locks.delete(sessionId);
-      }),
-    );
-  }
+  private async handleRunFailure(conversationId: number, failure: RunFailure): Promise<void> {
+    await this.ready;
+    const session = await getSessionByConversationId(this.db, conversationId);
+    if (!session) return;
+    const now = this.now();
+    const isTurnLimit = failure.reason === "turn_limit";
+    const summary = isTurnLimit
+      ? `超过最大步数仍未收敛（${failure.detail ?? ""}）`
+      : (failure.detail ?? failure.reason);
+    const productionKind = isTurnLimit ? "degraded" : "failed";
 
-  private async drainSession(sessionId: string): Promise<void> {
-    const now = Date.now();
-    const session = getSession(this.sql, sessionId);
-    const events = takePendingEvents(this.sql, sessionId, now);
-    if (events.length === 0) return;
-    const ids = events.map((event) => event.id);
-    if (!session) {
-      markEventsFailed(this.sql, ids, "session 不存在", now);
-      return;
-    }
-    if (session.status === "cancelled") {
-      dropPendingEvents(this.sql, sessionId, now);
-      return;
-    }
-    if (session.kind === "dreaming") {
-      markEventsDone(this.sql, ids, now);
-      await this.runDreamingInline(sessionId);
-      return;
+    if (session.kind === "task") {
+      await recordConclusion(
+        this.db,
+        session.id,
+        { kind: productionKind, summary, user_facing_message: summary },
+        now,
+      );
+      await updateSessionStatus(this.db, session.id, "failed", now);
+      await this.syncTaskParts(session.id);
+    } else if (session.kind !== "main_chat") {
+      await updateSessionStatus(this.db, session.id, "failed", now);
     }
 
-    const agentEvents: AgentEvent[] = events.map((event) => ({
-      id: event.id,
-      type: event.event_type,
-      payload: parsePayload(event.payload_json),
-    }));
-    const settings = await this.readProfileSettings();
-    const profile = profileFor({
-      kind: session.kind,
-      source: session.source,
-      ...(settings.model_tier ? { modelTier: settings.model_tier } : {}),
-      ...(settings.cost_tier ? { costTier: settings.cost_tier } : {}),
-    });
-    const llm = createLlm(this.env, {
-      model: modelNameFor(profile.model_tier, this.env),
-      maxOutputTokens: COST_BUDGETS[profile.cost_tier].maxOutputTokens,
-    });
-    const startedAt = Date.now();
-    const result = await runAgent({
-      llm,
-      port: this.createAgentPort(sessionId, agentEvents),
-      sessionId,
-      events: agentEvents,
-      timezone: this.timezone,
-      profile,
-      now: startedAt,
-    }).catch((error: unknown) => ({
-      outcome: "failed" as const,
-      productionKind: "failed" as const,
-      conclusion: null,
-      tokensUsed: 0,
-      error: error instanceof Error ? error.message : String(error),
-    }));
-    const finishedAt = Date.now();
-    if (result.outcome === "failed") {
-      markEventsFailed(this.sql, ids, result.error ?? "未知错误", finishedAt);
-      if (session.kind !== "main_chat") {
-        updateSessionStatus(this.sql, sessionId, "failed", finishedAt);
-      }
-    } else {
-      markEventsDone(this.sql, ids, finishedAt);
+    const channel =
+      session.kind === "main_chat"
+        ? "chat"
+        : session.kind === "routine_setup"
+          ? `setup:${session.id}`
+          : session.kind === "dreaming"
+            ? `dreaming:${session.id}`
+            : `task:${session.id}`;
+
+    if (session.kind !== "dreaming") {
+      await this.postMessage({
+        channel,
+        parts: [{ type: "text", text: summary }],
+        notified: session.kind !== "routine_setup",
+        isFinal: true,
+        lineage: {
+          turn_id: session.turn_id ?? newId("turn"),
+          trigger_type: session.trigger_type,
+          trigger_source: session.trigger_source,
+          origin_message_id: session.origin_message_id,
+          is_final: true,
+        },
+        runAnswerId: `fail:${conversationId}:${Number(failure.taskId)}`,
+      });
     }
-    recordRunTrace(
-      this.sql,
+
+    await recordRunTrace(
+      this.db,
       {
-        sessionId,
-        triggerSource: events[0]?.event_type ?? "unknown",
-        batchedEventCount: events.length,
-        durationMs: finishedAt - startedAt,
-        tokensUsed: result.tokensUsed,
-        outcome: result.outcome,
-        productionKind: result.productionKind,
+        id: `run_fail_${conversationId}_${Number(failure.taskId)}`,
+        sessionId: session.id,
+        triggerSource: session.trigger_source,
+        batchedEventCount: Math.max(1, failure.inputs.length),
+        stepsCount: 0,
+        durationMs: Math.max(0, now - session.created_at),
+        tokensUsed: 0,
+        outcome: "failed",
+        productionKind,
       },
-      finishedAt,
+      now,
     );
-    this.syncTaskParts(sessionId);
-    await this.scheduleNextAlarm();
+    await this.syncAlarm();
   }
 
-  private triggerFor(
-    sessionId: string,
-    events: AgentEvent[],
-  ): { type: TriggerType; source: string } {
-    for (const event of events) {
-      const mapped = TRIGGER_BY_EVENT[event.type];
-      if (!mapped) continue;
-      if (event.type === "routine.run") {
-        return { type: mapped.type, source: String(event.payload.routine_id ?? mapped.source) };
-      }
-      return mapped;
-    }
-    const session = getSession(this.sql, sessionId);
-    return {
-      type: session?.trigger_type ?? "system",
-      source: session?.trigger_source ?? "manual",
-    };
-  }
-
-  private createAgentPort(sessionId: string, events: AgentEvent[]): AgentPort {
-    const sql = this.sql;
-    // Versions this run has read. They are the baseline for memory writes, so an
-    // edit the user made mid-run is refused instead of silently overwritten.
-    const memoryVersions = new Map<string, number>();
-    const trigger = this.triggerFor(sessionId, events);
-    return {
-      getCompanion: () => getCompanion(sql),
-      getSystemMemory: () => {
-        const instructions = getMemoryFile(sql, INSTRUCTIONS_PATH)?.content_md ?? "";
-        const memoryIndex = getMemoryFile(sql, MEMORY_INDEX_PATH)?.content_md ?? "";
-        recordMemoryReference(sql, INSTRUCTIONS_PATH, sessionId, Date.now());
-        recordMemoryReference(sql, MEMORY_INDEX_PATH, sessionId, Date.now());
-        return { instructions, memoryIndex };
+  private async postMessage(input: {
+    channel: string;
+    parts: OutboxMessage["parts"];
+    notified: boolean;
+    isFinal: boolean;
+    lineage: MessageLineage;
+    runAnswerId?: string;
+  }): Promise<OutboxMessage> {
+    const { message, inserted } = await appendOutboxMessageIdempotent(
+      this.db,
+      {
+        targetChannel: input.channel,
+        parts: input.parts,
+        lineage: input.lineage,
+        notified: input.notified,
+        ...(input.runAnswerId ? { runAnswerId: input.runAnswerId } : {}),
       },
-      getActiveTasks: () =>
-        listTasks(sql)
+      this.now(),
+    );
+    if (inserted && this.ctx.getWebSockets().length > 0) {
+      this.broadcast({ type: "outbox.message", message });
+      await markOutboxSent(this.db, [message.id]);
+    }
+    return message;
+  }
+
+  private async syncTaskParts(taskId: string): Promise<void> {
+    const task = await getTask(this.db, taskId);
+    if (!task) return;
+    const summary = task.conclusion?.summary ?? statusSummary(task.status);
+    await updateTaskStatusParts(this.db, taskId, task.status, summary);
+    this.broadcast({ type: "task.status_update", task_id: taskId, status: task.status });
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* ShiguangHost for ShiguangExtension                               */
+  /* ---------------------------------------------------------------- */
+
+  private createHost(): ShiguangHost {
+    return {
+      now: this.now,
+      readRunInputs: async (conversationId, firstEntryId, lastEntryId) => {
+        if (firstEntryId === undefined) return [];
+        const conv = await this.harness.conversation(conversationId, BACKGROUND_CONTEXT);
+        if (!conv) return [];
+        const page = await conv.entries(
+          {
+            order: "ascending",
+            minEntryId: firstEntryId as never,
+            ...(lastEntryId !== undefined ? { maxEntryId: lastEntryId as never } : {}),
+          },
+          200,
+          undefined,
+          BACKGROUND_CONTEXT,
+        );
+        const inputs: ShiguangUserInputData[] = [];
+        for (const entry of page.items) {
+          if (UserInputEntry.is(entry)) {
+            inputs.push(entry.data);
+          }
+        }
+        return inputs;
+      },
+      getCompanion: () => getCompanion(this.db),
+      getSystemMemory: async (sessionId) => {
+        const now = this.now();
+        const [instructionsRow, memoryIndexRow] = await Promise.all([
+          getMemoryFile(this.db, INSTRUCTIONS_PATH),
+          getMemoryFile(this.db, MEMORY_INDEX_PATH),
+        ]);
+        await recordMemoryReference(this.db, INSTRUCTIONS_PATH, sessionId, now);
+        await recordMemoryReference(this.db, MEMORY_INDEX_PATH, sessionId, now);
+        return {
+          instructions: instructionsRow?.content_md ?? "",
+          memoryIndex: memoryIndexRow?.content_md ?? "",
+        };
+      },
+      getActiveTasks: async () =>
+        (await listTasks(this.db))
           .filter((task) => task.status === "running" || task.status === "waiting_approval")
           .slice(0, 8)
           .map((task) => ({
@@ -1453,69 +2020,13 @@ export class UserHub extends DurableObject<Env> {
             status: task.status,
             summary: task.conclusion?.summary ?? statusSummary(task.status),
           })),
-      getSessionInfo: () => {
-        const session = getSession(sql, sessionId);
-        return session
-          ? {
-              id: session.id,
-              kind: session.kind,
-              title: session.title,
-              status: session.status,
-              source: session.source,
-            }
-          : null;
-      },
-      getLineage: () => {
-        const session = getSession(sql, sessionId);
-        const eventTurn = events
-          .map((event) => event.payload.turn_id)
-          .find((value): value is string => typeof value === "string");
-        return {
-          turn_id: eventTurn ?? session?.turn_id ?? newId("turn"),
-          trigger_type: trigger.type,
-          trigger_source: trigger.source,
-          origin_message_id: session?.origin_message_id ?? null,
-          is_final: true,
-        };
-      },
-      getDeliveryTarget: (): DeliveryTarget => {
-        const session = getSession(sql, sessionId);
-        if (!session || session.kind === "main_chat") {
-          return { channel: "chat", inTimeline: true, notifyToTimeline: true };
-        }
-        if (session.kind === "routine_setup") {
-          return { channel: `setup:${sessionId}`, inTimeline: false, notifyToTimeline: false };
-        }
-        return { channel: `task:${sessionId}`, inTimeline: false, notifyToTimeline: true };
-      },
-      getHistory: (id, limit) => this.parseHistory(id, limit),
-      getTurnInput: (id) => turnInput(sql, id),
-      appendAssistantMessage: (id, message) => {
-        appendMessage(sql, { sessionId: id, role: "assistant", content: message }, Date.now());
-      },
-      appendToolMessage: (id, message) => {
-        appendMessage(sql, { sessionId: id, role: "tool", content: message }, Date.now());
-      },
-      appendStep: (id, name, status, detail) => {
-        recordStep(sql, id, name, status, detail, Date.now());
-      },
-      updateSessionStatus: (id, status) => {
-        updateSessionStatus(sql, id, status, Date.now());
-        const session = getSession(sql, id);
-        if (session && session.kind === "task") this.syncTaskParts(id);
-      },
-      saveConclusion: (id, conclusion) => {
-        recordConclusion(sql, id, conclusion, Date.now());
-      },
-      postMessage: (input) => this.postMessage(input),
-      searchCorridor: (query, limit) =>
-        listAtoms(sql, { q: query, limit, ftsVirtual: this.ftsVirtual }).items,
-      listMemoryFiles: () => listMemoryFiles(sql),
-      readMemoryFile: (path) => {
-        const file = getMemoryFile(sql, safeMemoryPath(path));
+      searchCorridor: async (query, limit) =>
+        (await listAtoms(this.db, { q: query, limit, ftsVirtual: this.ftsVirtual })).items,
+      listMemoryFiles: () => listMemoryFiles(this.db),
+      readMemoryFile: async (path, sessionId) => {
+        const file = await getMemoryFile(this.db, safeMemoryPath(path));
         if (!file) return null;
-        memoryVersions.set(file.path, file.version);
-        recordMemoryReference(sql, file.path, sessionId, Date.now());
+        await recordMemoryReference(this.db, file.path, sessionId, this.now());
         return {
           path: file.path,
           title: file.title,
@@ -1523,11 +2034,32 @@ export class UserHub extends DurableObject<Env> {
           version: file.version,
         };
       },
-      writeMemoryFile: (path, content, title, expectedVersion) => {
+      peekMemoryFile: async (path) => {
+        const file = await getMemoryFile(this.db, safeMemoryPath(path));
+        if (!file) return null;
+        return {
+          path: file.path,
+          title: file.title,
+          content_md: file.content_md,
+          version: file.version,
+        };
+      },
+      writeMemoryFile: async ({
+        path,
+        contentMd,
+        title,
+        expectedVersion,
+        actor,
+        sourceRunId,
+        requireBaselineForExisting,
+      }) => {
         const safe = safeMemoryPath(path);
-        const row = getMemoryRow(sql, safe);
-        const baseline = expectedVersion ?? memoryVersions.get(safe);
-        if (baseline === undefined && row && row.updated_by === "user") {
+        const row = await getMemoryRow(this.db, safe);
+        if (
+          expectedVersion === undefined &&
+          row &&
+          (row.updated_by === "user" || requireBaselineForExisting)
+        ) {
           return {
             status: "conflict",
             path: safe,
@@ -1535,30 +2067,45 @@ export class UserHub extends DurableObject<Env> {
             expected_version: null,
           };
         }
-        const outcome = writeMemoryFileByAgent(
-          sql,
+        return writeMemoryFileByAgent(
+          this.db,
           {
             path: safe,
-            content_md: content,
+            content_md: contentMd,
             ...(title ? { title } : {}),
-            expected_version: baseline ?? null,
+            expected_version: expectedVersion ?? null,
           },
-          "agent",
-          sessionId,
-          Date.now(),
+          actor,
+          sourceRunId,
+          this.now(),
         );
-        if (outcome.status === "written") memoryVersions.set(safe, outcome.version);
-        return outcome;
       },
-      setFollowUp: (dueAt, note) => {
-        createFollowUpTimer(sql, { dueAt, note, sessionId }, Date.now());
-        void this.scheduleNextAlarm();
+      deleteMemoryFile: async ({ path, expectedVersion, actor, sourceRunId }) => {
+        const safe = safeMemoryPath(path);
+        return deleteMemoryFile(
+          this.db,
+          safe,
+          actor,
+          sourceRunId,
+          this.now(),
+          expectedVersion ?? null,
+        );
       },
-      createTask: ({ title, prompt }) => {
-        const parent = getSession(sql, sessionId);
-        const task = this.createTaskSession(title, prompt, "agent_delegation", {
-          turnId: parent?.turn_id ?? null,
-          originMessageId: parent?.origin_message_id ?? null,
+      setFollowUp: async (dueAt, note, sessionId) => {
+        await createFollowUpTimer(this.db, { dueAt, note, sessionId }, this.now());
+        await this.syncAlarm();
+      },
+      spawnDelegatedTask: async ({ title, prompt, turnId, originMessageId }) => {
+        const task = await this.launchTaskConversation({
+          title,
+          prompt,
+          source: "agent_delegation",
+          turnId,
+          originMessageId,
+          triggerType: "background_task",
+          triggerSource: "agent_delegation",
+          requestId: `delegated:${newId("taskreq")}`,
+          postInitialStatusCard: false,
         });
         return {
           id: task.id,
@@ -1567,12 +2114,11 @@ export class UserHub extends DurableObject<Env> {
           summary: task.conclusion?.summary ?? statusSummary(task.status),
         };
       },
-      spawnTask: (taskId) => this.spawnTask(taskId),
-      createRoutine: (draft: RoutineDraft) => {
+      createRoutine: async (draft) => {
         const crons =
           draft.times.length > 0 ? draft.times.map(cronForTime) : [draft.cronExpr ?? ""];
-        const routine = createRoutine(
-          sql,
+        const routine = await createRoutine(
+          this.db,
           {
             title: draft.title,
             prompt: draft.instruction,
@@ -1581,157 +2127,117 @@ export class UserHub extends DurableObject<Env> {
             timezone: draft.timezone,
             once: draft.once,
           },
-          Date.now(),
+          this.now(),
         );
-        void this.scheduleNextAlarm();
+        await this.syncAlarm();
         return {
           routine,
           scheduleLabel: scheduleLabel(routine.times, routine.crons),
           nextRuns: routine.crons
-            .map((expression) => nextRunAt(expression, new Date(), routine.timezone))
+            .map((expression) => nextRunAt(expression, new Date(this.now()), routine.timezone))
             .filter((value): value is number => value !== null)
             .sort()
             .slice(0, 3)
             .map((value) => new Date(value).toISOString()),
         };
       },
-      listTasks: (filter) =>
-        listTasks(sql, filter).map((task) => ({
+      listTasks: async (filter) => {
+        const items = await listTasks(this.db, {
+          ...(filter.status ? { status: filter.status } : {}),
+          ...(filter.source ? { source: filter.source } : {}),
+        });
+        return items.slice(0, filter.limit ?? 8).map((task) => ({
           id: task.id,
           title: task.title,
           status: task.status,
           source: task.source,
           summary: task.conclusion?.summary ?? statusSummary(task.status),
-        })),
-      createApproval: (input) => {
-        const session = getSession(sql, input.sessionId);
-        const approvalId = createApproval(
-          sql,
-          {
-            sessionId: input.sessionId,
-            workflowId: session?.workflow_id ?? null,
-            toolName: input.toolName,
-            toolCallId: input.toolCallId,
-            params: input.params,
-            expiresAt: input.expiresAt,
-          },
-          Date.now(),
-        );
-        return { approvalId };
+        }));
       },
-      getApproval: (approvalId) => {
-        const row = getApprovalRow(sql, approvalId);
-        if (!row) return null;
-        return {
-          id: row.id,
-          sessionId: row.session_id,
-          toolName: row.tool_name,
-          toolCallId: row.tool_call_id,
-          params: parsePayload(row.params_json) as Record<string, string>,
-          status: row.status,
-        } satisfies ApprovalRecord;
-      },
-      sendApprovedEmail: async (params) => {
-        const result = await sendEmail(this.env, {
-          to: params.to ?? "",
-          subject: params.subject ?? "",
-          body: params.body ?? "",
-        });
-        return result.detail;
-      },
-      fetchPage: (url) => fetchPageText(url),
       searchWeb: (query) => searchWeb(this.env, query),
-    };
-  }
-
-  private parseHistory(sessionId: string, limit: number): AgentMessage[] {
-    const messages: AgentMessage[] = [];
-    for (const row of getRecentMessages(this.sql, sessionId, limit)) {
-      if (row.role === "user") {
-        const content = parseStored<StoredUserContent>(row.content_json, { text: "" });
-        messages.push({ role: "user", content: content.text });
-        continue;
-      }
-      if (row.role === "assistant") {
-        const content = parseStored<StoredAssistantContent>(row.content_json, {
-          text: "",
-          toolCalls: [],
+      fetchPage: (url) => fetchPageText(url),
+      createApprovalIfAbsent: (input) => createApprovalIfAbsent(this.db, input, this.now()),
+      getApproval: (approvalId) => getApprovalRow(this.db, approvalId),
+      resolveApprovalRecord: (approvalId, status, now) =>
+        resolveApprovalRow(this.db, approvalId, status, now),
+      sendApprovedEmail: async ({ approvalId, to, subject, body }) => {
+        const sent = await sendEmail(this.env, {
+          to,
+          subject,
+          body,
+          idempotencyKey: `approval:${approvalId}`,
         });
-        messages.push({
-          role: "assistant",
-          content: content.text,
-          toolCalls: (content.toolCalls ?? []) as ToolCall[],
-        });
-        continue;
-      }
-      if (row.role === "tool") {
-        const content = parseStored<StoredToolContent>(row.content_json, {
-          toolCallId: "",
-          name: "unknown",
-          content: "",
-        });
-        messages.push({
-          role: "tool",
-          toolCallId: content.toolCallId,
-          name: content.name,
-          content: content.content,
-        });
-      }
-    }
-    return messages;
-  }
-
-  private postMessage(input: {
-    channel: string;
-    parts: OutboxMessage["parts"];
-    notified: boolean;
-    isFinal: boolean;
-    lineage: MessageLineage;
-  }): OutboxMessage {
-    const message = appendOutboxMessage(
-      this.sql,
-      {
-        targetChannel: input.channel,
-        parts: input.parts,
-        lineage: input.lineage,
-        notified: input.notified,
+        const result: ApprovalExecutionResult = {
+          ok: sent.ok,
+          detail: sent.detail,
+          to,
+          subject,
+          body,
+          sent_at: this.now(),
+        };
+        await recordApprovalExecution(this.db, approvalId, result);
+        return { ok: sent.ok, detail: sent.detail, result };
       },
-      Date.now(),
-    );
-    if (this.ctx.getWebSockets().length > 0) {
-      this.broadcast({ type: "outbox.message", message });
-      markOutboxSent(this.sql, [message.id]);
-    }
-    return message;
-  }
-
-  private syncTaskParts(taskId: string): void {
-    const task = getTask(this.sql, taskId);
-    if (!task) return;
-    const summary = task.conclusion?.summary ?? statusSummary(task.status);
-    const rows = this.sql
-      .exec<{ id: string; parts_json: string }>(
-        `SELECT id, parts_json FROM outbox WHERE parts_json LIKE '%"task_status"%'`,
-      )
-      .toArray();
-    for (const row of rows) {
-      const parts = parsePayload(row.parts_json);
-      if (!Array.isArray(parts)) continue;
-      let changed = false;
-      const updated = parts.map((part) => {
-        const candidate = part as { type?: string; task_id?: string };
-        if (candidate.type !== "task_status" || candidate.task_id !== taskId) return part;
-        changed = true;
-        return { ...(part as object), status: task.status, summary } as typeof part;
-      });
-      if (!changed) continue;
-      this.sql.exec(
-        `UPDATE outbox SET parts_json = ? WHERE id = ?`,
-        JSON.stringify(updated),
-        row.id,
-      );
-    }
-    this.broadcast({ type: "task.status_update", task_id: taskId, status: task.status });
+      postOutboxMessage: (input) => this.postMessage(input),
+      updateOutboxApprovalStatus: (approvalId, status) =>
+        updateApprovalPart(this.db, approvalId, status),
+      updateSessionStatus: (sessionId, status, now) =>
+        updateSessionStatus(this.db, sessionId, status, now),
+      saveTaskConclusion: (sessionId, conclusion, now) =>
+        recordConclusion(this.db, sessionId, conclusion, now),
+      syncTaskParts: (taskId) => this.syncTaskParts(taskId),
+      recordRunTrace: (input) =>
+        recordRunTrace(
+          this.db,
+          {
+            id: input.id,
+            sessionId: input.sessionId,
+            triggerSource: input.triggerSource,
+            batchedEventCount: input.batchedEventCount,
+            stepsCount: input.stepsCount,
+            durationMs: input.durationMs,
+            tokensUsed: input.tokensUsed,
+            outcome: input.outcome,
+            productionKind: input.productionKind,
+          },
+          input.now,
+        ).then(() => undefined),
+      saveBriefingFromDreaming: async (briefing, now) => {
+        const normalizedDate = /^\d{4}-\d{2}-\d{2}$/.test(briefing.date)
+          ? briefing.date
+          : localDateKey(this.timezone, now);
+        await upsertBriefing(
+          this.db,
+          {
+            date: normalizedDate,
+            title: "早间简报",
+            summary: briefing.highlights[0] ?? "",
+            sections: [
+              {
+                tag: "今日要点",
+                title: briefing.highlights[0] ?? "早间简报",
+                items: briefing.highlights.map((item) => ({ title: item })),
+                ...(briefing.pending_reminders[0]?.suggested_prompt
+                  ? { suggested_prompt: briefing.pending_reminders[0].suggested_prompt }
+                  : {}),
+              },
+            ],
+            highlights: briefing.highlights,
+            pending_reminders: briefing.pending_reminders,
+          },
+          now,
+        );
+      },
+      advanceDreamingWatermark: (now) => setSetting(this.db, "dreaming_watermark", now, now),
+      notifyDreamingCompleted: async (sessionId) => {
+        const revisions = await memoryRevisionsForRun(this.db, sessionId);
+        this.broadcast({
+          type: "dreaming.completed",
+          run_id: sessionId,
+          changed_files_count: revisions.length,
+        });
+      },
+    };
   }
 }
 

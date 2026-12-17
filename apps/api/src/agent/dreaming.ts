@@ -1,189 +1,109 @@
-import type { BriefingPayload, CorridorAtom } from "@shiguang/shared";
+import type { BriefingPayload, CorridorAtom, MemoryFileSummary } from "@shiguang/shared";
+import { localDateKey } from "../lib/time";
 import { truncate } from "../lib/text";
-import { safeMemoryPath } from "../lib/text";
-import type { LlmAdapter } from "./types";
 
-export interface DreamingMemoryFile {
-  path: string;
-  title: string;
-  content_md: string;
-  /** Version at gather time; used to detect edits made while dreaming ran. */
-  version: number;
-}
-
-export interface DreamingInput {
+export interface DreamingPromptInput {
   newAtoms: CorridorAtom[];
-  taskConclusions: string[];
-  memoryFiles: DreamingMemoryFile[];
+  taskConclusions: Array<{ sessionId: string; title: string; text: string }>;
+  memoryFiles: MemoryFileSummary[];
   watermarkLabel: string | null;
+  timezone: string;
   now: number;
 }
 
-export interface DreamingFileOp {
-  path: string;
-  title?: string;
-  content_md: string;
-}
-
-export interface DreamingResult {
-  files: DreamingFileOp[];
-  deletes: string[];
-  briefing: BriefingPayload | null;
-  /** path -> version observed during Gather, used as the write baseline. */
-  base_versions: Record<string, number>;
-}
-
-const SYSTEM = `你是「拾光」的夜间 Dreaming 记忆整理器。你的工作是把新发生的事实提纯成长期记忆，并修正过时或错误的旧记忆。
-
-规则：
-1. 时光回廊原文是事实源，只能引用，绝不能改写。
-2. 只沉淀长期有效的偏好、关系、项目、承诺与结论；不要抄流水账、不要记录一次性的工具调用。
-3. 可以修正、合并或淘汰过时的旧记忆；不确定的不要编造。
-4. 更新分类笔记时，必须同步维护 MEMORY.md 索引（它是用户的总目录）。
-5. 绝不修改 instructions/ 下的行为准则文件，也绝不删除 MEMORY.md。
-6. 如果没有值得长期记住的新内容，返回空的 files 与 deletes，并把 briefing 设为 null。
-7. 单次最多输出 6 个文件操作，每个文件保持精炼。
-
-只输出严格 JSON，不要输出任何解释或 Markdown 代码块标记：
-{
-  "files": [{ "path": "people/mentor.md", "title": "导师", "content_md": "# 导师\\n..." }],
-  "deletes": ["old/file.md"],
-  "briefing": { "date": "2026-11-23", "highlights": ["..."], "pending_reminders": [{ "title": "...", "suggested_prompt": "..." }] } | null
-}`;
-
-const emptyResult = (): DreamingResult => ({
-  files: [],
-  deletes: [],
-  briefing: null,
-  base_versions: {},
-});
-
-const extractJson = (raw: string): unknown => {
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced?.[1] ?? raw;
-  const start = candidate.indexOf("{");
-  const end = candidate.lastIndexOf("}");
-  if (start === -1 || end === -1 || end <= start) throw new Error("Dreaming 没有返回 JSON");
-  return JSON.parse(candidate.slice(start, end + 1)) as unknown;
+export const sanitizeBriefingPayload = (
+  raw: unknown,
+  fallbackDate: string,
+): BriefingPayload | null => {
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as {
+    date?: unknown;
+    highlights?: unknown;
+    pending_reminders?: unknown;
+  };
+  const highlights = Array.isArray(candidate.highlights)
+    ? candidate.highlights
+        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        .map((item) => truncate(item.trim(), 200))
+        .slice(0, 5)
+    : [];
+  const reminders = Array.isArray(candidate.pending_reminders)
+    ? candidate.pending_reminders
+        .filter(
+          (item): item is { title: string; suggested_prompt: string } =>
+            Boolean(item) &&
+            typeof item === "object" &&
+            typeof (item as { title?: unknown }).title === "string" &&
+            typeof (item as { suggested_prompt?: unknown }).suggested_prompt === "string",
+        )
+        .map((item) => ({
+          title: truncate(item.title.trim(), 80),
+          suggested_prompt: truncate(item.suggested_prompt.trim(), 240),
+        }))
+        .slice(0, 4)
+    : [];
+  if (highlights.length === 0 && reminders.length === 0) return null;
+  const normalizedDate =
+    typeof candidate.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(candidate.date)
+      ? candidate.date
+      : fallbackDate;
+  return {
+    date: normalizedDate,
+    highlights,
+    pending_reminders: reminders,
+  };
 };
 
-const sanitizeResult = (value: unknown, dateLabel: string): DreamingResult => {
-  if (!value || typeof value !== "object") return emptyResult();
-  const record = value as {
-    files?: unknown;
-    deletes?: unknown;
-    briefing?: unknown;
-  };
-  const files: DreamingFileOp[] = [];
-  if (Array.isArray(record.files)) {
-    for (const item of record.files.slice(0, 6)) {
-      if (!item || typeof item !== "object") continue;
-      const file = item as { path?: unknown; title?: unknown; content_md?: unknown };
-      if (typeof file.path !== "string" || typeof file.content_md !== "string") continue;
-      try {
-        const path = safeMemoryPath(file.path);
-        if (path.startsWith("instructions/")) continue;
-        files.push({
-          path,
-          ...(typeof file.title === "string" ? { title: file.title.slice(0, 80) } : {}),
-          content_md: file.content_md,
-        });
-      } catch {
-        // Ignore unsafe paths emitted by the model.
-      }
-    }
-  }
-  const deletes: string[] = [];
-  if (Array.isArray(record.deletes)) {
-    for (const item of record.deletes.slice(0, 6)) {
-      if (typeof item !== "string") continue;
-      try {
-        const path = safeMemoryPath(item);
-        if (path === "MEMORY.md" || path.startsWith("instructions/")) continue;
-        deletes.push(path);
-      } catch {
-        // Ignore.
-      }
-    }
-  }
-  let briefing: BriefingPayload | null = null;
-  if (record.briefing && typeof record.briefing === "object") {
-    const candidate = record.briefing as {
-      date?: unknown;
-      highlights?: unknown;
-      pending_reminders?: unknown;
-    };
-    const highlights = Array.isArray(candidate.highlights)
-      ? candidate.highlights.filter((item): item is string => typeof item === "string").slice(0, 5)
-      : [];
-    const reminders = Array.isArray(candidate.pending_reminders)
-      ? candidate.pending_reminders
-          .filter(
-            (item): item is { title: string; suggested_prompt: string } =>
-              Boolean(item) &&
-              typeof item === "object" &&
-              typeof (item as { title?: unknown }).title === "string" &&
-              typeof (item as { suggested_prompt?: unknown }).suggested_prompt === "string",
+/**
+ * Builds the Dreaming prompt appended inside a forked child conversation of `root`.
+ * The model inspects existing memories with `memory_read`, updates or deletes
+ * stale files under optimistic locking, optionally calls `publish_briefing`,
+ * and concludes via `report_result`.
+ */
+export const buildDreamingUserPrompt = (input: DreamingPromptInput): string => {
+  const dateLabel = localDateKey(input.timezone, input.now);
+  const atomsSection =
+    input.newAtoms.length > 0
+      ? input.newAtoms
+          .map(
+            (atom) =>
+              `- [${atom.created_at}] (${atom.id}${atom.root_id ? ` 回复 ${atom.root_id}` : ""}) ${truncate(atom.content, 600)}`,
           )
-          .slice(0, 4)
-      : [];
-    if (highlights.length > 0 || reminders.length > 0) {
-      briefing = {
-        date: typeof candidate.date === "string" ? candidate.date : dateLabel,
-        highlights,
-        pending_reminders: reminders,
-      };
-    }
-  }
-  return { files, deletes, briefing, base_versions: {} };
-};
+          .join("\n")
+      : "（上次整理以来没有新增回廊记录）";
 
-export const reflectDreaming = async (
-  llm: LlmAdapter,
-  input: DreamingInput,
-): Promise<DreamingResult> => {
-  if (input.newAtoms.length === 0 && input.taskConclusions.length === 0) return emptyResult();
-  if (llm.isMock) return emptyResult();
+  const tasksSection =
+    input.taskConclusions.length > 0
+      ? input.taskConclusions
+          .map((item) => `- ${item.title}（${item.sessionId}）：${truncate(item.text, 400)}`)
+          .join("\n")
+      : "（上次整理以来没有新增任务结论）";
 
-  const dateLabel = new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date(input.now));
+  const filesSection =
+    input.memoryFiles.length > 0
+      ? input.memoryFiles
+          .map((file) => {
+            const readOnly = file.path.startsWith("instructions/") ? " [只读，禁止修改或删除]" : "";
+            return `- ${file.path} · ${file.title}${readOnly}`;
+          })
+          .join("\n")
+      : "（暂无记忆文件）";
 
-  const payload = {
-    date: dateLabel,
-    watermark: input.watermarkLabel,
-    new_corridor_records: input.newAtoms.map((atom) => ({
-      id: atom.id,
-      created_at: atom.created_at,
-      content: truncate(atom.content, 800),
-      is_reply: atom.root_id !== null,
-    })),
-    task_conclusions: input.taskConclusions.map((item) => truncate(item, 800)),
-    memory_files: input.memoryFiles.map((file) => ({
-      path: file.path,
-      title: file.title,
-      content_md: truncate(file.content_md, 5000),
-    })),
-  };
+  return `现在开始一次夜间 Dreaming 记忆整理（日期：${dateLabel}，上次水位：${input.watermarkLabel ?? "首次整理"}）。
+你从主对话分叉而来，可以直接参照近期对话背景，也可以调用工具自由多步查看与整理：
 
-  const turn = await llm.complete({
-    system: SYSTEM,
-    messages: [{ role: "user", content: JSON.stringify(payload) }],
-    tools: [],
-  });
-  try {
-    const sanitized = sanitizeResult(extractJson(turn.text), dateLabel);
-    // The model never sees versions; we attach the gather-time snapshot here so
-    // the commit step can detect edits made while the reflection was running.
-    sanitized.base_versions = Object.fromEntries(
-      input.memoryFiles.map((file) => [file.path, file.version]),
-    );
-    return sanitized;
-  } catch (error) {
-    console.warn("[shiguang] dreaming output could not be parsed", error, turn.text.slice(0, 500));
-    return emptyResult();
-  }
+1. 本次增量时光回廊记录（只读事实源，严禁改写原文）：
+${atomsSection}
+
+2. 近期后台任务结论：
+${tasksSection}
+
+3. 现有长期记忆文件列表（写或删任何已存在的文件前，必须先调用 memory_read 读取最新版以获取版本基线；禁止修改 instructions/ 下的行为准则，禁止删除 MEMORY.md）：
+${filesSection}
+
+整理步骤建议：
+- 先用 memory_list / memory_read 阅读需要核对或合并的现有记忆文件（以及 MEMORY.md 总目录）；
+- 用 memory_write 增量沉淀长期有效的偏好、关系、项目与结论（写分卷文件时请同步维护 MEMORY.md 索引）；用 memory_delete 清理明确过时或合并后的冗余文件；
+- 若有值得用户清晨一眼看到的今日重点，可调用 publish_briefing 发布晨间简报；
+- 最后必须调用 report_result 结束（summary 必填概括本次整理结果；除非确需主动提醒，通常不填 user_facing_message 保持夜间安静）。`;
 };

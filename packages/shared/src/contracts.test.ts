@@ -2,11 +2,13 @@ import { describe, expect, it } from "vitest";
 import {
   chatSendSchema,
   executionProfileSchema,
+  inspectorOverviewSchema,
   memoryWriteOutcomeSchema,
   messagePartSchema,
   outboxMessageSchema,
   routineCreateSchema,
   runConclusionSchema,
+  runTraceSchema,
   taskSchema,
 } from "./contracts";
 
@@ -147,5 +149,51 @@ describe("contracts", () => {
     expect(
       memoryWriteOutcomeSchema.safeParse({ status: "conflict", path: "MEMORY.md" }).success,
     ).toBe(false);
+  });
+
+  it("supports optional steps_count in run_traces and sleeping_tasks in inspectorOverview", () => {
+    const now = new Date().toISOString();
+    expect(
+      runTraceSchema.safeParse({
+        id: "run_1",
+        session_id: "main",
+        trigger_source: "chat",
+        batched_event_count: 1,
+        steps_count: 3,
+        duration_ms: 120,
+        tokens_used: 420,
+        outcome: "sent",
+        production_kind: "success",
+        created_at: now,
+      }).success,
+    ).toBe(true);
+
+    expect(
+      inspectorOverviewSchema.safeParse({
+        inbox_recent: [],
+        active_timers: [],
+        outbox_recent: [],
+        pending_approvals: [],
+        run_traces: [],
+        latest_dreaming_diffs: [],
+        sleeping_tasks: [
+          {
+            task_id: 7,
+            conversation_id: 1,
+            session_id: "main",
+            kind: "pi.tool",
+            status: "sleeping",
+            until: now,
+          },
+        ],
+        stats: {
+          pending_events: 0,
+          pending_outbox: 0,
+          pending_approvals: 0,
+          active_tasks: 0,
+          memory_files: 2,
+        },
+      }).success,
+    ).toBe(true);
   });
 });

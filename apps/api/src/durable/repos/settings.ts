@@ -1,7 +1,8 @@
 import type { Companion, CompanionUpdate } from "@shiguang/shared";
 import { toIso } from "@shiguang/shared";
+import type { SqliteExecutor } from "../sqlite";
 
-interface CompanionRow extends Record<string, SqlStorageValue> {
+interface CompanionRow {
   id: number;
   name: string;
   avatar_url: string | null;
@@ -28,19 +29,19 @@ const mapCompanion = (row: CompanionRow): Companion => ({
   updated_at: toIso(row.updated_at)!,
 });
 
-export const getCompanion = (sql: SqlStorage): Companion => {
-  const row = sql.exec<CompanionRow>(`SELECT * FROM companion WHERE id = 1`).toArray()[0];
+export const getCompanion = async (db: SqliteExecutor): Promise<Companion> => {
+  const row = await db.get<CompanionRow>(`SELECT * FROM companion WHERE id = 1`);
   if (!row) throw new Error("companion 尚未初始化");
   return mapCompanion(row);
 };
 
-export const updateCompanion = (
-  sql: SqlStorage,
+export const updateCompanion = async (
+  db: SqliteExecutor,
   update: CompanionUpdate,
   now: number,
-): Companion => {
-  const current = getCompanion(sql);
-  sql.exec(
+): Promise<Companion> => {
+  const current = await getCompanion(db);
+  await db.run(
     `UPDATE companion
         SET name = ?, avatar_url = ?, focus_areas_json = ?, quiet_mode = ?, briefing_time = ?, updated_at = ?
       WHERE id = 1`,
@@ -51,27 +52,32 @@ export const updateCompanion = (
     update.briefing_time ?? current.briefing_time,
     now,
   );
-  return getCompanion(sql);
+  return getCompanion(db);
 };
 
-export const getSetting = (sql: SqlStorage, key: string): string | null =>
-  sql.exec<{ value: string }>(`SELECT value FROM settings WHERE key = ?`, key).toArray()[0]
-    ?.value ?? null;
+export const getSetting = async (db: SqliteExecutor, key: string): Promise<string | null> => {
+  const row = await db.get<{ value: string }>(`SELECT value FROM settings WHERE key = ?`, key);
+  return row?.value ?? null;
+};
 
-export const getSettingNumber = (sql: SqlStorage, key: string, fallback = 0): number => {
-  const raw = getSetting(sql, key);
+export const getSettingNumber = async (
+  db: SqliteExecutor,
+  key: string,
+  fallback = 0,
+): Promise<number> => {
+  const raw = await getSetting(db, key);
   if (raw === null) return fallback;
   const value = Number(raw);
   return Number.isFinite(value) ? value : fallback;
 };
 
-export const setSetting = (
-  sql: SqlStorage,
+export const setSetting = async (
+  db: SqliteExecutor,
   key: string,
   value: string | number,
   now: number,
-): void => {
-  sql.exec(
+): Promise<void> => {
+  await db.run(
     `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
     key,
@@ -80,6 +86,6 @@ export const setSetting = (
   );
 };
 
-export const deleteSetting = (sql: SqlStorage, key: string): void => {
-  sql.exec(`DELETE FROM settings WHERE key = ?`, key);
+export const deleteSetting = async (db: SqliteExecutor, key: string): Promise<void> => {
+  await db.run(`DELETE FROM settings WHERE key = ?`, key);
 };

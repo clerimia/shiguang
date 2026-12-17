@@ -9,8 +9,9 @@ import type {
 } from "@shiguang/shared";
 import { newId, toIso } from "@shiguang/shared";
 import { markdownTitle } from "../../lib/text";
+import type { SqliteExecutor } from "../sqlite";
 
-interface MemoryRow extends Record<string, SqlStorageValue> {
+export interface MemoryRow {
   path: string;
   folder: string;
   title: string;
@@ -20,7 +21,7 @@ interface MemoryRow extends Record<string, SqlStorageValue> {
   updated_at: number;
 }
 
-interface RevisionRow extends Record<string, SqlStorageValue> {
+interface RevisionRow {
   id: string;
   prev_md: string | null;
   next_md: string | null;
@@ -28,7 +29,7 @@ interface RevisionRow extends Record<string, SqlStorageValue> {
   created_at: number;
 }
 
-interface ReferenceRow extends Record<string, SqlStorageValue> {
+interface ReferenceRow {
   file_path: string;
   source_run_id: string;
   created_at: number;
@@ -105,7 +106,7 @@ const mapRevision = (row: RevisionRow): MemoryRevision => ({
   created_at: toIso(row.created_at)!,
 });
 
-export const seedMemoryFiles = (sql: SqlStorage, now: number): void => {
+export const seedMemoryFiles = async (db: SqliteExecutor, now: number): Promise<void> => {
   const memoryIndex = `# 记忆索引
 
 > 这是「拾光」的长期记忆总目录，由夜间 Dreaming 增量维护，你随时可以手动修改。
@@ -133,7 +134,7 @@ export const seedMemoryFiles = (sql: SqlStorage, now: number): void => {
     [INSTRUCTIONS_PATH, instructions],
   ];
   for (const [path, content] of rows) {
-    sql.exec(
+    await db.run(
       `INSERT OR IGNORE INTO memory_files (path, folder, title, content_md, version, updated_by, updated_at)
        VALUES (?, ?, ?, ?, 1, 'system', ?)`,
       path,
@@ -145,20 +146,17 @@ export const seedMemoryFiles = (sql: SqlStorage, now: number): void => {
   }
 };
 
-export const listMemoryFiles = (sql: SqlStorage): MemoryFileSummary[] =>
-  sql
-    .exec<{ path: string; title: string; updated_at: number }>(
-      `SELECT path, title, updated_at FROM memory_files ORDER BY folder, path`,
-    )
-    .toArray()
-    .map(mapSummary);
+export const listMemoryFiles = async (db: SqliteExecutor): Promise<MemoryFileSummary[]> => {
+  const rows = await db.all<{ path: string; title: string; updated_at: number }>(
+    `SELECT path, title, updated_at FROM memory_files ORDER BY folder, path`,
+  );
+  return rows.map(mapSummary);
+};
 
-export const getMemoryTree = (sql: SqlStorage): MemoryTree => {
-  const rows = sql
-    .exec<{ path: string; folder: string; title: string; updated_at: number }>(
-      `SELECT path, folder, title, updated_at FROM memory_files ORDER BY folder, path`,
-    )
-    .toArray();
+export const getMemoryTree = async (db: SqliteExecutor): Promise<MemoryTree> => {
+  const rows = await db.all<{ path: string; folder: string; title: string; updated_at: number }>(
+    `SELECT path, folder, title, updated_at FROM memory_files ORDER BY folder, path`,
+  );
   const folders = new Map<string, MemoryFileSummary[]>();
   for (const row of rows) {
     if (row.path === MEMORY_INDEX_PATH) continue;
@@ -179,20 +177,25 @@ export const getMemoryTree = (sql: SqlStorage): MemoryTree => {
   };
 };
 
-export const getMemoryRow = (sql: SqlStorage, path: string): MemoryRow | null =>
-  sql.exec<MemoryRow>(`SELECT * FROM memory_files WHERE path = ?`, path).toArray()[0] ?? null;
+export const getMemoryRow = async (
+  db: SqliteExecutor,
+  path: string,
+): Promise<MemoryRow | null> =>
+  (await db.get<MemoryRow>(`SELECT * FROM memory_files WHERE path = ?`, path)) ?? null;
 
-export const getMemoryFile = (sql: SqlStorage, path: string): MemoryFile | null => {
-  const row = getMemoryRow(sql, path);
+export const getMemoryFile = async (
+  db: SqliteExecutor,
+  path: string,
+): Promise<MemoryFile | null> => {
+  const row = await getMemoryRow(db, path);
   if (!row) return null;
-  const revisions = sql
-    .exec<RevisionRow>(
+  const revisions = (
+    await db.all<RevisionRow>(
       `SELECT id, prev_md, next_md, source_run_id, created_at
          FROM memory_revisions WHERE file_path = ? ORDER BY created_at DESC LIMIT 10`,
       path,
     )
-    .toArray()
-    .map(mapRevision);
+  ).map(mapRevision);
   return {
     path: row.path,
     folder: row.folder,
@@ -202,19 +205,19 @@ export const getMemoryFile = (sql: SqlStorage, path: string): MemoryFile | null 
     updated_by: row.updated_by,
     updated_at: toIso(row.updated_at)!,
     source: parseSourceAnnotation(row.content_md),
-    references: listMemoryReferences(sql, path),
+    references: await listMemoryReferences(db, path),
     revisions,
   };
 };
 
 /** Remember that a run pulled this file into its context. */
-export const recordMemoryReference = (
-  sql: SqlStorage,
+export const recordMemoryReference = async (
+  db: SqliteExecutor,
   path: string,
   sourceRunId: string,
   now: number,
-): void => {
-  sql.exec(
+): Promise<void> => {
+  await db.run(
     `INSERT OR IGNORE INTO memory_references (id, file_path, source_run_id, created_at)
      VALUES (?, ?, ?, ?)`,
     newId("ref"),
@@ -224,28 +227,30 @@ export const recordMemoryReference = (
   );
 };
 
-export const listMemoryReferences = (sql: SqlStorage, path: string): MemoryReference[] =>
-  sql
-    .exec<ReferenceRow>(
-      `SELECT file_path, source_run_id, created_at FROM memory_references
-        WHERE file_path = ? ORDER BY created_at DESC LIMIT 20`,
-      path,
-    )
-    .toArray()
-    .map((row) => ({
-      run_id: row.source_run_id,
-      created_at: toIso(row.created_at)!,
-    }));
+export const listMemoryReferences = async (
+  db: SqliteExecutor,
+  path: string,
+): Promise<MemoryReference[]> => {
+  const rows = await db.all<ReferenceRow>(
+    `SELECT file_path, source_run_id, created_at FROM memory_references
+      WHERE file_path = ? ORDER BY created_at DESC LIMIT 20`,
+    path,
+  );
+  return rows.map((row) => ({
+    run_id: row.source_run_id,
+    created_at: toIso(row.created_at)!,
+  }));
+};
 
-const insertRevision = (
-  sql: SqlStorage,
+const insertRevision = async (
+  db: SqliteExecutor,
   path: string,
   prev: string | null,
   next: string | null,
   sourceRunId: string | null,
   now: number,
-): void => {
-  sql.exec(
+): Promise<void> => {
+  await db.run(
     `INSERT INTO memory_revisions (id, file_path, prev_md, next_md, source_run_id, created_at)
      VALUES (?, ?, ?, ?, ?, ?)`,
     newId("rev"),
@@ -257,18 +262,18 @@ const insertRevision = (
   );
 };
 
-export const saveMemoryFileByUser = (
-  sql: SqlStorage,
+export const saveMemoryFileByUser = async (
+  db: SqliteExecutor,
   input: { path: string; contentMd: string; expectedVersion: number },
   now: number,
-): { file: MemoryFile } | { conflict: MemoryFile } => {
-  const row = getMemoryRow(sql, input.path);
+): Promise<{ file: MemoryFile } | { conflict: MemoryFile }> => {
+  const row = await getMemoryRow(db, input.path);
   if (!row) throw new Error("记忆文件不存在");
   if (row.version !== input.expectedVersion) {
-    return { conflict: getMemoryFile(sql, input.path)! };
+    return { conflict: (await getMemoryFile(db, input.path))! };
   }
   const next = withSourceAnnotation(input.contentMd, "user", null, now);
-  sql.exec(
+  const changed = await db.runCounted(
     `UPDATE memory_files
         SET content_md = ?, title = ?, version = version + 1, updated_by = 'user', updated_at = ?
       WHERE path = ? AND version = ?`,
@@ -278,8 +283,11 @@ export const saveMemoryFileByUser = (
     input.path,
     input.expectedVersion,
   );
-  insertRevision(sql, input.path, row.content_md, next, null, now);
-  return { file: getMemoryFile(sql, input.path)! };
+  if (changed === 0) {
+    return { conflict: (await getMemoryFile(db, input.path))! };
+  }
+  await insertRevision(db, input.path, row.content_md, next, null, now);
+  return { file: (await getMemoryFile(db, input.path))! };
 };
 
 export interface MemoryWriteOp {
@@ -293,14 +301,14 @@ export interface MemoryWriteOp {
   expected_version?: number | null;
 }
 
-export const writeMemoryFileByAgent = (
-  sql: SqlStorage,
+export const writeMemoryFileByAgent = async (
+  db: SqliteExecutor,
   op: MemoryWriteOp,
   actor: string,
   sourceRunId: string | null,
   now: number,
-): MemoryWriteOutcome => {
-  const existing = getMemoryRow(sql, op.path);
+): Promise<MemoryWriteOutcome> => {
+  const existing = await getMemoryRow(db, op.path);
   const expected = op.expected_version ?? null;
   if (existing) {
     if (expected !== null && existing.version !== expected) {
@@ -315,7 +323,7 @@ export const writeMemoryFileByAgent = (
       return { status: "unchanged", path: op.path, version: existing.version };
     }
     const next = withSourceAnnotation(op.content_md, actor, sourceRunId, now);
-    sql.exec(
+    const updated = await db.runCounted(
       `UPDATE memory_files
           SET content_md = ?, title = ?, version = version + 1, updated_by = ?, updated_at = ?
         WHERE path = ? AND version = ?`,
@@ -326,7 +334,16 @@ export const writeMemoryFileByAgent = (
       op.path,
       existing.version,
     );
-    insertRevision(sql, op.path, existing.content_md, next, sourceRunId, now);
+    if (updated === 0) {
+      const current = await getMemoryRow(db, op.path);
+      return {
+        status: "conflict",
+        path: op.path,
+        version: current?.version ?? 0,
+        expected_version: expected,
+      };
+    }
+    await insertRevision(db, op.path, existing.content_md, next, sourceRunId, now);
     return { status: "written", path: op.path, version: existing.version + 1 };
   }
   if (expected !== null) {
@@ -334,7 +351,7 @@ export const writeMemoryFileByAgent = (
     return { status: "conflict", path: op.path, version: 0, expected_version: expected };
   }
   const next = withSourceAnnotation(op.content_md, actor, sourceRunId, now);
-  sql.exec(
+  await db.run(
     `INSERT INTO memory_files (path, folder, title, content_md, version, updated_by, updated_at)
      VALUES (?, ?, ?, ?, 1, ?, ?)`,
     op.path,
@@ -344,7 +361,7 @@ export const writeMemoryFileByAgent = (
     actor,
     now,
   );
-  insertRevision(sql, op.path, null, next, sourceRunId, now);
+  await insertRevision(db, op.path, null, next, sourceRunId, now);
   return { status: "written", path: op.path, version: 1 };
 };
 
@@ -358,15 +375,15 @@ export type MemoryDeleteOutcome =
       expected_version: number;
     };
 
-export const deleteMemoryFile = (
-  sql: SqlStorage,
+export const deleteMemoryFile = async (
+  db: SqliteExecutor,
   path: string,
   actor: string,
   sourceRunId: string | null,
   now: number,
   expectedVersion?: number | null,
-): MemoryDeleteOutcome => {
-  const existing = getMemoryRow(sql, path);
+): Promise<MemoryDeleteOutcome> => {
+  const existing = await getMemoryRow(db, path);
   if (!existing) return { status: "missing", path };
   if (
     expectedVersion !== undefined &&
@@ -380,24 +397,38 @@ export const deleteMemoryFile = (
       expected_version: expectedVersion,
     };
   }
-  sql.exec(`DELETE FROM memory_files WHERE path = ?`, path);
-  insertRevision(sql, path, existing.content_md, null, sourceRunId, now);
+  await db.run(`DELETE FROM memory_files WHERE path = ?`, path);
+  await insertRevision(db, path, existing.content_md, null, sourceRunId, now);
   void actor;
   return { status: "deleted", path };
 };
 
-export const hasMemoryFile = (sql: SqlStorage, path: string): boolean =>
-  Boolean(getMemoryRow(sql, path));
+export const hasMemoryFile = async (db: SqliteExecutor, path: string): Promise<boolean> =>
+  Boolean(await getMemoryRow(db, path));
 
-export const memoryRevisionsForRun = (
-  sql: SqlStorage,
+export const memoryRevisionsForRun = async (
+  db: SqliteExecutor,
   runId: string,
-): Array<{ path: string; prev_md: string | null; next_md: string | null }> =>
-  sql
-    .exec<{ file_path: string; prev_md: string | null; next_md: string | null }>(
-      `SELECT file_path, prev_md, next_md FROM memory_revisions
-        WHERE source_run_id = ? ORDER BY created_at`,
-      runId,
-    )
-    .toArray()
-    .map((row) => ({ path: row.file_path, prev_md: row.prev_md, next_md: row.next_md }));
+): Promise<Array<{ path: string; prev_md: string | null; next_md: string | null }>> => {
+  const rows = await db.all<{
+    file_path: string;
+    prev_md: string | null;
+    next_md: string | null;
+  }>(
+    `SELECT file_path, prev_md, next_md FROM memory_revisions
+      WHERE source_run_id = ? ORDER BY created_at`,
+    runId,
+  );
+  return rows.map((row) => ({ path: row.file_path, prev_md: row.prev_md, next_md: row.next_md }));
+};
+
+export const latestRevisionTimestampForRun = async (
+  db: SqliteExecutor,
+  runId: string,
+): Promise<number | null> => {
+  const row = await db.get<{ created_at: number | null }>(
+    `SELECT MAX(created_at) AS created_at FROM memory_revisions WHERE source_run_id = ?`,
+    runId,
+  );
+  return row?.created_at ?? null;
+};

@@ -1,4 +1,5 @@
 import { seedMemoryFiles } from "./repos/memory";
+import type { SqliteExecutor } from "./sqlite";
 
 const INITIAL_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS settings (
@@ -202,7 +203,7 @@ const ROUTINES_V2 = `CREATE TABLE routines_v2 (
   updated_at INTEGER NOT NULL
 )`;
 
-type Migration = (sql: SqlStorage) => void;
+type Migration = (db: SqliteExecutor) => Promise<void>;
 
 const FTS_VIRTUAL = `CREATE VIRTUAL TABLE IF NOT EXISTS corridor_fts USING fts5(
   atom_id UNINDEXED,
@@ -284,6 +285,27 @@ const legacyParts = (row: LegacyOutboxRow): unknown[] => {
   }
 };
 
+const hasColumn = async (db: SqliteExecutor, table: string, column: string): Promise<boolean> => {
+  const row = await db.get<{ sql: string | null }>(
+    `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`,
+    table,
+  );
+  if (!row?.sql) return false;
+  const pattern = new RegExp(`(^|[^A-Za-z0-9_])${column}([^A-Za-z0-9_]|$)`);
+  return pattern.test(row.sql);
+};
+
+const addColumnIfMissing = async (
+  db: SqliteExecutor,
+  table: string,
+  column: string,
+  ddl: string,
+): Promise<void> => {
+  if (!(await hasColumn(db, table, column))) {
+    await db.exec(ddl);
+  }
+};
+
 /**
  * Seeded assistant instructions that named tools the agent no longer has.
  * Each pair is (old line, current line); a file is only touched when it still
@@ -301,18 +323,18 @@ export const staleInstructionRewrites: Array<[string, string]> = [
 ];
 
 const MIGRATIONS: Migration[] = [
-  (sql) => {
-    for (const statement of INITIAL_STATEMENTS) sql.exec(statement);
+  async (db) => {
+    for (const statement of INITIAL_STATEMENTS) await db.exec(statement);
     try {
-      sql.exec(FTS_VIRTUAL);
+      await db.exec(FTS_VIRTUAL);
     } catch (error) {
       console.warn("[shiguang] FTS5 unavailable, falling back to LIKE search", error);
-      sql.exec(FTS_PLAIN);
+      await db.exec(FTS_PLAIN);
     }
   },
-  (sql) => {
-    sql.exec(SESSIONS_V2);
-    sql.exec(
+  async (db) => {
+    await db.exec(SESSIONS_V2);
+    await db.exec(
       `INSERT INTO sessions_v2
         (id, kind, title, status, source, routine_id, workflow_id, trigger_type,
          trigger_source, source_thread_ids_json, created_at, updated_at)
@@ -330,31 +352,36 @@ const MIGRATIONS: Migration[] = [
               updated_at
          FROM sessions`,
     );
-    // session_messages references sessions. Durable Object SQLite enforces
-    // foreign keys, and DROP TABLE deletes the parent's rows first, so the
-    // child table is rebuilt alongside the parent.
-    sql.exec(SESSION_MESSAGES_V2);
-    sql.exec(
-      `INSERT INTO session_messages_v2
-        (id, session_id, role, step_name, content_json, created_at)
-       SELECT id, session_id, role, step_name, content_json, created_at
-         FROM session_messages`,
+    const hasSessionMessages = await db.get<{ name: string }>(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_messages'`,
     );
-    sql.exec(`DROP TABLE session_messages`);
-    sql.exec(`DROP TABLE sessions`);
-    sql.exec(`ALTER TABLE sessions_v2 RENAME TO sessions`);
-    sql.exec(`ALTER TABLE session_messages_v2 RENAME TO session_messages`);
-    sql.exec(`CREATE INDEX IF NOT EXISTS idx_sessions_kind ON sessions(kind, created_at DESC)`);
-    sql.exec(
-      `CREATE INDEX IF NOT EXISTS idx_messages_session ON session_messages(session_id, created_at)`,
-    );
+    if (hasSessionMessages) {
+      // session_messages references sessions. Durable Object SQLite enforces
+      // foreign keys, and DROP TABLE deletes the parent's rows first, so the
+      // child table is rebuilt alongside the parent.
+      await db.exec(SESSION_MESSAGES_V2);
+      await db.exec(
+        `INSERT INTO session_messages_v2
+          (id, session_id, role, step_name, content_json, created_at)
+         SELECT id, session_id, role, step_name, content_json, created_at
+           FROM session_messages`,
+      );
+      await db.exec(`DROP TABLE session_messages`);
+    }
+    await db.exec(`DROP TABLE sessions`);
+    await db.exec(`ALTER TABLE sessions_v2 RENAME TO sessions`);
+    if (hasSessionMessages) {
+      await db.exec(`ALTER TABLE session_messages_v2 RENAME TO session_messages`);
+      await db.exec(
+        `CREATE INDEX IF NOT EXISTS idx_messages_session ON session_messages(session_id, created_at)`,
+      );
+    }
+    await db.exec(`CREATE INDEX IF NOT EXISTS idx_sessions_kind ON sessions(kind, created_at DESC)`);
 
-    sql.exec(OUTBOX_V2);
-    const legacyRows = sql
-      .exec<LegacyOutboxRow & Record<string, SqlStorageValue>>(`SELECT * FROM outbox`)
-      .toArray();
+    await db.exec(OUTBOX_V2);
+    const legacyRows = await db.all<LegacyOutboxRow>(`SELECT * FROM outbox`);
     for (const row of legacyRows) {
-      sql.exec(
+      await db.run(
         `INSERT INTO outbox_v2
           (id, target_channel, parts_json, turn_id, trigger_type, trigger_source,
            origin_message_id, is_final, notified, dispatch_status, created_at)
@@ -368,15 +395,15 @@ const MIGRATIONS: Migration[] = [
         row.created_at,
       );
     }
-    sql.exec(`DROP TABLE outbox`);
-    sql.exec(`ALTER TABLE outbox_v2 RENAME TO outbox`);
-    sql.exec(
+    await db.exec(`DROP TABLE outbox`);
+    await db.exec(`ALTER TABLE outbox_v2 RENAME TO outbox`);
+    await db.exec(
       `CREATE INDEX IF NOT EXISTS idx_outbox_channel ON outbox(target_channel, created_at DESC)`,
     );
-    sql.exec(`CREATE INDEX IF NOT EXISTS idx_outbox_notified ON outbox(notified, created_at DESC)`);
+    await db.exec(`CREATE INDEX IF NOT EXISTS idx_outbox_notified ON outbox(notified, created_at DESC)`);
 
-    sql.exec(ROUTINES_V2);
-    sql.exec(
+    await db.exec(ROUTINES_V2);
+    await db.exec(
       `INSERT INTO routines_v2
         (id, title, prompt, crons_json, times_json, timezone, status, next_run_at, created_at, updated_at)
        SELECT id, title, prompt, json_array(cron_expr), '[]', 'Asia/Shanghai',
@@ -384,12 +411,17 @@ const MIGRATIONS: Migration[] = [
               next_run_at, created_at, updated_at
          FROM routines`,
     );
-    sql.exec(`DROP TABLE routines`);
-    sql.exec(`ALTER TABLE routines_v2 RENAME TO routines`);
+    await db.exec(`DROP TABLE routines`);
+    await db.exec(`ALTER TABLE routines_v2 RENAME TO routines`);
 
-    sql.exec(`ALTER TABLE run_traces ADD COLUMN production_kind TEXT`);
+    await addColumnIfMissing(
+      db,
+      "run_traces",
+      "production_kind",
+      `ALTER TABLE run_traces ADD COLUMN production_kind TEXT`,
+    );
 
-    sql.exec(
+    await db.exec(
       `CREATE TABLE IF NOT EXISTS memory_references (
         id TEXT PRIMARY KEY,
         file_path TEXT NOT NULL,
@@ -397,13 +429,13 @@ const MIGRATIONS: Migration[] = [
         created_at INTEGER NOT NULL
       )`,
     );
-    sql.exec(
+    await db.exec(
       `CREATE INDEX IF NOT EXISTS idx_memory_refs_path ON memory_references(file_path, created_at DESC)`,
     );
   },
-  (sql) => {
+  async (db) => {
     for (const [stale, current] of staleInstructionRewrites) {
-      sql.exec(
+      await db.run(
         `UPDATE memory_files
             SET content_md = replace(content_md, ?, ?),
                 version = version + 1,
@@ -417,8 +449,8 @@ const MIGRATIONS: Migration[] = [
       );
     }
   },
-  (sql) => {
-    sql.exec(
+  async (db) => {
+    await db.exec(
       `CREATE TABLE IF NOT EXISTS daily_briefings (
         date TEXT PRIMARY KEY,
         title TEXT NOT NULL,
@@ -430,7 +462,7 @@ const MIGRATIONS: Migration[] = [
         updated_at INTEGER NOT NULL
       )`,
     );
-    sql.exec(
+    await db.exec(
       `CREATE TABLE IF NOT EXISTS companion_diaries (
         date TEXT PRIMARY KEY,
         title TEXT NOT NULL,
@@ -440,26 +472,77 @@ const MIGRATIONS: Migration[] = [
       )`,
     );
   },
+  async (db) => {
+    await addColumnIfMissing(
+      db,
+      "sessions",
+      "conversation_id",
+      `ALTER TABLE sessions ADD COLUMN conversation_id INTEGER`,
+    );
+    await db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_sessions_conv ON sessions(conversation_id)`,
+    );
+
+    await addColumnIfMissing(
+      db,
+      "approvals",
+      "tool_task_id",
+      `ALTER TABLE approvals ADD COLUMN tool_task_id INTEGER`,
+    );
+    await addColumnIfMissing(
+      db,
+      "approvals",
+      "edited_params_json",
+      `ALTER TABLE approvals ADD COLUMN edited_params_json TEXT`,
+    );
+    await addColumnIfMissing(
+      db,
+      "approvals",
+      "execution_result_json",
+      `ALTER TABLE approvals ADD COLUMN execution_result_json TEXT`,
+    );
+    await db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_approvals_expires ON approvals(status, expires_at)`,
+    );
+
+    await addColumnIfMissing(
+      db,
+      "outbox",
+      "run_answer_id",
+      `ALTER TABLE outbox ADD COLUMN run_answer_id TEXT`,
+    );
+    await db.exec(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_run_answer ON outbox(run_answer_id) WHERE run_answer_id IS NOT NULL`,
+    );
+
+    await addColumnIfMissing(
+      db,
+      "run_traces",
+      "steps_count",
+      `ALTER TABLE run_traces ADD COLUMN steps_count INTEGER NOT NULL DEFAULT 0`,
+    );
+
+    await db.exec(`DROP TABLE IF EXISTS session_messages`);
+    await db.exec(`DROP TABLE IF EXISTS event_inbox`);
+  },
 ];
 
-export const migrate = (sql: SqlStorage): void => {
+export const migrate = async (db: SqliteExecutor): Promise<void> => {
   // Durable Object SQLite authorizes only a subset of PRAGMA statements
   // (SQLITE_AUTH), so the schema version lives in a normal table.
-  sql.exec(
+  await db.exec(
     `CREATE TABLE IF NOT EXISTS schema_migrations (
       version INTEGER PRIMARY KEY,
       applied_at INTEGER NOT NULL
     )`,
   );
-  const versionRow = sql
-    .exec<{ version: number } & Record<string, SqlStorageValue>>(
-      "SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations",
-    )
-    .toArray()[0];
+  const versionRow = await db.get<{ version: number }>(
+    "SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations",
+  );
   const current = Number(versionRow?.version ?? 0);
   for (let index = current; index < MIGRATIONS.length; index += 1) {
-    MIGRATIONS[index]!(sql);
-    sql.exec(
+    await MIGRATIONS[index]!(db);
+    await db.run(
       `INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
       index + 1,
       Date.now(),
@@ -467,22 +550,22 @@ export const migrate = (sql: SqlStorage): void => {
   }
 };
 
-export const isFtsVirtual = (sql: SqlStorage): boolean => {
-  const row = sql
-    .exec<{ sql: string | null }>("SELECT sql FROM sqlite_master WHERE name = 'corridor_fts'")
-    .toArray()[0];
+export const isFtsVirtual = async (db: SqliteExecutor): Promise<boolean> => {
+  const row = await db.get<{ sql: string | null }>(
+    "SELECT sql FROM sqlite_master WHERE name = 'corridor_fts'",
+  );
   return Boolean(row?.sql?.toUpperCase().includes("VIRTUAL TABLE"));
 };
 
-export const seedDatabase = (sql: SqlStorage, now: number): void => {
-  sql.exec(
+export const seedDatabase = async (db: SqliteExecutor, now: number): Promise<void> => {
+  await db.run(
     `INSERT OR IGNORE INTO companion
       (id, name, avatar_url, focus_areas_json, quiet_mode, briefing_time, created_at, updated_at)
      VALUES (1, '', NULL, '[]', 1, '07:30', ?, ?)`,
     now,
     now,
   );
-  sql.exec(
+  await db.run(
     `INSERT OR IGNORE INTO sessions
       (id, kind, title, status, source, routine_id, workflow_id, trigger_type,
        trigger_source, source_thread_ids_json, created_at, updated_at)
@@ -491,9 +574,9 @@ export const seedDatabase = (sql: SqlStorage, now: number): void => {
     now,
     now,
   );
-  sql.exec(
+  await db.run(
     `INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES ('dreaming_watermark', '0', ?)`,
     now,
   );
-  seedMemoryFiles(sql, now);
+  await seedMemoryFiles(db, now);
 };

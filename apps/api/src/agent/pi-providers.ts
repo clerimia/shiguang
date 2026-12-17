@@ -16,15 +16,21 @@ import type {
 import {
   createModels,
   createProvider,
+  type Models,
   type MutableModels,
   type Provider,
 } from "@earendil-works/pi-ai/models";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import {
+  collapseSystemMessages,
   getCurrentSystemPrompt,
   getCurrentTools,
   withoutInitialSystemMessage,
 } from "@earendil-works/pi-ai/utils/transcript";
+import type { ModelRef } from "@earendil-works/pi-durable";
+import type { ModelTier } from "@shiguang/shared";
+import type { Env } from "../env";
+import { modelNameFor } from "./profile";
 
 export const MOCK_PROVIDER_ID = "shiguang-mock";
 export const MOCK_MODEL_ID = "mock-1";
@@ -33,22 +39,35 @@ export const OPENAI_LIGHT_PROVIDER_ID = "shiguang-openai";
 
 const MOCK_DIRECTIVE = /\[mock\]\s*(\{[\s\S]*\})/;
 const MOCK_DONE_TEXT = "（模拟模型）已按指令完成全部工具调用。";
+const LLM_TIMEOUT_MS = 90_000;
 
 interface MockStep {
   tool: string;
   args?: JsonObject;
 }
 
+interface MockQuestion {
+  text: string;
+  options?: string[];
+}
+
 interface MockReport {
   kind?: string;
   summary?: string;
   user_facing_message?: string;
+  question?: MockQuestion;
+}
+
+interface MockUsageOverride {
+  input?: number;
+  output?: number;
 }
 
 interface ParsedMockDirective {
   steps: MockStep[];
   report?: MockReport;
   finalText?: string;
+  usage?: MockUsageOverride;
 }
 
 const emptyUsage = (): Usage => ({
@@ -60,7 +79,47 @@ const emptyUsage = (): Usage => ({
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 });
 
+const estimateMockUsage = (
+  context: TranscriptContext,
+  content: (TextContent | ToolCall)[],
+  override?: MockUsageOverride,
+): Usage => {
+  const input =
+    override?.input !== undefined
+      ? Math.max(0, Math.floor(override.input))
+      : Math.max(1, Math.ceil(JSON.stringify(context.messages).length / 4));
+  const output =
+    override?.output !== undefined
+      ? Math.max(0, Math.floor(override.output))
+      : Math.max(1, Math.ceil(JSON.stringify(content).length / 4));
+  const totalTokens = input + output;
+  return {
+    input,
+    output,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+};
+
 const trimBase = (url: string): string => url.replace(/\/+$/, "");
+
+const combineSignal = (outer: AbortSignal | undefined, timeoutMs: number): AbortSignal => {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!outer) return timeoutSignal;
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any([outer, timeoutSignal]);
+  }
+  const controller = new AbortController();
+  const forward = (source: AbortSignal) => () => {
+    if (!controller.signal.aborted) controller.abort(source.reason);
+  };
+  if (outer.aborted) controller.abort(outer.reason);
+  else outer.addEventListener("abort", forward(outer), { once: true });
+  timeoutSignal.addEventListener("abort", forward(timeoutSignal), { once: true });
+  return controller.signal;
+};
 
 const extractTextContent = (content: string | (TextContent | ImageContent)[]): string => {
   if (typeof content === "string") return content;
@@ -81,6 +140,7 @@ const parseMockDirective = (text: string): ParsedMockDirective | null => {
       tools?: MockStep[];
       report?: MockReport;
       finalText?: string;
+      usage?: MockUsageOverride;
     };
     const steps: MockStep[] = Array.isArray(parsed.tools)
       ? parsed.tools
@@ -94,10 +154,34 @@ const parseMockDirective = (text: string): ParsedMockDirective | null => {
       steps,
       ...(parsed.report !== undefined ? { report: parsed.report } : {}),
       ...(parsed.finalText !== undefined ? { finalText: parsed.finalText } : {}),
+      ...(parsed.usage !== undefined ? { usage: parsed.usage } : {}),
     };
   } catch {
     return null;
   }
+};
+
+const buildReportArguments = (
+  report: MockReport | undefined,
+  defaultUserFacing: boolean,
+): JsonObject => {
+  const args: JsonObject = {
+    kind: report?.kind ?? "success",
+    summary: report?.summary ?? MOCK_DONE_TEXT,
+  };
+  if (defaultUserFacing) {
+    args.user_facing_message = MOCK_DONE_TEXT;
+  } else if (report?.user_facing_message !== undefined) {
+    args.user_facing_message = report.user_facing_message;
+  }
+  if (report?.question) {
+    const question: JsonObject = { text: report.question.text };
+    if (Array.isArray(report.question.options)) {
+      question.options = report.question.options;
+    }
+    args.question = question;
+  }
+  return args;
 };
 
 const emitAssistantTurn = (
@@ -235,6 +319,9 @@ export const createMockPiProvider = (): Provider<Api> => {
           const said =
             lastUser && lastUser.role === "user" ? extractTextContent(lastUser.content) : "";
           const directive = parseMockDirective(said);
+          const hasReportTool = getCurrentTools(context.messages).some(
+            (tool) => tool.name === "report_result",
+          );
 
           if (directive) {
             const completed = context.messages
@@ -248,45 +335,129 @@ export const createMockPiProvider = (): Provider<Api> => {
                 name: step.tool,
                 arguments: step.args ?? {},
               };
-              emitAssistantTurn(outer, requestModel, [call], "toolUse");
+              const content: (TextContent | ToolCall)[] = [call];
+              emitAssistantTurn(
+                outer,
+                requestModel,
+                content,
+                "toolUse",
+                estimateMockUsage(context, content, directive.usage),
+              );
               return;
             }
 
-            const hasReportTool = getCurrentTools(context.messages).some(
-              (tool) => tool.name === "report_result",
-            );
             if (
               directive.report !== undefined ||
               (directive.finalText === undefined && hasReportTool)
             ) {
-              const report = directive.report ?? {};
               const reportCall: ToolCall = {
                 type: "toolCall",
                 id: `mock_${crypto.randomUUID()}`,
                 name: "report_result",
-                arguments: {
-                  kind: report.kind ?? "success",
-                  summary: report.summary ?? MOCK_DONE_TEXT,
-                  user_facing_message: report.user_facing_message ?? MOCK_DONE_TEXT,
-                },
+                arguments: buildReportArguments(directive.report, directive.report === undefined),
               };
-              emitAssistantTurn(outer, requestModel, [reportCall], "toolUse");
+              const content: (TextContent | ToolCall)[] = [reportCall];
+              emitAssistantTurn(
+                outer,
+                requestModel,
+                content,
+                "toolUse",
+                estimateMockUsage(context, content, directive.usage),
+              );
               return;
             }
 
+            const content: (TextContent | ToolCall)[] = [
+              { type: "text", text: directive.finalText ?? MOCK_DONE_TEXT },
+            ];
             emitAssistantTurn(
               outer,
               requestModel,
-              [{ type: "text", text: directive.finalText ?? MOCK_DONE_TEXT }],
+              content,
               "stop",
+              estimateMockUsage(context, content, directive.usage),
             );
             return;
           }
 
-          const replyText = said
-            ? `（模拟模型）已收到：${said.slice(0, 120)}`
-            : "（模拟模型）已完成。";
-          emitAssistantTurn(outer, requestModel, [{ type: "text", text: replyText }], "stop");
+          const systemPrompt = getCurrentSystemPrompt(context.messages);
+          if (systemPrompt.includes("会话类型：周期例程运行")) {
+            const content: (TextContent | ToolCall)[] = hasReportTool
+              ? [
+                  {
+                    type: "toolCall",
+                    id: `mock_${crypto.randomUUID()}`,
+                    name: "report_result",
+                    arguments: {
+                      kind: "success",
+                      summary: "定时唤醒后没有需要打扰用户的事。",
+                    },
+                  },
+                ]
+              : [{ type: "text", text: "定时唤醒后没有需要打扰用户的事。" }];
+            emitAssistantTurn(
+              outer,
+              requestModel,
+              content,
+              hasReportTool ? "toolUse" : "stop",
+              estimateMockUsage(context, content),
+            );
+            return;
+          }
+
+          if (systemPrompt.includes("会话类型：夜间 Dreaming")) {
+            const content: (TextContent | ToolCall)[] = hasReportTool
+              ? [
+                  {
+                    type: "toolCall",
+                    id: `mock_${crypto.randomUUID()}`,
+                    name: "report_result",
+                    arguments: {
+                      kind: "success",
+                      summary: "夜间整理完成，当前没有值得新增或改写的长期记忆。",
+                    },
+                  },
+                ]
+              : [{ type: "text", text: "夜间整理完成。" }];
+            emitAssistantTurn(
+              outer,
+              requestModel,
+              content,
+              hasReportTool ? "toolUse" : "stop",
+              estimateMockUsage(context, content),
+            );
+            return;
+          }
+
+          const isTask = systemPrompt.includes("会话类型：后台任务");
+          const isHandoff = said.includes("移交");
+          const spoken = isTask
+            ? "任务已处理完毕（模拟模式）。\n\n> 当前没有配置真实模型，这是一条可验证链路的占位结果。"
+            : `我在。${isHandoff ? "已收到你从回廊移交的线索。" : ""}\n\n${
+                said ? `你刚才说：「${said.slice(0, 120)}」` : ""
+              }\n\n> 现在是本地模拟模型。在 \`.dev.vars\` 中配置 \`ANTHROPIC_API_KEY\`（或 OpenAI 兼容网关）后，我会进行真实推理并调用工具。`;
+
+          const content: (TextContent | ToolCall)[] = hasReportTool
+            ? [
+                {
+                  type: "toolCall",
+                  id: `mock_${crypto.randomUUID()}`,
+                  name: "report_result",
+                  arguments: {
+                    kind: "success",
+                    summary: spoken,
+                    user_facing_message: spoken,
+                  },
+                },
+              ]
+            : [{ type: "text", text: spoken }];
+          emitAssistantTurn(
+            outer,
+            requestModel,
+            content,
+            hasReportTool ? "toolUse" : "stop",
+            estimateMockUsage(context, content),
+          );
         } catch (error) {
           emitStreamError(outer, requestModel, error, Boolean(options?.signal?.aborted));
         }
@@ -412,27 +583,37 @@ interface AnthropicResponsePayload {
   error?: { message?: string };
 }
 
+const buildCatalog = (
+  ids: readonly string[],
+  factory: (id: string) => Model<Api>,
+): Model<Api>[] => {
+  const unique = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
+  return unique.map(factory);
+};
+
 /**
  * Pure-fetch Anthropic Messages adapter via `createProvider()` so Cloudflare Workers
  * avoids bundling `@anthropic-ai/sdk`, `bedrock`, and proxy-agent packages.
  */
 export const createLightweightAnthropicProvider = (
-  options: { baseUrl?: string; defaultModelId?: string } = {},
+  options: { baseUrl?: string; modelIds?: readonly string[] } = {},
 ): Provider<Api> => {
   const baseUrl = trimBase(options.baseUrl ?? "https://api.anthropic.com");
-  const modelId = options.defaultModelId ?? "claude-sonnet-5-5";
-  const model: Model<Api> = {
-    id: modelId,
-    name: modelId,
-    api: "anthropic-messages",
-    provider: ANTHROPIC_LIGHT_PROVIDER_ID,
-    baseUrl,
-    reasoning: false,
-    input: ["text", "image"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 200_000,
-    maxTokens: 4_096,
-  };
+  const models = buildCatalog(
+    ["claude-haiku-4-5", "claude-sonnet-5-5", "claude-opus-4-1", ...(options.modelIds ?? [])],
+    (id) => ({
+      id,
+      name: id,
+      api: "anthropic-messages",
+      provider: ANTHROPIC_LIGHT_PROVIDER_ID,
+      baseUrl,
+      reasoning: false,
+      input: ["text", "image"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 200_000,
+      maxTokens: 4_096,
+    }),
+  );
 
   const streams: ProviderStreams = {
     stream(requestModel, context: TranscriptContext, streamOptions) {
@@ -443,8 +624,9 @@ export const createLightweightAnthropicProvider = (
           if (!apiKey) {
             throw new Error("ANTHROPIC_API_KEY is missing");
           }
-          const system = getCurrentSystemPrompt(context.messages);
-          const tools: Tool[] = getCurrentTools(context.messages);
+          const collapsed = collapseSystemMessages(context);
+          const system = getCurrentSystemPrompt(collapsed.messages);
+          const tools: Tool[] = getCurrentTools(collapsed.messages);
           const endpointBase = trimBase(requestModel.baseUrl || baseUrl);
           const endpoint = endpointBase.endsWith("/v1")
             ? `${endpointBase}/messages`
@@ -457,7 +639,7 @@ export const createLightweightAnthropicProvider = (
               ? { temperature: streamOptions.temperature }
               : {}),
             ...(system ? { system } : {}),
-            messages: toAnthropicBodyMessages(context.messages),
+            messages: toAnthropicBodyMessages(collapsed.messages),
             ...(tools.length > 0
               ? {
                   tools: tools.map((tool) => ({
@@ -484,7 +666,7 @@ export const createLightweightAnthropicProvider = (
               },
               streamOptions?.headers,
             ),
-            ...(streamOptions?.signal ? { signal: streamOptions.signal } : {}),
+            signal: combineSignal(streamOptions?.signal, LLM_TIMEOUT_MS),
             body: JSON.stringify(payload),
           });
           await streamOptions?.onResponse?.(
@@ -562,7 +744,7 @@ export const createLightweightAnthropicProvider = (
         },
       },
     },
-    models: [model],
+    models,
     api: streams,
   });
 };
@@ -638,22 +820,24 @@ interface OpenAiResponsePayload {
  * without bundling the `openai` SDK or proxy-agent packages.
  */
 export const createLightweightOpenAiProvider = (
-  options: { baseUrl?: string; defaultModelId?: string } = {},
+  options: { baseUrl?: string; modelIds?: readonly string[] } = {},
 ): Provider<Api> => {
   const baseUrl = trimBase(options.baseUrl ?? "https://api.openai.com/v1");
-  const modelId = options.defaultModelId ?? "gpt-4.1-mini";
-  const model: Model<Api> = {
-    id: modelId,
-    name: modelId,
-    api: "openai-completions",
-    provider: OPENAI_LIGHT_PROVIDER_ID,
-    baseUrl,
-    reasoning: false,
-    input: ["text", "image"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 128_000,
-    maxTokens: 4_096,
-  };
+  const models = buildCatalog(
+    ["gpt-4.1-mini", "claude-haiku-4-5", "claude-sonnet-5-5", "claude-opus-4-1", ...(options.modelIds ?? [])],
+    (id) => ({
+      id,
+      name: id,
+      api: "openai-completions",
+      provider: OPENAI_LIGHT_PROVIDER_ID,
+      baseUrl,
+      reasoning: false,
+      input: ["text", "image"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 128_000,
+      maxTokens: 4_096,
+    }),
+  );
 
   const streams: ProviderStreams = {
     stream(requestModel, context: TranscriptContext, streamOptions) {
@@ -664,7 +848,8 @@ export const createLightweightOpenAiProvider = (
           if (!apiKey) {
             throw new Error("LLM_API_KEY is missing");
           }
-          const tools: Tool[] = getCurrentTools(context.messages);
+          const collapsed = collapseSystemMessages(context);
+          const tools: Tool[] = getCurrentTools(collapsed.messages);
           const endpointBase = trimBase(requestModel.baseUrl || baseUrl);
           const endpoint = `${endpointBase}/chat/completions`;
 
@@ -674,7 +859,7 @@ export const createLightweightOpenAiProvider = (
             ...(streamOptions?.temperature !== undefined
               ? { temperature: streamOptions.temperature }
               : {}),
-            messages: toOpenAiBodyMessages(context.messages),
+            messages: toOpenAiBodyMessages(collapsed.messages),
             ...(tools.length > 0
               ? {
                   tools: tools.map((tool) => ({
@@ -704,7 +889,7 @@ export const createLightweightOpenAiProvider = (
               },
               streamOptions?.headers,
             ),
-            ...(streamOptions?.signal ? { signal: streamOptions.signal } : {}),
+            signal: combineSignal(streamOptions?.signal, LLM_TIMEOUT_MS),
             body: JSON.stringify(payload),
           });
           await streamOptions?.onResponse?.(
@@ -779,35 +964,134 @@ export const createLightweightOpenAiProvider = (
         },
       },
     },
-    models: [model],
+    models,
     api: streams,
   });
+};
+
+export const isMockEnv = (env: Pick<Env, "LLM_PROVIDER" | "LLM_BASE_URL" | "LLM_API_KEY" | "ANTHROPIC_API_KEY">): boolean => {
+  const provider = env.LLM_PROVIDER?.trim().toLowerCase();
+  if (provider === "mock") return true;
+  if (
+    (provider === "openai" || env.LLM_BASE_URL?.trim()) &&
+    env.LLM_API_KEY?.trim() &&
+    env.LLM_BASE_URL?.trim()
+  ) {
+    return false;
+  }
+  if (env.ANTHROPIC_API_KEY?.trim()) return false;
+  return true;
+};
+
+export const resolveModelRef = (
+  env: Pick<
+    Env,
+    | "LLM_PROVIDER"
+    | "LLM_BASE_URL"
+    | "LLM_API_KEY"
+    | "ANTHROPIC_API_KEY"
+    | "LLM_MODEL"
+    | "AGENT_MODEL"
+    | "LLM_MODEL_FAST"
+    | "LLM_MODEL_BALANCED"
+    | "LLM_MODEL_DEEP"
+  >,
+  tier: ModelTier,
+): ModelRef => {
+  if (isMockEnv(env)) {
+    return { provider: MOCK_PROVIDER_ID, modelId: MOCK_MODEL_ID };
+  }
+  const provider = env.LLM_PROVIDER?.trim().toLowerCase();
+  if (
+    (provider === "openai" || env.LLM_BASE_URL?.trim()) &&
+    env.LLM_API_KEY?.trim() &&
+    env.LLM_BASE_URL?.trim()
+  ) {
+    const tierModel =
+      tier === "fast"
+        ? env.LLM_MODEL_FAST?.trim()
+        : tier === "balanced"
+          ? env.LLM_MODEL_BALANCED?.trim()
+          : env.LLM_MODEL_DEEP?.trim();
+    return {
+      provider: OPENAI_LIGHT_PROVIDER_ID,
+      modelId: tierModel || env.LLM_MODEL?.trim() || env.AGENT_MODEL?.trim() || "gpt-4.1-mini",
+    };
+  }
+  return {
+    provider: ANTHROPIC_LIGHT_PROVIDER_ID,
+    modelId: modelNameFor(tier, env),
+  };
 };
 
 /**
  * Builds a Workers-safe `MutableModels` registry with explicit `authContext`
  * so `pi-ai` never touches `process.env` or `node:fs`.
  */
-export const createPocModels = (envMap: Record<string, string | undefined> = {}): MutableModels => {
+export const createShiguangModels = (
+  envMap: {
+    ANTHROPIC_API_KEY?: string;
+    LLM_API_KEY?: string;
+    LLM_BASE_URL?: string;
+    LLM_MODEL?: string;
+    AGENT_MODEL?: string;
+    LLM_MODEL_FAST?: string;
+    LLM_MODEL_BALANCED?: string;
+    LLM_MODEL_DEEP?: string;
+  } = {},
+): MutableModels => {
   const models = createModels({
     authContext: {
       env: async (name) => {
-        const value = envMap[name]?.trim();
+        const value = (envMap as Record<string, string | undefined>)[name]?.trim();
         return value && value.length > 0 ? value : undefined;
       },
       fileExists: async () => false,
     },
   });
+  const modelIds = [
+    envMap.AGENT_MODEL,
+    envMap.LLM_MODEL,
+    envMap.LLM_MODEL_FAST,
+    envMap.LLM_MODEL_BALANCED,
+    envMap.LLM_MODEL_DEEP,
+  ].filter((id): id is string => Boolean(id?.trim()));
+
   models.setProvider(createMockPiProvider());
   models.setProvider(
     createLightweightAnthropicProvider({
       ...(envMap.LLM_BASE_URL ? { baseUrl: envMap.LLM_BASE_URL } : {}),
+      modelIds,
     }),
   );
   models.setProvider(
     createLightweightOpenAiProvider({
       ...(envMap.LLM_BASE_URL ? { baseUrl: envMap.LLM_BASE_URL } : {}),
+      modelIds,
     }),
   );
   return models;
+};
+
+export const completeSimpleText = async (
+  models: Models,
+  modelRef: ModelRef,
+  systemPrompt: string,
+  userPrompt: string,
+): Promise<string> => {
+  const model = models.getModel(modelRef.provider, modelRef.modelId);
+  if (!model) {
+    throw new Error(`Model ${modelRef.provider}/${modelRef.modelId} is not available`);
+  }
+  const message = await models.completeSimple(model, {
+    systemPrompt,
+    messages: [{ role: "user", content: userPrompt, timestamp: Date.now() }],
+  });
+  if (message.stopReason === "error" || message.stopReason === "aborted") {
+    throw new Error(message.errorMessage ?? `Model failed with stopReason=${message.stopReason}`);
+  }
+  return message.content
+    .filter((block): block is TextContent => block.type === "text")
+    .map((block) => block.text)
+    .join("\n");
 };

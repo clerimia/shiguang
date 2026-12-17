@@ -1,4 +1,11 @@
-import { SELF, env, runInDurableObject } from "cloudflare:test";
+import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
+import {
+  evictDurableObject,
+  runDurableObjectAlarm,
+  SELF,
+  env,
+  runInDurableObject,
+} from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { getHub } from "../src/durable/user-hub";
 import { migrate, staleInstructionRewrites } from "../src/durable/schema";
@@ -34,6 +41,11 @@ interface MessagePart {
   title?: string;
   task_id?: string;
   paths?: string[];
+  approval_id?: string;
+  workflow_id?: string | null;
+  tool_name?: string;
+  status?: string;
+  expires_at?: string;
 }
 
 interface ChatMessage {
@@ -54,6 +66,50 @@ interface ChatMessage {
 interface ChatHistory {
   messages: ChatMessage[];
   user_messages: Array<{ id: string; content: string; turn_id: string | null }>;
+}
+
+interface InspectorOverviewPayload {
+  inbox_recent: Array<{
+    id: string;
+    target_session_id: string;
+    event_type: string;
+    status: string;
+  }>;
+  active_timers: Array<{ id: string; note: string | null }>;
+  outbox_recent: ChatMessage[];
+  pending_approvals: Array<{
+    id: string;
+    session_id: string;
+    tool_name: string;
+    status: string;
+  }>;
+  run_traces: Array<{
+    id: string;
+    session_id: string;
+    trigger_source: string;
+    steps_count?: number;
+    tokens_used: number;
+    outcome: string;
+  }>;
+  latest_dreaming_diffs: Array<{
+    run_id: string;
+    files: Array<{ path: string }>;
+  }>;
+  sleeping_tasks?: Array<{
+    task_id: number;
+    conversation_id: number;
+    session_id: string | null;
+    kind: string;
+    status: string;
+    until: string | null;
+  }>;
+  stats: {
+    pending_events: number;
+    pending_outbox: number;
+    pending_approvals: number;
+    active_tasks: number;
+    memory_files: number;
+  };
 }
 
 interface TaskRow {
@@ -550,8 +606,8 @@ describe("execution profile", () => {
   });
 });
 
-describe("dreaming commit", () => {
-  it("skips files that changed while the reflection was running", async () => {
+describe("dreaming fork and memory guard", () => {
+  it("skips overwriting files changed after the dreaming read version", async () => {
     const cookie = await login();
     const hub = getHub(env as unknown as Env);
 
@@ -576,37 +632,198 @@ describe("dreaming commit", () => {
     });
     expect(edited.status).toBe(200);
 
-    const result = await hub.dreamingCommit("dreaming_test", {
-      files: [{ path: "notes/dreaming.md", content_md: "# 整理\n\n夜间改写" }],
-      deletes: [],
-      briefing: null,
-      base_versions: { "notes/dreaming.md": file.version },
-    });
+    const beforeOverview = (await (
+      await api("/api/inspector/overview", cookie)
+    ).json()) as InspectorOverviewPayload;
+    const knownDreamIds = new Set(
+      beforeOverview.run_traces
+        .filter((item) => item.trigger_source === "dreaming")
+        .map((item) => item.id),
+    );
 
-    expect(result.conflicts).toContain("notes/dreaming.md");
-    expect(result.changed).toBe(0);
+    const directive = JSON.stringify({
+      tools: [
+        {
+          tool: "memory_write",
+          args: {
+            path: "notes/dreaming.md",
+            content_md: "# 整理\n\n夜间改写",
+            expected_version: file.version,
+          },
+        },
+      ],
+      report: { kind: "partial", summary: "遇到版本冲突，保留用户编辑" },
+    });
+    await hub.triggerDreaming({ prompt: `[mock]${directive}` });
+
+    await waitFor(async () => {
+      const overview = (await (
+        await api("/api/inspector/overview", cookie)
+      ).json()) as InspectorOverviewPayload;
+      return overview.run_traces.some(
+        (item) => item.trigger_source === "dreaming" && !knownDreamIds.has(item.id),
+      );
+    });
 
     const current = (await (
       await api("/api/memories/file?path=notes/dreaming.md", cookie)
-    ).json()) as { content_md: string };
+    ).json()) as { content_md: string; version: number };
     expect(current.content_md).toContain("用户改过的版本");
+    expect(current.version).toBe(file.version + 1);
+  });
+
+  it("forks from root, runs multi-step tools without polluting chat, records traces/diffs/briefing, and blocks protected writes", async () => {
+    const cookie = await login();
+    const hub = getHub(env as unknown as Env);
+
+    await runMockAgent(cookie, [
+      {
+        tool: "memory_write",
+        args: { path: "notes/weekly.md", content_md: "# 本周记录\n\n周一开始整理" },
+      },
+    ]);
+    const beforeChat = await readHistory(cookie);
+    const beforeUserCount = beforeChat.user_messages.length;
+
+    const triggerRes = await api("/api/inspector/dreaming/trigger", cookie, { method: "POST" });
+    expect(triggerRes.status).toBe(202);
+    const triggerJson = (await triggerRes.json()) as { accepted: boolean; workflow_id: null };
+    expect(triggerJson).toEqual({ accepted: true, workflow_id: null });
+
+    const beforeOverview = (await (
+      await api("/api/inspector/overview", cookie)
+    ).json()) as InspectorOverviewPayload;
+    const knownDreamIds = new Set(
+      beforeOverview.run_traces
+        .filter((item) => item.trigger_source === "dreaming")
+        .map((item) => item.id),
+    );
+
+    const multiStepPrompt = JSON.stringify({
+      tools: [
+        { tool: "memory_read", args: { path: "notes/weekly.md" } },
+        {
+          tool: "memory_write",
+          args: { path: "notes/weekly.md", content_md: "# 本周记录\n\n周一开始整理\n- 夜间归纳要点" },
+        },
+        {
+          tool: "memory_write",
+          args: { path: "instructions/instructions.md", content_md: "# 越权改写" },
+        },
+        {
+          tool: "memory_delete",
+          args: { path: "MEMORY.md" },
+        },
+        {
+          tool: "publish_briefing",
+          args: {
+            date: "2026-12-18",
+            highlights: ["本周要点已归档到 notes/weekly.md"],
+            pending_reminders: [{ title: "继续跟进周报", suggested_prompt: "帮我看下周报重点" }],
+          },
+        },
+      ],
+      report: { kind: "success", summary: "多步 Dreaming 完成并发布简报" },
+      usage: { input: 120, output: 45 },
+    });
+
+    await hub.triggerDreaming({ prompt: `[mock]${multiStepPrompt}` });
+
+    let dreamTrace: InspectorOverviewPayload["run_traces"][number] | undefined;
+    await waitFor(async () => {
+      const overview = (await (
+        await api("/api/inspector/overview", cookie)
+      ).json()) as InspectorOverviewPayload;
+      dreamTrace = overview.run_traces.find(
+        (item) =>
+          item.trigger_source === "dreaming" &&
+          !knownDreamIds.has(item.id) &&
+          item.outcome === "sent",
+      );
+      return Boolean(dreamTrace);
+    });
+
+    expect(dreamTrace?.steps_count).toBeGreaterThanOrEqual(4);
+    expect(dreamTrace?.tokens_used).toBeGreaterThan(0);
+
+    const afterChat = await readHistory(cookie);
+    expect(afterChat.user_messages.length).toBe(beforeUserCount);
+    expect(afterChat.messages.some((m) => m.lineage.trigger_type === "dreaming")).toBe(true);
+
+    const weekly = (await (
+      await api("/api/memories/file?path=notes/weekly.md", cookie)
+    ).json()) as { content_md: string };
+    expect(weekly.content_md).toContain("夜间归纳要点");
+
+    const instructions = (await (
+      await api("/api/memories/file?path=instructions/instructions.md", cookie)
+    ).json()) as { content_md: string };
+    expect(instructions.content_md).not.toContain("越权改写");
+
+    const index = (await (await api("/api/memories/file?path=MEMORY.md", cookie)).json()) as {
+      path: string;
+    };
+    expect(index.path).toBe("MEMORY.md");
+
+    const overview = (await (
+      await api("/api/inspector/overview", cookie)
+    ).json()) as InspectorOverviewPayload;
+    expect(
+      overview.latest_dreaming_diffs.some((diff) =>
+        diff.files.some((file) => file.path === "notes/weekly.md"),
+      ),
+    ).toBe(true);
+
+    const briefings = (await (await api("/api/briefings", cookie)).json()) as {
+      items: Array<{ date: string; highlights: string[] }>;
+    };
+    expect(briefings.items.some((item) => item.date === "2026-12-18")).toBe(true);
+
+    const ownerStub = (env as unknown as Env).USER_HUB.get(
+      (env as unknown as Env).USER_HUB.idFromName("owner"),
+    );
+    const forkCheck = await runInDurableObject(ownerStub, async (instance, state) => {
+      await instance.bootstrap();
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      const session = await db.get<{ conversation_id: number | null }>(
+        "SELECT conversation_id FROM sessions WHERE id = ?",
+        dreamTrace!.session_id,
+      );
+      const conv = session?.conversation_id
+        ? await db.get<{ parent_id: number | null }>(
+            "SELECT CAST(json_extract(record, '$.parent.conversationId') AS INTEGER) AS parent_id FROM pi_conversations WHERE id = ?",
+            session.conversation_id,
+          )
+        : null;
+      return { conversationId: session?.conversation_id, parentId: conv?.parent_id ?? null };
+    });
+    expect(forkCheck.conversationId).toBeGreaterThan(1);
+    expect(forkCheck.parentId).toBe(1);
   });
 });
 
 describe("schema migration", () => {
-  it("upgrades a v1 database that already holds sessions and messages", async () => {
+  it("upgrades a v1 database to v5 with pi-durable columns and drops retired tables", async () => {
     const typedEnv = env as unknown as Env;
     const stub = typedEnv.USER_HUB.get(typedEnv.USER_HUB.idFromName("legacy-v1"));
 
-    const outcome = await runInDurableObject(stub, (_instance, state) => {
-      const sql = state.storage.sql;
+    const outcome = await runInDurableObject(stub, async (instance, state) => {
+      await instance.bootstrap();
+      const db = new DurableObjectSqliteDatabase(state.storage);
       const now = Date.now();
 
-      // Rebuild the pre-v2 shape of the tables migration 2 rewrites.
-      for (const table of ["session_messages", "sessions", "outbox", "routines", "run_traces"]) {
-        sql.exec(`DROP TABLE ${table}`);
+      for (const table of [
+        "session_messages",
+        "sessions",
+        "outbox",
+        "routines",
+        "run_traces",
+        "approvals",
+        "event_inbox",
+      ]) {
+        await db.exec(`DROP TABLE IF EXISTS ${table}`);
       }
-      sql.exec(
+      await db.exec(
         `CREATE TABLE sessions (
           id TEXT PRIMARY KEY,
           kind TEXT NOT NULL CHECK (kind IN ('main_chat','task','routine_run','dreaming')),
@@ -620,7 +837,7 @@ describe("schema migration", () => {
           updated_at INTEGER NOT NULL
         )`,
       );
-      sql.exec(
+      await db.exec(
         `CREATE TABLE session_messages (
           id TEXT PRIMARY KEY,
           session_id TEXT NOT NULL REFERENCES sessions(id),
@@ -630,7 +847,22 @@ describe("schema migration", () => {
           created_at INTEGER NOT NULL
         )`,
       );
-      sql.exec(
+      await db.exec(
+        `CREATE TABLE event_inbox (
+          id TEXT PRIMARY KEY,
+          idempotency_key TEXT NOT NULL UNIQUE,
+          target_session_id TEXT NOT NULL,
+          event_type TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending',
+          attempts INTEGER NOT NULL DEFAULT 0,
+          available_at INTEGER NOT NULL,
+          last_error TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        )`,
+      );
+      await db.exec(
         `CREATE TABLE outbox (
           id TEXT PRIMARY KEY,
           target_channel TEXT NOT NULL,
@@ -640,7 +872,7 @@ describe("schema migration", () => {
           created_at INTEGER NOT NULL
         )`,
       );
-      sql.exec(
+      await db.exec(
         `CREATE TABLE routines (
           id TEXT PRIMARY KEY,
           title TEXT NOT NULL,
@@ -652,7 +884,7 @@ describe("schema migration", () => {
           updated_at INTEGER NOT NULL
         )`,
       );
-      sql.exec(
+      await db.exec(
         `CREATE TABLE run_traces (
           id TEXT PRIMARY KEY,
           session_id TEXT NOT NULL,
@@ -664,64 +896,85 @@ describe("schema migration", () => {
           created_at INTEGER NOT NULL
         )`,
       );
-      sql.exec(
+      await db.exec(
+        `CREATE TABLE approvals (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          workflow_id TEXT,
+          tool_name TEXT NOT NULL,
+          tool_call_id TEXT NOT NULL DEFAULT '',
+          params_json TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending'
+            CHECK (status IN ('pending','approved','rejected','expired')),
+          expires_at INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          resolved_at INTEGER
+        )`,
+      );
+      await db.run(
         `INSERT INTO sessions
           (id, kind, title, status, source_thread_ids_json, created_at, updated_at)
          VALUES ('legacy-run', 'routine_run', '旧任务', 'done', '[]', ?, ?)`,
         now,
         now,
       );
-      sql.exec(
+      await db.run(
         `INSERT INTO session_messages
           (id, session_id, role, content_json, created_at)
          VALUES ('legacy-msg', 'legacy-run', 'assistant', '[]', ?)`,
         now,
       );
-      sql.exec("DELETE FROM schema_migrations WHERE version >= 2");
+      await db.exec("DELETE FROM schema_migrations WHERE version >= 2");
 
-      migrate(sql);
+      await migrate(db);
 
-      const session = sql
-        .exec<Record<string, SqlStorageValue>>("SELECT * FROM sessions WHERE id = 'legacy-run'")
-        .toArray()[0];
-      const messages = sql
-        .exec<{ session_id: string } & Record<string, SqlStorageValue>>(
-          "SELECT session_id FROM session_messages WHERE id = 'legacy-msg'",
-        )
-        .toArray();
-      const versions = sql
-        .exec<{ version: number } & Record<string, SqlStorageValue>>(
+      const session = await db.get<Record<string, unknown>>(
+        "SELECT * FROM sessions WHERE id = 'legacy-run'",
+      );
+      const versions = (
+        await db.all<{ version: number }>(
           "SELECT version FROM schema_migrations ORDER BY version",
         )
-        .toArray()
-        .map((row) => row.version);
-      const foreignKeyTarget = sql
-        .exec<{ table: string } & Record<string, SqlStorageValue>>(
-          "PRAGMA foreign_key_list(session_messages)",
-        )
-        .toArray()[0]?.table;
+      ).map((row) => row.version);
+      const remainingLegacyTables = await db.all<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session_messages', 'event_inbox')",
+      );
+      const cols = async (table: string) =>
+        (await db.all<{ name: string }>(`PRAGMA table_info(${table})`)).map((row) => row.name);
 
-      return { session, messages, versions, foreignKeyTarget };
+      return {
+        session,
+        versions,
+        remainingLegacyTables,
+        approvalsCols: await cols("approvals"),
+        outboxCols: await cols("outbox"),
+        runTraceCols: await cols("run_traces"),
+      };
     });
 
     expect(outcome.session?.kind).toBe("task");
     expect(outcome.session?.source).toBe("routine_schedule");
     expect(outcome.session?.trigger_type).toBe("system");
-    expect(outcome.messages).toHaveLength(1);
-    expect(outcome.messages[0]?.session_id).toBe("legacy-run");
-    expect(outcome.versions).toEqual([1, 2, 3, 4]);
-    expect(outcome.foreignKeyTarget).toBe("sessions");
+    expect(outcome.session?.conversation_id).toBeNull();
+    expect(outcome.versions).toEqual([1, 2, 3, 4, 5]);
+    expect(outcome.remainingLegacyTables).toEqual([]);
+    expect(outcome.approvalsCols).toEqual(
+      expect.arrayContaining(["tool_task_id", "edited_params_json", "execution_result_json"]),
+    );
+    expect(outcome.outboxCols).toContain("run_answer_id");
+    expect(outcome.runTraceCols).toContain("steps_count");
   });
 
   it("rewrites stale assistant instructions and leaves other files alone", async () => {
     const typedEnv = env as unknown as Env;
     const stub = typedEnv.USER_HUB.get(typedEnv.USER_HUB.idFromName("owner"));
 
-    const outcome = await runInDurableObject(stub, (_instance, state) => {
-      const sql = state.storage.sql;
+    const outcome = await runInDurableObject(stub, async (instance, state) => {
+      await instance.bootstrap();
+      const db = new DurableObjectSqliteDatabase(state.storage);
       const now = Date.now();
 
-      sql.exec(
+      await db.run(
         `INSERT OR REPLACE INTO memory_files
           (path, folder, title, content_md, version, updated_by, updated_at)
          VALUES (?, 'instructions', '助手行为准则', ?, 1, 'system', ?)`,
@@ -729,7 +982,7 @@ describe("schema migration", () => {
         staleInstructionRewrites.map(([stale]) => stale).join("\n"),
         now,
       );
-      sql.exec(
+      await db.run(
         `INSERT OR REPLACE INTO memory_files
           (path, folder, title, content_md, version, updated_by, updated_at)
          VALUES ('notes/hand-edited.md', 'notes', '手改', ?, 4, 'user', ?)`,
@@ -737,20 +990,18 @@ describe("schema migration", () => {
         now,
       );
 
-      sql.exec("DELETE FROM schema_migrations WHERE version >= 3");
-      migrate(sql);
+      await db.exec("DELETE FROM schema_migrations WHERE version >= 3");
+      await migrate(db);
 
-      const read = (path: string): { content_md: string; version: number } =>
-        sql
-          .exec<{ content_md: string; version: number } & Record<string, SqlStorageValue>>(
-            "SELECT content_md, version FROM memory_files WHERE path = ?",
-            path,
-          )
-          .toArray()[0] ?? { content_md: "", version: 0 };
+      const read = async (path: string): Promise<{ content_md: string; version: number }> =>
+        (await db.get<{ content_md: string; version: number }>(
+          "SELECT content_md, version FROM memory_files WHERE path = ?",
+          path,
+        )) ?? { content_md: "", version: 0 };
 
       return {
-        instructions: read("instructions/instructions.md"),
-        handEdited: read("notes/hand-edited.md"),
+        instructions: await read("instructions/instructions.md"),
+        handEdited: await read("notes/hand-edited.md"),
       };
     });
 
@@ -831,5 +1082,511 @@ describe("daily briefings and diaries", () => {
     const readOne = await api("/api/diaries/2026-12-09", cookie);
     expect(readOne.status).toBe(200);
     expect(((await readOne.json()) as { title: string }).title).toBe("修改后的标题");
+  });
+});
+
+describe("corridor zero-wakeup and handoff", () => {
+  it("never creates pi_submissions or run_traces on corridor CRUD and carries handoff lineage", async () => {
+    const typedEnv = env as unknown as Env;
+    const isolatedStub = typedEnv.USER_HUB.get(typedEnv.USER_HUB.idFromName("corridor-zero"));
+
+    const atom = await isolatedStub.createCorridorAtom({ content: "今天喝了两杯手冲" });
+    await isolatedStub.createThreadReply(atom.id, { content: "第二杯偏酸" });
+    await isolatedStub.updateCorridorAtom(atom.id, { content: "今天喝了两杯水洗耶加" });
+    const listed = await isolatedStub.listCorridorAtoms({ q: "耶加" });
+    expect(listed.items).toHaveLength(1);
+    await isolatedStub.deleteCorridorAtom(atom.id);
+
+    const zeroWake = await runInDurableObject(isolatedStub, async (instance, state) => {
+      await instance.bootstrap();
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      const traces = await db.get<{ count: number }>("SELECT COUNT(*) AS count FROM run_traces");
+      const subs = await db.get<{ count: number }>("SELECT COUNT(*) AS count FROM pi_submissions");
+      return {
+        traces: Number(traces?.count ?? 0),
+        subs: Number(subs?.count ?? 0),
+      };
+    });
+    expect(zeroWake.traces).toBe(0);
+    expect(zeroWake.subs).toBe(0);
+
+    const cookie = await login();
+    const rootRes = await api("/api/corridor/atoms", cookie, {
+      method: "POST",
+      body: JSON.stringify({ content: "下周想重构个人主页" }),
+    });
+    const rootAtom = (await rootRes.json()) as { id: string };
+
+    const handoffRes = await api("/api/chat/send", cookie, {
+      method: "POST",
+      body: JSON.stringify({
+        text: "帮我拆成几步",
+        handoff_root_ids: [rootAtom.id],
+        client_event_id: crypto.randomUUID(),
+      }),
+    });
+    expect(handoffRes.status).toBe(202);
+
+    const replyMsg = await waitForMessage(
+      cookie,
+      (message) =>
+        message.lineage.trigger_type === "corridor_handoff" &&
+        message.parts.some(
+          (part) =>
+            part.type === "text" && (part.text ?? "").includes("已收到你从回廊移交的线索"),
+        ),
+    );
+    expect(replyMsg.lineage.trigger_source).toBe("handoff");
+
+    const stillAvailable = await api(`/api/corridor/atoms/${rootAtom.id}/replies`, cookie);
+    expect(stillAvailable.status).toBe(200);
+  });
+});
+
+describe("chat idempotency and silent vs spoken report_result", () => {
+  it("deduplicates client_event_id and respects silent report_result", async () => {
+    const cookie = await login();
+    const before = await readHistory(cookie);
+    const clientId = crypto.randomUUID();
+    const payload = {
+      text: `幂等消息-${clientId.slice(0, 8)}`,
+      client_event_id: clientId,
+    };
+
+    const first = await api("/api/chat/send", cookie, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    const second = await api("/api/chat/send", cookie, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    expect(first.status).toBe(202);
+    expect(second.status).toBe(202);
+    const firstBody = (await first.json()) as { event_id: string };
+    const secondBody = (await second.json()) as { event_id: string };
+    expect(secondBody.event_id).toBe(firstBody.event_id);
+
+    await waitForMessage(cookie, (message) =>
+      message.parts.some((part) => (part.text ?? "").includes(payload.text)),
+    );
+
+    const afterSpoken = await readHistory(cookie);
+    expect(
+      afterSpoken.user_messages.filter((item) => item.content === payload.text),
+    ).toHaveLength(1);
+
+    const beforeSilentOutboxCount = afterSpoken.messages.length;
+    const silentSummary = `静默结论-${crypto.randomUUID().slice(0, 8)}`;
+    const silentClientId = crypto.randomUUID();
+    const silentRes = await api("/api/chat/send", cookie, {
+      method: "POST",
+      body: JSON.stringify({
+        text: `[mock]${JSON.stringify({ report: { kind: "success", summary: silentSummary } })}`,
+        client_event_id: silentClientId,
+      }),
+    });
+    expect(silentRes.status).toBe(202);
+
+    await waitFor(async () => {
+      const overview = (await (
+        await api("/api/inspector/overview", cookie)
+      ).json()) as InspectorOverviewPayload;
+      return (
+        overview.run_traces.some((trace) => trace.outcome === "silent") &&
+        overview.inbox_recent.some((item) => item.status === "done")
+      );
+    });
+    const afterSilent = await readHistory(cookie);
+    expect(afterSilent.messages.length).toBe(beforeSilentOutboxCount);
+    expect(before.messages.length).toBeLessThanOrEqual(afterSpoken.messages.length);
+  });
+});
+
+describe("send_email HITL approval flow", () => {
+  it("survives DO eviction idempotently, supports edited approve, replay 409, and reject", async () => {
+    const cookie = await login();
+    const typedEnv = env as unknown as Env;
+    const ownerStub = typedEnv.USER_HUB.get(typedEnv.USER_HUB.idFromName("owner"));
+
+    const sendEmailPrompt = (to: string, subject: string, body: string) =>
+      `[mock]${JSON.stringify({
+        tools: [{ tool: "send_email", args: { to, subject, body } }],
+        report: {
+          kind: "success",
+          summary: "邮件动作结束",
+          user_facing_message: `邮件处理完成：${subject}`,
+        },
+      })}`;
+
+    const beforeHistory = await readHistory(cookie);
+    const knownMsgIds = new Set(beforeHistory.messages.map((m) => m.id));
+
+    const firstReq = await api("/api/chat/send", cookie, {
+      method: "POST",
+      body: JSON.stringify({
+        text: sendEmailPrompt("orig@example.com", "原始主题", "原始正文"),
+        client_event_id: crypto.randomUUID(),
+      }),
+    });
+    expect(firstReq.status).toBe(202);
+
+    let approvalId = "";
+    await waitFor(async () => {
+      const history = await readHistory(cookie);
+      const card = history.messages
+        .filter((m) => !knownMsgIds.has(m.id))
+        .flatMap((m) => m.parts)
+        .find((part) => part.type === "approval_request" && part.approval_id);
+      if (card?.approval_id) {
+        approvalId = card.approval_id;
+        return true;
+      }
+      return false;
+    });
+
+    await waitFor(async () => {
+      const overview = (await (
+        await api("/api/inspector/overview", cookie)
+      ).json()) as InspectorOverviewPayload;
+      return (overview.sleeping_tasks ?? []).some((task) => task.status === "sleeping");
+    });
+
+    await evictDurableObject(ownerStub);
+
+    let postEvictionOverview!: InspectorOverviewPayload;
+    await waitFor(async () => {
+      postEvictionOverview = (await (
+        await api("/api/inspector/overview", cookie)
+      ).json()) as InspectorOverviewPayload;
+      return (postEvictionOverview.sleeping_tasks ?? []).some((t) => t.status === "sleeping");
+    });
+    expect(
+      postEvictionOverview.pending_approvals.filter((a) => a.id === approvalId),
+    ).toHaveLength(1);
+    expect(
+      (postEvictionOverview.sleeping_tasks ?? []).some((t) => t.status === "sleeping"),
+    ).toBe(true);
+
+    const postEvictionHistory = await readHistory(cookie);
+    expect(
+      postEvictionHistory.messages
+        .flatMap((m) => m.parts)
+        .filter((p) => p.type === "approval_request" && p.approval_id === approvalId),
+    ).toHaveLength(1);
+
+    const approved = await api(`/api/approvals/${approvalId}/resolve`, cookie, {
+      method: "POST",
+      body: JSON.stringify({
+        decision: "approve",
+        edited_params: { to: "edited@example.com", subject: "修改后主题", body: "修改后正文" },
+      }),
+    });
+    expect(approved.status).toBe(202);
+
+    await waitForMessage(
+      cookie,
+      (message) =>
+        !knownMsgIds.has(message.id) &&
+        message.parts.some((p) => (p.text ?? "").includes("邮件处理完成：原始主题")),
+    );
+
+    const dbApproval = await runInDurableObject(ownerStub, async (instance, state) => {
+      await instance.bootstrap();
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      return db.get<{
+        status: string;
+        edited_params_json: string | null;
+        execution_result_json: string | null;
+      }>(
+        "SELECT status, edited_params_json, execution_result_json FROM approvals WHERE id = ?",
+        approvalId,
+      );
+    });
+    expect(dbApproval?.status).toBe("approved");
+    expect(dbApproval?.edited_params_json).toContain("edited@example.com");
+    expect(dbApproval?.execution_result_json).toContain("修改后主题");
+
+    const replay = await api(`/api/approvals/${approvalId}/resolve`, cookie, {
+      method: "POST",
+      body: JSON.stringify({ decision: "approve" }),
+    });
+    expect(replay.status).toBe(409);
+
+    // Reject path
+    const beforeReject = await readHistory(cookie);
+    const knownBeforeReject = new Set(beforeReject.messages.map((m) => m.id));
+    await api("/api/chat/send", cookie, {
+      method: "POST",
+      body: JSON.stringify({
+        text: sendEmailPrompt("reject@example.com", "待拒绝主题", "待拒绝正文"),
+        client_event_id: crypto.randomUUID(),
+      }),
+    });
+
+    let rejectApprovalId = "";
+    await waitFor(async () => {
+      const history = await readHistory(cookie);
+      const card = history.messages
+        .filter((m) => !knownBeforeReject.has(m.id))
+        .flatMap((m) => m.parts)
+        .find((part) => part.type === "approval_request" && part.approval_id);
+      if (card?.approval_id) {
+        rejectApprovalId = card.approval_id;
+        return true;
+      }
+      return false;
+    });
+
+    const rejected = await api(`/api/approvals/${rejectApprovalId}/resolve`, cookie, {
+      method: "POST",
+      body: JSON.stringify({ decision: "reject" }),
+    });
+    expect(rejected.status).toBe(202);
+
+    await waitForMessage(
+      cookie,
+      (message) =>
+        !knownBeforeReject.has(message.id) &&
+        message.parts.some((p) => (p.text ?? "").includes("邮件处理完成：待拒绝主题")),
+    );
+
+    const rejectedRow = await runInDurableObject(ownerStub, async (instance, state) => {
+      await instance.bootstrap();
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      return db.get<{ status: string; execution_result_json: string | null }>(
+        "SELECT status, execution_result_json FROM approvals WHERE id = ?",
+        rejectApprovalId,
+      );
+    });
+    expect(rejectedRow?.status).toBe("rejected");
+    expect(rejectedRow?.execution_result_json).toBeNull();
+  });
+
+  it("keeps record.state.status as sleeping across 48h clock jump until alarm fires expiry", async () => {
+    const typedEnv = env as unknown as Env;
+    const expiryStub = typedEnv.USER_HUB.get(typedEnv.USER_HUB.idFromName("approval-expiry"));
+
+    await expiryStub.sendChat({
+      text: `[mock]${JSON.stringify({
+        tools: [
+          {
+            tool: "send_email",
+            args: { to: "expire@example.com", subject: "会过期的邮件", body: "正文" },
+          },
+        ],
+        report: {
+          kind: "partial",
+          summary: "审批过期未发送",
+          user_facing_message: "邮件审批已过期，没有发出。",
+        },
+      })}`,
+      client_event_id: crypto.randomUUID(),
+    });
+
+    let approvalId = "";
+    await waitFor(async () => {
+      const overview = (await expiryStub.inspectorOverview(
+        20,
+      )) as unknown as InspectorOverviewPayload;
+      const pending = overview.pending_approvals[0];
+      const sleeping = (overview.sleeping_tasks ?? []).some((t) => t.status === "sleeping");
+      if (pending && sleeping) {
+        approvalId = pending.id;
+        return true;
+      }
+      return false;
+    });
+
+    await expiryStub.advanceClock(48 * 60 * 60 * 1000 + 10_000);
+
+    // Before alarm()/resume() wakes it, sleeping status must still read "sleeping" (record.state.status).
+    const beforeAlarm = (await expiryStub.inspectorOverview(
+      20,
+    )) as unknown as InspectorOverviewPayload;
+    expect((beforeAlarm.sleeping_tasks ?? []).some((t) => t.status === "sleeping")).toBe(true);
+
+    const ranAlarm = await runDurableObjectAlarm(expiryStub);
+    expect(ranAlarm).toBe(true);
+
+    await waitFor(async () => {
+      const overview = (await expiryStub.inspectorOverview(
+        20,
+      )) as unknown as InspectorOverviewPayload;
+      return (
+        overview.stats.pending_approvals === 0 &&
+        (overview.sleeping_tasks ?? []).length === 0 &&
+        overview.outbox_recent.some((msg) =>
+          msg.parts.some(
+            (part) => part.type === "text" && (part.text ?? "").includes("邮件审批已过期，没有发出"),
+          ),
+        )
+      );
+    });
+
+    const row = await runInDurableObject(expiryStub, async (instance, state) => {
+      await instance.bootstrap();
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      return db.get<{ status: string; execution_result_json: string | null }>(
+        "SELECT status, execution_result_json FROM approvals WHERE id = ?",
+        approvalId,
+      );
+    });
+    expect(row?.status).toBe("expired");
+    expect(row?.execution_result_json).toBeNull();
+  });
+});
+
+describe("merged alarm, task controls, and shared SerialQueue concurrency", () => {
+  it("runs follow-up timers, recurring routines, and one-shot routines in a single alarm", async () => {
+    const typedEnv = env as unknown as Env;
+    const alarmStub = typedEnv.USER_HUB.get(typedEnv.USER_HUB.idFromName("alarm-merged"));
+
+    await alarmStub.createRoutineItem({
+      title: "每分钟例程",
+      prompt: `[mock]${JSON.stringify({ report: { kind: "success", summary: "每分钟完成" } })}`,
+      cron_expr: "* * * * *",
+    });
+    await runInDurableObject(alarmStub, async (instance, state) => {
+      await instance.bootstrap();
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      const now = Date.now();
+      await db.run(
+        `INSERT INTO routines
+          (id, title, prompt, crons_json, times_json, timezone, status, once, next_run_at, created_at, updated_at)
+         VALUES ('rt_once', '一次性例程', '一次性提醒', '["* * * * *"]', '[]', 'Asia/Shanghai', 'active', 1, ?, ?, ?)`,
+        now + 5_000,
+        now,
+        now,
+      );
+      await db.run(
+        `INSERT INTO timers
+          (id, kind, session_id, routine_id, due_at, status, note, payload_json, created_at, updated_at)
+         VALUES ('tm_follow', 'follow_up', 'main', NULL, ?, 'pending', '核查喝水', '{}', ?, ?)`,
+        now + 5_000,
+        now,
+        now,
+      );
+    });
+
+    await alarmStub.advanceClock(120_000);
+    const ran = await runDurableObjectAlarm(alarmStub);
+    expect(ran).toBe(true);
+
+    await waitFor(async () => {
+      const tasks = await alarmStub.listTaskItems({});
+      const followUp = tasks.find((t) => t.source === "follow_up_timer");
+      const routinesDone = tasks.filter((t) => t.source === "routine_schedule");
+      return Boolean(
+        followUp?.status === "done" &&
+          routinesDone.length >= 2 &&
+          routinesDone.every((t) => t.status === "done"),
+      );
+    });
+
+    const routines = await alarmStub.listRoutineItems();
+    const repeating = routines.find((r) => r.title === "每分钟例程");
+    const once = routines.find((r) => r.id === "rt_once");
+    expect(repeating?.status).toBe("active");
+    expect(once?.status).toBe("ended");
+  });
+
+  it("supports replying to and cancelling a waiting background task", async () => {
+    const cookie = await login();
+    const created = await api("/api/tasks", cookie, {
+      method: "POST",
+      body: JSON.stringify({
+        title: "待审批任务",
+        prompt: `[mock]${JSON.stringify({
+          tools: [
+            {
+              tool: "send_email",
+              args: { to: "task@example.com", subject: "任务发信", body: "内容" },
+            },
+          ],
+          report: { kind: "success", summary: "发信完成" },
+        })}`,
+      }),
+    });
+    expect(created.status).toBe(201);
+    const task = (await created.json()) as TaskRow;
+
+    await waitFor(async () => {
+      const res = await api(`/api/tasks/${task.id}`, cookie);
+      const data = (await res.json()) as { task: TaskRow };
+      return data.task.status === "waiting_approval";
+    });
+
+    const cancelRes = await api(`/api/tasks/${task.id}/cancel`, cookie, { method: "POST" });
+    expect(cancelRes.status).toBe(200);
+
+    const afterCancel = (await (
+      await api(`/api/tasks/${task.id}`, cookie)
+    ).json()) as { task: TaskRow };
+    expect(afterCancel.task.status).toBe("cancelled");
+
+    const doneTaskRes = await api("/api/tasks", cookie, {
+      method: "POST",
+      body: JSON.stringify({ title: "可追问任务", prompt: "第一轮任务" }),
+    });
+    const doneTask = (await doneTaskRes.json()) as TaskRow;
+    await waitFor(async () => {
+      const res = await api(`/api/tasks/${doneTask.id}`, cookie);
+      const data = (await res.json()) as { task: TaskRow };
+      return data.task.status === "done";
+    });
+
+    const replyRes = await api(`/api/tasks/${doneTask.id}/reply`, cookie, {
+      method: "POST",
+      body: JSON.stringify({ text: "继续补充第二轮" }),
+    });
+    expect(replyRes.status).toBe(202);
+
+    await waitFor(async () => {
+      const res = await api(`/api/tasks/${doneTask.id}`, cookie);
+      const data = (await res.json()) as { user_messages: Array<{ content: string }> };
+      return data.user_messages.some((m) => m.content === "继续补充第二轮");
+    });
+  });
+
+  it("serializes business transactions and rollback alongside Harness work on one DurableObjectSqliteDatabase", async () => {
+    const typedEnv = env as unknown as Env;
+    const concStub = typedEnv.USER_HUB.get(typedEnv.USER_HUB.idFromName("serial-queue"));
+
+    const [chatRes, txOutcome] = await Promise.all([
+      concStub.sendChat({ text: "并发写入测试", client_event_id: crypto.randomUUID() }),
+      runInDurableObject(concStub, async (instance, state) => {
+        await instance.bootstrap();
+        const db = new DurableObjectSqliteDatabase(state.storage);
+
+        await Promise.all([
+          db.transaction(async (tx) => {
+            await tx.run(
+              `INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('conc_ok', 'yes', ?)`,
+              Date.now(),
+            );
+          }),
+          db
+            .transaction(async (tx) => {
+              await tx.run(
+                `INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('conc_rollback', 'bad', ?)`,
+                Date.now(),
+              );
+              throw new Error("intentional rollback");
+            })
+            .catch(() => undefined),
+        ]);
+
+        const ok = await db.get<{ value: string }>("SELECT value FROM settings WHERE key = 'conc_ok'");
+        const rolled = await db.get<{ value: string }>(
+          "SELECT value FROM settings WHERE key = 'conc_rollback'",
+        );
+        return { ok: ok?.value ?? null, rolled: rolled?.value ?? null };
+      }),
+    ]);
+
+    expect(chatRes.accepted).toBe(true);
+    expect(txOutcome.ok).toBe("yes");
+    expect(txOutcome.rolled).toBeNull();
   });
 });

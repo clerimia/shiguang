@@ -1,8 +1,9 @@
 import type { CorridorAtom, CorridorThread } from "@shiguang/shared";
 import { ftsPhrase, isFtsQueryUsable, newId, toIso } from "@shiguang/shared";
 import { truncate } from "../../lib/text";
+import type { SqliteExecutor, SqliteValue } from "../sqlite";
 
-interface AtomRow extends Record<string, SqlStorageValue> {
+interface AtomRow {
   id: string;
   root_id: string | null;
   content: string;
@@ -11,7 +12,7 @@ interface AtomRow extends Record<string, SqlStorageValue> {
   deleted_at: number | null;
   created_at: number;
   updated_at: number;
-  reply_count: number;
+  reply_count?: number;
 }
 
 const imageUrl = (key: string | null): string | null => (key ? `/api/media/${key}` : null);
@@ -29,13 +30,13 @@ const mapAtom = (row: AtomRow): CorridorAtom => ({
 
 const escapeLike = (value: string): string => value.replaceAll(/[%_\\]/g, "\\$&");
 
-const upsertFts = (sql: SqlStorage, id: string, content: string): void => {
-  sql.exec(`DELETE FROM corridor_fts WHERE atom_id = ?`, id);
-  sql.exec(`INSERT INTO corridor_fts (atom_id, content) VALUES (?, ?)`, id, content);
+const upsertFts = async (db: SqliteExecutor, id: string, content: string): Promise<void> => {
+  await db.run(`DELETE FROM corridor_fts WHERE atom_id = ?`, id);
+  await db.run(`INSERT INTO corridor_fts (atom_id, content) VALUES (?, ?)`, id, content);
 };
 
-const removeFts = (sql: SqlStorage, id: string): void => {
-  sql.exec(`DELETE FROM corridor_fts WHERE atom_id = ?`, id);
+const removeFts = async (db: SqliteExecutor, id: string): Promise<void> => {
+  await db.run(`DELETE FROM corridor_fts WHERE atom_id = ?`, id);
 };
 
 export interface CorridorListInput {
@@ -45,10 +46,10 @@ export interface CorridorListInput {
   ftsVirtual: boolean;
 }
 
-export const listAtoms = (
-  sql: SqlStorage,
+export const listAtoms = async (
+  db: SqliteExecutor,
   input: CorridorListInput,
-): { items: CorridorAtom[]; next_cursor: string | null } => {
+): Promise<{ items: CorridorAtom[]; next_cursor: string | null }> => {
   const limit = Math.min(Math.max(input.limit ?? 30, 1), 100);
   const cursorMs = input.cursor ? Date.parse(input.cursor) : null;
   const query = input.q?.trim() ?? "";
@@ -59,8 +60,11 @@ export const listAtoms = (
     FROM corridor_atoms a
     WHERE a.root_id IS NULL AND a.deleted_at IS NULL`;
 
-  const run = (searchClause: string, searchParams: Array<string | number>): AtomRow[] => {
-    const params: Array<string | number | null> = [];
+  const run = async (
+    searchClause: string,
+    searchParams: Array<string | number>,
+  ): Promise<AtomRow[]> => {
+    const params: SqliteValue[] = [];
     let where = select;
     if (cursorMs !== null) {
       where += ` AND a.created_at < ?`;
@@ -72,14 +76,14 @@ export const listAtoms = (
     }
     where += ` ORDER BY a.created_at DESC LIMIT ?`;
     params.push(limit + 1);
-    return sql.exec<AtomRow>(where, ...params).toArray();
+    return db.all<AtomRow>(where, ...params);
   };
 
   let rows: AtomRow[] = [];
   if (query) {
     if (input.ftsVirtual && isFtsQueryUsable(query)) {
       try {
-        rows = run(
+        rows = await run(
           `a.id IN (
              SELECT COALESCE(c.root_id, c.id) FROM corridor_atoms c
               WHERE c.deleted_at IS NULL
@@ -93,7 +97,7 @@ export const listAtoms = (
     }
     if (rows.length === 0) {
       const like = `%${escapeLike(query)}%`;
-      rows = run(
+      rows = await run(
         `(a.content LIKE ? ESCAPE '\\' OR EXISTS (
             SELECT 1 FROM corridor_atoms r
              WHERE r.root_id = a.id AND r.deleted_at IS NULL AND r.content LIKE ? ESCAPE '\\'
@@ -102,7 +106,7 @@ export const listAtoms = (
       );
     }
   } else {
-    rows = run("", []);
+    rows = await run("", []);
   }
 
   const page = rows.slice(0, limit);
@@ -111,28 +115,26 @@ export const listAtoms = (
   return { items: page.map(mapAtom), next_cursor: nextCursor };
 };
 
-export const getAtomRow = (sql: SqlStorage, id: string): AtomRow | null =>
-  sql.exec<AtomRow>(`SELECT * FROM corridor_atoms WHERE id = ?`, id).toArray()[0] ?? null;
+export const getAtomRow = async (db: SqliteExecutor, id: string): Promise<AtomRow | null> =>
+  (await db.get<AtomRow>(`SELECT * FROM corridor_atoms WHERE id = ?`, id)) ?? null;
 
-export const getRootAtom = (sql: SqlStorage, id: string): AtomRow | null =>
-  sql
-    .exec<AtomRow>(
-      `SELECT a.*,
-          (SELECT COUNT(*) FROM corridor_atoms r
-            WHERE r.root_id = a.id AND r.deleted_at IS NULL) AS reply_count
-        FROM corridor_atoms a
-        WHERE a.id = ? AND a.root_id IS NULL AND a.deleted_at IS NULL`,
-      id,
-    )
-    .toArray()[0] ?? null;
+export const getRootAtom = async (db: SqliteExecutor, id: string): Promise<AtomRow | null> =>
+  (await db.get<AtomRow>(
+    `SELECT a.*,
+        (SELECT COUNT(*) FROM corridor_atoms r
+          WHERE r.root_id = a.id AND r.deleted_at IS NULL) AS reply_count
+      FROM corridor_atoms a
+      WHERE a.id = ? AND a.root_id IS NULL AND a.deleted_at IS NULL`,
+    id,
+  )) ?? null;
 
-export const createAtom = (
-  sql: SqlStorage,
+export const createAtom = async (
+  db: SqliteExecutor,
   input: { content: string; imageR2Key?: string },
   now: number,
-): CorridorAtom => {
+): Promise<CorridorAtom> => {
   const id = newId("atom");
-  sql.exec(
+  await db.run(
     `INSERT INTO corridor_atoms
       (id, root_id, content, image_r2_key, handed_off_at, deleted_at, created_at, updated_at)
      VALUES (?, NULL, ?, ?, NULL, NULL, ?, ?)`,
@@ -142,19 +144,19 @@ export const createAtom = (
     now,
     now,
   );
-  upsertFts(sql, id, input.content);
-  return mapAtom(getRootAtom(sql, id)!);
+  await upsertFts(db, id, input.content);
+  return mapAtom((await getRootAtom(db, id))!);
 };
 
-export const createReply = (
-  sql: SqlStorage,
+export const createReply = async (
+  db: SqliteExecutor,
   rootId: string,
   input: { content: string; imageR2Key?: string },
   now: number,
-): CorridorAtom | null => {
-  if (!getRootAtom(sql, rootId)) return null;
+): Promise<CorridorAtom | null> => {
+  if (!(await getRootAtom(db, rootId))) return null;
   const id = newId("atom");
-  sql.exec(
+  await db.run(
     `INSERT INTO corridor_atoms
       (id, root_id, content, image_r2_key, handed_off_at, deleted_at, created_at, updated_at)
      VALUES (?, ?, ?, ?, NULL, NULL, ?, ?)`,
@@ -165,66 +167,82 @@ export const createReply = (
     now,
     now,
   );
-  upsertFts(sql, id, input.content);
-  const row = sql.exec<AtomRow>(`SELECT * FROM corridor_atoms WHERE id = ?`, id).toArray()[0]!;
+  await upsertFts(db, id, input.content);
+  const row = (await db.get<AtomRow>(`SELECT * FROM corridor_atoms WHERE id = ?`, id))!;
   return mapAtom(row);
 };
 
-export const updateAtom = (
-  sql: SqlStorage,
+export const updateAtom = async (
+  db: SqliteExecutor,
   id: string,
   content: string,
   now: number,
-): CorridorAtom | null => {
-  const row = getAtomRow(sql, id);
+): Promise<CorridorAtom | null> => {
+  const row = await getAtomRow(db, id);
   if (!row || row.deleted_at !== null) return null;
-  sql.exec(`UPDATE corridor_atoms SET content = ?, updated_at = ? WHERE id = ?`, content, now, id);
-  upsertFts(sql, id, content);
-  const updated = getRootAtom(sql, id);
+  await db.run(
+    `UPDATE corridor_atoms SET content = ?, updated_at = ? WHERE id = ?`,
+    content,
+    now,
+    id,
+  );
+  await upsertFts(db, id, content);
+  const updated = await getRootAtom(db, id);
   if (updated) return mapAtom(updated);
-  return mapAtom(getAtomRow(sql, id)!);
+  return mapAtom((await getAtomRow(db, id))!);
 };
 
-export const deleteAtom = (sql: SqlStorage, id: string, now: number): boolean => {
-  const row = getAtomRow(sql, id);
+export const deleteAtom = async (
+  db: SqliteExecutor,
+  id: string,
+  now: number,
+): Promise<boolean> => {
+  const row = await getAtomRow(db, id);
   if (!row || row.deleted_at !== null) return false;
   if (row.root_id === null) {
-    const replies = sql
-      .exec<{ id: string }>(
-        `SELECT id FROM corridor_atoms WHERE root_id = ? AND deleted_at IS NULL`,
-        id,
-      )
-      .toArray();
-    sql.exec(
+    const replies = await db.all<{ id: string }>(
+      `SELECT id FROM corridor_atoms WHERE root_id = ? AND deleted_at IS NULL`,
+      id,
+    );
+    await db.run(
       `UPDATE corridor_atoms SET deleted_at = ?, updated_at = ? WHERE root_id = ? AND deleted_at IS NULL`,
       now,
       now,
       id,
     );
-    for (const reply of replies) removeFts(sql, reply.id);
+    for (const reply of replies) await removeFts(db, reply.id);
   }
-  sql.exec(`UPDATE corridor_atoms SET deleted_at = ?, updated_at = ? WHERE id = ?`, now, now, id);
-  removeFts(sql, id);
+  await db.run(
+    `UPDATE corridor_atoms SET deleted_at = ?, updated_at = ? WHERE id = ?`,
+    now,
+    now,
+    id,
+  );
+  await removeFts(db, id);
   return true;
 };
 
-export const getThread = (sql: SqlStorage, rootId: string): CorridorThread | null => {
-  const root = getRootAtom(sql, rootId);
+export const getThread = async (
+  db: SqliteExecutor,
+  rootId: string,
+): Promise<CorridorThread | null> => {
+  const root = await getRootAtom(db, rootId);
   if (!root) return null;
-  const replies = sql
-    .exec<AtomRow>(
-      `SELECT * FROM corridor_atoms
-        WHERE root_id = ? AND deleted_at IS NULL ORDER BY created_at ASC`,
-      rootId,
-    )
-    .toArray()
-    .map(mapAtom);
-  return { root: mapAtom(root), replies };
+  const replies = await db.all<AtomRow>(
+    `SELECT * FROM corridor_atoms
+      WHERE root_id = ? AND deleted_at IS NULL ORDER BY created_at ASC`,
+    rootId,
+  );
+  return { root: mapAtom(root), replies: replies.map(mapAtom) };
 };
 
-export const markHandedOff = (sql: SqlStorage, rootIds: string[], now: number): void => {
+export const markHandedOff = async (
+  db: SqliteExecutor,
+  rootIds: string[],
+  now: number,
+): Promise<void> => {
   for (const id of rootIds) {
-    sql.exec(
+    await db.run(
       `UPDATE corridor_atoms SET handed_off_at = ?, updated_at = ? WHERE id = ? AND root_id IS NULL`,
       now,
       now,
@@ -246,10 +264,13 @@ export interface HandoffBundleItem {
   neighbors: NeighborSlice[];
 }
 
-export const getHandoffBundle = (sql: SqlStorage, rootIds: string[]): HandoffBundleItem[] => {
+export const getHandoffBundle = async (
+  db: SqliteExecutor,
+  rootIds: string[],
+): Promise<HandoffBundleItem[]> => {
   const bundles: HandoffBundleItem[] = [];
   for (const rootId of rootIds) {
-    const thread = getThread(sql, rootId);
+    const thread = await getThread(db, rootId);
     if (!thread) continue;
     const start = Date.parse(thread.root.created_at) - 2 * 60 * 60 * 1000;
     const lastReply = thread.replies.at(-1);
@@ -257,15 +278,15 @@ export const getHandoffBundle = (sql: SqlStorage, rootIds: string[]): HandoffBun
       (lastReply ? Date.parse(lastReply.created_at) : Date.parse(thread.root.created_at)) +
       2 * 60 * 60 * 1000;
     const excluded = new Set([rootId, ...thread.replies.map((reply) => reply.id)]);
-    const rows = sql
-      .exec<AtomRow>(
+    const rows = (
+      await db.all<AtomRow>(
         `SELECT * FROM corridor_atoms
           WHERE deleted_at IS NULL AND created_at BETWEEN ? AND ?
           ORDER BY created_at ASC LIMIT 80`,
         start,
         end,
       )
-      .toArray()
+    )
       .filter((row) => !excluded.has(row.id))
       .slice(0, 24);
     bundles.push({
@@ -282,14 +303,17 @@ export const getHandoffBundle = (sql: SqlStorage, rootIds: string[]): HandoffBun
   return bundles;
 };
 
-export const corridorAtomsSince = (sql: SqlStorage, sinceMs: number, limit = 120): CorridorAtom[] =>
-  sql
-    .exec<AtomRow>(
-      `SELECT * FROM corridor_atoms
-        WHERE deleted_at IS NULL AND created_at > ?
-        ORDER BY created_at ASC LIMIT ?`,
-      sinceMs,
-      limit,
-    )
-    .toArray()
-    .map(mapAtom);
+export const corridorAtomsSince = async (
+  db: SqliteExecutor,
+  sinceMs: number,
+  limit = 120,
+): Promise<CorridorAtom[]> => {
+  const rows = await db.all<AtomRow>(
+    `SELECT * FROM corridor_atoms
+      WHERE deleted_at IS NULL AND created_at > ?
+      ORDER BY created_at ASC LIMIT ?`,
+    sinceMs,
+    limit,
+  );
+  return rows.map(mapAtom);
+};

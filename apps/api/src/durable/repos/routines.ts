@@ -1,8 +1,9 @@
 import type { Routine, RoutineStatus, TimerRecord } from "@shiguang/shared";
 import { newId, toIso } from "@shiguang/shared";
 import { nextRunAt } from "../../lib/cron";
+import type { SqliteExecutor } from "../sqlite";
 
-interface RoutineRow extends Record<string, SqlStorageValue> {
+interface RoutineRow {
   id: string;
   title: string;
   prompt: string;
@@ -16,7 +17,7 @@ interface RoutineRow extends Record<string, SqlStorageValue> {
   updated_at: number;
 }
 
-interface TimerRow extends Record<string, SqlStorageValue> {
+export interface TimerRow {
   id: string;
   kind: "follow_up" | "schedule";
   session_id: string | null;
@@ -72,16 +73,18 @@ export const earliestRunAt = (crons: string[], from: Date, timezone: string): nu
   return candidates.length > 0 ? Math.min(...candidates) : null;
 };
 
-export const listRoutines = (sql: SqlStorage): Routine[] =>
-  sql.exec<RoutineRow>(`SELECT * FROM routines ORDER BY created_at DESC`).toArray().map(mapRoutine);
+export const listRoutines = async (db: SqliteExecutor): Promise<Routine[]> => {
+  const rows = await db.all<RoutineRow>(`SELECT * FROM routines ORDER BY created_at DESC`);
+  return rows.map(mapRoutine);
+};
 
-export const getRoutine = (sql: SqlStorage, id: string): Routine | null => {
-  const row = sql.exec<RoutineRow>(`SELECT * FROM routines WHERE id = ?`, id).toArray()[0];
+export const getRoutine = async (db: SqliteExecutor, id: string): Promise<Routine | null> => {
+  const row = await db.get<RoutineRow>(`SELECT * FROM routines WHERE id = ?`, id);
   return row ? mapRoutine(row) : null;
 };
 
-export const createRoutine = (
-  sql: SqlStorage,
+export const createRoutine = async (
+  db: SqliteExecutor,
   input: {
     title: string;
     prompt: string;
@@ -91,10 +94,10 @@ export const createRoutine = (
     once?: boolean;
   },
   now: number,
-): Routine => {
+): Promise<Routine> => {
   const next = earliestRunAt(input.crons, new Date(now), input.timezone);
   const id = newId("routine");
-  sql.exec(
+  await db.run(
     `INSERT INTO routines
       (id, title, prompt, crons_json, times_json, timezone, status, once, next_run_at, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
@@ -109,11 +112,11 @@ export const createRoutine = (
     now,
     now,
   );
-  return getRoutine(sql, id)!;
+  return (await getRoutine(db, id))!;
 };
 
-export const updateRoutine = (
-  sql: SqlStorage,
+export const updateRoutine = async (
+  db: SqliteExecutor,
   id: string,
   input: {
     title?: string;
@@ -125,15 +128,15 @@ export const updateRoutine = (
     once?: boolean;
   },
   now: number,
-): Routine | null => {
-  const existing = getRoutine(sql, id);
+): Promise<Routine | null> => {
+  const existing = await getRoutine(db, id);
   if (!existing) return null;
   const crons = input.crons ?? existing.crons;
   const times = input.times ?? existing.times;
   const timezone = input.timezone ?? existing.timezone;
   const status = input.status ?? existing.status;
   const next = status === "active" ? earliestRunAt(crons, new Date(now), timezone) : null;
-  sql.exec(
+  await db.run(
     `UPDATE routines
         SET title = ?, prompt = ?, crons_json = ?, times_json = ?, timezone = ?,
             status = ?, once = ?, next_run_at = ?, updated_at = ?
@@ -149,14 +152,18 @@ export const updateRoutine = (
     now,
     id,
   );
-  return getRoutine(sql, id);
+  return getRoutine(db, id);
 };
 
-export const deleteRoutine = (sql: SqlStorage, id: string, now: number): boolean => {
-  const existing = getRoutine(sql, id);
+export const deleteRoutine = async (
+  db: SqliteExecutor,
+  id: string,
+  now: number,
+): Promise<boolean> => {
+  const existing = await getRoutine(db, id);
   if (!existing) return false;
-  sql.exec(`DELETE FROM routines WHERE id = ?`, id);
-  sql.exec(
+  await db.run(`DELETE FROM routines WHERE id = ?`, id);
+  await db.run(
     `UPDATE timers SET status = 'cancelled', updated_at = ? WHERE routine_id = ? AND status = 'pending'`,
     now,
     id,
@@ -164,53 +171,56 @@ export const deleteRoutine = (sql: SqlStorage, id: string, now: number): boolean
   return true;
 };
 
-export const routinesDue = (sql: SqlStorage, now: number): Routine[] =>
-  sql
-    .exec<RoutineRow>(
-      `SELECT * FROM routines
-        WHERE status = 'active' AND next_run_at IS NOT NULL AND next_run_at <= ?
-        ORDER BY next_run_at ASC`,
-      now,
-    )
-    .toArray()
-    .map(mapRoutine);
+export const routinesDue = async (db: SqliteExecutor, now: number): Promise<Routine[]> => {
+  const rows = await db.all<RoutineRow>(
+    `SELECT * FROM routines
+      WHERE status = 'active' AND next_run_at IS NOT NULL AND next_run_at <= ?
+      ORDER BY next_run_at ASC`,
+    now,
+  );
+  return rows.map(mapRoutine);
+};
 
-export const markRoutineScheduled = (
-  sql: SqlStorage,
+export const markRoutineScheduled = async (
+  db: SqliteExecutor,
   id: string,
   next: number | null,
   now: number,
-): void => {
-  sql.exec(`UPDATE routines SET next_run_at = ?, updated_at = ? WHERE id = ?`, next, now, id);
+): Promise<void> => {
+  await db.run(`UPDATE routines SET next_run_at = ?, updated_at = ? WHERE id = ?`, next, now, id);
 };
 
 /** A one-shot routine stops existing once it has fired. */
-export const markRoutineEnded = (sql: SqlStorage, id: string, now: number): void => {
-  sql.exec(
+export const markRoutineEnded = async (
+  db: SqliteExecutor,
+  id: string,
+  now: number,
+): Promise<void> => {
+  await db.run(
     `UPDATE routines SET status = 'ended', next_run_at = NULL, updated_at = ? WHERE id = ?`,
     now,
     id,
   );
 };
 
-export const nextRoutineRunAt = (sql: SqlStorage): number | null =>
-  sql
-    .exec<{ next: number | null }>(
-      `SELECT MIN(next_run_at) AS next FROM routines WHERE status = 'active' AND next_run_at IS NOT NULL`,
-    )
-    .toArray()[0]?.next ?? null;
+export const nextRoutineRunAt = async (db: SqliteExecutor): Promise<number | null> => {
+  const row = await db.get<{ next: number | null }>(
+    `SELECT MIN(next_run_at) AS next FROM routines WHERE status = 'active' AND next_run_at IS NOT NULL`,
+  );
+  return row?.next ?? null;
+};
 
 /* ------------------------------------------------------------------ */
 /* Timers                                                              */
 /* ------------------------------------------------------------------ */
 
-export const createFollowUpTimer = (
-  sql: SqlStorage,
+export const createFollowUpTimer = async (
+  db: SqliteExecutor,
   input: { dueAt: number; note: string; sessionId?: string | null },
   now: number,
-): TimerRecord => {
+): Promise<TimerRecord> => {
   const id = newId("timer");
-  sql.exec(
+  await db.run(
     `INSERT INTO timers
       (id, kind, session_id, routine_id, due_at, status, note, payload_json, created_at, updated_at)
      VALUES (?, 'follow_up', ?, NULL, ?, 'pending', ?, '{}', ?, ?)`,
@@ -221,33 +231,37 @@ export const createFollowUpTimer = (
     now,
     now,
   );
-  return mapTimer(sql.exec<TimerRow>(`SELECT * FROM timers WHERE id = ?`, id).toArray()[0]!);
+  return mapTimer((await db.get<TimerRow>(`SELECT * FROM timers WHERE id = ?`, id))!);
 };
 
-export const dueTimers = (sql: SqlStorage, now: number): TimerRow[] =>
-  sql
-    .exec<TimerRow>(
-      `SELECT * FROM timers WHERE status = 'pending' AND due_at <= ? ORDER BY due_at ASC`,
-      now,
-    )
-    .toArray();
+export const dueTimers = async (db: SqliteExecutor, now: number): Promise<TimerRow[]> =>
+  db.all<TimerRow>(
+    `SELECT * FROM timers WHERE status = 'pending' AND due_at <= ? ORDER BY due_at ASC`,
+    now,
+  );
 
-export const markTimerDone = (sql: SqlStorage, id: string, now: number): void => {
-  sql.exec(`UPDATE timers SET status = 'done', updated_at = ? WHERE id = ?`, now, id);
+export const markTimerDone = async (
+  db: SqliteExecutor,
+  id: string,
+  now: number,
+): Promise<void> => {
+  await db.run(`UPDATE timers SET status = 'done', updated_at = ? WHERE id = ?`, now, id);
 };
 
-export const listActiveTimers = (sql: SqlStorage, limit = 20): TimerRecord[] =>
-  sql
-    .exec<TimerRow>(
-      `SELECT * FROM timers WHERE status = 'pending' ORDER BY due_at ASC LIMIT ?`,
-      limit,
-    )
-    .toArray()
-    .map(mapTimer);
+export const listActiveTimers = async (
+  db: SqliteExecutor,
+  limit = 20,
+): Promise<TimerRecord[]> => {
+  const rows = await db.all<TimerRow>(
+    `SELECT * FROM timers WHERE status = 'pending' ORDER BY due_at ASC LIMIT ?`,
+    limit,
+  );
+  return rows.map(mapTimer);
+};
 
-export const nextTimerAt = (sql: SqlStorage): number | null =>
-  sql
-    .exec<{ next: number | null }>(
-      `SELECT MIN(due_at) AS next FROM timers WHERE status = 'pending'`,
-    )
-    .toArray()[0]?.next ?? null;
+export const nextTimerAt = async (db: SqliteExecutor): Promise<number | null> => {
+  const row = await db.get<{ next: number | null }>(
+    `SELECT MIN(due_at) AS next FROM timers WHERE status = 'pending'`,
+  );
+  return row?.next ?? null;
+};

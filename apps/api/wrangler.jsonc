@@ -32,20 +32,6 @@
       "bucket_name": "shiguang-media",
     },
   ],
-  // Cloudflare Workflows require the Workers Paid plan. On the Free plan,
-  // remove this block and set USE_WORKFLOWS=false to run tasks inline in the DO.
-  "workflows": [
-    {
-      "name": "shiguang-task",
-      "binding": "TASK_WORKFLOW",
-      "class_name": "TaskWorkflow",
-    },
-    {
-      "name": "shiguang-dreaming",
-      "binding": "DREAMING_WORKFLOW",
-      "class_name": "DreamingWorkflow",
-    },
-  ],
   "assets": {
     "directory": "../web/dist",
     "binding": "ASSETS",

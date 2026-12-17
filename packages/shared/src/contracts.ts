@@ -653,6 +653,7 @@ export const runTraceSchema = z.object({
   session_id: idSchema,
   trigger_source: z.string(),
   batched_event_count: z.number().int().nonnegative(),
+  steps_count: z.number().int().nonnegative().optional(),
   duration_ms: z.number().int().nonnegative(),
   tokens_used: z.number().int().nonnegative(),
   outcome: runOutcomeSchema,
@@ -660,6 +661,16 @@ export const runTraceSchema = z.object({
   created_at: isoTimestampSchema,
 });
 export type RunTrace = z.infer<typeof runTraceSchema>;
+
+export const inspectorRuntimeTaskSchema = z.object({
+  task_id: z.number().int(),
+  conversation_id: z.number().int(),
+  session_id: idSchema.nullable(),
+  kind: z.string(),
+  status: z.enum(["pending", "running", "waiting", "sleeping", "completing", "terminal"]),
+  until: isoTimestampSchema.nullable(),
+});
+export type InspectorRuntimeTask = z.infer<typeof inspectorRuntimeTaskSchema>;
 
 export const dreamingDiffSchema = z.object({
   run_id: idSchema,
@@ -681,6 +692,7 @@ export const inspectorOverviewSchema = z.object({
   pending_approvals: z.array(approvalSummarySchema),
   run_traces: z.array(runTraceSchema),
   latest_dreaming_diffs: z.array(dreamingDiffSchema),
+  sleeping_tasks: z.array(inspectorRuntimeTaskSchema).optional(),
   stats: z.object({
     pending_events: z.number().int().nonnegative(),
     pending_outbox: z.number().int().nonnegative(),
