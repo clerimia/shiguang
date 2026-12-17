@@ -191,7 +191,11 @@ import {
 } from "./repos/settings";
 import { isFtsVirtual, migrate, seedDatabase } from "./schema";
 
-const IMAGE_KEY_PATTERN = /^media\/[A-Za-z0-9._-]+$/;
+import { IMAGE_KEY_PATTERN } from "../services/media";
+import type { SessionPayload } from "../lib/session";
+import { getRegistry } from "./household-registry";
+
+type SocketSession = SessionPayload & { careId?: string };
 
 const cronForTime = (time: string): string => {
   const [hour = "0", minute = "0"] = time.split(":");
@@ -241,6 +245,7 @@ export class UserHub extends DurableObject<Env> {
   private models!: ReturnType<typeof createShiguangModels>;
   private extension!: Extension;
   private ftsVirtual = false;
+  private allowExternalTools = false;
   private alarmQueue: Promise<void> = Promise.resolve();
   private clockOffsetMs = 0;
   private readonly handledFailures = new Set<number>();
@@ -271,6 +276,9 @@ export class UserHub extends DurableObject<Env> {
       }
 
       const piStorage = await SqliteStorage.open(this.db, { prefix: "pi_" });
+      this.allowExternalTools = await getRegistry(this.env).externalToolsEnabled(
+        this.ctx.id.toString(),
+      );
       this.models = createShiguangModels(this.env);
       this.extension = createShiguangExtension(this.createHost());
       const registry = createRegistry();
@@ -413,7 +421,9 @@ export class UserHub extends DurableObject<Env> {
       ...(settings.cost_tier ? { costTier: settings.cost_tier } : {}),
     });
     const modelRef: ModelRef = resolveModelRef(this.env, profile.model_tier);
-    const tools = toolsForSet(profile.tool_set, this.extension.tools ?? []);
+    const tools = toolsForSet(profile.tool_set, this.extension.tools ?? []).filter(
+      (tool) => this.allowExternalTools || tool.name !== "send_email",
+    );
     const maxTurns = maxTurnsFor(profile);
     return {
       profile,
@@ -461,7 +471,7 @@ export class UserHub extends DurableObject<Env> {
   /* Bootstrap & companion                                            */
   /* ---------------------------------------------------------------- */
 
-  async bootstrap(): Promise<Bootstrap> {
+  async bootstrap(): Promise<Pick<Bootstrap, "companion" | "needs_onboarding" | "server_time">> {
     await this.ready;
     const companion = await getCompanion(this.db);
     return {
@@ -685,8 +695,11 @@ export class UserHub extends DurableObject<Env> {
   }
 
   private assertImageKey(key: string | undefined): void {
-    if (key && !IMAGE_KEY_PATTERN.test(key)) {
-      throw new ApiError(400, "BAD_IMAGE_KEY", "图片引用不合法");
+    if (!key) return;
+    const memberId = IMAGE_KEY_PATTERN.exec(key)?.[1];
+    if (!memberId) throw new ApiError(400, "BAD_IMAGE_KEY", "图片引用不合法");
+    if (!this.env.USER_HUB.idFromName(memberId).equals(this.ctx.id)) {
+      throw new ApiError(403, "FORBIDDEN", "不能引用其他成员的图片");
     }
   }
 
@@ -1113,11 +1126,11 @@ export class UserHub extends DurableObject<Env> {
     return steps;
   }
 
-  async taskDetail(id: string): Promise<TaskDetail | null> {
+  async taskDetail(id: string, observer = false): Promise<TaskDetail | null> {
     await this.ready;
     const session = await getSession(this.db, id);
     if (!session || session.kind !== "task") return null;
-    await markTaskSeen(this.db, id, this.now());
+    if (!observer) await markTaskSeen(this.db, id, this.now());
     const task = (await getTask(this.db, id))!;
     const steps = await this.readTaskSteps(session.conversation_id, session.created_at);
     const messages = await listOutbox(this.db, `task:${id}`, null, 80);
@@ -1758,15 +1771,25 @@ export class UserHub extends DurableObject<Env> {
     if (upgrade?.toLowerCase() !== "websocket") {
       return new Response("ShiGuang UserHub", { status: 200 });
     }
+    const session = JSON.parse(
+      request.headers.get("X-Hub-Session") ?? "null",
+    ) as SocketSession | null;
+    if (
+      !session ||
+      !this.env.USER_HUB.idFromName(session.careId ?? session.sub).equals(this.ctx.id)
+    ) {
+      return new Response(null, { status: 403 });
+    }
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
     this.ctx.acceptWebSocket(server);
+    server.serializeAttachment(session);
     server.send(JSON.stringify({ type: "ping" } satisfies WsFrame));
     return new Response(null, { status: 101, webSocket: client });
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    if (typeof message !== "string") return;
+    if (typeof message !== "string" || !(await this.socketSession(ws))) return;
     try {
       const parsed = JSON.parse(message) as { type?: string };
       if (parsed.type === "ping") ws.send(JSON.stringify({ type: "ping" } satisfies WsFrame));
@@ -1783,17 +1806,35 @@ export class UserHub extends DurableObject<Env> {
     }
   }
 
-  private broadcast(frame: WsFrame): void {
+  // Hibernating sockets can outlive both a login and the member's consent.
+  private async socketSession(ws: WebSocket): Promise<SocketSession | null> {
+    const session = ws.deserializeAttachment() as SocketSession | null;
+    if (
+      session &&
+      session.exp > Date.now() &&
+      (await getRegistry(this.env).authorize(session.sub, session.ver, session.careId))
+    )
+      return session;
+    ws.close(4003, "Access revoked");
+    return null;
+  }
+
+  private async broadcast(frame: WsFrame): Promise<boolean> {
     const sockets = this.ctx.getWebSockets();
-    if (sockets.length === 0) return;
+    if (!sockets.length) return false;
     const serialized = JSON.stringify(frame);
+    let delivered = false;
     for (const socket of sockets) {
       try {
+        const session = await this.socketSession(socket);
+        if (!session) continue;
         socket.send(serialized);
+        if (!session.careId) delivered = true;
       } catch {
         continue;
       }
     }
+    return delivered;
   }
 
   /* ---------------------------------------------------------------- */
@@ -1951,8 +1992,7 @@ export class UserHub extends DurableObject<Env> {
       },
       this.now(),
     );
-    if (inserted && this.ctx.getWebSockets().length > 0) {
-      this.broadcast({ type: "outbox.message", message });
+    if (inserted && (await this.broadcast({ type: "outbox.message", message }))) {
       await markOutboxSent(this.db, [message.id]);
     }
     return message;
@@ -1963,7 +2003,7 @@ export class UserHub extends DurableObject<Env> {
     if (!task) return;
     const summary = task.conclusion?.summary ?? statusSummary(task.status);
     await updateTaskStatusParts(this.db, taskId, task.status, summary);
-    this.broadcast({ type: "task.status_update", task_id: taskId, status: task.status });
+    await this.broadcast({ type: "task.status_update", task_id: taskId, status: task.status });
   }
 
   /* ---------------------------------------------------------------- */
@@ -2230,7 +2270,7 @@ export class UserHub extends DurableObject<Env> {
       advanceDreamingWatermark: (now) => setSetting(this.db, "dreaming_watermark", now, now),
       notifyDreamingCompleted: async (sessionId) => {
         const revisions = await memoryRevisionsForRun(this.db, sessionId);
-        this.broadcast({
+        await this.broadcast({
           type: "dreaming.completed",
           run_id: sessionId,
           changed_files_count: revisions.length,
@@ -2240,5 +2280,5 @@ export class UserHub extends DurableObject<Env> {
   }
 }
 
-export const getHub = (env: Env): DurableObjectStub<UserHub> =>
-  env.USER_HUB.get(env.USER_HUB.idFromName("owner"));
+export const getHub = (env: Env, memberId: string): DurableObjectStub<UserHub> =>
+  env.USER_HUB.getByName(memberId);

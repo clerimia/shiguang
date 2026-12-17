@@ -3,6 +3,7 @@ import type { Env } from "./env";
 import { app } from "./http/app";
 
 export { UserHub };
+export { HouseholdRegistry } from "./durable/household-registry";
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {

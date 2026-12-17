@@ -1,0 +1,548 @@
+import { bootstrapSchema, type Member } from "@shiguang/shared";
+import {
+  env,
+  evictDurableObject,
+  listDurableObjectIds,
+  reset,
+  runInDurableObject,
+} from "cloudflare:test";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { getHub } from "../src/durable/user-hub";
+import type { Env } from "../src/env";
+import { app } from "../src/http/app";
+import { base64UrlEncode } from "../src/lib/crypto";
+import { issueSessionToken, SESSION_COOKIE, verifySessionToken } from "../src/lib/session";
+
+const bindings = env as unknown as Env;
+const adminEmail = "admin@example.test";
+const familyEmail = "family@example.test";
+const issuer = "https://tenant.example.test/";
+const code = "012345";
+const encode = (value: unknown) => base64UrlEncode(new TextEncoder().encode(JSON.stringify(value)));
+
+// Only the Auth0 boundary is mocked. The gateway still verifies real RS256 signatures.
+async function mockAuth0(overrides: Record<string, unknown> = {}, invalidSignature = false) {
+  const algorithm = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" };
+  const keys = (await crypto.subtle.generateKey(
+    { ...algorithm, modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]) },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair;
+  const publicKey = await crypto.subtle.exportKey("jwk", keys.publicKey);
+  const calls: { path: string; headers: Headers; body: Record<string, string> }[] = [];
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (!url.startsWith(issuer)) throw new Error("Unexpected origin");
+    const body = JSON.parse(String(init.body ?? "{}"));
+    delete body.client_secret;
+    calls.push({ path, headers: new Headers(init.headers), body });
+    if (path === "/passwordless/start") return Response.json({});
+    if (path === "/.well-known/jwks.json")
+      return Response.json({ keys: [{ ...publicKey, kid: "local" }] });
+    if (path !== "/oauth/token" || body.otp !== code) return new Response(null, { status: 400 });
+    const now = Math.floor(Date.now() / 1000);
+    const claims = {
+      iss: issuer,
+      aud: "client",
+      iat: now,
+      exp: now + 600,
+      email: body.username,
+      email_verified: true,
+      ...overrides,
+    };
+    const content = `${encode({ alg: "RS256", kid: "local" })}.${encode(claims)}`;
+    const sig = new Uint8Array(
+      await crypto.subtle.sign(algorithm, keys.privateKey, new TextEncoder().encode(content)),
+    );
+    if (invalidSignature) sig[0] = sig[0]! ^ 1;
+    return Response.json({ id_token: `${content}.${base64UrlEncode(sig)}` });
+  });
+  return calls;
+}
+
+function request(
+  path: string,
+  cookie = "",
+  method = "GET",
+  data?: unknown,
+  headers: Record<string, string> = {},
+  mode: Env["AUTH_MODE"] = "auth0",
+) {
+  const form = data instanceof FormData;
+  return app.request(
+    `https://shiguang.test${path}`,
+    {
+      method,
+      headers: {
+        cookie,
+        ...(!form && data ? { "content-type": "application/json" } : {}),
+        ...headers,
+      },
+      body: form ? data : JSON.stringify(data),
+    },
+    {
+      ...bindings,
+      AUTH_MODE: mode,
+      ADMIN_EMAIL: adminEmail,
+      AUTH0_DOMAIN: new URL(issuer).hostname,
+      AUTH0_CLIENT_ID: "client",
+      AUTH0_CLIENT_SECRET: crypto.randomUUID(),
+    },
+  );
+}
+const verify = (email: string) => request("/api/auth/email/verify", "", "POST", { email, code });
+function cookieOf(response: Response) {
+  expect(response.status).toBe(200);
+  const cookie = response.headers.get("set-cookie")?.split(";")[0];
+  expect(cookie).toBeTruthy();
+  return cookie!;
+}
+async function bootstrap(cookie: string) {
+  const response = await request("/api/bootstrap", cookie);
+  expect(response.status).toBe(200);
+  return bootstrapSchema.parse(await response.json());
+}
+async function invite(admin: string, email = familyEmail) {
+  const response = await request("/api/household/invite", admin, "POST", { email });
+  expect(response.status).toBe(201);
+  return response.json<{ member: Member; invite_url: string }>();
+}
+async function household() {
+  await mockAuth0();
+  const admin = cookieOf(await verify(adminEmail));
+  const { member } = await invite(admin);
+  const user = cookieOf(await verify(familyEmail));
+  return { admin, user, id: member.id, care: { "X-Care-Member": member.id } };
+}
+
+// Miniflare can retain IDs from earlier cases even after reset clears their storage.
+const hubIds = async () => (await listDurableObjectIds(bindings.USER_HUB)).map(String).sort();
+let initialHubs: string[];
+beforeEach(async () => {
+  await reset();
+  initialHubs = await hubIds();
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+it("rejects unknown emails before contacting Auth0 or allocating a UserHub", async () => {
+  const external = vi.fn();
+  vi.stubGlobal("fetch", external);
+  expect(await (await request("/api/auth/config")).json()).toMatchObject({
+    auth_mode: "email_otp",
+    household_name: "拾光",
+  });
+  for (const action of ["start", "verify"]) {
+    const response = await request(`/api/auth/email/${action}`, "", "POST", {
+      email: familyEmail,
+      code,
+    });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({
+      error: { message: "该邮箱尚未加入家庭，请联系管理员" },
+    });
+  }
+  expect(external).not.toHaveBeenCalled();
+  expect(await hubIds()).toEqual(initialHubs);
+});
+
+it("starts in solo mode and activates an invite using the Auth0 passwordless grant", async () => {
+  const calls = await mockAuth0();
+  const admin = cookieOf(await verify(adminEmail));
+  expect(await bootstrap(admin)).toMatchObject({
+    deployment_mode: "solo",
+    me: { role: "admin", ui_density: "standard" },
+  });
+  const { member, invite_url } = await invite(admin);
+  expect(invite_url).toBe(`/login?email=${encodeURIComponent(familyEmail)}`);
+  expect(member).toMatchObject({
+    role: "member",
+    status: "invited",
+    ui_density: "simple",
+    font_scale: "large",
+    care_visible: true,
+    allow_external_tools: false,
+  });
+  expect(member).not.toHaveProperty("session_version");
+  expect(await bootstrap(admin)).toMatchObject({
+    deployment_mode: "household",
+    members: [{ role: "admin" }, member],
+  });
+  expect(
+    (await request("/api/household/invite", admin, "POST", { email: familyEmail.toUpperCase() }))
+      .status,
+  ).toBe(409);
+  expect((await request(`/api/bootstrap?as_member=${member.id}`, admin)).status).toBe(403);
+  calls.length = 0;
+  const start = await request(
+    "/api/auth/email/start",
+    "",
+    "POST",
+    { email: familyEmail.toUpperCase() },
+    { "CF-Connecting-IP": "192.0.2.1" },
+  );
+  expect(start.status).toBe(200);
+  expect(calls[0]?.headers.get("auth0-forwarded-for")).toBe("192.0.2.1");
+  expect(calls[0]?.headers.get("x-request-language")).toBe("zh-CN");
+  expect(calls[0]?.body).toMatchObject({ connection: "email", send: "code", email: familyEmail });
+  const login = await verify(familyEmail);
+  const cookie = cookieOf(login);
+  for (const attribute of ["HttpOnly", "Secure", "SameSite=Lax", "Max-Age=7776000"])
+    expect(login.headers.get("set-cookie")?.includes(attribute)).toBe(true);
+  expect(calls.map((c) => c.path)).toEqual([
+    "/passwordless/start",
+    "/oauth/token",
+    "/.well-known/jwks.json",
+  ]);
+  expect(calls[1]?.body).toMatchObject({
+    grant_type: "http://auth0.com/oauth/grant-type/passwordless/otp",
+    realm: "email",
+    username: familyEmail,
+    otp: code,
+  });
+  const state = await bootstrap(cookie);
+  expect(state.me).toMatchObject({ id: member.id, status: "active" });
+  expect(state).not.toHaveProperty("members");
+  expect((await request("/api/bootstrap", cookie)).headers.has("set-cookie")).toBe(false);
+  const secret = bindings.SESSION_SECRET!;
+  const session = await verifySessionToken(cookie.split("=")[1], secret);
+  expect(session?.sub).toBe(member.id);
+  expect(session!.exp - session!.iat).toBe(90 * 86400000);
+  const aged = await issueSessionToken(secret, member.id, session!.ver, Date.now() - 2 * 86400000);
+  const renewed = cookieOf(await request("/api/bootstrap", `${SESSION_COOKIE}=${aged}`));
+  const fresh = await verifySessionToken(renewed.split("=")[1], secret);
+  expect(fresh!.iat).toBeGreaterThanOrEqual(session!.iat);
+  expect((await request(`/api/household/members/${member.id}/revoke`, admin, "POST")).status).toBe(
+    200,
+  );
+  for (const old of [cookie, renewed])
+    expect((await request("/api/bootstrap", old)).status).toBe(401);
+});
+
+it("validates OTP syntax, claims, and signature before activating a login", async () => {
+  const claims: Record<string, unknown> = {};
+  const calls = await mockAuth0(claims);
+  expect(
+    (await request("/api/auth/email/verify", "", "POST", { email: adminEmail, code: "dddddd" }))
+      .status,
+  ).toBe(400);
+  expect(calls).toHaveLength(0);
+  for (const invalid of [
+    { iss: "other" },
+    { aud: "other" },
+    { aud: ["client", "other"] },
+    { exp: 1 },
+    { iat: 1 },
+    { email_verified: false },
+    { email: familyEmail },
+  ]) {
+    Object.assign(claims, invalid);
+    const response = await verify(adminEmail);
+    expect(response.status).toBe(401);
+    expect(response.headers.has("set-cookie")).toBe(false);
+    for (const key of Object.keys(invalid)) delete claims[key];
+  }
+  await mockAuth0({}, true);
+  expect((await verify(adminEmail)).status).toBe(401);
+  expect(await hubIds()).toEqual(initialHubs);
+});
+
+it.each(["passcode", "mock"] as const)(
+  "%s keeps local login and invalidates all sessions at logout",
+  async (mode) => {
+    const login = (passcode: string) =>
+      request("/api/auth/login", "", "POST", { passcode }, {}, mode);
+    expect((await login("incorrect")).status).toBe(401);
+    const first = cookieOf(await login(bindings.APP_PASSCODE!));
+    const second = cookieOf(await login(bindings.APP_PASSCODE!));
+    expect((await request("/api/auth/logout", first, "POST", undefined, {}, mode)).status).toBe(
+      200,
+    );
+    expect((await request("/api/bootstrap", second, "GET", undefined, {}, mode)).status).toBe(401);
+  },
+);
+
+it("disabling and restoring a member never restores prior sessions", async () => {
+  const { admin, user, id } = await household();
+  const update = (data: unknown) => request(`/api/household/members/${id}`, admin, "PATCH", data);
+  expect(
+    await (
+      await update({ display_name: "家人", daily_token_limit: 500, status: "disabled" })
+    ).json(),
+  ).toMatchObject({ display_name: "家人", daily_token_limit: 500, status: "disabled" });
+  expect((await verify(familyEmail)).status).toBe(403);
+  expect((await request(`/api/bootstrap?as_member=${id}`, admin)).status).toBe(403);
+  expect((await update({ status: "active" })).status).toBe(200);
+  expect((await request("/api/bootstrap", user)).status).toBe(401);
+  expect((await bootstrap(cookieOf(await verify(familyEmail)))).me.id).toBe(id);
+});
+
+it("maps provider throttling and outages without returning provider responses", async () => {
+  for (const [status, expected] of [
+    [429, 429],
+    [503, 502],
+  ] as const) {
+    vi.stubGlobal("fetch", async () => new Response("provider detail", { status }));
+    const result = await request("/api/auth/email/start", "", "POST", { email: adminEmail });
+    expect(result.status).toBe(expected);
+    expect(await result.text()).not.toContain("provider detail");
+  }
+});
+
+const atoms = "/api/corridor/atoms";
+const memory = "/api/memories/file?path=MEMORY.md";
+const chat = "/api/chat/history";
+const tasks = "/api/tasks";
+async function readText(path: string, cookie: string, headers: Record<string, string> = {}) {
+  const response = await request(path, cookie, "GET", undefined, headers);
+  expect(response.status, path).toBe(200);
+  return response.text();
+}
+
+it("isolates two members and lets an observer read without marking a task seen", async () => {
+  const { admin, user, id, care } = await household();
+  const email = "second@example.test";
+  const second = await invite(admin, email);
+  const other = cookieOf(await verify(email));
+  expect(getHub(bindings, id).id.equals(getHub(bindings, second.member.id).id)).toBe(false);
+  for (const [cookie, marker] of [
+    [user, "first-entry"],
+    [other, "second-entry"],
+  ] as const) {
+    expect((await request(atoms, cookie, "POST", { content: marker })).status).toBe(201);
+    const file = await (await request(memory, cookie)).json<{ version: number }>();
+    expect(
+      (
+        await request("/api/memories/file", cookie, "PUT", {
+          path: "MEMORY.md",
+          content_md: marker,
+          expected_version: file.version,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await request("/api/chat/send", cookie, "POST", {
+          text: marker,
+          client_event_id: crypto.randomUUID(),
+        })
+      ).status,
+    ).toBe(202);
+    expect((await request(tasks, cookie, "POST", { title: marker, prompt: marker })).status).toBe(
+      201,
+    );
+  }
+  for (const path of [atoms, memory, chat, tasks]) {
+    const first = await readText(path, user);
+    expect(first, path).toContain("first-entry");
+    expect(first, path).not.toContain("second-entry");
+    const next = await readText(path, other);
+    expect(next, path).toContain("second-entry");
+    expect(next, path).not.toContain("first-entry");
+    expect(await readText(path, admin, care)).toContain("first-entry");
+    expect(
+      await readText(`${path}${path.includes("?") ? "&" : "?"}as_member=${id}`, admin),
+    ).toContain("first-entry");
+  }
+  const firstTask = async () =>
+    (
+      await (
+        await request(tasks, user)
+      ).json<{ tasks: { id: string; has_unseen_result: boolean }[] }>()
+    ).tasks[0]!;
+  await vi.waitFor(async () => expect((await firstTask()).has_unseen_result).toBe(true), {
+    timeout: 4000,
+  });
+  const path = `${tasks}/${(await firstTask()).id}`;
+  expect((await request(path, other)).status).toBe(404);
+  expect(await readText(path, admin, care)).toContain("first-entry");
+  expect((await firstTask()).has_unseen_result).toBe(true);
+  await readText(path, user);
+  expect((await firstTask()).has_unseen_result).toBe(false);
+  expect((await request(`/api/bootstrap?as_member=${id}`, other)).status).toBe(403);
+}, 15000);
+
+it("enforces member prefixes for R2 downloads, records and replies", async () => {
+  const { admin, user, id, care } = await household();
+  const email = "second@example.test";
+  await invite(admin, email);
+  const other = cookieOf(await verify(email));
+  const form = new FormData();
+  form.set("file", new File(["test-image"], "image.png", { type: "image/png" }));
+  const upload = await request("/api/media/upload", user, "POST", form);
+  expect(upload.status).toBe(201);
+  const { r2_key, url } = await upload.json<{ r2_key: string; url: string }>();
+  expect(r2_key.startsWith(`media/${id}/`)).toBe(true);
+  for (const [cookie, headers] of [
+    [user, {}],
+    [admin, care],
+  ] as const) {
+    const response = await request(url, cookie, "GET", undefined, headers);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("image/png");
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(
+      new TextEncoder().encode("test-image"),
+    );
+  }
+  expect((await request(url, other)).status).toBe(403);
+  expect((await request(url, admin)).status).toBe(403);
+  expect((await request(url.replace(`${id}/`, ""), user)).status).toBe(400);
+  const image = { image_r2_key: r2_key };
+  expect((await request(atoms, user, "POST", image)).status).toBe(201);
+  const root = await (
+    await request(atoms, other, "POST", { content: "thread" })
+  ).json<{ id: string }>();
+  for (const path of [atoms, `${atoms}/${root.id}/replies`])
+    expect((await request(path, other, "POST", image)).status).toBe(403);
+});
+
+it("restricts care writes to delegated settings and routines and honors opt-out immediately", async () => {
+  const { admin, user, id, care } = await household();
+  const adminId = (await bootstrap(admin)).me.id;
+  expect((await request(`/api/bootstrap?as_member=${adminId}`, admin)).status).toBe(403);
+  expect(
+    (await request(`/api/bootstrap?as_member=${adminId}`, admin, "GET", undefined, care)).status,
+  ).toBe(403);
+  expect(
+    (await request(`/api/household/members/${adminId}`, admin, "PATCH", { status: "disabled" }))
+      .status,
+  ).toBe(403);
+  for (const [method, path] of [
+    ["GET", "/api/inspector/overview"],
+    ["GET", "/api/household/members"],
+    ["PUT", "/api/profile"],
+    ["POST", "/api/household/invite"],
+  ] as const) {
+    expect((await request(path, user, method)).status, path).toBe(403);
+  }
+  for (const [method, path] of [
+    ["POST", "/api/chat/send"],
+    ["POST", atoms],
+    ["DELETE", `${atoms}/item`],
+    ["PUT", memory],
+    ["POST", "/api/approvals/item/resolve"],
+    ["POST", "/api/media/upload"],
+    ["PATCH", "/api/me/preferences"],
+    ["POST", tasks],
+  ] as const) {
+    const response = await request(path, admin, method, {}, care);
+    expect(response.status, path).toBe(403);
+    expect(await response.json()).toMatchObject({ error: { code: "CARE_READ_ONLY" } });
+  }
+  expect(
+    (
+      await request(
+        "/api/routines",
+        admin,
+        "POST",
+        { title: "family-routine", prompt: "回顾今天", cron_expr: "0 22 * * *" },
+        care,
+      )
+    ).status,
+  ).toBe(201);
+  const setup = await request(
+    "/api/routine-setup",
+    admin,
+    "POST",
+    { request: "每天晚上回顾今天" },
+    care,
+  );
+  expect(setup.status).toBe(201);
+  const { session } = await setup.json<{ session: { id: string } }>();
+  expect((await request(`/api/routine-setup/${session.id}`, user)).status).toBe(200);
+  expect((await request(`/api/routine-setup/${session.id}`, admin)).status).toBe(404);
+  expect(
+    (await request("/api/companion", admin, "PUT", { name: "family-companion" }, care)).status,
+  ).toBe(200);
+  expect((await request("/api/profile", admin, "PUT", {}, care)).status).toBe(200);
+  expect(
+    (
+      await request(
+        "/api/briefings/preference",
+        admin,
+        "PUT",
+        { preference: "family-briefing" },
+        care,
+      )
+    ).status,
+  ).toBe(200);
+  for (const path of ["/api/routines", "/api/companion", "/api/briefings"]) {
+    expect(await readText(path, user)).toContain("family-");
+    expect(await readText(path, admin)).not.toContain("family-");
+  }
+  expect((await request("/api/me/preferences", user, "PATCH", { role: "admin" })).status).toBe(400);
+  expect(
+    await (
+      await request("/api/me/preferences", user, "PATCH", {
+        care_visible: false,
+        font_scale: "normal",
+      })
+    ).json(),
+  ).toMatchObject({ care_visible: false, font_scale: "normal" });
+  expect((await request(`${chat}?as_member=${id}`, admin)).status).toBe(403);
+  expect((await request(atoms, admin, "GET", undefined, care)).status).toBe(403);
+});
+
+const upgrade = (cookie: string, target?: string) =>
+  request(target ? `/ws?as_member=${target}` : "/ws", cookie, "GET", undefined, {
+    Upgrade: "websocket",
+  });
+async function connect(cookie: string, target?: string) {
+  const response = await upgrade(cookie, target);
+  expect(response.status).toBe(101);
+  const ws = response.webSocket!;
+  const messages: string[] = [];
+  ws.addEventListener("message", (event) => {
+    messages.push(String(event.data));
+  });
+  const closed = new Promise<number>((resolve) =>
+    ws.addEventListener("close", (event) => resolve(event.code)),
+  );
+  ws.accept();
+  await vi.waitFor(() => expect(messages.length).toBeGreaterThan(0));
+  return { ws, messages, closed };
+}
+
+it("keeps observers out of delivery receipts and rechecks consent and revocation on live sockets", async () => {
+  const { admin, user, id } = await household();
+  const stub = getHub(bindings, id);
+  expect((await upgrade(user, (await bootstrap(admin)).me.id)).status).toBe(403);
+  const observer = await connect(admin, id);
+  const send = async (text: string) => {
+    expect(
+      (
+        await request("/api/chat/send", user, "POST", {
+          text,
+          client_event_id: crypto.randomUUID(),
+        })
+      ).status,
+    ).toBe(202);
+  };
+  const dispatch = () =>
+    runInDurableObject(
+      stub,
+      (_instance, state) =>
+        state.storage.sql
+          .exec("SELECT dispatch_status FROM outbox ORDER BY rowid DESC LIMIT 1")
+          .toArray()[0]?.dispatch_status,
+    );
+  await send("first");
+  await vi.waitFor(() => expect(observer.messages.join()).toContain("outbox.message"));
+  expect(await dispatch()).toBe("pending");
+  await evictDurableObject(stub);
+  expect(
+    (await request("/api/me/preferences", user, "PATCH", { care_visible: false })).status,
+  ).toBe(200);
+  expect((await upgrade(admin, id)).status).toBe(403);
+  const self = await connect(user);
+  const before = observer.messages.length;
+  await send("second");
+  await vi.waitFor(() => expect(self.messages.join()).toContain("outbox.message"));
+  expect(await observer.closed).toBe(4003);
+  expect(observer.messages).toHaveLength(before);
+  await vi.waitFor(async () => expect(await dispatch()).toBe("sent"));
+  expect((await request(`/api/household/members/${id}/revoke`, admin, "POST")).status).toBe(200);
+  self.ws.send(JSON.stringify({ type: "ping" }));
+  expect(await self.closed).toBe(4003);
+}, 15000);

@@ -1,17 +1,25 @@
+import type { HouseholdRegistry } from "./durable/household-registry";
 import type { UserHub } from "./durable/user-hub";
 
 export interface Env {
+  HOUSEHOLD_REGISTRY: DurableObjectNamespace<HouseholdRegistry>;
   USER_HUB: DurableObjectNamespace<UserHub>;
   MEDIA: R2Bucket;
   ASSETS: Fetcher;
 
   /* vars */
+  AUTH_MODE?: "auth0" | "passcode" | "mock";
+  HOUSEHOLD_NAME?: string;
+  ADMIN_EMAIL?: string;
+  AUTH0_DOMAIN?: string;
+  AUTH0_CLIENT_ID?: string;
   AGENT_MODEL?: string;
   EMAIL_PROVIDER?: string;
   EMAIL_FROM?: string;
   TIMEZONE?: string;
 
   /* secrets */
+  AUTH0_CLIENT_SECRET?: string;
   APP_PASSCODE?: string;
   SESSION_SECRET?: string;
   ANTHROPIC_API_KEY?: string;
