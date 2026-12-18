@@ -1,10 +1,11 @@
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { env, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { emptyUsage, ModelError } from "../src/agent/pi-providers";
 import { ModelGuard } from "../src/durable/model-guard";
-import { accrueUsage, tokensInRange } from "../src/durable/repos/sessions";
+import { accrueUsage, recordRunTrace, tokensInRange } from "../src/durable/repos/sessions";
+import { migrate } from "../src/durable/schema";
 import { setSetting } from "../src/durable/repos/settings";
 import type { SqliteDatabase } from "../src/durable/sqlite";
 import type { Env } from "../src/env";
@@ -174,6 +175,16 @@ describe("ModelGuard", () => {
       expect(calls).toEqual([1]);
       expect(await guard.nextProbe()).toBeUndefined();
       expect(await guard.isHeld()).toBe(true);
+      const manual = await Promise.all([guard.probe("manual"), guard.probe("manual")]);
+      expect(manual.sort()).toEqual(["cooldown", "failed"]);
+      expect(calls).toEqual([1, 1]);
+      expect(await guard.isHeld()).toBe(true);
+      expect(await guard.nextProbe()).toBeUndefined();
+      now += 300_000;
+      await guard.probe();
+      expect(calls).toEqual([1, 1]);
+      expect(await guard.probe("manual")).toBe("failed");
+      expect(calls).toEqual([1, 1, 1]);
     });
   });
 
@@ -210,6 +221,120 @@ describe("ModelGuard", () => {
 });
 
 describe("session token accounting", () => {
+  it("does not count replayed errors toward the breaker or the next local day", async () => {
+    const hubs = (env as unknown as Env).USER_HUB;
+    const stub = hubs.get(hubs.idFromName(crypto.randomUUID()));
+    const run = { id: "run_error", sessionId: "main", source: "chat", request: "8:1" };
+    const failure = message("error", "server error");
+    await runInDurableObject(stub, async (instance) => {
+      await instance.bootstrap();
+      await instance.advanceClock(NOW - instance["now"]());
+      await instance["guard"].observe(failure, run);
+      await instance["guard"].observe(failure, { ...run, request: "8:2" });
+    });
+    await evictDurableObject(stub);
+    await runInDurableObject(stub, async (instance) => {
+      await instance.bootstrap();
+      const midnight = Date.parse("2026-12-18T16:00:00Z");
+      await instance.advanceClock(midnight + 60_000 - instance["now"]());
+      const guard = instance["guard"];
+      const db = instance["db"];
+      await guard.observe(failure, run);
+      expect(await guard.isHeld()).toBe(false);
+      expect(await tokensInRange(db, midnight - 86_400_000, midnight)).toBe(10);
+      expect(await tokensInRange(db, midnight, midnight + 86_400_000)).toBe(0);
+      await guard.observe(failure, { ...run, request: "8:3" });
+      expect(await guard.isHeld()).toBe(true);
+      expect(await tokensInRange(db, midnight, midnight + 86_400_000)).toBe(5);
+    });
+  });
+
+  it("upgrades an open v6 trace without charging its recorded attempts again", async () => {
+    await withDatabase(async (db) => {
+      await db.exec("DROP TABLE IF EXISTS run_generation_requests");
+      await db.exec("DELETE FROM schema_migrations WHERE version > 6");
+      await db.run(
+        `INSERT INTO run_traces(id,session_id,trigger_source,tokens_used,outcome,created_at,requests_json)
+        VALUES ('legacy','main','chat',11,'deferred',?,'["11:1","11:2"]')`,
+        NOW,
+      );
+      await migrate(db);
+      const run = { id: "legacy", sessionId: "main", source: "chat", request: "11:1" };
+      expect(await accrueUsage(db, run, 7, NOW, NOW + 1)).toBe(false);
+      expect(await accrueUsage(db, { ...run, request: "12:1" }, 3, NOW, NOW + 2)).toBe(true);
+      expect(await tokensInRange(db, NOW, NOW + 10)).toBe(14);
+      expect(await db.get("SELECT requests_json FROM run_traces WHERE id='legacy'")).toEqual({
+        requests_json: null,
+      });
+    });
+  });
+
+  it("keeps the original request receipts when a finished run replays after eviction", async () => {
+    const hubs = (env as unknown as Env).USER_HUB;
+    const stub = hubs.get(hubs.idFromName(crypto.randomUUID()));
+    const run = { id: "run_replay", sessionId: "main", source: "chat", request: "5:1" };
+    const input = {
+      channel: "chat",
+      parts: [{ type: "text" as const, text: "原始回答" }],
+      notified: true,
+      isFinal: true,
+      runAnswerId: "1:7",
+      lineage: {
+        turn_id: "turn_1",
+        trigger_type: "user_message" as const,
+        trigger_source: "chat",
+        origin_message_id: null,
+        is_final: true,
+      },
+    };
+    const original = await runInDurableObject(stub, async (instance) => {
+      await instance.bootstrap();
+      const db = instance["db"];
+      await db.transaction(async (tx) => {
+        await accrueUsage(tx, run, 7, NOW, NOW);
+        await accrueUsage(tx, { ...run, request: "5:2" }, 4, NOW, NOW + 1);
+        await recordRunTrace(
+          tx,
+          {
+            id: run.id,
+            sessionId: "main",
+            triggerSource: "chat",
+            batchedEventCount: 1,
+            durationMs: 1,
+            tokensUsed: 0,
+            outcome: "sent",
+          },
+          NOW + 2,
+        );
+      });
+      return instance["postMessage"](input);
+    });
+    await evictDurableObject(stub);
+    await runInDurableObject(stub, async (instance) => {
+      await instance.bootstrap();
+      const db = instance["db"];
+      expect(
+        await db.transaction((tx) => accrueUsage(tx, run, 7, NOW + 86_400_000, NOW + 86_400_001)),
+      ).toBe(false);
+      expect(await tokensInRange(db, NOW, NOW + 86_400_000)).toBe(11);
+      expect(await tokensInRange(db, NOW + 86_400_000, NOW + 172_800_000)).toBe(0);
+      expect(
+        await db.all(
+          "SELECT request_id, tokens_used FROM run_generation_requests WHERE run_id=? ORDER BY request_id",
+          run.id,
+        ),
+      ).toEqual([
+        { request_id: "5:1", tokens_used: 7 },
+        { request_id: "5:2", tokens_used: 4 },
+      ]);
+      const replay = await instance["postMessage"]({
+        ...input,
+        parts: [{ type: "text", text: "重复回答" }],
+      });
+      expect(replay).toEqual(original);
+      expect(await db.get("SELECT COUNT(*) AS n FROM outbox")).toEqual({ n: 1 });
+    });
+  });
   it("counts each native request once and aggregates only the requested local range", async () => {
     await withDatabase(async (db) => {
       const run = { id: "run_1", sessionId: "main", source: "main_chat", request: "1:1" };
@@ -222,6 +347,16 @@ describe("session token accounting", () => {
       expect(await accrueUsage(db, run, 7, NOW - 86_400_000, NOW + 3)).toBe(false);
       expect(await tokensInRange(db, NOW - 1, NOW + 10)).toBe(11);
       expect(await tokensInRange(db, NOW + 10, NOW + 20)).toBe(0);
+      expect(
+        await db.runCounted(
+          `INSERT OR IGNORE INTO run_generation_requests(run_id,request_id,tokens_used,created_at) VALUES (?,?,?,?)`,
+          run.id,
+          run.request,
+          7,
+          NOW + 4,
+        ),
+      ).toBe(0);
+      expect(await accrueUsage(db, { ...run, id: "another_run" }, 1, NOW, NOW + 5)).toBe(true);
     });
   });
 

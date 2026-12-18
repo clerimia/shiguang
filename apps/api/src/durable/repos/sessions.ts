@@ -325,33 +325,37 @@ export const accrueUsage = async (
   dayStart: number,
   now: number,
 ): Promise<boolean> => {
-  // Keep the bounded set of generation attempts only on the open slice.
-  const previous = await db.get<{ requests_json: string | null; outcome: string }>(
-    "SELECT requests_json, outcome FROM run_traces WHERE id = ?",
+  // Claim the attempt in the caller's transaction before changing any day slice
+  // or breaker state. Closed v6 traces no longer carry individual attempt ids.
+  const inserted = await db.runCounted(
+    `INSERT INTO run_generation_requests (run_id, request_id, tokens_used, created_at)
+     SELECT ?, ?, ?, ? WHERE NOT EXISTS (
+       SELECT 1 FROM run_traces WHERE id = ? AND outcome <> 'deferred'
+     ) ON CONFLICT(run_id, request_id) DO NOTHING`,
+    run.id,
+    run.request,
+    tokens,
+    now,
     run.id,
   );
-  if (previous && previous.outcome !== "deferred") return false;
-  const requests: string[] = JSON.parse(previous?.requests_json ?? "[]");
-  if (requests.includes(run.request)) return false;
-  requests.push(run.request);
+  if (!inserted) return false;
   // Close yesterday's slice when a parked run crosses midnight.
   await db.run(
-    `UPDATE run_traces SET id = id || ':' || created_at, outcome = 'silent', requests_json = NULL
+    `UPDATE run_traces SET id = id || ':' || created_at, outcome = 'silent'
        WHERE id = ? AND outcome = 'deferred' AND created_at < ?`,
     run.id,
     dayStart,
   );
   await db.run(
-    `INSERT INTO run_traces (id, session_id, trigger_source, batched_event_count, steps_count, duration_ms, tokens_used, outcome, created_at, requests_json)
-     VALUES (?, ?, ?, 1, 1, 0, ?, 'deferred', ?, ?)
+    `INSERT INTO run_traces (id, session_id, trigger_source, batched_event_count, steps_count, duration_ms, tokens_used, outcome, created_at)
+     VALUES (?, ?, ?, 1, 1, 0, ?, 'deferred', ?)
      ON CONFLICT(id) DO UPDATE SET tokens_used = tokens_used + excluded.tokens_used,
-       steps_count = steps_count + 1, requests_json = excluded.requests_json`,
+       steps_count = steps_count + 1`,
     run.id,
     run.sessionId,
     run.source,
     tokens,
     now,
-    JSON.stringify(requests),
   );
   return true;
 };
@@ -378,7 +382,7 @@ export const recordRunTrace = async (
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET batched_event_count = excluded.batched_event_count,
        steps_count = MAX(steps_count, excluded.steps_count), trigger_source = excluded.trigger_source, duration_ms = excluded.duration_ms,
-       outcome = excluded.outcome, production_kind = excluded.production_kind, requests_json = NULL
+       outcome = excluded.outcome, production_kind = excluded.production_kind
      WHERE run_traces.outcome = 'deferred'`,
     id,
     input.sessionId,

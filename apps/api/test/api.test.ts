@@ -8,6 +8,7 @@ import {
 } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { getHub } from "../src/durable/user-hub";
+import { emptyUsage } from "../src/agent/pi-providers";
 import { migrate, staleInstructionRewrites } from "../src/durable/schema";
 import { appendOutboxMessageIdempotent, markOutboxSent } from "../src/durable/repos/outbox";
 import type { Env } from "../src/env";
@@ -806,6 +807,30 @@ describe("dreaming fork and memory guard", () => {
   });
 });
 
+it("allows an authenticated manual probe only after the automatic window closes", async () => {
+  const path = "/api/inspector/model/probe";
+  const post = { method: "POST" };
+  expect((await SELF.fetch(BASE + path, post)).status).toBe(401);
+  const cookie = await login();
+  const probe = async () => {
+    const response = await api(path, cookie, post);
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  expect(await probe()).toEqual({ status: "healthy" });
+  const hub = getHub(env as unknown as Env);
+  await runInDurableObject(hub, async (instance) => {
+    await instance["guard"].observe(
+      { stopReason: "error", errorMessage: "billing", usage: emptyUsage() },
+      "chat",
+    );
+  });
+  expect(await probe()).toEqual({ status: "automatic" });
+  await hub.advanceClock(6 * 3600_000 + 1);
+  expect(await probe()).toEqual({ status: "recovered" });
+  expect(await probe()).toEqual({ status: "healthy" });
+});
+
 describe("outbox idempotency", () => {
   it("keeps one sent message for repeated outage and daily notifications", async () => {
     const typedEnv = env as unknown as Env;
@@ -887,7 +912,7 @@ describe("outbox idempotency", () => {
 });
 
 describe("schema migration", () => {
-  it("upgrades a v1 database to v6 with pi-durable columns and drops retired tables", async () => {
+  it("upgrades a v1 database to v7 with pi-durable columns and drops retired tables", async () => {
     const typedEnv = env as unknown as Env;
     const stub = typedEnv.USER_HUB.get(typedEnv.USER_HUB.idFromName("legacy-v1"));
 
@@ -1038,7 +1063,7 @@ describe("schema migration", () => {
     expect(outcome.session?.source).toBe("routine_schedule");
     expect(outcome.session?.trigger_type).toBe("system");
     expect(outcome.session?.conversation_id).toBeNull();
-    expect(outcome.versions).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(outcome.versions).toEqual([1, 2, 3, 4, 5, 6, 7]);
     expect(outcome.remainingLegacyTables).toEqual([]);
     expect(outcome.approvalsCols).toEqual(
       expect.arrayContaining(["tool_task_id", "edited_params_json", "execution_result_json"]),

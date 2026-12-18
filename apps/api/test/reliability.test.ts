@@ -183,6 +183,61 @@ describe("UserHub model availability", () => {
     expect(used?.total).toBe(30);
   });
 
+  it("recovers manually after the entire six-hour window was blocked by the daily budget", async () => {
+    const hub = isolatedHub();
+    await runInDurableObject(hub, async (instance) => {
+      await instance.bootstrap();
+      await setSetting(instance["db"], "daily_token_limit", 10, Date.now());
+    });
+    expect(await chat(hub, "首次请求", 402)).toHaveLength(1);
+    await runInDurableObject(hub, async (instance) => {
+      const guard = instance["guard"];
+      for (let i = 0; i < 72; i++) {
+        await instance.advanceClock(300_000);
+        await guard.probe();
+      }
+      expect(await guard.nextProbe()).toBeUndefined();
+      expect(await guard.isHeld()).toBe(true);
+      expect(
+        await instance["db"].all("SELECT id FROM run_traces WHERE trigger_source='outage_probe'"),
+      ).toEqual([]);
+    });
+    expect(await hub.probeModel()).toEqual({ status: "daily_limit" });
+    expect(await chat(hub, "今天仍然超额")).toHaveLength(0);
+    await hub.advanceClock(18 * 3600_000);
+    await runInDurableObject(hub, async (instance) => {
+      await instance["guard"].probe();
+      expect(await instance["guard"].isHeld()).toBe(true);
+      const mock = vi
+        .spyOn(instance["models"], "completeSimple")
+        .mockImplementationOnce(async (model) => ({
+          role: "assistant",
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          content: [{ type: "text", text: "1" }],
+          stopReason: "stop",
+          timestamp: Date.now(),
+          usage: { ...emptyUsage(), input: 2, output: 1, totalTokens: 3 },
+        }));
+      try {
+        expect(await instance.probeModel()).toEqual({ status: "recovered" });
+        expect(mock).toHaveBeenCalledOnce();
+        expect(
+          await instance["db"].all(
+            "SELECT tokens_used FROM run_traces WHERE trigger_source='outage_probe'",
+          ),
+        ).toEqual([{ tokens_used: 3 }]);
+      } finally {
+        mock.mockRestore();
+      }
+    });
+    const requests = await chat(hub, "新的一天");
+    expect(requests).toHaveLength(1);
+    expect(JSON.stringify(requests[0]?.messages)).toContain("模型服务中断已恢复");
+    expect(await chat(hub, "本次返回后已超额")).toHaveLength(0);
+  });
+
   it("backs off on 429 without tripping the billing breaker", async () => {
     const hub = isolatedHub();
     expect(await chat(hub, "限流", 429)).toHaveLength(3);

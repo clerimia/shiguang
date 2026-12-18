@@ -1685,6 +1685,13 @@ export class UserHub extends DurableObject<Env> {
     };
   }
 
+  async probeModel() {
+    await this.ready;
+    const status = await this.guard.probe("manual");
+    await this.syncAlarm();
+    return { status };
+  }
+
   async triggerDreaming(options?: {
     prompt?: string;
   }): Promise<{ accepted: true; workflow_id: string | null }> {

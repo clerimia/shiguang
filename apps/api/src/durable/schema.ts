@@ -535,6 +535,22 @@ const MIGRATIONS: Migration[] = [
       "ALTER TABLE run_traces ADD COLUMN requests_json TEXT",
     );
   },
+  async (db) => {
+    // The logical run id stays stable when a prior day's trace slice is renamed.
+    await db.exec(`CREATE TABLE IF NOT EXISTS run_generation_requests (
+      run_id TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      tokens_used INTEGER,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (run_id, request_id)
+    )`);
+    // v6 retained attempt ids only on open traces. Their aggregate was already
+    // charged, so preserve the ids without inventing per-attempt token counts.
+    await db.exec(`INSERT OR IGNORE INTO run_generation_requests (run_id, request_id, created_at)
+      SELECT t.id, r.value, t.created_at FROM run_traces t, json_each(t.requests_json) r
+      WHERE t.requests_json IS NOT NULL AND r.type = 'text'`);
+    await db.exec(`UPDATE run_traces SET requests_json = NULL WHERE requests_json IS NOT NULL`);
+  },
 ];
 
 export const migrate = async (db: SqliteExecutor): Promise<void> => {

@@ -1,4 +1,5 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { ModelProbeResponse } from "@shiguang/shared";
 import { emptyUsage, messageText, ModelError } from "../agent/pi-providers";
 import { localDayRange } from "../lib/time";
 import { accrueUsage, recordRunTrace, tokensInRange } from "./repos/sessions";
@@ -12,6 +13,7 @@ interface Outage {
   failures: number;
   since?: number;
   nextProbe?: number;
+  retryAfter?: number;
 }
 
 const readState = async (db: SqliteExecutor): Promise<Outage> => {
@@ -26,6 +28,7 @@ const readState = async (db: SqliteExecutor): Promise<Outage> => {
           : 0,
       ...(typeof parsed.since === "number" ? { since: parsed.since } : {}),
       ...(typeof parsed.nextProbe === "number" ? { nextProbe: parsed.nextProbe } : {}),
+      ...(typeof parsed.retryAfter === "number" ? { retryAfter: parsed.retryAfter } : {}),
     };
   } catch {
     return { failures: 0 };
@@ -56,14 +59,18 @@ export class ModelGuard {
     return (await readState(this.db)).nextProbe;
   }
 
-  async check(mainChat: boolean, probe = false): Promise<void> {
+  private async exhaustedDay(tx: SqliteExecutor, now: number) {
+    const limit = await getSettingNumber(tx, "daily_token_limit", -1);
+    if (limit < 0) return;
+    const [start, end] = localDayRange(this.host.timezone, now);
+    if ((await tokensInRange(tx, start, end)) >= limit) return start;
+  }
+
+  async check(mainChat: boolean): Promise<void> {
     const now = this.host.now();
     const blocked = await this.db.transaction(async (tx) => {
-      if (!probe && (await readState(tx)).since !== undefined) return "hold";
-      const limit = await getSettingNumber(tx, "daily_token_limit", -1);
-      if (limit < 0) return;
-      const [start, end] = localDayRange(this.host.timezone, now);
-      if ((await tokensInRange(tx, start, end)) >= limit) return start;
+      if ((await readState(tx)).since !== undefined) return "hold";
+      return this.exhaustedDay(tx, now);
     });
     if (blocked === "hold") throw new ModelError("hold");
     if (blocked !== undefined) {
@@ -103,7 +110,7 @@ export class ModelGuard {
         return;
       }
       const state = await readState(tx);
-      // Only a scheduled probe may clear a hold. Earlier requests can still be in flight.
+      // Only a successful probe may clear a hold. Earlier requests can still be in flight.
       if (state.since !== undefined) return;
       if (!error) {
         if (state.failures) await deleteSetting(tx, STATE);
@@ -159,28 +166,36 @@ export class ModelGuard {
     if (message?.stopReason === "stop") return messageText(message).trim() || undefined;
   }
 
-  async probe(): Promise<void> {
+  async probe(mode: "alarm" | "manual" = "alarm"): Promise<ModelProbeResponse["status"]> {
     const now = this.host.now();
-    const since = await this.db.transaction(async (tx) => {
+    const claim = await this.db.transaction(async (tx) => {
       const state = await readState(tx);
-      if (state.since === undefined || state.nextProbe === undefined || state.nextProbe > now)
-        return;
+      if (state.since === undefined) return "healthy";
       const deadline = state.since + WINDOW;
-      // Claim this slot before network I/O so simultaneous alarm deliveries cannot double ping.
-      state.nextProbe = now + INTERVAL <= deadline ? now + INTERVAL : undefined;
+      if (mode === "manual") {
+        if (now < deadline) return "automatic";
+      } else {
+        if (state.nextProbe === undefined || state.nextProbe > now) return "cooldown";
+        if (now > deadline) {
+          delete state.nextProbe;
+          await setSetting(tx, STATE, JSON.stringify(state), now);
+          return "cooldown";
+        }
+      }
+      if (state.retryAfter !== undefined && now < state.retryAfter) return "cooldown";
+      // Only alarm slots can schedule another alarm. Manual attempts share the
+      // same cooldown, but an exhausted budget must not consume a retry slot.
+      state.nextProbe = mode === "alarm" && now + INTERVAL <= deadline ? now + INTERVAL : undefined;
+      const exhausted = (await this.exhaustedDay(tx, now)) !== undefined;
+      if (!exhausted) state.retryAfter = now + INTERVAL;
       await setSetting(tx, STATE, JSON.stringify(state), now);
-      if (now <= deadline) return state.since;
+      return exhausted ? "daily_limit" : state.since;
     });
-    if (since === undefined) return;
-    try {
-      await this.check(false, true);
-    } catch (error) {
-      if (error instanceof ModelError) return;
-      throw error;
-    }
+    if (typeof claim !== "number") return claim;
     const reply = await this.complete("outage_probe", "Reply 1", "1", 1);
-    if (!reply || (reply.stopReason !== "stop" && reply.stopReason !== "length")) return;
-    await this.host.recovered(since);
+    if (!reply || (reply.stopReason !== "stop" && reply.stopReason !== "length")) return "failed";
+    await this.host.recovered(claim);
     await deleteSetting(this.db, STATE);
+    return "recovered";
   }
 }
