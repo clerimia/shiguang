@@ -84,7 +84,65 @@ export type CompanionUpdate = z.infer<typeof companionUpdateSchema>;
 export const loginSchema = z.object({ passcode: z.string().min(1).max(256) });
 export type LoginRequest = z.infer<typeof loginSchema>;
 
+export const memberIdSchema = z.string().regex(/^u_[A-Za-z0-9_-]{21}$/);
+export const emailSchema = z.string().trim().toLowerCase().max(254).pipe(z.email());
+export const authConfigSchema = z.object({
+  auth_mode: z.enum(["passcode", "email_otp"]),
+  household_name: z.string(),
+});
+export type AuthConfig = z.infer<typeof authConfigSchema>;
+export const emailStartSchema = z.object({ email: emailSchema });
+export const emailVerifySchema = emailStartSchema.extend({ code: z.string().regex(/^\d{6}$/) });
+export const loginResponseSchema = z.object({
+  user: z.object({ id: memberIdSchema }),
+  needs_onboarding: z.boolean(),
+});
+export type LoginResponse = z.infer<typeof loginResponseSchema>;
+
+export const memberSchema = z.object({
+  id: memberIdSchema,
+  email: emailSchema,
+  display_name: z.string().trim().min(1).max(40),
+  role: z.enum(["admin", "member"]),
+  ui_density: z.enum(["standard", "simple"]),
+  font_scale: z.enum(["normal", "large"]),
+  care_visible: z.boolean(),
+  allow_external_tools: z.boolean(),
+  daily_token_limit: z.number().int().nonnegative().nullable(),
+  status: z.enum(["invited", "active", "disabled"]),
+  created_at: isoTimestampSchema,
+  updated_at: isoTimestampSchema,
+});
+export type Member = z.infer<typeof memberSchema>;
+const presentation = memberSchema
+  .pick({
+    display_name: true,
+    ui_density: true,
+    font_scale: true,
+    daily_token_limit: true,
+  })
+  .partial();
+export const inviteMemberSchema = presentation.extend({ email: emailSchema }).strict();
+export type InviteMemberRequest = z.infer<typeof inviteMemberSchema>;
+export const updateMemberSchema = presentation
+  .extend({
+    status: z.enum(["active", "disabled"]).optional(),
+  })
+  .strict();
+export type UpdateMemberRequest = z.infer<typeof updateMemberSchema>;
+export const preferencesSchema = memberSchema
+  .pick({ care_visible: true, font_scale: true })
+  .partial()
+  .strict();
+export type MemberPreferences = z.infer<typeof preferencesSchema>;
+export const membersResponseSchema = z.object({ members: z.array(memberSchema) });
+export const inviteResponseSchema = z.object({ member: memberSchema, invite_url: z.string() });
+export type InviteResponse = z.infer<typeof inviteResponseSchema>;
+
 export const bootstrapSchema = z.object({
+  deployment_mode: z.enum(["solo", "household"]),
+  me: memberSchema,
+  members: z.array(memberSchema).optional(),
   companion: companionSchema,
   needs_onboarding: z.boolean(),
   server_time: isoTimestampSchema,

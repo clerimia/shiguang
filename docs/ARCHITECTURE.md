@@ -30,8 +30,9 @@
 
 ```
 Browser
-  ├─ REST /api/*  ──────────► Worker (Hono)
-  └─ WSS /ws ───────────────► Worker ──► UserHub DO (WebSocket hibernation)
+  ├─ REST /api/* ─┐
+  └─ WSS /ws ─────┴─► Worker (Hono) ─┬─► HouseholdRegistry DO (household)
+                                     └─► UserHub DO (targetHubId, WebSocket hibernation)
                                           │
                                           ├─ SQLite (corridor, sessions, inbox, outbox,
                                           │          timers, memory, approvals, traces)
@@ -39,11 +40,12 @@ Browser
                                           ├─ Alarms ──► timers / routines / Dreaming
                                           └─ Workflow bindings (optional)
 
-R2: media/<uuid>.<ext>
+R2: media/<memberId>/<uuid>.<ext>
 ```
 
 - `apps/api/src/index.ts`：`/api/*` 与 `/ws` 交给 Hono；其余请求交给 `ASSETS`，SPA 路由回退到 `index.html`。
-- `apps/api/src/durable/user-hub.ts`：唯一业务 Durable Object，固定用 `idFromName("owner")` 获取。
+- `apps/api/src/durable/household-registry.ts`：单例 HouseholdRegistry Durable Object，管理成员、邀请、状态与会话版本。
+- `apps/api/src/durable/user-hub.ts`：每位成员一个业务 Durable Object，通过成员 ID 获取并隔离 SQLite 数据。
 - DO 使用 SQLite 存储；`ctx.blockConcurrencyWhile` 在构造时执行迁移、种子、FTS 探测、卡住事件重置与下一次 alarm 安排。
 
 ### 2.1 六个原语
@@ -351,9 +353,10 @@ HLD 里的接口表是设计稿；下面是代码里真实存在的路由。
 
 ## 12. 认证与安全
 
-- 单一 `APP_PASSCODE` 登录，HMAC 签名 Cookie（`shiguang_session`，HttpOnly、SameSite=Lax、30 天），同时也接受 Bearer。
-- 除 `/api/auth/login` 外，所有 `/api/*` 与 `/ws` 都要通过认证中间件。
-- 统一安全响应头；媒体读取也走鉴权。
+- 支持 `passcode`、`mock` 与 Auth0 Passwordless Email OTP 三种认证模式。自有 HMAC 会话 Cookie（`shiguang_session`）有效期 90 天，HttpOnly、SameSite=Lax，同时也接受 Bearer。
+- HouseholdRegistry 负责邀请白名单、成员状态与 `session_version`。禁用或吊销成员会使其既有会话立即失效。
+- 除公开认证配置和登录接口外，所有 `/api/*` 与 `/ws` 都要通过认证中间件。
+- 统一安全响应头；媒体读取也走鉴权，并按成员前缀隔离。
 - `safeMemoryPath` 阻止越界路径；核心记忆文件不可删除。
 - 邮件、搜索、网页读取均有超时；网页读取限制 2MB。
 

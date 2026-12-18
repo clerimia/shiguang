@@ -11,20 +11,20 @@ const pathQuerySchema = z.object({ path: z.string().min(1).max(200) });
 export const memoryRoutes = new Hono<AppEnv>();
 
 memoryRoutes.get("/api/memories", async (c) => {
-  const tree = await getHub(c.env).memoryTree();
+  const tree = await getHub(c.env, c.var.targetHubId).memoryTree();
   return c.json(tree);
 });
 
 memoryRoutes.get("/api/memories/file", async (c) => {
   const { path } = readQuery(c, pathQuerySchema);
-  const file = await getHub(c.env).memoryFile(path);
+  const file = await getHub(c.env, c.var.targetHubId).memoryFile(path);
   if (!file) throw notFound("记忆文件不存在");
   return c.json(file);
 });
 
 memoryRoutes.put("/api/memories/file", async (c) => {
   const body = await readJson(c, memorySaveSchema);
-  const result = await getHub(c.env).saveMemory(body);
+  const result = await getHub(c.env, c.var.targetHubId).saveMemory(body);
   if (!result.ok) {
     return c.json(
       {
@@ -40,6 +40,6 @@ memoryRoutes.put("/api/memories/file", async (c) => {
 memoryRoutes.delete("/api/memories/file", async (c) => {
   const { path } = readQuery(c, pathQuerySchema);
   if (!path.endsWith(".md")) throw badRequest("只能删除 Markdown 记忆文件");
-  const ok = await getHub(c.env).removeMemory(path);
+  const ok = await getHub(c.env, c.var.targetHubId).removeMemory(path);
   return c.json({ ok });
 });

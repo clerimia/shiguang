@@ -37,6 +37,11 @@ const api = async (path: string, cookie: string, init?: RequestInit): Promise<Re
     },
   });
 
+const adminHub = async (cookie: string) => {
+  const { me } = await (await api("/api/bootstrap", cookie)).json<{ me: { id: string } }>();
+  return getHub(env as unknown as Env, me.id);
+};
+
 interface MessagePart {
   type: string;
   text?: string;
@@ -611,7 +616,7 @@ describe("execution profile", () => {
 describe("dreaming fork and memory guard", () => {
   it("skips overwriting files changed after the dreaming read version", async () => {
     const cookie = await login();
-    const hub = getHub(env as unknown as Env);
+    const hub = await adminHub(cookie);
 
     await runMockAgent(cookie, [
       {
@@ -676,7 +681,7 @@ describe("dreaming fork and memory guard", () => {
 
   it("forks from root, runs multi-step tools without polluting chat, records traces/diffs/briefing, and blocks protected writes", async () => {
     const cookie = await login();
-    const hub = getHub(env as unknown as Env);
+    const hub = await adminHub(cookie);
 
     await runMockAgent(cookie, [
       {
@@ -784,10 +789,7 @@ describe("dreaming fork and memory guard", () => {
     };
     expect(briefings.items.some((item) => item.date === "2026-12-18")).toBe(true);
 
-    const ownerStub = (env as unknown as Env).USER_HUB.get(
-      (env as unknown as Env).USER_HUB.idFromName("owner"),
-    );
-    const forkCheck = await runInDurableObject(ownerStub, async (instance, state) => {
+    const forkCheck = await runInDurableObject(hub, async (instance, state) => {
       await instance.bootstrap();
       const db = new DurableObjectSqliteDatabase(state.storage);
       const session = await db.get<{ conversation_id: number | null }>(
@@ -818,7 +820,7 @@ it("allows an authenticated manual probe only after the automatic window closes"
     return response.json();
   };
   expect(await probe()).toEqual({ status: "healthy" });
-  const hub = getHub(env as unknown as Env);
+  const hub = await adminHub(cookie);
   await runInDurableObject(hub, async (instance) => {
     await instance["guard"].observe(
       { stopReason: "error", errorMessage: "billing", usage: emptyUsage() },
@@ -1073,8 +1075,7 @@ describe("schema migration", () => {
   });
 
   it("rewrites stale assistant instructions and leaves other files alone", async () => {
-    const typedEnv = env as unknown as Env;
-    const stub = typedEnv.USER_HUB.get(typedEnv.USER_HUB.idFromName("owner"));
+    const stub = await adminHub(await login());
 
     const outcome = await runInDurableObject(stub, async (instance, state) => {
       await instance.bootstrap();
@@ -1314,8 +1315,7 @@ describe("chat idempotency and silent vs spoken report_result", () => {
 describe("send_email HITL approval flow", () => {
   it("survives DO eviction idempotently, supports edited approve, replay 409, and reject", async () => {
     const cookie = await login();
-    const typedEnv = env as unknown as Env;
-    const ownerStub = typedEnv.USER_HUB.get(typedEnv.USER_HUB.idFromName("owner"));
+    const adminStub = await adminHub(cookie);
 
     const sendEmailPrompt = (to: string, subject: string, body: string) =>
       `[mock]${JSON.stringify({
@@ -1360,7 +1360,7 @@ describe("send_email HITL approval flow", () => {
       return (overview.sleeping_tasks ?? []).some((task) => task.status === "sleeping");
     });
 
-    await evictDurableObject(ownerStub);
+    await evictDurableObject(adminStub);
 
     let postEvictionOverview!: InspectorOverviewPayload;
     await waitFor(async () => {
@@ -1399,7 +1399,7 @@ describe("send_email HITL approval flow", () => {
         message.parts.some((p) => (p.text ?? "").includes("邮件处理完成：原始主题")),
     );
 
-    const dbApproval = await runInDurableObject(ownerStub, async (instance, state) => {
+    const dbApproval = await runInDurableObject(adminStub, async (instance, state) => {
       await instance.bootstrap();
       const db = new DurableObjectSqliteDatabase(state.storage);
       return db.get<{
@@ -1459,7 +1459,7 @@ describe("send_email HITL approval flow", () => {
         message.parts.some((p) => (p.text ?? "").includes("邮件处理完成：待拒绝主题")),
     );
 
-    const rejectedRow = await runInDurableObject(ownerStub, async (instance, state) => {
+    const rejectedRow = await runInDurableObject(adminStub, async (instance, state) => {
       await instance.bootstrap();
       const db = new DurableObjectSqliteDatabase(state.storage);
       return db.get<{ status: string; execution_result_json: string | null }>(
@@ -1472,8 +1472,7 @@ describe("send_email HITL approval flow", () => {
   });
 
   it("keeps record.state.status as sleeping across 48h clock jump until alarm fires expiry", async () => {
-    const typedEnv = env as unknown as Env;
-    const expiryStub = typedEnv.USER_HUB.get(typedEnv.USER_HUB.idFromName("approval-expiry"));
+    const expiryStub = await adminHub(await login());
 
     await expiryStub.sendChat({
       text: `[mock]${JSON.stringify({

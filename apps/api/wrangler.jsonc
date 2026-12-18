@@ -15,6 +15,10 @@
   "durable_objects": {
     "bindings": [
       {
+        "name": "HOUSEHOLD_REGISTRY",
+        "class_name": "HouseholdRegistry",
+      },
+      {
         "name": "USER_HUB",
         "class_name": "UserHub",
       },
@@ -24,6 +28,10 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["UserHub"],
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["HouseholdRegistry"],
     },
   ],
   "r2_buckets": [

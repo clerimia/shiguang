@@ -52,7 +52,7 @@ pnpm test:web
 pnpm format         # Prettier
 ```
 
-- 本地环境变量在 `apps/api/.dev.vars`（已 gitignore）：`APP_PASSCODE`、`SESSION_SECRET` 必填。
+- 本地环境变量在 `apps/api/.dev.vars`（已 gitignore）：passcode/mock 模式需要 `APP_PASSCODE`、`SESSION_SECRET`；Auth0 模式需要 `ADMIN_EMAIL`、`AUTH0_DOMAIN`、`AUTH0_CLIENT_ID`、`AUTH0_CLIENT_SECRET`、`SESSION_SECRET`。
 - 不配置模型密钥时使用确定性 **Mock LLM**，可跑通全流程；测试强制 mock + 内联 Workflows。
 - 本地数据在 `apps/api/.wrangler/`（已 gitignore），删除即可重置。
 - 开发地址：<http://localhost:5173>；API：<http://127.0.0.1:8787>。
@@ -119,7 +119,7 @@ CLAUDE.md                   指向本索引
 - TypeScript strict + `noUncheckedIndexedAccess` + `noUnusedLocals`；提交前跑 `typecheck`、`lint`、`test`、`build`。
 - 前后端共享 Zod 契约；新增 API 字段先改 `packages/shared/src/contracts.ts`。
 - 前端数据用 TanStack Query；实时用 WSS，断线重连后失效查询。
-- **单人系统**：所有数据在 `idFromName("owner")` 的 UserHub DO；没有多租户。
+- **家庭实例**：一个部署对应一个家庭；每位成员使用稳定的 `u_<nanoid>` ID、独立 UserHub Durable Object、SQLite 数据与 R2 媒体前缀。HouseholdRegistry 管理成员、邀请、状态和会话版本。
 - 外部副作用（邮件等）必须走审批；不要绕过 `approvals`。
 - `.dev.vars`、`.wrangler/`、`dist/` 不提交；不要提交任何密钥。
 - 回廊记录没有「已移交」状态；「和拾光聊聊」只带入引用，不直接发送（见 [DESIGN.md](DESIGN.md) §6）。
