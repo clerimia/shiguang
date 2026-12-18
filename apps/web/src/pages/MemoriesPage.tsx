@@ -23,6 +23,7 @@ import { Markdown } from "../components/Markdown";
 import { useToast } from "../components/toast";
 import { ConfirmDialog, EmptyState, Modal, Spinner } from "../components/ui";
 import { ApiRequestError, api } from "../lib/api";
+import { scopedKey, useCare } from "../lib/care";
 import { formatDateTime, shortPath, stripMarkdownPreview, timeAgo } from "../lib/utils";
 
 const CORE_PATH = "MEMORY.md";
@@ -61,16 +62,18 @@ const CircleIconButton = ({
 const MemoryHomeView = ({
   folders,
   treePending,
+  viewMemberId,
   onOpenFile,
   onOpenFolder,
 }: {
   folders: MemoryFolder[];
   treePending: boolean;
+  viewMemberId: string;
   onOpenFile: (path: string) => void;
   onOpenFolder: (folder: string) => void;
 }) => {
   const coreQuery = useQuery({
-    queryKey: ["memory", CORE_PATH],
+    queryKey: scopedKey("memory", viewMemberId, CORE_PATH),
     queryFn: () => api.memoryFile(CORE_PATH),
   });
   const coreFile = coreQuery.data;
@@ -160,11 +163,13 @@ const MemoryHomeView = ({
 const MemoryFolderView = ({
   folderName,
   folder,
+  viewMemberId,
   onBack,
   onOpenFile,
 }: {
   folderName: string;
   folder: MemoryFolder | undefined;
+  viewMemberId: string;
   onBack: () => void;
   onOpenFile: (path: string) => void;
 }) => {
@@ -172,7 +177,7 @@ const MemoryFolderView = ({
   const previewTargets = files.slice(0, 20);
   const fileQueries = useQueries({
     queries: previewTargets.map((item) => ({
-      queryKey: ["memory", item.path],
+      queryKey: scopedKey("memory", viewMemberId, item.path),
       queryFn: () => api.memoryFile(item.path),
       staleTime: 60_000,
     })),
@@ -250,10 +255,11 @@ export const MemoriesPage = () => {
   } | null>(null);
   const queryClient = useQueryClient();
   const { toast } = useToast();
+  const { viewMemberId, isCareView } = useCare();
 
-  const tree = useQuery({ queryKey: ["memories"], queryFn: api.memoryTree });
+  const tree = useQuery({ queryKey: scopedKey("memories", viewMemberId), queryFn: api.memoryTree });
   const fileQuery = useQuery({
-    queryKey: ["memory", path ?? ""],
+    queryKey: scopedKey("memory", viewMemberId, path ?? ""),
     queryFn: () => api.memoryFile(path!),
     enabled: Boolean(path),
   });
@@ -264,7 +270,10 @@ export const MemoriesPage = () => {
   useEffect(() => {
     setEditing(false);
     setHistoryOpen(false);
-  }, [path]);
+    setDeleteOpen(false);
+    setConflictOpen(false);
+    setDiffTarget(null);
+  }, [path, viewMemberId]);
 
   useEffect(() => {
     if (file && !editing) setContent(file.content_md);
@@ -295,17 +304,21 @@ export const MemoriesPage = () => {
     },
     onSuccess: async (result) => {
       if (path) {
-        queryClient.setQueryData<MemoryFile>(["memory", path], result.file);
+        queryClient.setQueryData<MemoryFile>(scopedKey("memory", viewMemberId, path), result.file);
       }
       setEditing(false);
-      await queryClient.invalidateQueries({ queryKey: ["memories"] });
+      await queryClient.invalidateQueries({ queryKey: scopedKey("memories", viewMemberId) });
       toast("记忆已保存", "success");
     },
     onError: async (error) => {
       if (error instanceof ApiRequestError && error.status === 409) {
         setConflictOpen(true);
-        if (path) await queryClient.invalidateQueries({ queryKey: ["memory", path] });
-        void queryClient.invalidateQueries({ queryKey: ["memories"] });
+        if (path) {
+          await queryClient.invalidateQueries({
+            queryKey: scopedKey("memory", viewMemberId, path),
+          });
+        }
+        void queryClient.invalidateQueries({ queryKey: scopedKey("memories", viewMemberId) });
         return;
       }
       toast(error instanceof Error ? error.message : "保存失败", "error");
@@ -317,7 +330,7 @@ export const MemoriesPage = () => {
     onSuccess: async () => {
       setDeleteOpen(false);
       navigateBackFromFile();
-      await queryClient.invalidateQueries({ queryKey: ["memories"] });
+      await queryClient.invalidateQueries({ queryKey: scopedKey("memories", viewMemberId) });
       toast("记忆文件已删除", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "删除失败", "error"),
@@ -329,7 +342,7 @@ export const MemoriesPage = () => {
       save.mutate();
     },
     {
-      when: () => editing && dirty && !save.isPending,
+      when: () => !isCareView && editing && dirty && !save.isPending,
       allowInInput: true,
       description: "保存记忆",
     },
@@ -343,6 +356,7 @@ export const MemoriesPage = () => {
       <MemoryFolderView
         folderName={folderParam}
         folder={activeFolder}
+        viewMemberId={viewMemberId}
         onBack={navigateHome}
         onOpenFile={(nextPath) => navigateFile(nextPath, folderParam)}
       />
@@ -354,6 +368,7 @@ export const MemoriesPage = () => {
       <MemoryHomeView
         folders={folders}
         treePending={tree.isPending}
+        viewMemberId={viewMemberId}
         onOpenFile={(nextPath) => navigateFile(nextPath)}
         onOpenFolder={(name) => navigateFolder(name)}
       />
@@ -398,10 +413,12 @@ export const MemoriesPage = () => {
                       <History size={15} />
                     </CircleIconButton>
                   )}
-                  <CircleIconButton label="编辑记忆" onClick={() => setEditing(true)}>
-                    <PenLine size={15} />
-                  </CircleIconButton>
-                  {!protectedFile && (
+                  {!isCareView && (
+                    <CircleIconButton label="编辑记忆" onClick={() => setEditing(true)}>
+                      <PenLine size={15} />
+                    </CircleIconButton>
+                  )}
+                  {!isCareView && !protectedFile && (
                     <CircleIconButton
                       label="删除文件"
                       destructive

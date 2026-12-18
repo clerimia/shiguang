@@ -4,6 +4,8 @@ import {
   ArrowDown,
   ArrowUp,
   CalendarClock,
+  Check,
+  ChevronDown,
   ListPlus,
   PanelRightOpen,
   Plus,
@@ -26,7 +28,8 @@ import { MessageView } from "../components/MessageView";
 import { useToast } from "../components/toast";
 import { LogoMark, Spinner } from "../components/ui";
 import { api } from "../lib/api";
-import { useBootstrap } from "../lib/auth";
+import { useBootstrap, useSelfBootstrap } from "../lib/auth";
+import { scopedKey, useCare } from "../lib/care";
 import {
   clearPendingHandoff,
   consumeChatDraft,
@@ -93,7 +96,9 @@ const TypingDots = () => (
 );
 
 export const ChatPane = () => {
+  const selfBootstrap = useSelfBootstrap();
   const bootstrap = useBootstrap();
+  const { careMemberId, viewMemberId, isCareView, careMember, setCareMember } = useCare();
   const realtime = useRealtime();
   const shell = useShellActions();
   const { toast } = useToast();
@@ -116,13 +121,31 @@ export const ChatPane = () => {
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   const history = useQuery({
-    queryKey: ["chat"],
+    queryKey: scopedKey("chat", viewMemberId),
     queryFn: () => api.chatHistory({ limit: 100 }),
     refetchInterval: 8_000,
   });
 
   const companionName = bootstrap.data?.companion.name.trim() || "拾光";
   const online = realtime.status === "online";
+  const showCareSwitcher =
+    selfBootstrap.data?.me.role === "admin" && selfBootstrap.data.deployment_mode === "household";
+  const otherMembers = useMemo(
+    () =>
+      (selfBootstrap.data?.members ?? []).filter(
+        (member) => member.id !== selfBootstrap.data?.me.id,
+      ),
+    [selfBootstrap.data],
+  );
+
+  useEffect(() => {
+    setOptimistic([]);
+    setSearchOpen(false);
+    setSearchQuery("");
+    setShowJump(false);
+    stickRef.current = true;
+    initialScrollRef.current = false;
+  }, [viewMemberId]);
 
   useEffect(() => {
     const syncHandoff = () => {
@@ -203,8 +226,8 @@ export const ChatPane = () => {
       setText("");
       setHandoffItems([]);
       clearPendingHandoff();
-      await queryClient.invalidateQueries({ queryKey: ["chat"] });
-      void queryClient.invalidateQueries({ queryKey: ["corridor"] });
+      await queryClient.invalidateQueries({ queryKey: scopedKey("chat", viewMemberId) });
+      void queryClient.invalidateQueries({ queryKey: scopedKey("corridor", viewMemberId) });
       setOptimistic((current) => current.filter((item) => item.id !== variables.tempId));
     },
     onError: (error, variables) => {
@@ -312,17 +335,73 @@ export const ChatPane = () => {
   return (
     <div className="relative flex h-full min-h-0 flex-col">
       <header className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-col gap-2.5 bg-gradient-to-b from-background/95 via-background/70 to-transparent px-3 pt-3 pb-5 sm:px-4">
-        <div className="single-col flex items-start justify-between">
-          <div
-            className={cn("shrink-0", showExpandPanel ? "w-[120px]" : "w-20")}
-            aria-hidden="true"
-          />
+        <div className="single-col grid grid-cols-[1fr_auto_1fr] items-start gap-2">
+          <div className="pointer-events-auto min-w-0 justify-self-start pt-1">
+            {showCareSwitcher && (
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  render={
+                    <button
+                      type="button"
+                      aria-label="切换视角"
+                      className="pointer-events-auto inline-flex h-9 max-w-[124px] items-center gap-1.5 rounded-full border border-glass-border bg-white/80 px-3 text-[13px] font-medium text-heading shadow-soft backdrop-blur-md transition-colors hover:bg-white focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none sm:max-w-[160px]"
+                    >
+                      {isCareView && (
+                        <span className="size-2 shrink-0 rounded-full bg-warm" aria-hidden="true" />
+                      )}
+                      <span className="truncate">
+                        {isCareView ? (careMember?.display_name ?? "成员") : "我"}
+                      </span>
+                      <ChevronDown size={13} className="shrink-0 text-muted-foreground" />
+                    </button>
+                  }
+                />
+                <DropdownMenuContent align="start" sideOffset={8} className="min-w-48">
+                  <DropdownMenuItem
+                    value="self"
+                    onSelect={() => setCareMember(null)}
+                    className="justify-between"
+                  >
+                    <span>我</span>
+                    {!isCareView && <Check size={14} className="text-brand" />}
+                  </DropdownMenuItem>
+                  {otherMembers.map((member) => {
+                    const canSwitch = member.status === "active" && member.care_visible;
+                    const disabledReason =
+                      member.status === "invited"
+                        ? "待登录"
+                        : member.status === "disabled"
+                          ? "已停用"
+                          : "已关闭协管";
+                    return (
+                      <DropdownMenuItem
+                        key={member.id}
+                        value={member.id}
+                        disabled={!canSwitch}
+                        onSelect={() => setCareMember(member.id)}
+                        className="justify-between"
+                      >
+                        <span className="truncate">{member.display_name}</span>
+                        {careMemberId === member.id ? (
+                          <Check size={14} className="text-brand" />
+                        ) : !canSwitch ? (
+                          <span className="shrink-0 text-[11px] text-muted-foreground">
+                            {disabledReason}
+                          </span>
+                        ) : null}
+                      </DropdownMenuItem>
+                    );
+                  })}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+          </div>
 
           <button
             type="button"
             aria-label={`打开${companionName}主页`}
             onClick={() => shell?.openProfile()}
-            className="pointer-events-auto flex flex-col items-center rounded-2xl px-2 py-0.5 transition-transform outline-none hover:scale-[1.03] focus-visible:ring-2 focus-visible:ring-ring"
+            className="pointer-events-auto flex flex-col items-center justify-self-center rounded-2xl px-2 py-0.5 transition-transform outline-none hover:scale-[1.03] focus-visible:ring-2 focus-visible:ring-ring"
           >
             <span className="relative flex size-11 items-center justify-center rounded-full border border-glass-border bg-white shadow-md">
               <LogoMark size={24} />
@@ -337,7 +416,7 @@ export const ChatPane = () => {
             <span className="mt-1 block text-[12px] font-medium text-heading">{companionName}</span>
           </button>
 
-          <div className="pointer-events-auto flex items-center gap-2 pt-1">
+          <div className="pointer-events-auto flex items-center gap-2 justify-self-end pt-1">
             <button
               type="button"
               aria-label="搜索聊天记录"
@@ -489,7 +568,7 @@ export const ChatPane = () => {
             </Button>
           )}
 
-          {handoffItems.length > 0 && (
+          {!isCareView && handoffItems.length > 0 && (
             <div className="floating-island pointer-events-auto mb-2 flex items-center gap-2.5 rounded-2xl px-3.5 py-2">
               <span className="h-5 w-0.5 shrink-0 rounded-full bg-warm" />
               <div className="min-w-0 flex-1 truncate text-xs text-foreground/80">
@@ -507,77 +586,94 @@ export const ChatPane = () => {
             </div>
           )}
 
-          <div className="floating-island pointer-events-auto flex items-end gap-2 rounded-[26px] p-1.5">
-            <DropdownMenu>
-              <DropdownMenuTrigger
-                render={
-                  <button
-                    type="button"
-                    aria-label="快捷入口"
-                    className="flex size-9 shrink-0 items-center justify-center rounded-full bg-secondary/80 text-foreground transition-colors hover:bg-secondary focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+          {isCareView ? (
+            <div className="floating-island pointer-events-auto mx-auto flex h-11 w-fit items-center gap-2.5 rounded-full px-4 text-[13px] font-medium">
+              <span className="size-2 shrink-0 rounded-full bg-warm" aria-hidden="true" />
+              <span className="text-muted-foreground">仅查看</span>
+              <span className="text-border-strong" aria-hidden="true">
+                ·
+              </span>
+              <button
+                type="button"
+                onClick={() => setCareMember(null)}
+                className="text-heading transition-colors hover:text-brand"
+              >
+                返回我的
+              </button>
+            </div>
+          ) : (
+            <div className="floating-island pointer-events-auto flex items-end gap-2 rounded-[26px] p-1.5">
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  render={
+                    <button
+                      type="button"
+                      aria-label="快捷入口"
+                      className="flex size-9 shrink-0 items-center justify-center rounded-full bg-secondary/80 text-foreground transition-colors hover:bg-secondary focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                    >
+                      <Plus size={17} />
+                    </button>
+                  }
+                />
+                <DropdownMenuContent side="top" align="start" sideOffset={10} className="min-w-44">
+                  <DropdownMenuItem
+                    value="new-task"
+                    onSelect={() => {
+                      shell?.openRightPanel();
+                      navigate("/tasks?new=task");
+                    }}
                   >
-                    <Plus size={17} />
-                  </button>
-                }
+                    <ListPlus /> 新建任务
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    value="routine-setup"
+                    onSelect={() => {
+                      shell?.openRightPanel();
+                      navigate("/routines/setup");
+                    }}
+                  >
+                    <CalendarClock /> 安排定时任务
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    value="corridor"
+                    onSelect={() => {
+                      shell?.openRightPanel();
+                      navigate("/corridor");
+                    }}
+                  >
+                    <Sun /> 查看回廊
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+
+              <Textarea
+                ref={inputRef}
+                value={text}
+                rows={1}
+                autoResize
+                submitShortcut="mod+enter"
+                onSubmit={submit}
+                placeholder={handoffItems.length > 0 ? "想聊什么？" : `和${companionName}聊天`}
+                className="max-h-36 min-h-9 flex-1 resize-none border-0 bg-transparent px-1 py-2 text-[14px] leading-5 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
+                onChange={(event) => setText(event.target.value)}
               />
-              <DropdownMenuContent side="top" align="start" sideOffset={10} className="min-w-44">
-                <DropdownMenuItem
-                  value="new-task"
-                  onSelect={() => {
-                    shell?.openRightPanel();
-                    navigate("/tasks?new=task");
-                  }}
-                >
-                  <ListPlus /> 新建任务
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  value="routine-setup"
-                  onSelect={() => {
-                    shell?.openRightPanel();
-                    navigate("/routines/setup");
-                  }}
-                >
-                  <CalendarClock /> 安排定时任务
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  value="corridor"
-                  onSelect={() => {
-                    shell?.openRightPanel();
-                    navigate("/");
-                  }}
-                >
-                  <Sun /> 查看回廊
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
 
-            <Textarea
-              ref={inputRef}
-              value={text}
-              rows={1}
-              autoResize
-              submitShortcut="mod+enter"
-              onSubmit={submit}
-              placeholder={handoffItems.length > 0 ? "想聊什么？" : `和${companionName}聊天`}
-              className="max-h-36 min-h-9 flex-1 resize-none border-0 bg-transparent px-1 py-2 text-[14px] leading-5 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
-              onChange={(event) => setText(event.target.value)}
-            />
-
-            <button
-              type="button"
-              aria-label="发送"
-              disabled={!canSend}
-              onClick={submit}
-              className={cn(
-                "flex size-9 shrink-0 items-center justify-center rounded-full transition-all focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                canSend
-                  ? "bg-composer-send text-white hover:brightness-110"
-                  : "bg-secondary text-muted-foreground/50",
-              )}
-            >
-              {send.isPending ? <Spinner /> : <ArrowUp size={17} />}
-            </button>
-          </div>
+              <button
+                type="button"
+                aria-label="发送"
+                disabled={!canSend}
+                onClick={submit}
+                className={cn(
+                  "flex size-9 shrink-0 items-center justify-center rounded-full transition-all focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                  canSend
+                    ? "bg-composer-send text-white hover:brightness-110"
+                    : "bg-secondary text-muted-foreground/50",
+                )}
+              >
+                {send.isPending ? <Spinner /> : <ArrowUp size={17} />}
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </div>

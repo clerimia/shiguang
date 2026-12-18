@@ -11,6 +11,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "../components/toast";
 import { ConfirmDialog, Field, Modal, Spinner, StatusPill } from "../components/ui";
 import { api } from "../lib/api";
+import { scopedKey, useCare } from "../lib/care";
 import { cn, formatDateTime } from "../lib/utils";
 
 const CRON_PRESETS = [
@@ -28,6 +29,7 @@ export const RoutineDetailPage = () => {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { toast } = useToast();
+  const { viewMemberId } = useCare();
 
   const [editingPrompt, setEditingPrompt] = useState(false);
   const [promptDraft, setPromptDraft] = useState("");
@@ -36,7 +38,7 @@ export const RoutineDetailPage = () => {
   const [deleteOpen, setDeleteOpen] = useState(false);
 
   const detail = useQuery({
-    queryKey: ["routine", id],
+    queryKey: scopedKey("routine", viewMemberId, id),
     queryFn: () => api.routineDetail(id),
     enabled: Boolean(id),
   });
@@ -54,8 +56,8 @@ export const RoutineDetailPage = () => {
     mutationFn: (payload: { status?: "active" | "paused"; prompt?: string; cron_expr?: string }) =>
       api.updateRoutine(id, payload),
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["routine", id] });
-      void queryClient.invalidateQueries({ queryKey: ["routines"] });
+      await queryClient.invalidateQueries({ queryKey: scopedKey("routine", viewMemberId, id) });
+      void queryClient.invalidateQueries({ queryKey: scopedKey("routines", viewMemberId) });
     },
     onError: (error) => toast(error instanceof Error ? error.message : "更新失败", "error"),
   });
@@ -64,7 +66,7 @@ export const RoutineDetailPage = () => {
     mutationFn: () => api.deleteRoutine(id),
     onSuccess: async () => {
       setDeleteOpen(false);
-      await queryClient.invalidateQueries({ queryKey: ["routines"] });
+      await queryClient.invalidateQueries({ queryKey: scopedKey("routines", viewMemberId) });
       toast("定时任务已删除", "success");
       navigate("/tasks?tab=routines", { replace: true });
     },

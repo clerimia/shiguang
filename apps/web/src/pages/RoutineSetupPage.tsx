@@ -8,6 +8,7 @@ import { MessageView } from "../components/MessageView";
 import { useToast } from "../components/toast";
 import { Spinner } from "../components/ui";
 import { api } from "../lib/api";
+import { scopedKey, useCare } from "../lib/care";
 import { cn, formatTime } from "../lib/utils";
 
 type Entry =
@@ -27,6 +28,7 @@ export const RoutineSetupPage = () => {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { toast } = useToast();
+  const { viewMemberId } = useCare();
 
   useEffect(() => {
     const prompt = params.get("prompt");
@@ -39,7 +41,7 @@ export const RoutineSetupPage = () => {
   }, [params, setParams]);
 
   const detail = useQuery({
-    queryKey: ["routine-setup", id],
+    queryKey: scopedKey("routine-setup", viewMemberId, id),
     queryFn: () => api.routineSetup(id),
     enabled: Boolean(id),
     refetchInterval: 4_000,
@@ -49,7 +51,7 @@ export const RoutineSetupPage = () => {
     mutationFn: () => api.startRoutineSetup(text.trim()),
     onSuccess: (result) => {
       setText("");
-      void queryClient.invalidateQueries({ queryKey: ["routines"] });
+      void queryClient.invalidateQueries({ queryKey: scopedKey("routines", viewMemberId) });
       navigate(`/routines/setup/${result.session.id}`);
     },
     onError: (error) => toast(error instanceof Error ? error.message : "发送失败", "error"),
@@ -59,8 +61,10 @@ export const RoutineSetupPage = () => {
     mutationFn: () => api.replyRoutineSetup(id, text.trim()),
     onSuccess: async () => {
       setText("");
-      await queryClient.invalidateQueries({ queryKey: ["routine-setup", id] });
-      void queryClient.invalidateQueries({ queryKey: ["routines"] });
+      await queryClient.invalidateQueries({
+        queryKey: scopedKey("routine-setup", viewMemberId, id),
+      });
+      void queryClient.invalidateQueries({ queryKey: scopedKey("routines", viewMemberId) });
     },
     onError: (error) => toast(error instanceof Error ? error.message : "发送失败", "error"),
   });

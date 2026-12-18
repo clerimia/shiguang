@@ -1,6 +1,8 @@
 import { lazy } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { AppLayout } from "./components/Layout";
+import { useSelfBootstrap } from "./lib/auth";
+import { useShellActions } from "./lib/shell-actions";
 import { ChatPage } from "./pages/ChatPage";
 import { CorridorPage } from "./pages/CorridorPage";
 import { LoginPage } from "./pages/LoginPage";
@@ -30,11 +32,21 @@ const SettingsPage = lazy(async () => ({
   default: (await import("./pages/SettingsPage")).SettingsPage,
 }));
 
+const HomeRoute = () => {
+  const bootstrap = useSelfBootstrap();
+  const shell = useShellActions();
+  if (!shell?.isDesktop && bootstrap.data?.me.ui_density === "simple") {
+    return <Navigate to="/chat" replace />;
+  }
+  return <CorridorPage />;
+};
+
 export const App = () => (
   <Routes>
     <Route path="/login" element={<LoginPage />} />
     <Route element={<AppLayout />}>
-      <Route path="/" element={<CorridorPage />} />
+      <Route path="/" element={<HomeRoute />} />
+      <Route path="/corridor" element={<CorridorPage />} />
       <Route path="/corridor/:rootId" element={<CorridorPage />} />
       <Route path="/briefing" element={<BriefingPage />} />
       <Route path="/chat" element={<ChatPage />} />

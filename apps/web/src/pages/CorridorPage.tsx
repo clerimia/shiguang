@@ -37,14 +37,15 @@ import {
 } from "../components/CorridorSelection";
 import { useToast } from "../components/toast";
 import { ConfirmDialog, Spinner } from "../components/ui";
-import { api } from "../lib/api";
+import { api, mediaUrl } from "../lib/api";
+import { scopedKey, useCare } from "../lib/care";
 import {
   mergePendingHandoff,
   readPendingHandoff,
   writePendingHandoff,
   type PendingHandoffItem,
 } from "../lib/handoff";
-import { DESKTOP_MEDIA_QUERY } from "../lib/shell-actions";
+import { DESKTOP_MEDIA_QUERY, useShellActions } from "../lib/shell-actions";
 import { cn, dayKey, dayLabel, firstLine, formatDate, formatTime, groupByDay } from "../lib/utils";
 
 interface UploadedImage {
@@ -52,30 +53,33 @@ interface UploadedImage {
   url: string;
 }
 
-const AtomBody = ({ atom }: { atom: CorridorAtom }) => (
-  <>
-    {atom.content && (
-      <p className="text-[14px] leading-[22px] whitespace-pre-wrap text-foreground">
-        {atom.content}
-      </p>
-    )}
-    {atom.image_url && (
-      <a
-        href={atom.image_url}
-        target="_blank"
-        rel="noreferrer"
-        className="mt-2 block overflow-hidden rounded-xl border border-glass-border"
-      >
-        <img
-          src={atom.image_url}
-          alt="回廊图片"
-          loading="lazy"
-          className="max-h-72 w-full object-cover"
-        />
-      </a>
-    )}
-  </>
-);
+const AtomBody = ({ atom, careMemberId }: { atom: CorridorAtom; careMemberId: string | null }) => {
+  const imageSrc = mediaUrl(atom.image_url, careMemberId);
+  return (
+    <>
+      {atom.content && (
+        <p className="text-[14px] leading-[22px] whitespace-pre-wrap text-foreground">
+          {atom.content}
+        </p>
+      )}
+      {imageSrc && (
+        <a
+          href={imageSrc}
+          target="_blank"
+          rel="noreferrer"
+          className="mt-2 block overflow-hidden rounded-xl border border-glass-border"
+        >
+          <img
+            src={imageSrc}
+            alt="回廊图片"
+            loading="lazy"
+            className="max-h-72 w-full object-cover"
+          />
+        </a>
+      )}
+    </>
+  );
+};
 
 const ThreadDrawer = ({
   rootId,
@@ -89,23 +93,24 @@ const ThreadDrawer = ({
   const [replyText, setReplyText] = useState("");
   const queryClient = useQueryClient();
   const { toast } = useToast();
+  const { careMemberId, viewMemberId, isCareView } = useCare();
   const thread = useQuery({
-    queryKey: ["thread", rootId],
+    queryKey: scopedKey("thread", viewMemberId, rootId),
     queryFn: () => api.thread(rootId),
     refetchInterval: 10_000,
   });
 
   useEffect(() => {
     setReplyText("");
-  }, [rootId]);
+  }, [rootId, viewMemberId]);
 
   const reply = useMutation({
     mutationFn: () =>
       api.reply(rootId, { content: replyText.trim(), client_event_id: crypto.randomUUID() }),
     onSuccess: async () => {
       setReplyText("");
-      await queryClient.invalidateQueries({ queryKey: ["thread", rootId] });
-      void queryClient.invalidateQueries({ queryKey: ["corridor"] });
+      await queryClient.invalidateQueries({ queryKey: scopedKey("thread", viewMemberId, rootId) });
+      void queryClient.invalidateQueries({ queryKey: scopedKey("corridor", viewMemberId) });
     },
     onError: (error) => toast(error instanceof Error ? error.message : "回复失败", "error"),
   });
@@ -136,7 +141,7 @@ const ThreadDrawer = ({
                   <span>{formatDate(thread.data.root.created_at)}</span>
                   <span>{formatTime(thread.data.root.created_at)}</span>
                 </div>
-                <AtomBody atom={thread.data.root} />
+                <AtomBody atom={thread.data.root} careMemberId={careMemberId} />
               </div>
 
               {thread.data.replies.map((item) => (
@@ -144,45 +149,49 @@ const ThreadDrawer = ({
                   <div className="mb-1 text-[11px] text-muted-foreground">
                     {formatDate(item.created_at)} {formatTime(item.created_at)}
                   </div>
-                  <AtomBody atom={item} />
+                  <AtomBody atom={item} careMemberId={careMemberId} />
                 </div>
               ))}
 
-              <Button
-                variant="secondary"
-                size="sm"
-                className="w-full"
-                onClick={() => onHandoff(thread.data.root)}
-              >
-                <Sparkles size={13} /> 和拾光聊聊这条记录
-              </Button>
+              {!isCareView && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="w-full"
+                  onClick={() => onHandoff(thread.data.root)}
+                >
+                  <Sparkles size={13} /> 和拾光聊聊这条记录
+                </Button>
+              )}
             </div>
           )}
         </div>
 
-        <div className="shrink-0 px-6 py-4">
-          <Textarea
-            value={replyText}
-            rows={2}
-            autoResize
-            submitShortcut="mod+enter"
-            onSubmit={() => {
-              if (replyText.trim() && !reply.isPending) reply.mutate();
-            }}
-            placeholder="延续这条线索"
-            className="max-h-32 min-h-12"
-            onChange={(event) => setReplyText(event.target.value)}
-          />
-          <div className="mt-2 flex justify-end">
-            <Button
-              size="sm"
-              disabled={!replyText.trim() || reply.isPending}
-              onClick={() => reply.mutate()}
-            >
-              {reply.isPending ? <Spinner /> : <Send size={13} />} 追加
-            </Button>
+        {!isCareView && (
+          <div className="shrink-0 px-6 py-4">
+            <Textarea
+              value={replyText}
+              rows={2}
+              autoResize
+              submitShortcut="mod+enter"
+              onSubmit={() => {
+                if (replyText.trim() && !reply.isPending) reply.mutate();
+              }}
+              placeholder="延续这条线索"
+              className="max-h-32 min-h-12"
+              onChange={(event) => setReplyText(event.target.value)}
+            />
+            <div className="mt-2 flex justify-end">
+              <Button
+                size="sm"
+                disabled={!replyText.trim() || reply.isPending}
+                onClick={() => reply.mutate()}
+              >
+                {reply.isPending ? <Spinner /> : <Send size={13} />} 追加
+              </Button>
+            </div>
           </div>
-        </div>
+        )}
       </SheetContent>
     </Sheet>
   );
@@ -193,6 +202,8 @@ export const CorridorPage = () => {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { toast } = useToast();
+  const shell = useShellActions();
+  const { careMemberId, viewMemberId, isCareView, setCareMember } = useCare();
   const [text, setText] = useState(() => localStorage.getItem("shiguang:corridor-draft") ?? "");
   const [image, setImage] = useState<UploadedImage | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -223,6 +234,16 @@ export const CorridorPage = () => {
     else localStorage.removeItem("shiguang:corridor-draft");
   }, [text]);
 
+  useEffect(() => {
+    setSelectedIds([]);
+    setEditingId(null);
+    setEditText("");
+    setDeleteTarget(null);
+    setSeenDates(new Set());
+    initialScrollRef.current = false;
+    stickRef.current = true;
+  }, [viewMemberId]);
+
   const dateRange = useMemo(() => {
     if (!selectedDate) return null;
     const [year, month, day] = selectedDate.split("-").map(Number);
@@ -234,7 +255,7 @@ export const CorridorPage = () => {
   }, [selectedDate]);
 
   const feed = useInfiniteQuery({
-    queryKey: ["corridor", deferredSearch, selectedDate],
+    queryKey: scopedKey("corridor", viewMemberId, deferredSearch, selectedDate),
     queryFn: ({ pageParam }) =>
       api.listAtoms({
         ...(deferredSearch ? { q: deferredSearch } : {}),
@@ -312,7 +333,7 @@ export const CorridorPage = () => {
       setImage(null);
       localStorage.removeItem("shiguang:corridor-draft");
       stickRef.current = true;
-      await queryClient.invalidateQueries({ queryKey: ["corridor"] });
+      await queryClient.invalidateQueries({ queryKey: scopedKey("corridor", viewMemberId) });
     },
     onError: (error) => toast(error instanceof Error ? error.message : "记录失败", "error"),
   });
@@ -330,8 +351,10 @@ export const CorridorPage = () => {
       api.updateAtom(id, { content }),
     onSuccess: async (_data, variables) => {
       setEditingId(null);
-      await queryClient.invalidateQueries({ queryKey: ["corridor"] });
-      void queryClient.invalidateQueries({ queryKey: ["thread", variables.id] });
+      await queryClient.invalidateQueries({ queryKey: scopedKey("corridor", viewMemberId) });
+      void queryClient.invalidateQueries({
+        queryKey: scopedKey("thread", viewMemberId, variables.id),
+      });
       toast("已更新", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "更新失败", "error"),
@@ -342,8 +365,8 @@ export const CorridorPage = () => {
     onSuccess: async (_data, id) => {
       setDeleteTarget(null);
       setSelectedIds((current) => current.filter((item) => item !== id));
-      if (rootId === id) navigate("/");
-      await queryClient.invalidateQueries({ queryKey: ["corridor"] });
+      if (rootId === id) navigate("/corridor");
+      await queryClient.invalidateQueries({ queryKey: scopedKey("corridor", viewMemberId) });
       toast("已删除", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "删除失败", "error"),
@@ -496,7 +519,8 @@ export const CorridorPage = () => {
         ref={scrollRef}
         onScroll={handleScroll}
         className={cn(
-          "scroll-pad-island min-h-0 flex-1 overflow-y-auto px-3 sm:px-4",
+          "min-h-0 flex-1 overflow-y-auto px-3 sm:px-4",
+          isCareView && shell?.isDesktop ? "scroll-pad-nav" : "scroll-pad-island",
           searchOpen ? "pt-26" : "pt-14",
         )}
       >
@@ -538,8 +562,8 @@ export const CorridorPage = () => {
 
                 <div className="space-y-2.5">
                   {group.items.map((atom) => {
-                    const isEditing = editingId === atom.id;
-                    const isSelected = selectedSet.has(atom.id);
+                    const isEditing = !isCareView && editingId === atom.id;
+                    const isSelected = !isCareView && selectedSet.has(atom.id);
                     return (
                       <article
                         key={atom.id}
@@ -548,89 +572,100 @@ export const CorridorPage = () => {
                           isSelected && "border-brand/50 bg-white",
                         )}
                       >
-                        <div className="mb-1.5 flex h-6 items-center justify-between gap-2">
+                        <div className="mb-1.5 flex min-h-6 items-center justify-between gap-2">
                           <span className="text-[11px] leading-4 text-muted-foreground tabular-nums">
                             {formatTime(atom.created_at)}
                           </span>
 
                           <div className="flex items-center gap-1.5">
-                            {!isEditing && (
+                            {!isEditing && (!isCareView || atom.reply_count > 0) && (
                               <div className="reveal flex items-center gap-0.5 text-muted-foreground">
-                                <Button
-                                  variant="ghost"
-                                  size="icon-xs"
-                                  title="回应"
-                                  aria-label="回应"
-                                  className="size-6 rounded-full text-muted-foreground hover:text-heading"
-                                  onClick={() =>
-                                    navigate(`/corridor/${encodeURIComponent(atom.id)}`)
-                                  }
-                                >
-                                  <MessageSquare size={13} />
-                                </Button>
-                                <Button
-                                  variant="ghost"
-                                  size="xs"
-                                  aria-label="和拾光聊聊"
-                                  className="h-6 gap-1 rounded-full px-2 text-[11px] text-muted-foreground hover:text-heading"
-                                  onClick={() =>
-                                    queueHandoff([
-                                      {
-                                        id: atom.id,
-                                        preview: firstLine(atom.content.trim() || "图片记录", 90),
-                                      },
-                                    ])
-                                  }
-                                >
-                                  <Sparkles size={11} /> 聊聊
-                                </Button>
-                                <DropdownMenu>
-                                  <DropdownMenuTrigger
-                                    render={
-                                      <Button
-                                        variant="ghost"
-                                        size="icon-xs"
-                                        aria-label="更多操作"
-                                        className="size-6 rounded-full text-muted-foreground hover:text-heading"
-                                      >
-                                        <MoreHorizontal size={14} />
-                                      </Button>
+                                {(!isCareView || atom.reply_count > 0) && (
+                                  <Button
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    title="回应"
+                                    aria-label="回应"
+                                    className="size-6 rounded-full text-muted-foreground hover:text-heading"
+                                    onClick={() =>
+                                      navigate(`/corridor/${encodeURIComponent(atom.id)}`)
                                     }
-                                  />
-                                  <DropdownMenuContent align="end">
-                                    <DropdownMenuItem
-                                      value="edit"
-                                      onSelect={() => {
-                                        setEditingId(atom.id);
-                                        setEditText(atom.content);
-                                      }}
+                                  >
+                                    <MessageSquare size={13} />
+                                  </Button>
+                                )}
+                                {!isCareView && (
+                                  <>
+                                    <Button
+                                      variant="ghost"
+                                      size="xs"
+                                      aria-label="和拾光聊聊"
+                                      className="h-6 gap-1 rounded-full px-2 text-[11px] text-muted-foreground hover:text-heading"
+                                      onClick={() =>
+                                        queueHandoff([
+                                          {
+                                            id: atom.id,
+                                            preview: firstLine(
+                                              atom.content.trim() || "图片记录",
+                                              90,
+                                            ),
+                                          },
+                                        ])
+                                      }
                                     >
-                                      <Pencil /> 编辑
-                                    </DropdownMenuItem>
-                                    <DropdownMenuItem
-                                      value="delete"
-                                      variant="destructive"
-                                      onSelect={() => setDeleteTarget(atom)}
-                                    >
-                                      <Trash2 /> 删除
-                                    </DropdownMenuItem>
-                                  </DropdownMenuContent>
-                                </DropdownMenu>
+                                      <Sparkles size={11} /> 聊聊
+                                    </Button>
+                                    <DropdownMenu>
+                                      <DropdownMenuTrigger
+                                        render={
+                                          <Button
+                                            variant="ghost"
+                                            size="icon-xs"
+                                            aria-label="更多操作"
+                                            className="size-6 rounded-full text-muted-foreground hover:text-heading"
+                                          >
+                                            <MoreHorizontal size={14} />
+                                          </Button>
+                                        }
+                                      />
+                                      <DropdownMenuContent align="end">
+                                        <DropdownMenuItem
+                                          value="edit"
+                                          onSelect={() => {
+                                            setEditingId(atom.id);
+                                            setEditText(atom.content);
+                                          }}
+                                        >
+                                          <Pencil /> 编辑
+                                        </DropdownMenuItem>
+                                        <DropdownMenuItem
+                                          value="delete"
+                                          variant="destructive"
+                                          onSelect={() => setDeleteTarget(atom)}
+                                        >
+                                          <Trash2 /> 删除
+                                        </DropdownMenuItem>
+                                      </DropdownMenuContent>
+                                    </DropdownMenu>
+                                  </>
+                                )}
                               </div>
                             )}
 
-                            <CorridorSelectionCheck
-                              value={atom.id}
-                              aria-label={isSelected ? "取消选择这条记录" : "选择这条记录"}
-                              className={cn(
-                                "select-check relative flex size-[18px] shrink-0 items-center justify-center rounded-full border transition-colors after:absolute after:-inset-2 after:content-['']",
-                                isSelected
-                                  ? "border-brand bg-brand text-brand-foreground"
-                                  : "border-foreground/25 text-transparent hover:border-foreground/50",
-                              )}
-                            >
-                              <Check size={10} aria-hidden="true" />
-                            </CorridorSelectionCheck>
+                            {!isCareView && (
+                              <CorridorSelectionCheck
+                                value={atom.id}
+                                aria-label={isSelected ? "取消选择这条记录" : "选择这条记录"}
+                                className={cn(
+                                  "select-check relative flex size-[18px] shrink-0 items-center justify-center rounded-full border transition-colors after:absolute after:-inset-2 after:content-['']",
+                                  isSelected
+                                    ? "border-brand bg-brand text-brand-foreground"
+                                    : "border-foreground/25 text-transparent hover:border-foreground/50",
+                                )}
+                              >
+                                <Check size={10} aria-hidden="true" />
+                              </CorridorSelectionCheck>
+                            )}
                           </div>
                         </div>
 
@@ -669,7 +704,7 @@ export const CorridorPage = () => {
                             </div>
                           </div>
                         ) : (
-                          <AtomBody atom={atom} />
+                          <AtomBody atom={atom} careMemberId={careMemberId} />
                         )}
 
                         {atom.reply_count > 0 && !isEditing && (
@@ -693,112 +728,137 @@ export const CorridorPage = () => {
         </div>
       </div>
 
-      <div className="floating-composer-wrap px-3 sm:px-4">
-        <div className="single-col space-y-2">
-          <CorridorSelectionToolbar className="pointer-events-auto flex justify-center">
-            <div className="floating-island flex animate-rise items-center gap-2 rounded-full py-1.5 pr-1.5 pl-3.5">
-              <span role="status" aria-live="polite" className="text-xs font-medium text-heading">
-                已选 {selectedIds.length} 条
-              </span>
-              <CorridorSelectionSelectAll className="inline-flex h-7 items-center rounded-full px-2 text-xs text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground">
-                全选
-              </CorridorSelectionSelectAll>
-              <CorridorSelectionClear className="inline-flex h-7 items-center rounded-full px-2 text-xs text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground">
-                清空
-              </CorridorSelectionClear>
-              <Button
-                variant="brand"
-                size="sm"
-                onClick={() =>
-                  queueHandoff(
-                    atoms
-                      .filter((atom) => selectedSet.has(atom.id))
-                      .map((atom) => ({
-                        id: atom.id,
-                        preview: firstLine(atom.content.trim() || "图片记录", 90),
-                      })),
-                  )
-                }
-              >
-                <Sparkles size={12} /> 和拾光聊聊
-              </Button>
-            </div>
-          </CorridorSelectionToolbar>
-
-          <div className="floating-island pointer-events-auto rounded-[26px] p-1.5">
-            {image && (
-              <div className="relative mt-1 mb-2 inline-block">
-                <img
-                  src={image.url}
-                  alt="待记录的图片"
-                  className="max-h-32 rounded-xl border border-glass-border object-cover"
-                />
-                <Button
+      {(!isCareView || !shell?.isDesktop) && (
+        <div className="floating-composer-wrap px-3 sm:px-4">
+          <div className="single-col space-y-2">
+            {isCareView ? (
+              <div className="floating-island pointer-events-auto mx-auto flex h-11 w-fit items-center gap-2.5 rounded-full px-4 text-[13px] font-medium">
+                <span className="size-2 shrink-0 rounded-full bg-warm" aria-hidden="true" />
+                <span className="text-muted-foreground">仅查看</span>
+                <span className="text-border-strong" aria-hidden="true">
+                  ·
+                </span>
+                <button
                   type="button"
-                  variant="secondary"
-                  size="icon-xs"
-                  aria-label="移除图片"
-                  className="absolute -top-2 -right-2 rounded-full"
-                  onClick={() => setImage(null)}
+                  onClick={() => setCareMember(null)}
+                  className="text-heading transition-colors hover:text-brand"
                 >
-                  <X size={12} />
-                </Button>
+                  返回我的
+                </button>
               </div>
+            ) : (
+              <>
+                <CorridorSelectionToolbar className="pointer-events-auto flex justify-center">
+                  <div className="floating-island flex animate-rise items-center gap-2 rounded-full py-1.5 pr-1.5 pl-3.5">
+                    <span
+                      role="status"
+                      aria-live="polite"
+                      className="text-xs font-medium text-heading"
+                    >
+                      已选 {selectedIds.length} 条
+                    </span>
+                    <CorridorSelectionSelectAll className="inline-flex h-7 items-center rounded-full px-2 text-xs text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground">
+                      全选
+                    </CorridorSelectionSelectAll>
+                    <CorridorSelectionClear className="inline-flex h-7 items-center rounded-full px-2 text-xs text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground">
+                      清空
+                    </CorridorSelectionClear>
+                    <Button
+                      variant="brand"
+                      size="sm"
+                      onClick={() =>
+                        queueHandoff(
+                          atoms
+                            .filter((atom) => selectedSet.has(atom.id))
+                            .map((atom) => ({
+                              id: atom.id,
+                              preview: firstLine(atom.content.trim() || "图片记录", 90),
+                            })),
+                        )
+                      }
+                    >
+                      <Sparkles size={12} /> 和拾光聊聊
+                    </Button>
+                  </div>
+                </CorridorSelectionToolbar>
+
+                <div className="floating-island pointer-events-auto rounded-[26px] p-1.5">
+                  {image && (
+                    <div className="relative mt-1 mb-2 inline-block">
+                      <img
+                        src={image.url}
+                        alt="待记录的图片"
+                        className="max-h-32 rounded-xl border border-glass-border object-cover"
+                      />
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="icon-xs"
+                        aria-label="移除图片"
+                        className="absolute -top-2 -right-2 rounded-full"
+                        onClick={() => setImage(null)}
+                      >
+                        <X size={12} />
+                      </Button>
+                    </div>
+                  )}
+                  <div className="flex items-end gap-2">
+                    <input
+                      ref={fileRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      className="hidden"
+                      onChange={(event) => void upload(event.target.files?.[0])}
+                    />
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label="添加图片"
+                      disabled={uploading}
+                      onClick={() => fileRef.current?.click()}
+                      className="mb-0.5 shrink-0 rounded-full"
+                    >
+                      {uploading ? (
+                        <Loader2 size={15} className="animate-spin" />
+                      ) : (
+                        <ImagePlus size={15} />
+                      )}
+                    </Button>
+                    <Textarea
+                      ref={inputRef}
+                      value={text}
+                      rows={1}
+                      autoResize
+                      submitShortcut="mod+enter"
+                      onSubmit={() => {
+                        if (canCapture) capture.mutate();
+                      }}
+                      placeholder="此刻在想什么？"
+                      className="max-h-36 min-h-8 flex-1 resize-none border-0 bg-transparent px-0 py-1.5 text-[14px] leading-5 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
+                      onChange={(event) => setText(event.target.value)}
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={!canCapture}
+                      onClick={() => capture.mutate()}
+                      className="mb-0.5 shrink-0 gap-1"
+                    >
+                      {capture.isPending ? <Spinner /> : <Check size={13} />} 记下
+                    </Button>
+                  </div>
+                </div>
+              </>
             )}
-            <div className="flex items-end gap-2">
-              <input
-                ref={fileRef}
-                type="file"
-                accept="image/png,image/jpeg,image/webp,image/gif"
-                className="hidden"
-                onChange={(event) => void upload(event.target.files?.[0])}
-              />
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label="添加图片"
-                disabled={uploading}
-                onClick={() => fileRef.current?.click()}
-                className="mb-0.5 shrink-0 rounded-full"
-              >
-                {uploading ? (
-                  <Loader2 size={15} className="animate-spin" />
-                ) : (
-                  <ImagePlus size={15} />
-                )}
-              </Button>
-              <Textarea
-                ref={inputRef}
-                value={text}
-                rows={1}
-                autoResize
-                submitShortcut="mod+enter"
-                onSubmit={() => {
-                  if (canCapture) capture.mutate();
-                }}
-                placeholder="此刻在想什么？"
-                className="max-h-36 min-h-8 flex-1 resize-none border-0 bg-transparent px-0 py-1.5 text-[14px] leading-5 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
-                onChange={(event) => setText(event.target.value)}
-              />
-              <Button
-                type="button"
-                size="sm"
-                disabled={!canCapture}
-                onClick={() => capture.mutate()}
-                className="mb-0.5 shrink-0 gap-1"
-              >
-                {capture.isPending ? <Spinner /> : <Check size={13} />} 记下
-              </Button>
-            </div>
           </div>
         </div>
-      </div>
+      )}
 
       {rootId && (
         <ThreadDrawer
           rootId={rootId}
-          onClose={() => navigate("/")}
+          onClose={() => navigate("/corridor")}
           onHandoff={(atom) =>
             queueHandoff([
               { id: atom.id, preview: firstLine(atom.content.trim() || "图片记录", 90) },

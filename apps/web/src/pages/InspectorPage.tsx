@@ -21,6 +21,8 @@ import { messagePreview } from "../components/MessageView";
 import { useToast } from "../components/toast";
 import { EmptyState, PageHeader, Spinner, StatusPill } from "../components/ui";
 import { api } from "../lib/api";
+import { useSelfBootstrap } from "../lib/auth";
+import { scopedKey, useCare } from "../lib/care";
 import { cn, formatDateTime, statusLabel, timeAgo } from "../lib/utils";
 
 type PrimitiveKey = "timers" | "inbox" | "worker" | "memory" | "permissions" | "outbox";
@@ -756,12 +758,16 @@ const InspectorMap = ({
 export const InspectorPage = ({ embedded = false }: { embedded?: boolean }) => {
   const queryClient = useQueryClient();
   const { toast } = useToast();
+  const selfBootstrap = useSelfBootstrap();
+  const { viewMemberId, isCareView } = useCare();
+  const isAdmin = selfBootstrap.data?.me.role === "admin";
   const [active, setActive] = useState<PrimitiveKey | null>("worker");
   const detailRef = useRef<HTMLElement>(null);
 
   const overview = useQuery({
-    queryKey: ["inspector"],
+    queryKey: scopedKey("inspector", viewMemberId),
     queryFn: () => api.inspector(20),
+    enabled: Boolean(isAdmin),
     refetchInterval: 15_000,
   });
 
@@ -769,7 +775,7 @@ export const InspectorPage = ({ embedded = false }: { embedded?: boolean }) => {
     mutationFn: api.triggerDreaming,
     onSuccess: (result) => {
       toast(result.workflow_id ? "Dreaming 已开始" : "Dreaming 已触发", "success");
-      void queryClient.invalidateQueries({ queryKey: ["inspector"] });
+      void queryClient.invalidateQueries({ queryKey: scopedKey("inspector", viewMemberId) });
     },
     onError: (error) => toast(error instanceof Error ? error.message : "触发失败", "error"),
   });
@@ -790,20 +796,8 @@ export const InspectorPage = ({ embedded = false }: { embedded?: boolean }) => {
   const content = (
     <>
       {embedded ? (
-        <div className="mb-3 flex justify-end">
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled={trigger.isPending}
-            onClick={() => trigger.mutate()}
-          >
-            {trigger.isPending ? <Spinner /> : <Moon size={14} />} Dreaming
-          </Button>
-        </div>
-      ) : (
-        <PageHeader
-          title="透明视界"
-          actions={
+        !isCareView && (
+          <div className="mb-3 flex justify-end">
             <Button
               variant="secondary"
               size="sm"
@@ -812,6 +806,22 @@ export const InspectorPage = ({ embedded = false }: { embedded?: boolean }) => {
             >
               {trigger.isPending ? <Spinner /> : <Moon size={14} />} Dreaming
             </Button>
+          </div>
+        )
+      ) : (
+        <PageHeader
+          title="透明视界"
+          actions={
+            !isCareView ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={trigger.isPending}
+                onClick={() => trigger.mutate()}
+              >
+                {trigger.isPending ? <Spinner /> : <Moon size={14} />} Dreaming
+              </Button>
+            ) : undefined
           }
         />
       )}

@@ -21,6 +21,7 @@ import { useToast } from "../components/toast";
 import { EmptyState, Field, LogoMark, Modal, Spinner, StatusPill } from "../components/ui";
 import { api } from "../lib/api";
 import { useBootstrap } from "../lib/auth";
+import { scopedKey, useCare } from "../lib/care";
 import { useShellActions } from "../lib/shell-actions";
 import {
   cn,
@@ -78,6 +79,7 @@ export const TasksPage = ({ defaultTab = "activity" }: { defaultTab?: SubTab }) 
   const [taskPrompt, setTaskPrompt] = useState("");
 
   const bootstrap = useBootstrap();
+  const { viewMemberId, isCareView } = useCare();
   const shell = useShellActions();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -85,17 +87,23 @@ export const TasksPage = ({ defaultTab = "activity" }: { defaultTab?: SubTab }) 
 
   useEffect(() => {
     if (params.get("new") === "task") {
-      setCreateTaskOpen(true);
+      if (!isCareView) setCreateTaskOpen(true);
       const next = new URLSearchParams(params);
       next.delete("new");
       setParams(next, { replace: true });
     }
-  }, [params, setParams]);
+  }, [params, setParams, isCareView]);
 
-  const tasks = useQuery({ queryKey: ["tasks"], queryFn: () => api.listTasks() });
-  const routines = useQuery({ queryKey: ["routines"], queryFn: api.listRoutines });
+  const tasks = useQuery({
+    queryKey: scopedKey("tasks", viewMemberId),
+    queryFn: () => api.listTasks(),
+  });
+  const routines = useQuery({
+    queryKey: scopedKey("routines", viewMemberId),
+    queryFn: api.listRoutines,
+  });
   const diaries = useQuery({
-    queryKey: ["diaries"],
+    queryKey: scopedKey("diaries", viewMemberId),
     queryFn: api.diaries,
     enabled: subTab === "diary",
   });
@@ -111,7 +119,7 @@ export const TasksPage = ({ defaultTab = "activity" }: { defaultTab?: SubTab }) 
       setCreateTaskOpen(false);
       setTaskTitle("");
       setTaskPrompt("");
-      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      void queryClient.invalidateQueries({ queryKey: scopedKey("tasks", viewMemberId) });
       navigate(`/tasks/${task.id}`);
     },
     onError: (error) => toast(error instanceof Error ? error.message : "创建失败", "error"),
@@ -120,7 +128,7 @@ export const TasksPage = ({ defaultTab = "activity" }: { defaultTab?: SubTab }) 
   const generateDiary = useMutation({
     mutationFn: () => api.generateDiary(),
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["diaries"] });
+      await queryClient.invalidateQueries({ queryKey: scopedKey("diaries", viewMemberId) });
       toast("今日日记已生成", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "生成失败", "error"),
@@ -226,9 +234,11 @@ export const TasksPage = ({ defaultTab = "activity" }: { defaultTab?: SubTab }) 
                   进行中{activeCount > 0 ? ` ${activeCount}` : ""}
                 </button>
               </div>
-              <Button variant="secondary" size="sm" onClick={() => setCreateTaskOpen(true)}>
-                <Plus size={14} /> 新建任务
-              </Button>
+              {!isCareView && (
+                <Button variant="secondary" size="sm" onClick={() => setCreateTaskOpen(true)}>
+                  <Plus size={14} /> 新建任务
+                </Button>
+              )}
             </div>
 
             {tasks.isPending && (
@@ -432,23 +442,25 @@ export const TasksPage = ({ defaultTab = "activity" }: { defaultTab?: SubTab }) 
               );
             })}
 
-            <div className="flex justify-center pt-3">
-              <Button
-                variant="secondary"
-                className="rounded-full bg-white/80 px-5 shadow-soft hover:bg-white"
-                disabled={generateDiary.isPending}
-                onClick={() => generateDiary.mutate()}
-              >
-                {generateDiary.isPending ? (
-                  <Spinner />
-                ) : hasTodayDiary ? (
-                  <RefreshCw size={14} />
-                ) : (
-                  <Plus size={15} />
-                )}
-                {hasTodayDiary ? "更新今日日记" : "生成今日日记"}
-              </Button>
-            </div>
+            {!isCareView && (
+              <div className="flex justify-center pt-3">
+                <Button
+                  variant="secondary"
+                  className="rounded-full bg-white/80 px-5 shadow-soft hover:bg-white"
+                  disabled={generateDiary.isPending}
+                  onClick={() => generateDiary.mutate()}
+                >
+                  {generateDiary.isPending ? (
+                    <Spinner />
+                  ) : hasTodayDiary ? (
+                    <RefreshCw size={14} />
+                  ) : (
+                    <Plus size={15} />
+                  )}
+                  {hasTodayDiary ? "更新今日日记" : "生成今日日记"}
+                </Button>
+              </div>
+            )}
           </div>
         )}
       </div>

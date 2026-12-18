@@ -9,23 +9,39 @@ const RealtimeContext = createContext<{ status: RealtimeStatus }>({ status: "con
 
 export const useRealtime = () => useContext(RealtimeContext);
 
-export const RealtimeProvider = ({ children }: { children: ReactNode }) => {
+export const RealtimeProvider = ({
+  careMemberId,
+  viewMemberId,
+  onCareDenied,
+  children,
+}: {
+  careMemberId: string | null;
+  viewMemberId: string;
+  onCareDenied?: (memberId: string) => void;
+  children: ReactNode;
+}) => {
   const queryClient = useQueryClient();
   const [status, setStatus] = useState<RealtimeStatus>("connecting");
   const retryRef = useRef(0);
+  const onCareDeniedRef = useRef(onCareDenied);
+
+  useEffect(() => {
+    onCareDeniedRef.current = onCareDenied;
+  }, [onCareDenied]);
 
   useEffect(() => {
     let disposed = false;
     let socket: WebSocket | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let wasOnline = false;
+    retryRef.current = 0;
 
     const handleFrame = (frame: WsFrame) => {
       if (frame.type === "ping") return;
       if (frame.type === "outbox.message") {
         const message = frame.message;
         if (message.notified) {
-          queryClient.setQueryData<ChatHistoryResponse>(["chat"], (current) => {
+          queryClient.setQueryData<ChatHistoryResponse>(["chat", viewMemberId], (current) => {
             if (!current) return current;
             if (current.messages.some((item) => item.id === message.id)) return current;
             return { ...current, messages: [...current.messages, message] };
@@ -33,27 +49,29 @@ export const RealtimeProvider = ({ children }: { children: ReactNode }) => {
         }
         if (message.target_channel.startsWith("task:")) {
           const taskId = message.target_channel.slice("task:".length);
-          void queryClient.invalidateQueries({ queryKey: ["task", taskId] });
+          void queryClient.invalidateQueries({ queryKey: ["task", viewMemberId, taskId] });
         }
         if (message.target_channel.startsWith("setup:")) {
           const sessionId = message.target_channel.slice("setup:".length);
-          void queryClient.invalidateQueries({ queryKey: ["routine-setup", sessionId] });
+          void queryClient.invalidateQueries({
+            queryKey: ["routine-setup", viewMemberId, sessionId],
+          });
         }
-        void queryClient.invalidateQueries({ queryKey: ["tasks"] });
-        void queryClient.invalidateQueries({ queryKey: ["inspector"] });
+        void queryClient.invalidateQueries({ queryKey: ["tasks", viewMemberId] });
+        void queryClient.invalidateQueries({ queryKey: ["inspector", viewMemberId] });
         return;
       }
       if (frame.type === "task.status_update") {
-        void queryClient.invalidateQueries({ queryKey: ["tasks"] });
-        void queryClient.invalidateQueries({ queryKey: ["task", frame.task_id] });
-        void queryClient.invalidateQueries({ queryKey: ["chat"] });
+        void queryClient.invalidateQueries({ queryKey: ["tasks", viewMemberId] });
+        void queryClient.invalidateQueries({ queryKey: ["task", viewMemberId, frame.task_id] });
+        void queryClient.invalidateQueries({ queryKey: ["chat", viewMemberId] });
         return;
       }
       if (frame.type === "dreaming.completed") {
-        void queryClient.invalidateQueries({ queryKey: ["memories"] });
-        void queryClient.invalidateQueries({ queryKey: ["memory"] });
-        void queryClient.invalidateQueries({ queryKey: ["inspector"] });
-        void queryClient.invalidateQueries({ queryKey: ["chat"] });
+        void queryClient.invalidateQueries({ queryKey: ["memories", viewMemberId] });
+        void queryClient.invalidateQueries({ queryKey: ["memory", viewMemberId] });
+        void queryClient.invalidateQueries({ queryKey: ["inspector", viewMemberId] });
+        void queryClient.invalidateQueries({ queryKey: ["chat", viewMemberId] });
       }
     };
 
@@ -61,7 +79,8 @@ export const RealtimeProvider = ({ children }: { children: ReactNode }) => {
       if (disposed) return;
       setStatus("connecting");
       const protocol = window.location.protocol === "https:" ? "wss" : "ws";
-      socket = new WebSocket(`${protocol}://${window.location.host}/ws`);
+      const suffix = careMemberId ? `?as_member=${encodeURIComponent(careMemberId)}` : "";
+      socket = new WebSocket(`${protocol}://${window.location.host}/ws${suffix}`);
       socket.onopen = () => {
         if (disposed) {
           socket?.close();
@@ -69,7 +88,13 @@ export const RealtimeProvider = ({ children }: { children: ReactNode }) => {
         }
         retryRef.current = 0;
         setStatus("online");
-        if (wasOnline) void queryClient.invalidateQueries();
+        if (wasOnline) {
+          void queryClient.invalidateQueries({
+            predicate: (query) =>
+              query.queryKey[1] === viewMemberId ||
+              (query.queryKey[0] === "bootstrap" && query.queryKey[1] === (careMemberId ?? "self")),
+          });
+        }
         wasOnline = true;
       };
       socket.onmessage = (event) => {
@@ -80,9 +105,17 @@ export const RealtimeProvider = ({ children }: { children: ReactNode }) => {
           // Ignore malformed frames.
         }
       };
-      socket.onclose = () => {
+      socket.onclose = (event) => {
         if (disposed) return;
         setStatus("offline");
+        if (event.code === 4003) {
+          if (careMemberId) {
+            onCareDeniedRef.current?.(careMemberId);
+          } else {
+            void queryClient.invalidateQueries({ queryKey: ["bootstrap", "self"] });
+          }
+          return;
+        }
         const delay = Math.min(1000 * 2 ** retryRef.current, 15_000);
         retryRef.current += 1;
         timer = setTimeout(connect, delay);
@@ -98,7 +131,7 @@ export const RealtimeProvider = ({ children }: { children: ReactNode }) => {
       if (timer) clearTimeout(timer);
       socket?.close();
     };
-  }, [queryClient]);
+  }, [queryClient, careMemberId, viewMemberId]);
 
   return <RealtimeContext.Provider value={{ status }}>{children}</RealtimeContext.Provider>;
 };

@@ -4,7 +4,8 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
 import { App } from "./App";
 import { ToastProvider } from "./components/toast";
-import { setUnauthorizedHandler } from "./lib/api";
+import { setCareMemberId, setUnauthorizedHandler } from "./lib/api";
+import { clearPendingHandoff } from "./lib/handoff";
 import "./styles.css";
 
 const queryClient = new QueryClient({
@@ -18,7 +19,9 @@ const queryClient = new QueryClient({
 });
 
 setUnauthorizedHandler(() => {
-  void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
+  setCareMemberId(null);
+  clearPendingHandoff();
+  void queryClient.invalidateQueries({ queryKey: ["bootstrap", "self"] });
 });
 
 createRoot(document.getElementById("root")!).render(

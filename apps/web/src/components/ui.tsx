@@ -37,11 +37,17 @@ export const LogoMark = ({ size = 30 }: { size?: number }) => (
   </svg>
 );
 
-export const Wordmark = ({ compact = false }: { compact?: boolean }) => (
+export const Wordmark = ({
+  compact = false,
+  name = "拾光",
+}: {
+  compact?: boolean;
+  name?: string;
+}) => (
   <div className="flex items-center gap-2">
     <LogoMark size={compact ? 22 : 28} />
     <div className="font-display text-[18px] leading-none font-medium tracking-[0.14em] text-heading">
-      拾光
+      {name.trim() || "拾光"}
     </div>
   </div>
 );

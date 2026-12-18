@@ -4,6 +4,7 @@ import { Check, ChevronRight, CircleHelp, ListChecks, Sparkles, X } from "lucide
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
+import { scopedKey, useCare } from "../lib/care";
 import { emitChatDraft } from "../lib/handoff";
 import { DESKTOP_MEDIA_QUERY } from "../lib/shell-actions";
 import { cn, firstLine, formatDateTime, shortPath } from "../lib/utils";
@@ -35,6 +36,7 @@ const TextPart = ({ part }: { part: Extract<MessagePart, { type: "text" }> }) =>
 };
 
 const TaskStatusPart = ({ part }: { part: Extract<MessagePart, { type: "task_status" }> }) => {
+  const { isCareView } = useCare();
   const showStatus = part.status === "running" || part.status === "waiting_approval";
   const href = `/tasks/${encodeURIComponent(part.task_id)}`;
   return (
@@ -69,7 +71,9 @@ const TaskStatusPart = ({ part }: { part: Extract<MessagePart, { type: "task_sta
         className="inline-flex items-center gap-1 pl-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
       >
         <Sparkles size={11} className="shrink-0 text-warm" />
-        <span className="truncate">来自任务：{part.title} · 继续追问</span>
+        <span className="truncate">
+          来自任务：{part.title} · {isCareView ? "查看详情" : "继续追问"}
+        </span>
         <ChevronRight size={11} className="shrink-0" />
       </Link>
     </div>
@@ -78,6 +82,7 @@ const TaskStatusPart = ({ part }: { part: Extract<MessagePart, { type: "task_sta
 
 const BriefingPart = ({ part }: { part: Extract<MessagePart, { type: "briefing" }> }) => {
   const navigate = useNavigate();
+  const { isCareView } = useCare();
   const openPrompt = (prompt: string) => {
     emitChatDraft(prompt);
     if (!window.matchMedia(DESKTOP_MEDIA_QUERY).matches) {
@@ -108,16 +113,25 @@ const BriefingPart = ({ part }: { part: Extract<MessagePart, { type: "briefing" 
         )}
         {part.pending_reminders.length > 0 && (
           <div className="flex flex-wrap gap-1.5 pt-1">
-            {part.pending_reminders.map((item) => (
-              <button
-                key={item.title}
-                type="button"
-                onClick={() => openPrompt(item.suggested_prompt)}
-                className="inline-flex h-[30px] items-center rounded-full border border-border-strong bg-secondary px-3 text-xs text-foreground transition-colors hover:bg-brand-soft hover:text-info"
-              >
-                {item.title}
-              </button>
-            ))}
+            {part.pending_reminders.map((item) =>
+              isCareView ? (
+                <span
+                  key={item.title}
+                  className="inline-flex h-[30px] items-center rounded-full border border-border-strong bg-secondary px-3 text-xs text-foreground"
+                >
+                  {item.title}
+                </span>
+              ) : (
+                <button
+                  key={item.title}
+                  type="button"
+                  onClick={() => openPrompt(item.suggested_prompt)}
+                  className="inline-flex h-[30px] items-center rounded-full border border-border-strong bg-secondary px-3 text-xs text-foreground transition-colors hover:bg-brand-soft hover:text-info"
+                >
+                  {item.title}
+                </button>
+              ),
+            )}
           </div>
         )}
       </div>
@@ -168,6 +182,7 @@ const ApprovalPart = ({ part }: { part: Extract<MessagePart, { type: "approval_r
   );
   const queryClient = useQueryClient();
   const { toast } = useToast();
+  const { viewMemberId, isCareView } = useCare();
   const resolved = part.status !== "pending";
 
   const mutation = useMutation({
@@ -179,9 +194,9 @@ const ApprovalPart = ({ part }: { part: Extract<MessagePart, { type: "approval_r
       }),
     onSuccess: (_result, decision) => {
       toast(decision === "approve" ? "已批准" : "已拒绝", "success");
-      void queryClient.invalidateQueries({ queryKey: ["chat"] });
-      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
-      void queryClient.invalidateQueries({ queryKey: ["inspector"] });
+      void queryClient.invalidateQueries({ queryKey: scopedKey("chat", viewMemberId) });
+      void queryClient.invalidateQueries({ queryKey: scopedKey("tasks", viewMemberId) });
+      void queryClient.invalidateQueries({ queryKey: scopedKey("inspector", viewMemberId) });
     },
     onError: (error) => toast(error instanceof Error ? error.message : "提交失败", "error"),
   });
@@ -204,7 +219,7 @@ const ApprovalPart = ({ part }: { part: Extract<MessagePart, { type: "approval_r
                 id={`approval-field-${field.key}`}
                 className="min-h-24 bg-muted"
                 value={fields[field.key] ?? ""}
-                disabled={resolved || mutation.isPending}
+                disabled={resolved || isCareView || mutation.isPending}
                 onChange={(event) =>
                   setFields((current) => ({ ...current, [field.key]: event.target.value }))
                 }
@@ -215,7 +230,7 @@ const ApprovalPart = ({ part }: { part: Extract<MessagePart, { type: "approval_r
                 className="bg-muted"
                 type={field.type === "datetime" ? "datetime-local" : "text"}
                 value={fields[field.key] ?? ""}
-                disabled={resolved || mutation.isPending}
+                disabled={resolved || isCareView || mutation.isPending}
                 onChange={(event) =>
                   setFields((current) => ({ ...current, [field.key]: event.target.value }))
                 }
@@ -230,6 +245,10 @@ const ApprovalPart = ({ part }: { part: Extract<MessagePart, { type: "approval_r
               {part.status === "rejected" && "已拒绝。"}
               {part.status === "expired" && "已过期。"}
             </p>
+          ) : isCareView ? (
+            <span className="ml-auto text-[11px] text-muted-foreground">
+              {formatDateTime(part.expires_at)}
+            </span>
           ) : (
             <>
               <Button
