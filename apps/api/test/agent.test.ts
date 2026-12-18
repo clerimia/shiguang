@@ -590,29 +590,34 @@ describe("pure-fetch pi-ai providers", () => {
     let capturedBody: Record<string, unknown> = {};
     const capturedSystems: unknown[] = [];
     const origFetch = globalThis.fetch;
-    globalThis.fetch = (async (input, init) => {
-      capturedUrl = String(input);
-      capturedHeaders = Object.fromEntries(new Headers(init?.headers).entries());
-      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
-      capturedSystems.push(capturedBody.system);
-      return new Response(
-        JSON.stringify({
-          id: "msg_anth_1",
-          model: "claude-sonnet-5-5",
-          content: [
-            { type: "text", text: "收到。" },
-            { type: "tool_use", id: "call_1", name: "memory_list", input: {} },
-          ],
-          usage: {
-            input_tokens: 15,
-            output_tokens: 9,
-            cache_read_input_tokens: 3,
-            cache_creation_input_tokens: 4,
-          },
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
-    }) as typeof fetch;
+    globalThis.fetch = function (this: unknown, input, init) {
+      if (this !== globalThis) {
+        throw new TypeError("Illegal invocation");
+      }
+      return (async () => {
+        capturedUrl = String(input);
+        capturedHeaders = Object.fromEntries(new Headers(init?.headers).entries());
+        capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        capturedSystems.push(capturedBody.system);
+        return new Response(
+          JSON.stringify({
+            id: "msg_anth_1",
+            model: "claude-sonnet-5-5",
+            content: [
+              { type: "text", text: "收到。" },
+              { type: "tool_use", id: "call_1", name: "memory_list", input: {} },
+            ],
+            usage: {
+              input_tokens: 15,
+              output_tokens: 9,
+              cache_read_input_tokens: 3,
+              cache_creation_input_tokens: 4,
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      })();
+    } as typeof fetch;
 
     try {
       const context = {
@@ -758,32 +763,37 @@ describe("pure-fetch pi-ai providers", () => {
     let capturedHeaders: Record<string, string> = {};
     let capturedBody: { model?: string; messages?: Array<{ role: string; content: string }> } = {};
     const origFetch = globalThis.fetch;
-    globalThis.fetch = (async (input, init) => {
-      capturedUrl = String(input);
-      capturedHeaders = Object.fromEntries(new Headers(init?.headers).entries());
-      capturedBody = JSON.parse(String(init?.body)) as typeof capturedBody;
-      return new Response(
-        JSON.stringify({
-          id: "chatcmpl_1",
-          model: "gpt-4.1-mini",
-          choices: [
-            {
-              message: {
-                content: "好的。",
-                tool_calls: [
-                  {
-                    id: "tc_1",
-                    function: { name: "corridor_search", arguments: '{"query":"体检"}' },
-                  },
-                ],
+    globalThis.fetch = function (this: unknown, input, init) {
+      if (this !== globalThis) {
+        throw new TypeError("Illegal invocation");
+      }
+      return (async () => {
+        capturedUrl = String(input);
+        capturedHeaders = Object.fromEntries(new Headers(init?.headers).entries());
+        capturedBody = JSON.parse(String(init?.body)) as typeof capturedBody;
+        return new Response(
+          JSON.stringify({
+            id: "chatcmpl_1",
+            model: "gpt-4.1-mini",
+            choices: [
+              {
+                message: {
+                  content: "好的。",
+                  tool_calls: [
+                    {
+                      id: "tc_1",
+                      function: { name: "corridor_search", arguments: '{"query":"体检"}' },
+                    },
+                  ],
+                },
               },
-            },
-          ],
-          usage: { prompt_tokens: 21, completion_tokens: 7 },
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
-    }) as typeof fetch;
+            ],
+            usage: { prompt_tokens: 21, completion_tokens: 7 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      })();
+    } as typeof fetch;
 
     try {
       const msg = await models.completeSimple(model!, {

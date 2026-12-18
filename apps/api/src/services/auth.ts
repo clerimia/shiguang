@@ -40,7 +40,7 @@ export class Auth0OtpProvider implements DirectEmailOtpProvider {
 
   constructor(
     env: Pick<Env, "AUTH0_DOMAIN" | "AUTH0_CLIENT_ID" | "AUTH0_CLIENT_SECRET">,
-    private readonly request: typeof fetch = fetch,
+    private readonly request: typeof fetch = (input, init) => globalThis.fetch(input, init),
   ) {
     const domain = env.AUTH0_DOMAIN?.replace(/^https:\/\//, "").replace(/\/$/, "");
     if (
@@ -56,23 +56,27 @@ export class Auth0OtpProvider implements DirectEmailOtpProvider {
   }
 
   private async call(path: string, body?: Record<string, string>, ip?: string) {
-    const response = await this.request(`${this.issuer}${path}`, {
-      redirect: "error",
-      signal: AbortSignal.timeout(10_000),
-      ...(body
-        ? {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              "x-request-language": "zh-CN",
-              ...(ip ? { "auth0-forwarded-for": ip } : {}),
-            },
-            body: JSON.stringify({ ...this.client, ...body }),
-          }
-        : {}),
-    }).catch(() => {
+    const request = this.request;
+    let response: Response;
+    try {
+      response = await request(`${this.issuer}${path}`, {
+        redirect: "error",
+        signal: AbortSignal.timeout(10_000),
+        ...(body
+          ? {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "x-request-language": "zh-CN",
+                ...(ip ? { "auth0-forwarded-for": ip } : {}),
+              },
+              body: JSON.stringify({ ...this.client, ...body }),
+            }
+          : {}),
+      });
+    } catch {
       throw unavailable();
-    });
+    }
     if (response.status === 429) throw new ApiError(429, "OTP_RATE_LIMIT", "请稍后再试");
     if (!response.ok) {
       if (path === "oauth/token" && [400, 401, 403].includes(response.status)) throw invalidOtp();

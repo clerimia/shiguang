@@ -765,7 +765,8 @@ export const createLightweightAnthropicProvider = (
           }
           checkPayload(payload);
 
-          const fetchImpl = streamOptions?.fetch ?? globalThis.fetch;
+          const fetchImpl: typeof fetch =
+            streamOptions?.fetch ?? ((input, init) => globalThis.fetch(input, init));
           const response = await fetchImpl(endpoint, {
             method: "POST",
             headers: mergeRequestHeaders(
@@ -982,7 +983,8 @@ export const createLightweightOpenAiProvider = (
           }
           checkPayload(payload);
 
-          const fetchImpl = streamOptions?.fetch ?? globalThis.fetch;
+          const fetchImpl: typeof fetch =
+            streamOptions?.fetch ?? ((input, init) => globalThis.fetch(input, init));
           const response = await fetchImpl(endpoint, {
             method: "POST",
             headers: mergeRequestHeaders(
