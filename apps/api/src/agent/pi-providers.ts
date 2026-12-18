@@ -70,7 +70,7 @@ interface ParsedMockDirective {
   usage?: MockUsageOverride;
 }
 
-const emptyUsage = (): Usage => ({
+export const emptyUsage = (): Usage => ({
   input: 0,
   output: 0,
   cacheRead: 0,
@@ -188,7 +188,7 @@ const emitAssistantTurn = (
   stream: ReturnType<typeof createAssistantMessageEventStream>,
   model: Model<Api>,
   content: (TextContent | ToolCall)[],
-  stopReason: "stop" | "toolUse",
+  stopReason: "stop" | "toolUse" | "length",
   usage: Usage = emptyUsage(),
   extra?: { responseId?: string; responseModel?: string },
 ): void => {
@@ -261,6 +261,108 @@ const emitAssistantTurn = (
   stream.end(finalMessage);
 };
 
+// Only these fixed markers cross the provider boundary. pi-durable recognizes
+// the retry and context-overflow markers before deciding how to resume.
+export class ModelError extends Error {
+  constructor(
+    marker:
+      | "hold"
+      | "daily_limit"
+      | "billing"
+      | "rate limit"
+      | "server error"
+      | "context_length_exceeded"
+      | "invalid response"
+      | "request rejected",
+    public usage?: Usage,
+  ) {
+    super(marker);
+  }
+}
+
+// pi-durable reports and skips throwing hooks. Return a replacement body instead
+// and reject it here, before any adapter starts a request.
+export const rejectPayload = (error: unknown) => ({
+  payload: { shiguangBlocked: error instanceof ModelError ? error.message : "request rejected" },
+});
+
+const checkPayload = (payload: unknown) => {
+  if (!payload || typeof payload !== "object" || !("shiguangBlocked" in payload)) return;
+  const reason = payload.shiguangBlocked;
+  throw new ModelError(reason === "hold" || reason === "daily_limit" ? reason : "request rejected");
+};
+
+const providerError = (status: number, detail: string): ModelError => {
+  if (
+    [401, 402, 403].includes(status) ||
+    /insufficient[_ ](?:quota|funds|balance|credits?)|billing|credit balance|quota exceeded|exceeded your current quota|available balance|out of budget|monthly usage limit|authentication[_ ]error|invalid[_ -](?:api[_ -]?key|token)|余额不足|额度不足/i.test(
+      detail,
+    )
+  )
+    return new ModelError("billing");
+  if (
+    status === 413 ||
+    /context[_ ](?:length|window)[_ ]exceeded|maximum context length|exceeds the context window|prompt (?:is )?too long|request_too_large/i.test(
+      detail,
+    )
+  )
+    return new ModelError("context_length_exceeded");
+  if (status === 429) return new ModelError("rate limit");
+  if (status === 408 || status >= 500) return new ModelError("server error");
+  return new ModelError("request rejected");
+};
+
+const readResponse = async <T>(response: Response): Promise<{ data: T; usage: Usage }> => {
+  const raw = await response.text();
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    throw response.ok ? new ModelError("invalid response") : providerError(response.status, raw);
+  }
+  const counts = data?.usage;
+  const count = (n: unknown) => (typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? n : 0);
+  const input = count(counts?.input_tokens ?? counts?.prompt_tokens);
+  const output = count(counts?.output_tokens ?? counts?.completion_tokens);
+  const cacheRead = count(counts?.cache_read_input_tokens);
+  const cacheWrite = count(counts?.cache_creation_input_tokens);
+  const usage = {
+    ...emptyUsage(),
+    input,
+    output,
+    cacheRead,
+    cacheWrite,
+    totalTokens: input + output + cacheRead + cacheWrite,
+  };
+  if (!response.ok || data?.error) {
+    const error = providerError(response.status, raw);
+    error.usage = usage;
+    throw error;
+  }
+  if (!data) throw new ModelError("invalid response", usage);
+  return { data: data as T, usage };
+};
+
+const anthropicSystem = (messages: Message[]) => {
+  const head = messages[0];
+  if (head?.role !== "system" || !head.sections?.shiguang_core)
+    return getCurrentSystemPrompt(messages);
+  const blocks = Object.entries(head.sections).flatMap(([name, text]) =>
+    text
+      ? [
+          {
+            type: "text",
+            text,
+            ...(name === "shiguang_core" ? { cache_control: { type: "ephemeral" } } : {}),
+          },
+        ]
+      : [],
+  );
+  const base = extractTextContent(head.content);
+  if (base) blocks.unshift({ type: "text", text: base });
+  return blocks;
+};
+
 const emitStreamError = (
   stream: ReturnType<typeof createAssistantMessageEventStream>,
   model: Model<Api>,
@@ -274,9 +376,13 @@ const emitStreamError = (
     api: model.api,
     provider: model.provider,
     model: model.id,
-    usage: emptyUsage(),
+    usage: (error instanceof ModelError && error.usage) || emptyUsage(),
     stopReason: reason,
-    errorMessage: error instanceof Error ? error.message : String(error),
+    errorMessage: aborted
+      ? "aborted"
+      : error instanceof ModelError
+        ? error.message
+        : "server error",
     timestamp: Date.now(),
   };
   stream.push({ type: "error", reason, error: message });
@@ -312,6 +418,8 @@ export const createMockPiProvider = (): Provider<Api> => {
             emitStreamError(outer, requestModel, new Error("Aborted"), true);
             return;
           }
+          const payload = await options?.onPayload?.({ model: requestModel.id }, requestModel);
+          checkPayload(payload);
           await options?.onResponse?.({ status: 200, headers: {} }, requestModel);
 
           const lastUserIndex = context.messages.map((m) => m.role).lastIndexOf("user");
@@ -567,6 +675,7 @@ const toAnthropicBodyMessages = (messages: readonly Message[]): unknown[] => {
 };
 
 interface AnthropicResponsePayload {
+  stop_reason?: string;
   id?: string;
   model?: string;
   content?: Array<
@@ -622,10 +731,10 @@ export const createLightweightAnthropicProvider = (
         try {
           const apiKey = streamOptions?.apiKey;
           if (!apiKey) {
-            throw new Error("ANTHROPIC_API_KEY is missing");
+            throw new ModelError("billing");
           }
           const collapsed = collapseSystemMessages(context);
-          const system = getCurrentSystemPrompt(collapsed.messages);
+          const system = anthropicSystem(collapsed.messages);
           const tools: Tool[] = getCurrentTools(collapsed.messages);
           const endpointBase = trimBase(requestModel.baseUrl || baseUrl);
           const endpoint = endpointBase.endsWith("/v1")
@@ -654,6 +763,7 @@ export const createLightweightAnthropicProvider = (
             const replaced = await streamOptions.onPayload(payload, requestModel);
             if (replaced !== undefined) payload = replaced;
           }
+          checkPayload(payload);
 
           const fetchImpl = streamOptions?.fetch ?? globalThis.fetch;
           const response = await fetchImpl(endpoint, {
@@ -674,12 +784,7 @@ export const createLightweightAnthropicProvider = (
             requestModel,
           );
 
-          const data = (await response.json()) as AnthropicResponsePayload;
-          if (!response.ok) {
-            throw new Error(
-              `Anthropic 调用失败 (${response.status})：${data.error?.message ?? "unknown"}`,
-            );
-          }
+          const { data, usage } = await readResponse<AnthropicResponsePayload>(response);
 
           const content: (TextContent | ToolCall)[] = [];
           let hasToolCalls = false;
@@ -697,23 +802,13 @@ export const createLightweightAnthropicProvider = (
             }
           }
 
-          const input = data.usage?.input_tokens ?? 0;
-          const output = data.usage?.output_tokens ?? 0;
-          const cacheRead = data.usage?.cache_read_input_tokens ?? 0;
-          const cacheWrite = data.usage?.cache_creation_input_tokens ?? 0;
+          if (!content.length) throw new ModelError("invalid response", usage);
           emitAssistantTurn(
             outer,
             requestModel,
             content,
-            hasToolCalls ? "toolUse" : "stop",
-            {
-              input,
-              output,
-              cacheRead,
-              cacheWrite,
-              totalTokens: input + output + cacheRead + cacheWrite,
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-            },
+            hasToolCalls ? "toolUse" : data.stop_reason === "max_tokens" ? "length" : "stop",
+            usage,
             {
               ...(data.id ? { responseId: data.id } : {}),
               ...(data.model ? { responseModel: data.model } : {}),
@@ -803,6 +898,7 @@ interface OpenAiResponsePayload {
   id?: string;
   model?: string;
   choices?: Array<{
+    finish_reason?: string;
     message?: {
       content?: string | null;
       tool_calls?: Array<{
@@ -852,7 +948,7 @@ export const createLightweightOpenAiProvider = (
         try {
           const apiKey = streamOptions?.apiKey;
           if (!apiKey) {
-            throw new Error("LLM_API_KEY is missing");
+            throw new ModelError("billing");
           }
           const collapsed = collapseSystemMessages(context);
           const tools: Tool[] = getCurrentTools(collapsed.messages);
@@ -884,6 +980,7 @@ export const createLightweightOpenAiProvider = (
             const replaced = await streamOptions.onPayload(payload, requestModel);
             if (replaced !== undefined) payload = replaced;
           }
+          checkPayload(payload);
 
           const fetchImpl = streamOptions?.fetch ?? globalThis.fetch;
           const response = await fetchImpl(endpoint, {
@@ -903,12 +1000,7 @@ export const createLightweightOpenAiProvider = (
             requestModel,
           );
 
-          const data = (await response.json()) as OpenAiResponsePayload;
-          if (!response.ok) {
-            throw new Error(
-              `模型调用失败 (${response.status})：${data.error?.message ?? "unknown"}`,
-            );
-          }
+          const { data, usage } = await readResponse<OpenAiResponsePayload>(response);
 
           const message = data.choices?.[0]?.message;
           const content: (TextContent | ToolCall)[] = [];
@@ -925,21 +1017,17 @@ export const createLightweightOpenAiProvider = (
             });
           }
 
-          const input = data.usage?.prompt_tokens ?? 0;
-          const output = data.usage?.completion_tokens ?? 0;
+          if (!content.length) throw new ModelError("invalid response", usage);
           emitAssistantTurn(
             outer,
             requestModel,
             content,
-            toolCalls.length > 0 ? "toolUse" : "stop",
-            {
-              input,
-              output,
-              cacheRead: 0,
-              cacheWrite: 0,
-              totalTokens: input + output,
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-            },
+            toolCalls.length > 0
+              ? "toolUse"
+              : data.choices?.[0]?.finish_reason === "length"
+                ? "length"
+                : "stop",
+            usage,
             {
               ...(data.id ? { responseId: data.id } : {}),
               ...(data.model ? { responseModel: data.model } : {}),
@@ -1081,25 +1169,29 @@ export const createShiguangModels = (
   return models;
 };
 
-export const completeSimpleText = async (
+export const completeMessage = async (
   models: Models,
   modelRef: ModelRef,
   systemPrompt: string,
   userPrompt: string,
-): Promise<string> => {
+  maxTokens: number,
+): Promise<AssistantMessage> => {
   const model = models.getModel(modelRef.provider, modelRef.modelId);
   if (!model) {
     throw new Error(`Model ${modelRef.provider}/${modelRef.modelId} is not available`);
   }
-  const message = await models.completeSimple(model, {
-    systemPrompt,
-    messages: [{ role: "user", content: userPrompt, timestamp: Date.now() }],
-  });
-  if (message.stopReason === "error" || message.stopReason === "aborted") {
-    throw new Error(message.errorMessage ?? `Model failed with stopReason=${message.stopReason}`);
-  }
-  return message.content
+  return models.completeSimple(
+    model,
+    {
+      systemPrompt,
+      messages: [{ role: "user", content: userPrompt, timestamp: Date.now() }],
+    },
+    { maxTokens },
+  );
+};
+
+export const messageText = (message: AssistantMessage): string =>
+  message.content
     .filter((block): block is TextContent => block.type === "text")
     .map((block) => block.text)
     .join("\n");
-};

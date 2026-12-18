@@ -527,6 +527,14 @@ const MIGRATIONS: Migration[] = [
     await db.exec(`DROP TABLE IF EXISTS session_messages`);
     await db.exec(`DROP TABLE IF EXISTS event_inbox`);
   },
+  async (db) => {
+    await addColumnIfMissing(
+      db,
+      "run_traces",
+      "requests_json",
+      "ALTER TABLE run_traces ADD COLUMN requests_json TEXT",
+    );
+  },
 ];
 
 export const migrate = async (db: SqliteExecutor): Promise<void> => {

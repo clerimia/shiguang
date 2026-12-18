@@ -160,6 +160,7 @@ const createTestHarness = async (options: HarnessTestOptions = {}) => {
 
   const harnessRef: { current?: HarnessType } = {};
   const host: ShiguangHost = {
+    guard: { check: async () => {}, observe: async () => {}, text: async () => undefined },
     now: () => Date.now(),
     readRunInputs: async (conversationId, firstEntryId, lastEntryId) => {
       if (firstEntryId === undefined || !harnessRef.current) return [];
@@ -587,11 +588,13 @@ describe("pure-fetch pi-ai providers", () => {
     let capturedUrl = "";
     let capturedHeaders: Record<string, string> = {};
     let capturedBody: Record<string, unknown> = {};
+    const capturedSystems: unknown[] = [];
     const origFetch = globalThis.fetch;
     globalThis.fetch = (async (input, init) => {
       capturedUrl = String(input);
       capturedHeaders = Object.fromEntries(new Headers(init?.headers).entries());
       capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      capturedSystems.push(capturedBody.system);
       return new Response(
         JSON.stringify({
           id: "msg_anth_1",
@@ -600,34 +603,144 @@ describe("pure-fetch pi-ai providers", () => {
             { type: "text", text: "收到。" },
             { type: "tool_use", id: "call_1", name: "memory_list", input: {} },
           ],
-          usage: { input_tokens: 15, output_tokens: 9, cache_read_input_tokens: 3 },
+          usage: {
+            input_tokens: 15,
+            output_tokens: 9,
+            cache_read_input_tokens: 3,
+            cache_creation_input_tokens: 4,
+          },
         }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
     }) as typeof fetch;
 
     try {
-      const msg = await models.completeSimple(model!, {
-        systemPrompt: "主系统规则",
+      const context = {
         messages: [
-          { role: "user", content: "先记住一条偏好", timestamp: 1 },
-          { role: "system", content: "运行时补充约束", timestamp: 2 },
-          { role: "user", content: "列出记忆", timestamp: 3 },
+          {
+            role: "system" as const,
+            content: "",
+            sections: {
+              shiguang_core: "主系统规则",
+              shiguang_context: "运行时补充约束",
+            },
+            timestamp: 0,
+          },
+          { role: "user" as const, content: "先记住一条偏好", timestamp: 1 },
+          { role: "user" as const, content: "列出记忆", timestamp: 3 },
         ],
-      });
+      };
+      const msg = await models.completeSimple(model!, context);
+      const firstSystem = capturedSystems[0];
+      await models.completeSimple(model!, context);
 
       expect(capturedUrl).toBe("https://anthropic.example.test/v1/messages");
+      expect(capturedSystems).toHaveLength(2);
+      expect(capturedSystems[1]).toEqual(firstSystem);
       expect(capturedHeaders["x-api-key"]).toBe("test-anthropic-key");
       expect(capturedHeaders["anthropic-version"]).toBe("2023-06-01");
-      expect(String(capturedBody.system)).toContain("主系统规则");
+      expect(capturedBody.system).toEqual([
+        { type: "text", text: "主系统规则", cache_control: { type: "ephemeral" } },
+        { type: "text", text: "运行时补充约束" },
+      ]);
       expect(msg.stopReason).toBe("toolUse");
       expect(msg.usage.input).toBe(15);
       expect(msg.usage.output).toBe(9);
       expect(msg.usage.cacheRead).toBe(3);
+      expect(msg.usage.cacheWrite).toBe(4);
+      expect(msg.usage.totalTokens).toBe(31);
       expect(msg.content).toEqual([
         { type: "text", text: "收到。" },
         { type: "toolCall", id: "call_1", name: "memory_list", arguments: {} },
       ]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("maps provider failures to safe markers and preserves error usage", async () => {
+    const cases = [
+      { status: 401, detail: "unauthorized", marker: "billing" },
+      { status: 402, detail: "payment required", marker: "billing" },
+      { status: 403, detail: "forbidden", marker: "billing" },
+      { status: 400, detail: "insufficient quota", marker: "billing" },
+      { status: 429, detail: "too many requests", marker: "rate limit" },
+      { status: 503, detail: "upstream unavailable", marker: "server error" },
+    ] as const;
+
+    const origFetch = globalThis.fetch;
+    try {
+      for (const testCase of cases) {
+        const models = createShiguangModels({
+          ANTHROPIC_API_KEY: "test-anthropic-key",
+          LLM_BASE_URL: "https://anthropic.example.test",
+        });
+        const model = models.getModel(ANTHROPIC_LIGHT_PROVIDER_ID, "claude-sonnet-5-5");
+        expect(model).toBeDefined();
+        globalThis.fetch = (async () =>
+          new Response(
+            JSON.stringify({
+              error: { message: testCase.detail },
+              usage: {
+                input_tokens: 11,
+                output_tokens: 5,
+                cache_read_input_tokens: 2,
+                cache_creation_input_tokens: 3,
+              },
+            }),
+            { status: testCase.status, headers: { "content-type": "application/json" } },
+          )) as typeof fetch;
+
+        const message = await models.completeSimple(model!, {
+          systemPrompt: "系统规则",
+          messages: [{ role: "user", content: "请求", timestamp: 1 }],
+        });
+
+        expect(message.stopReason).toBe("error");
+        expect(message.errorMessage).toBe(testCase.marker);
+        expect(message.usage).toMatchObject({
+          input: 11,
+          output: 5,
+          cacheRead: 2,
+          cacheWrite: 3,
+          totalTokens: 21,
+        });
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("preserves usage when a successful provider response has no content", async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          content: [],
+          usage: { input_tokens: 8, output_tokens: 1, cache_creation_input_tokens: 2 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as typeof fetch;
+
+    try {
+      const models = createShiguangModels({
+        ANTHROPIC_API_KEY: "test-anthropic-key",
+        LLM_BASE_URL: "https://anthropic.example.test",
+      });
+      const model = models.getModel(ANTHROPIC_LIGHT_PROVIDER_ID, "claude-sonnet-5-5");
+      const message = await models.completeSimple(model!, {
+        systemPrompt: "系统规则",
+        messages: [{ role: "user", content: "请求", timestamp: 1 }],
+      });
+
+      expect(message.stopReason).toBe("error");
+      expect(message.errorMessage).toBe("invalid response");
+      expect(message.usage).toMatchObject({
+        input: 8,
+        output: 1,
+        cacheWrite: 2,
+        totalTokens: 11,
+      });
     } finally {
       globalThis.fetch = origFetch;
     }
