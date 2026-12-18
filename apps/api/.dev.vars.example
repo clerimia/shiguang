@@ -1,6 +1,15 @@
 # Copy to .dev.vars and fill in. Never commit .dev.vars.
+# AUTH_MODE can be passcode, mock, or auth0.
+AUTH_MODE=passcode
+HOUSEHOLD_NAME=拾光
+ADMIN_EMAIL=admin@example.test
 APP_PASSCODE=shiguang
 SESSION_SECRET=replace-with-32-random-bytes
+
+# Auth0 Passwordless Email OTP. Required only when AUTH_MODE=auth0.
+AUTH0_DOMAIN=
+AUTH0_CLIENT_ID=
+AUTH0_CLIENT_SECRET=
 
 # Leave empty to run the deterministic mock model locally.
 ANTHROPIC_API_KEY=

@@ -6,6 +6,7 @@ import { authRoutes } from "./routes/auth";
 import { chatRoutes } from "./routes/chat";
 import { corridorRoutes } from "./routes/corridor";
 import { dailyRoutes } from "./routes/daily";
+import { householdRoutes } from "./routes/household";
 import { inspectorRoutes } from "./routes/inspector";
 import { mediaRoutes } from "./routes/media";
 import { memoryRoutes } from "./routes/memories";
@@ -19,6 +20,7 @@ app.use("/api/*", requireAuth);
 app.use("/ws", requireAuth);
 
 app.route("/", authRoutes);
+app.route("/", householdRoutes);
 app.route("/", corridorRoutes);
 app.route("/", dailyRoutes);
 app.route("/", chatRoutes);
@@ -28,8 +30,16 @@ app.route("/", inspectorRoutes);
 app.route("/", mediaRoutes);
 
 app.get("/ws", async (c) => {
-  const hub = getHub(c.env);
-  return hub.fetch(c.req.raw);
+  const hub = getHub(c.env, c.var.targetHubId);
+  const request = new Request(c.req.raw);
+  request.headers.set(
+    "X-Hub-Session",
+    JSON.stringify({
+      ...c.var.session,
+      careId: c.var.care ? c.var.targetHubId : undefined,
+    }),
+  );
+  return hub.fetch(request);
 });
 
 app.notFound((c) =>

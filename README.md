@@ -89,7 +89,7 @@ corepack enable
 pnpm install
 ```
 
-复制本地环境变量并至少设置登录口令：
+复制本地环境变量并按认证模式填写配置：
 
 ```bash
 cp apps/api/.dev.vars.example apps/api/.dev.vars
@@ -103,8 +103,12 @@ Copy-Item apps/api/.dev.vars.example apps/api/.dev.vars
 
 编辑 `apps/api/.dev.vars`：
 
-- `APP_PASSCODE`：你的登录口令。
+- `AUTH_MODE`：`passcode`、`mock` 或 `auth0`。默认使用 `passcode`。
+- `HOUSEHOLD_NAME`：家庭实例名称，默认 `拾光`。
+- `ADMIN_EMAIL`：首位管理员邮箱，也是 Auth0 模式的初始白名单邮箱。
+- `APP_PASSCODE`：passcode/mock 模式的登录口令。
 - `SESSION_SECRET`：≥ 32 字节的随机字符串。
+- `AUTH0_DOMAIN`、`AUTH0_CLIENT_ID`、`AUTH0_CLIENT_SECRET`：`auth0` 模式的 Auth0 tenant 与应用配置，使用 Passwordless Email OTP。
 - 不配置任何模型密钥时，自动使用确定性的 **Mock LLM**，可完整体验捕获、对话、审批、任务与记忆流程。
 - 要使用真实模型，填入 `ANTHROPIC_API_KEY`；或设置 `LLM_PROVIDER=openai` + `LLM_API_KEY` + `LLM_BASE_URL` 接入 DeepSeek / Kimi / GLM 等兼容网关。
 
@@ -126,24 +130,30 @@ Wrangler/Miniflare 会在 `.wrangler/` 下模拟 Durable Object SQLite 与 R2。
 
 ## 环境变量
 
-| 变量                 | 必需 | 说明                                                                  |
-| -------------------- | ---- | --------------------------------------------------------------------- |
-| `APP_PASSCODE`       | 是   | 单人登录口令                                                          |
-| `SESSION_SECRET`     | 是   | HMAC 会话签名密钥，建议 32+ 随机字节                                  |
-| `ANTHROPIC_API_KEY`  | 否   | Anthropic Messages API；缺失时回退 Mock                               |
-| `LLM_PROVIDER`       | 否   | `anthropic` / `openai` / `mock`；配置 `LLM_BASE_URL` 时走 OpenAI 兼容 |
-| `LLM_API_KEY`        | 否   | OpenAI 兼容网关的密钥                                                 |
-| `LLM_BASE_URL`       | 否   | OpenAI 兼容端点，如 `https://api.deepseek.com/v1`                     |
-| `LLM_MODEL`          | 否   | 覆盖 `AGENT_MODEL`；Anthropic 默认 `claude-sonnet-5-5`                |
-| `LLM_MODEL_FAST`     | 否   | 模型档「快」使用的模型                                                |
-| `LLM_MODEL_BALANCED` | 否   | 模型档「均衡」使用的模型                                              |
-| `LLM_MODEL_DEEP`     | 否   | 模型档「深」使用的模型                                                |
-| `AGENT_MODEL`        | 否   | `wrangler.jsonc` 中的默认模型                                         |
-| `RESEND_API_KEY`     | 否   | 审批通过后真实发信；缺失时模拟发送                                    |
-| `EMAIL_FROM`         | 否   | Resend 已验证发件人，如 `ShiGuang <hi@your.domain>`                   |
-| `TAVILY_API_KEY`     | 否   | 联网搜索；缺失时 Agent 仍可读取已知 URL                               |
-| `USE_WORKFLOWS`      | 否   | 设为 `false` 时任务与 Dreaming 在 DO 内联执行                         |
-| `TIMEZONE`           | 否   | 定时任务与 Dreaming 时区，默认 `Asia/Shanghai`                        |
+| 变量                  | 必需               | 说明                                                                  |
+| --------------------- | ------------------ | --------------------------------------------------------------------- |
+| `AUTH_MODE`           | 否                 | `passcode` / `mock` / `auth0`，默认 `passcode`                        |
+| `HOUSEHOLD_NAME`      | 否                 | 家庭实例名称，默认 `拾光`                                             |
+| `ADMIN_EMAIL`         | auth0 必填         | 首位管理员邮箱与初始邀请白名单                                        |
+| `APP_PASSCODE`        | passcode/mock 必填 | 本地口令认证                                                          |
+| `SESSION_SECRET`      | 是                 | HMAC 会话签名密钥，建议 32+ 随机字节                                  |
+| `AUTH0_DOMAIN`        | auth0 必填         | Auth0 tenant 域名                                                     |
+| `AUTH0_CLIENT_ID`     | auth0 必填         | Auth0 应用 Client ID                                                  |
+| `AUTH0_CLIENT_SECRET` | auth0 必填         | Auth0 应用 Client Secret                                              |
+| `ANTHROPIC_API_KEY`   | 否                 | Anthropic Messages API；缺失时回退 Mock                               |
+| `LLM_PROVIDER`        | 否                 | `anthropic` / `openai` / `mock`；配置 `LLM_BASE_URL` 时走 OpenAI 兼容 |
+| `LLM_API_KEY`         | 否                 | OpenAI 兼容网关的密钥                                                 |
+| `LLM_BASE_URL`        | 否                 | OpenAI 兼容端点，如 `https://api.deepseek.com/v1`                     |
+| `LLM_MODEL`           | 否                 | 覆盖 `AGENT_MODEL`；Anthropic 默认 `claude-sonnet-5-5`                |
+| `LLM_MODEL_FAST`      | 否                 | 模型档「快」使用的模型                                                |
+| `LLM_MODEL_BALANCED`  | 否                 | 模型档「均衡」使用的模型                                              |
+| `LLM_MODEL_DEEP`      | 否                 | 模型档「深」使用的模型                                                |
+| `AGENT_MODEL`         | 否                 | `wrangler.jsonc` 中的默认模型                                         |
+| `RESEND_API_KEY`      | 否                 | 审批通过后真实发信；缺失时模拟发送                                    |
+| `EMAIL_FROM`          | 否                 | Resend 已验证发件人，如 `ShiGuang <hi@your.domain>`                   |
+| `TAVILY_API_KEY`      | 否                 | 联网搜索；缺失时 Agent 仍可读取已知 URL                               |
+| `USE_WORKFLOWS`       | 否                 | 设为 `false` 时任务与 Dreaming 在 DO 内联执行                         |
+| `TIMEZONE`            | 否                 | 定时任务与 Dreaming 时区，默认 `Asia/Shanghai`                        |
 
 生产环境请使用 `wrangler secret put <NAME>` 写入密钥，不要把 `.dev.vars` 提交到仓库。
 
@@ -200,9 +210,10 @@ docs/
 
 ## 数据与安全
 
-- **认证**：单一 `APP_PASSCODE`，成功后签发 HMAC 签名、`HttpOnly`、`SameSite=Lax`、30 天有效的 Cookie；同时接受 `Authorization: Bearer`。
-- **单用户**：所有数据收敛到名为 `owner` 的 `UserHub` DO，没有多租户隔离逻辑。
-- **媒体**：图片上传限制 10MB，仅允许 PNG / JPEG / WebP / GIF，经鉴权路由读取。
+- **认证**：支持 `passcode`、`mock` 与 Auth0 Passwordless Email OTP。成功后签发 90 天有效的 HMAC 会话 Cookie，属性为 `HttpOnly`、`SameSite=Lax`；同时接受 `Authorization: Bearer`。
+- **家庭隔离**：一个部署对应一个家庭。每位成员拥有稳定 ID、独立的 `UserHub` Durable Object、SQLite 数据与 `media/<memberId>/` R2 前缀。HouseholdRegistry 维护邀请白名单、成员状态和会话版本。
+- **协管**：管理员可以在目标成员允许照护可见时进入只读视角，例程、助手和简报设置支持代调。成员可以随时关闭 `care_visible`。
+- **媒体**：图片上传限制 10MB，仅允许 PNG / JPEG / WebP / GIF，key 按成员前缀隔离，经鉴权路由读取。
 - **记忆**：所有路径经过 `safeMemoryPath` 校验；`MEMORY.md` 与 `instructions/instructions.md` 不可删除但可编辑。
 - **审批**：Tier 2 操作先生成 `approvals` 记录与可编辑卡片，批准后才执行；过期自动失效。
 
@@ -226,18 +237,18 @@ pnpm test
 ## 部署到 Cloudflare
 
 1. 登录并创建 R2 桶：`wrangler login`、`wrangler r2 bucket create shiguang-media`。
-2. 写入密钥：`wrangler secret put APP_PASSCODE`、`wrangler secret put SESSION_SECRET`，以及需要的模型/邮件/搜索密钥。
+2. 写入密钥：passcode/mock 模式使用 `wrangler secret put APP_PASSCODE` 与 `wrangler secret put SESSION_SECRET`；Auth0 模式改为写入 `AUTH0_CLIENT_SECRET` 与 `SESSION_SECRET`，并配置 `AUTH_MODE`、`ADMIN_EMAIL`、`AUTH0_DOMAIN`、`AUTH0_CLIENT_ID`，以及需要的模型/邮件/搜索密钥。
 3. 若使用 Workflows，确认账号为 Workers Paid；否则从 `apps/api/wrangler.jsonc` 移除 `workflows` 块并设置 `USE_WORKFLOWS=false`。
 4. 执行 `pnpm deploy`。
 5. 在 Cloudflare 控制台绑定自定义域名，并把 Resend 发件域名配置为 `EMAIL_FROM` 中使用的域名。
 
-首次部署会运行 DO 迁移 `v1` 并写入种子数据。后续修改 SQLite schema 时，请在 `apps/api/src/durable/schema.ts` 的迁移列表追加版本，不要修改已发布的迁移。
+Wrangler 的 `v1` 注册 `UserHub`，`v2` 新增 `HouseholdRegistry`。首次访问成员的 UserHub 时初始化个人 SQLite 数据。家庭版面向新实例，不自动迁移旧 `owner` 数据，也不读取旧的扁平媒体 key。后续修改 UserHub 的 SQLite schema 时，请在 `apps/api/src/durable/schema.ts` 追加版本，保留已发布的迁移。
 
 ---
 
 ## 已知边界
 
-- 当前为 **单人 MVP**；没有注册、多用户、团队协作。
+- 当前为 **轻量家庭实例**；一个部署服务一个家庭，成员邀请与成员管理由管理员完成。
 - 主对话与任务回复是轮询 + WSS 推送的组合；`chat.stream_delta` 帧已定义，但 MVP 的 Agent 运行是整段完成后再投递，尚未逐 token 流式渲染。
 - 前端提供 Web App Manifest，但尚未注册 Service Worker，因此离线缓存与完整 PWA 安装体验仍在路线图中。
 - `USE_WORKFLOWS=false` 时，长任务运行受 DO 单实例与请求生命周期约束，适合 MVP 与个人使用，不适合高并发。
