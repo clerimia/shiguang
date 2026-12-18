@@ -632,3 +632,46 @@ it("keeps observers out of delivery receipts and rechecks consent and revocation
   self.ws.send(JSON.stringify({ type: "ping" }));
   expect(await self.closed).toBe(4003);
 }, 15000);
+
+it("skips onboarding for simple members without pre-allocating UserHub DOs and includes care_admin_name", async () => {
+  await mockAuth0();
+  const admin = cookieOf(await verify(adminEmail));
+  const adminState = await bootstrap(admin);
+  expect(adminState.care_admin_name).toBeUndefined();
+  const afterAdminHubs = await hubIds();
+
+  // Inviting a simple member must not allocate a UserHub DO until first login.
+  const simpleInvite = await invite(admin, familyEmail);
+  expect(simpleInvite.member.ui_density).toBe("simple");
+  expect(await hubIds()).toEqual(afterAdminHubs);
+
+  const simpleLogin = await verify(familyEmail);
+  const simpleCookie = cookieOf(simpleLogin);
+  expect(await simpleLogin.json()).toMatchObject({ needs_onboarding: false });
+  const simpleState = await bootstrap(simpleCookie);
+  expect(simpleState.needs_onboarding).toBe(false);
+  expect(simpleState.companion.name).toBe("拾光");
+  expect(simpleState.care_admin_name).toBe("管理员");
+
+  expect(
+    (
+      await request(`/api/household/members/${adminState.me.id}`, admin, "PATCH", {
+        display_name: "小明",
+      })
+    ).status,
+  ).toBe(200);
+  expect((await bootstrap(simpleCookie)).care_admin_name).toBe("小明");
+  expect((await bootstrap(admin)).care_admin_name).toBeUndefined();
+
+  // Standard-density members still go through onboarding on first activation.
+  const standardEmail = "standard@example.test";
+  const standardInvite = await request("/api/household/invite", admin, "POST", {
+    email: standardEmail,
+    ui_density: "standard",
+  });
+  expect(standardInvite.status).toBe(201);
+  const standardLogin = await verify(standardEmail);
+  const standardCookie = cookieOf(standardLogin);
+  expect(await standardLogin.json()).toMatchObject({ needs_onboarding: true });
+  expect((await bootstrap(standardCookie)).needs_onboarding).toBe(true);
+});

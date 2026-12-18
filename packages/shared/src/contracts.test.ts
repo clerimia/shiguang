@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  bootstrapSchema,
   chatSendSchema,
   executionProfileSchema,
   inspectorOverviewSchema,
@@ -195,5 +196,41 @@ describe("contracts", () => {
         },
       }).success,
     ).toBe(true);
+  });
+
+  it("supports optional care_admin_name in bootstrapSchema", () => {
+    const now = new Date().toISOString();
+    const base = {
+      deployment_mode: "household",
+      me: {
+        id: "u_123456789012345678901",
+        email: "mom@example.test",
+        display_name: "妈妈",
+        role: "member",
+        ui_density: "simple",
+        font_scale: "large",
+        care_visible: true,
+        allow_external_tools: false,
+        daily_token_limit: null,
+        status: "active",
+        created_at: now,
+        updated_at: now,
+      },
+      companion: {
+        name: "拾光",
+        avatar_url: null,
+        focus_areas: [],
+        quiet_mode: true,
+        briefing_time: "07:30",
+        created_at: now,
+        updated_at: now,
+      },
+      needs_onboarding: false,
+      server_time: now,
+    };
+    expect(bootstrapSchema.safeParse(base).success).toBe(true);
+    const withAdmin = bootstrapSchema.safeParse({ ...base, care_admin_name: "小明" });
+    expect(withAdmin.success).toBe(true);
+    expect(withAdmin.data?.care_admin_name).toBe("小明");
   });
 });

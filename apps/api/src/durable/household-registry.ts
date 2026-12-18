@@ -86,13 +86,21 @@ export class HouseholdRegistry extends DurableObject<Env> {
     return this.db.transaction(async (tx) => {
       const row = await byId(tx, id);
       if (!row || row.status === "disabled" || row.session_version !== ver) return null;
-      if (row.status === "invited") {
+      const activatedNow = row.status === "invited";
+      if (activatedNow) {
         const now = Date.now();
         await tx.run(`UPDATE members SET status = 'active', updated_at = ? WHERE id = ?`, now, id);
         await tx.run(`UPDATE invites SET accepted_at = ? WHERE member_id = ?`, now, id);
       }
-      return { id, ver, role: row.role };
+      return { id, ver, role: row.role, ui_density: row.ui_density, activatedNow };
     });
+  }
+
+  async adminDisplayName(): Promise<string | null> {
+    const row = await this.db.get<{ display_name: string }>(
+      `SELECT display_name FROM members WHERE role = 'admin' LIMIT 1`,
+    );
+    return row?.display_name ?? null;
   }
 
   async authorize(id: string, ver: number, careId?: string) {

@@ -1,6 +1,7 @@
 import type {
   AcceptedResponse,
   ApprovalResolveRequest,
+  AuthConfig,
   Bootstrap,
   BriefingListResponse,
   ChatHistoryResponse,
@@ -17,6 +18,12 @@ import type {
   DiaryListResponse,
   DiaryUpdateRequest,
   InspectorOverview,
+  InviteMemberRequest,
+  InviteResponse,
+  LoginResponse,
+  Member,
+  MemberPreferences,
+  MembersResponse,
   MemoryFile,
   MemoryTree,
   OutboxMessage,
@@ -33,6 +40,7 @@ import type {
   TaskSource,
   TaskStatus,
   UpdateAtomRequest,
+  UpdateMemberRequest,
 } from "@shiguang/shared";
 
 export class ApiRequestError extends Error {
@@ -48,32 +56,79 @@ export class ApiRequestError extends Error {
 
 interface RequestOptions extends Omit<RequestInit, "body"> {
   body?: unknown;
+  careMemberId?: string | null;
 }
 
+const MEMBER_HUB_PATH_PATTERN =
+  /^\/api\/(?:bootstrap|companion|corridor|chat|approvals|tasks|routines|routine-setup|profile|memories|inspector|briefings|diaries|media)(?:\/|\?|$)/;
+
+const pathWithoutQuery = (path: string): string => path.split("?")[0] ?? path;
+
+export const isMemberHubPath = (path: string): boolean => MEMBER_HUB_PATH_PATTERN.test(path);
+
+const isPublicAuthPath = (path: string): boolean => {
+  const pathname = pathWithoutQuery(path);
+  return (
+    pathname === "/api/auth/config" ||
+    pathname === "/api/auth/login" ||
+    pathname === "/api/auth/email/start" ||
+    pathname === "/api/auth/email/verify"
+  );
+};
+
+let activeCareMemberId: string | null = null;
+export const getCareMemberId = (): string | null => activeCareMemberId;
+export const setCareMemberId = (memberId: string | null): void => {
+  activeCareMemberId = memberId;
+};
+
 let onUnauthorized: (() => void) | null = null;
-export const setUnauthorizedHandler = (handler: (() => void) | null) => {
+export const setUnauthorizedHandler = (handler: (() => void) | null): void => {
   onUnauthorized = handler;
 };
 
+let onCareDenied: ((memberId: string) => void) | null = null;
+export const setCareDeniedHandler = (handler: ((memberId: string) => void) | null): void => {
+  onCareDenied = handler;
+};
+
+export const mediaUrl = (
+  url: string | null | undefined,
+  careMemberId: string | null = activeCareMemberId,
+): string | undefined => {
+  if (!url) return undefined;
+  if (!careMemberId || !url.startsWith("/api/media/")) return url;
+  const parsed = new URL(url, "http://shiguang.local");
+  parsed.searchParams.set("as_member", careMemberId);
+  return `${parsed.pathname}${parsed.search}`;
+};
+
 const request = async <T>(path: string, options: RequestOptions = {}): Promise<T> => {
-  const { body, headers, ...rest } = options;
+  const { body, headers, careMemberId, ...rest } = options;
   const isForm = body instanceof FormData;
+  const effectiveCareId = careMemberId !== undefined ? careMemberId : activeCareMemberId;
+  const careHeaderId = effectiveCareId && isMemberHubPath(path) ? effectiveCareId : null;
+
   const response = await fetch(path, {
     credentials: "include",
     ...rest,
     headers: {
       ...(body !== undefined && !isForm ? { "content-type": "application/json" } : {}),
+      ...(careHeaderId ? { "X-Care-Member": careHeaderId } : {}),
       ...headers,
     },
     ...(body !== undefined ? { body: isForm ? body : JSON.stringify(body) } : {}),
   });
-  if (response.status === 401 && !path.startsWith("/api/auth/login")) {
+  if (response.status === 401 && !isPublicAuthPath(path)) {
     onUnauthorized?.();
   }
   const text = await response.text();
   const data = text ? (JSON.parse(text) as unknown) : null;
   if (!response.ok) {
     const error = (data as { error?: { code?: string; message?: string } } | null)?.error;
+    if (response.status === 403 && careHeaderId && error?.code !== "CARE_READ_ONLY") {
+      onCareDenied?.(careHeaderId);
+    }
     throw new ApiRequestError(
       response.status,
       error?.code ?? "REQUEST_FAILED",
@@ -93,13 +148,42 @@ const qs = (params: Record<string, string | number | undefined | null>): string 
 };
 
 export const api = {
-  bootstrap: () => request<Bootstrap>("/api/bootstrap"),
+  authConfig: () => request<AuthConfig>("/api/auth/config"),
   login: (passcode: string) =>
-    request<{ user: { id: string }; needs_onboarding: boolean }>("/api/auth/login", {
+    request<LoginResponse>("/api/auth/login", {
       method: "POST",
       body: { passcode },
     }),
+  startEmailOtp: (email: string) =>
+    request<{ ok: boolean }>("/api/auth/email/start", {
+      method: "POST",
+      body: { email },
+    }),
+  verifyEmailOtp: (email: string, code: string) =>
+    request<LoginResponse>("/api/auth/email/verify", {
+      method: "POST",
+      body: { email, code },
+    }),
   logout: () => request<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
+
+  bootstrap: (careMemberId?: string | null) =>
+    request<Bootstrap>("/api/bootstrap", careMemberId !== undefined ? { careMemberId } : {}),
+
+  listMembers: () => request<MembersResponse>("/api/household/members"),
+  inviteMember: (input: InviteMemberRequest) =>
+    request<InviteResponse>("/api/household/invite", { method: "POST", body: input }),
+  updateMember: (id: string, input: UpdateMemberRequest) =>
+    request<Member>(`/api/household/members/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: input,
+    }),
+  revokeMember: (id: string) =>
+    request<{ ok: boolean }>(`/api/household/members/${encodeURIComponent(id)}/revoke`, {
+      method: "POST",
+    }),
+  updateMyPreferences: (input: MemberPreferences) =>
+    request<Member>("/api/me/preferences", { method: "PATCH", body: input }),
+
   updateCompanion: (update: CompanionUpdate) =>
     request<Companion>("/api/companion", { method: "PUT", body: update }),
 

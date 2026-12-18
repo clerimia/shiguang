@@ -1,13 +1,27 @@
 import { useQuery } from "@tanstack/react-query";
 import { api } from "./api";
+import { useCare } from "./care";
 
-export const useBootstrap = () =>
+export const useSelfBootstrap = () =>
   useQuery({
-    queryKey: ["bootstrap"],
-    queryFn: api.bootstrap,
+    queryKey: ["bootstrap", "self"],
+    queryFn: () => api.bootstrap(null),
     retry: false,
     staleTime: 30_000,
   });
+
+export const useBootstrap = () => {
+  const { careMemberId } = useCare();
+  const selfBootstrap = useSelfBootstrap();
+  const careBootstrap = useQuery({
+    queryKey: ["bootstrap", careMemberId ?? "self"],
+    queryFn: () => api.bootstrap(careMemberId),
+    enabled: Boolean(careMemberId),
+    retry: false,
+    staleTime: 30_000,
+  });
+  return careMemberId ? careBootstrap : selfBootstrap;
+};
 
 export const authErrorStatus = (error: unknown): number | null =>
   typeof error === "object" &&

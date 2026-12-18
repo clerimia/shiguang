@@ -251,6 +251,17 @@
   }
 }
 
+@keyframes otp-caret {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
 @layer base {
   * {
     border-color: var(--border);
@@ -566,6 +577,125 @@
 
   .flow-x {
     animation: flow-x 2.8s linear infinite;
+  }
+
+  /* 选框：OTP 光标 */
+  [data-slot="otp-input-slot"][data-fake-caret]:empty::after {
+    content: "";
+    width: 1.5px;
+    height: 1.15em;
+    border-radius: 1px;
+    background: var(--heading);
+    animation: otp-caret 1s steps(1, end) infinite;
+  }
+
+  /* 父母简洁模式下的温和字号放大与 ≥44px 触控热区，字重仍限 400/500 */
+  html[data-font-scale="large"],
+  [data-font-scale="large"] {
+    --composer-bottom: calc(max(env(safe-area-inset-bottom), 0.625rem) + 5rem);
+  }
+
+  @media (min-width: 960px) {
+    html[data-font-scale="large"],
+    [data-font-scale="large"] {
+      --composer-bottom: 0.75rem;
+    }
+  }
+
+  html[data-font-scale="large"] body {
+    font-size: 16px;
+    line-height: 1.6;
+  }
+
+  [data-font-scale="large"] .prose-shiguang {
+    font-size: 17px;
+    line-height: 26px;
+  }
+
+  [data-font-scale="large"] .text-\[15px\] {
+    font-size: 17px;
+    line-height: 25px;
+  }
+
+  [data-font-scale="large"] .text-\[14px\],
+  [data-font-scale="large"] .text-sm {
+    font-size: 16px;
+    line-height: 24px;
+  }
+
+  [data-font-scale="large"] .text-\[13px\] {
+    font-size: 15px;
+    line-height: 22px;
+  }
+
+  [data-font-scale="large"] .text-\[12px\],
+  [data-font-scale="large"] .text-xs {
+    font-size: 14px;
+    line-height: 20px;
+  }
+
+  [data-font-scale="large"] .text-\[11px\] {
+    font-size: 13px;
+    line-height: 18px;
+  }
+
+  [data-font-scale="large"] .scroll-pad-island {
+    padding-bottom: calc(max(env(safe-area-inset-bottom), 0.625rem) + 9.75rem);
+  }
+
+  [data-font-scale="large"] .scroll-pad-nav {
+    padding-bottom: calc(max(env(safe-area-inset-bottom), 0.625rem) + 6rem);
+  }
+
+  @media (min-width: 960px) {
+    [data-font-scale="large"] .scroll-pad-island {
+      padding-bottom: 6rem;
+    }
+
+    [data-font-scale="large"] .scroll-pad-nav {
+      padding-bottom: 2.5rem;
+    }
+  }
+
+  [data-font-scale="large"]
+    :is(
+      [data-slot="button"],
+      [data-slot="tabs-trigger"],
+      [data-slot="segmented-control-item"],
+      [data-slot="menu-item"],
+      [data-slot="input"],
+      [data-slot="radio"]
+    ) {
+    min-height: 44px;
+  }
+
+  [data-font-scale="large"] [data-slot="tabs-list"],
+  [data-font-scale="large"] [data-slot="segmented-control"] {
+    height: auto;
+    min-height: 48px;
+  }
+
+  [data-font-scale="large"] :is(button, a).size-9 {
+    width: 44px;
+    height: 44px;
+  }
+
+  [data-font-scale="large"] nav[aria-label="移动端导航"] a {
+    min-height: 48px;
+  }
+
+  [data-font-scale="large"] [data-slot="switch"] {
+    height: 28px;
+    width: 48px;
+  }
+
+  [data-font-scale="large"] [data-slot="switch-thumb"] {
+    width: 24px;
+    height: 24px;
+  }
+
+  [data-font-scale="large"] [data-slot="switch-thumb"][data-checked] {
+    translate: 20px 0;
   }
 
   /* 次要控件按意图出现：指针精确的设备上默认隐藏，悬停或聚焦时显现 */

@@ -10,7 +10,8 @@
 
 **目标**
 
-- 单人、常驻、零打扰：捕获不需要模型参与，模型输出不阻塞用户操作。
+- 自托管单家庭（1 部署 = 1 家庭，2–10 人）：每名成员拥有独立的 `UserHub` Durable Object（SQLite）与 R2 媒体前缀；单成员时前端呈现纯单人体验。
+- 常驻、零打扰：捕获不需要模型参与，模型输出不阻塞用户操作。
 - 一条连续的主对话；长活进入独立的任务会话。
 - 记忆可读、可改、可追溯；夜间整理不打扰。
 - 所有外部副作用都需要用户明确批准。
@@ -18,11 +19,11 @@
 
 **非目标（MVP）**
 
-- 多用户、注册、团队空间。
-- 高并发多租户隔离。
+- 开放公众注册、多租户 SaaS 计费与高并发隔离。
+- 家庭共享公屏 / 共享记忆空间（形态 A 下成员数据互相隔离）。
 - 逐 token 流式渲染。
 - 完整的离线 PWA 能力。
-- 多端同步、增量游标、已读位置跨端同步。
+- 多端已读游标同步。
 
 ---
 
@@ -44,8 +45,9 @@ R2: media/<memberId>/<uuid>.<ext>
 ```
 
 - `apps/api/src/index.ts`：`/api/*` 与 `/ws` 交给 Hono；其余请求交给 `ASSETS`，SPA 路由回退到 `index.html`。
-- `apps/api/src/durable/household-registry.ts`：单例 HouseholdRegistry Durable Object，管理成员、邀请、状态与会话版本。
-- `apps/api/src/durable/user-hub.ts`：每位成员一个业务 Durable Object，通过成员 ID 获取并隔离 SQLite 数据。
+- `apps/api/src/durable/household-registry.ts`：单例 HouseholdRegistry Durable Object，管理成员、邀请、状态、每日配额与会话版本；`invite` 不预先创建成员 `UserHub` DO，仅在成员首次登录 `activate` 时初始化，且 `ui_density === 'simple'` 成员若助手名为空则自动写入默认名（`HOUSEHOLD_NAME ?? '拾光'`）以跳过首次命名弹窗。
+- `apps/api/src/http/routes/auth.ts`：`GET /api/bootstrap` 根据成员列表计算 `deployment_mode`（`solo | household`），非管理员响应附带管理员显示名 `care_admin_name` 供设置页透明展示。
+- `apps/api/src/durable/user-hub.ts`：每位成员一个业务 Durable Object，通过成员 ID 获取并隔离 SQLite 数据；`/ws?as_member=<id>` 协管连接标记为只读观察者，不触发 Outbox `sent` 投递回执，成员关闭 `care_visible` 或被吊销时服务端以 `4003` 关闭连接。
 - DO 使用 SQLite 存储；`ctx.blockConcurrencyWhile` 在构造时执行迁移、种子、FTS 探测、卡住事件重置与下一次 alarm 安排。
 
 ### 2.1 六个原语
@@ -319,35 +321,32 @@ WSS `/ws` 由 DO 持有，使用 hibernation API。帧契约在 `packages/shared
 
 HLD 里的接口表是设计稿；下面是代码里真实存在的路由。
 
-| Method & Path                                    | 作用                                                    |
-| ------------------------------------------------ | ------------------------------------------------------- |
-| `POST /api/auth/login`                           | 口令换会话 Cookie                                       |
-| `POST /api/auth/logout`                          | 注销                                                    |
-| `GET /api/bootstrap`                             | 首屏一次性拉取会话、助手档案、设置                      |
-| `GET /api/companion` / `PUT`                     | 助手档案：名字、头像、关注领域、安静模式、简报时间      |
-| `GET /api/profile` / `PUT`                       | 执行剖面：模型档与成本档（`null` 表示跟随默认）         |
-| `GET /api/chat/history`                          | 主对话消息（Outbox part 数组 + 用户消息合并）与任务列表 |
-| `POST /api/chat/send`                            | 发送用户消息，返回 `202`，异步进 Inbox                  |
-| `POST /api/approvals/:id/resolve`                | 审批决定，可带用户微调后的参数                          |
-| `GET/POST/PATCH/DELETE /api/corridor/atoms`      | 回廊根记录与线索回复的增删改查                          |
-| `GET /api/tasks`                                 | 统一事情时间线，支持 `status` / `source` 过滤           |
-| `POST /api/tasks`                                | 手动建任务（表单入口）                                  |
-| `GET /api/tasks/:id`                             | 任务详情：结论、步骤、消息、来源                        |
-| `POST /api/tasks/:id/reply`                      | 在任务线程里追问                                        |
-| `POST /api/tasks/:id/cancel`                     | 中止运行中的任务                                        |
-| `GET /api/routines`                              | 例程列表                                                |
-| `GET /api/routines/:id`                          | 例程详情 + 运行记录                                     |
-| `POST /api/routines`                             | 建例程（表单兜底入口，Agent 主路径见 §8）               |
-| `PATCH /api/routines/:id`                        | 改指令、时刻或启停（`status`）                          |
-| `DELETE /api/routines/:id`                       | 删例程模板，保留历史运行记录                            |
-| `POST /api/routine-setup`                        | 起例程创建会话                                          |
-| `GET /api/routine-setup/:id`                     | 例程创建会话状态                                        |
-| `POST /api/routine-setup/:id/reply`              | 在例程创建会话里回话                                    |
-| `GET /api/memories`                              | 记忆树                                                  |
-| `GET/PUT/DELETE /api/memories/file`              | 读写删单篇记忆（乐观锁）                                |
-| `GET /api/inspector/overview`                    | 五原语状态、耗时与 Token 统计、最近记忆 Diff            |
-| `POST /api/inspector/dreaming/trigger`           | 手动触发一次夜间整理                                    |
-| `POST /api/media/upload` / `GET /api/media/:key` | 媒体上传与读取                                          |
+| Method & Path                                                               | 作用                                                           |
+| --------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `GET /api/auth/config`                                                      | 公开认证配置：`auth_mode`（`passcode \| email_otp`）与家庭名称 |
+| `POST /api/auth/login`                                                      | 口令换会话 Cookie                                              |
+| `POST /api/auth/email/start` / `POST /api/auth/email/verify`                | 发送与校验 Auth0 6 位邮箱验证码并签发会话 Cookie               |
+| `POST /api/auth/logout`                                                     | 注销并递增当前成员会话版本                                     |
+| `GET /api/bootstrap`                                                        | 首屏拉取成员信息、部署形态、协管管理员名（非 admin）、助手档案 |
+| `GET /api/household/members` / `POST /api/household/invite`                 | 管理员查看成员列表与生成邀请（`?email=` 链接）                 |
+| `PATCH /api/household/members/:id` / `POST .../revoke`                      | 管理员编辑成员配置/启停或强制吊销全端会话                      |
+| `PATCH /api/me/preferences`                                                 | 成员自主开关 `care_visible` 与调整 `font_scale`                |
+| `GET /api/companion` / `PUT`                                                | 助手档案：名字、头像、关注领域、安静模式、简报时间             |
+| `GET /api/profile` / `PUT`                                                  | 执行剖面：模型档与成本档（`PUT` 仅管理员本人或协管代调）       |
+| `GET /api/chat/history`                                                     | 主对话消息（Outbox part 数组 + 用户消息合并）与任务列表        |
+| `POST /api/chat/send`                                                       | 发送用户消息，返回 `202`，异步进 Inbox                         |
+| `POST /api/approvals/:id/resolve`                                           | 审批决定，可带用户微调后的参数                                 |
+| `GET/POST/PATCH/DELETE /api/corridor/atoms`                                 | 回廊根记录与线索回复的增删改查                                 |
+| `GET /api/tasks` / `POST /api/tasks`                                        | 统一事情时间线（支持 `status` / `source` 过滤）与手动创建      |
+| `GET /api/tasks/:id` / `POST .../reply` / `POST .../cancel`                 | 任务详情、线程追问与中止                                       |
+| `GET /api/routines` / `GET/PATCH/DELETE /api/routines/:id` / `POST .../run` | 例程列表、详情、编辑启停删除与创建                             |
+| `POST /api/routine-setup` / `GET /api/routine-setup/:id` / `POST .../reply` | 独立例程创建对话                                               |
+| `GET /api/briefings` / `PUT .../preference` / `POST .../generate`           | 每日简报列表、偏好设置与手动生成                               |
+| `GET /api/diaries` / `POST .../generate` / `GET/PUT /api/diaries/:date`     | 助手陪伴日记列表、生成、阅读与编辑                             |
+| `GET /api/memories` / `GET/PUT/DELETE /api/memories/file`                   | 记忆树与单篇读写删（乐观锁）                                   |
+| `GET /api/inspector/overview` / `POST .../dreaming/trigger`                 | 六原语运行总览与手动触发夜间整理（仅管理员）                   |
+| `POST /api/inspector/model/probe` / `POST /api/model/probe`                 | 模型健康探测（管理员视界 / 成员自恢复）                        |
+| `POST /api/media/upload` / `GET /api/media/:key`                            | 媒体上传与读取（协管 `<img>` 附 `?as_member=`）                |
 
 ---
 
@@ -356,6 +355,8 @@ HLD 里的接口表是设计稿；下面是代码里真实存在的路由。
 - 支持 `passcode`、`mock` 与 Auth0 Passwordless Email OTP 三种认证模式。自有 HMAC 会话 Cookie（`shiguang_session`）有效期 90 天，HttpOnly、SameSite=Lax，同时也接受 Bearer。
 - HouseholdRegistry 负责邀请白名单、成员状态与 `session_version`。禁用或吊销成员会使其既有会话立即失效。
 - 除公开认证配置和登录接口外，所有 `/api/*` 与 `/ws` 都要通过认证中间件。
+- 协管边界：管理员通过 `X-Care-Member`（或媒体/WebSocket 的 `?as_member=`）访问开启了 `care_visible` 的活跃成员 Hub；服务端仅对 `/api/routines*`、`/api/routine-setup*`、`/api/briefings*`、`/api/companion`、`/api/profile` 放行写操作，其余 Hub 写请求统一以 `403 CARE_READ_ONLY` 拦截；`inspector`、`household` 与管理员级 `PUT /api/profile` 对非管理员返回 `403`。
+- 前端隔离：`apps/web/src/lib/api.ts` 仅对成员 Hub 路径附带 `X-Care-Member`（绝不带到 `/api/auth/*`、`/api/household/*`、`/api/me/*`）；全站 TanStack Query key 纳入 `viewMemberId`，切换账号或登录/登出时执行 `queryClient.clear()`，协管失效（403 / WS 4003）时自动退回个人视角。
 - 统一安全响应头；媒体读取也走鉴权，并按成员前缀隔离。
 - `safeMemoryPath` 阻止越界路径；核心记忆文件不可删除。
 - 邮件、搜索、网页读取均有超时；网页读取限制 2MB。

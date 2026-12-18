@@ -9,6 +9,7 @@ import { useToast } from "../components/toast";
 import { EmptyState, Field, Modal, Spinner } from "../components/ui";
 import { api } from "../lib/api";
 import { useBootstrap } from "../lib/auth";
+import { scopedKey, useCare } from "../lib/care";
 import { emitChatDraft } from "../lib/handoff";
 import { useShellActions } from "../lib/shell-actions";
 import { cn, dayKey } from "../lib/utils";
@@ -22,6 +23,7 @@ const formatBriefingDatePill = (dateStr: string): string => {
 
 export const BriefingPage = () => {
   const bootstrap = useBootstrap();
+  const { viewMemberId, viewScope, isCareView } = useCare();
   const shell = useShellActions();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -34,8 +36,12 @@ export const BriefingPage = () => {
   );
   const [prefDraft, setPrefDraft] = useState("");
 
+  useEffect(() => {
+    setSelectedDate(null);
+  }, [viewMemberId]);
+
   const query = useQuery({
-    queryKey: ["briefings"],
+    queryKey: scopedKey("briefings", viewMemberId),
     queryFn: api.briefings,
   });
 
@@ -54,7 +60,7 @@ export const BriefingPage = () => {
     mutationFn: () => api.generateBriefing(),
     onSuccess: async (res) => {
       setSelectedDate(res.briefing.date);
-      await queryClient.invalidateQueries({ queryKey: ["briefings"] });
+      await queryClient.invalidateQueries({ queryKey: scopedKey("briefings", viewMemberId) });
       toast("今日简报已更新", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "生成失败", "error"),
@@ -68,8 +74,8 @@ export const BriefingPage = () => {
     onSuccess: async () => {
       setPrefOpen(false);
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["briefings"] }),
-        queryClient.invalidateQueries({ queryKey: ["bootstrap"] }),
+        queryClient.invalidateQueries({ queryKey: scopedKey("briefings", viewMemberId) }),
+        queryClient.invalidateQueries({ queryKey: ["bootstrap", viewScope] }),
       ]);
       toast("已保存", "success");
     },
@@ -215,20 +221,22 @@ export const BriefingPage = () => {
                   </ul>
                 )}
 
-                <div className="mt-4">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      askCompanion(
-                        section.suggested_prompt ||
-                          `关于「${section.title}」，帮我看看接下来怎么推进。`,
-                      )
-                    }
-                    className="inline-flex h-9 items-center rounded-full bg-brand-cta px-5 text-[13px] font-medium text-white shadow-soft transition-all hover:brightness-105"
-                  >
-                    问问 {companionName}
-                  </button>
-                </div>
+                {!isCareView && (
+                  <div className="mt-4">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        askCompanion(
+                          section.suggested_prompt ||
+                            `关于「${section.title}」，帮我看看接下来怎么推进。`,
+                        )
+                      }
+                      className="inline-flex h-9 items-center rounded-full bg-brand-cta px-5 text-[13px] font-medium text-white shadow-soft transition-all hover:brightness-105"
+                    >
+                      问问 {companionName}
+                    </button>
+                  </div>
+                )}
               </article>
             ))}
           </div>

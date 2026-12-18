@@ -6,6 +6,8 @@ import { Input } from "@/components/ui/input";
 import { RadioChipGroup } from "@/components/ui/radio-group";
 import { Switch } from "@/components/ui/switch";
 import { api } from "../lib/api";
+import { useSelfBootstrap } from "../lib/auth";
+import { scopedKey, useCare } from "../lib/care";
 import { useToast } from "./toast";
 import { Modal, Spinner } from "./ui";
 
@@ -46,8 +48,16 @@ const CompanionForm = ({
   const [quietMode, setQuietMode] = useState(companion?.quiet_mode ?? true);
   const queryClient = useQueryClient();
   const { toast } = useToast();
+  const selfBootstrap = useSelfBootstrap();
+  const { viewMemberId, viewScope } = useCare();
+  const isAdmin = selfBootstrap.data?.me.role === "admin";
+  const onboarding = mode === "onboarding";
 
-  const profile = useQuery({ queryKey: ["profile"], queryFn: api.profileSettings });
+  const profile = useQuery({
+    queryKey: scopedKey("profile", viewMemberId),
+    queryFn: api.profileSettings,
+    enabled: !onboarding && isAdmin,
+  });
   const [modelTier, setModelTier] = useState<ModelTier | null>(null);
   const [costTier, setCostTier] = useState<CostTier | null>(null);
   useEffect(() => {
@@ -63,22 +73,22 @@ const CompanionForm = ({
         briefing_time: briefingTime,
         quiet_mode: quietMode,
       });
-      await api.updateProfileSettings({
-        model_tier: modelTier,
-        cost_tier: costTier,
-      });
+      if (!onboarding && isAdmin) {
+        await api.updateProfileSettings({
+          model_tier: modelTier,
+          cost_tier: costTier,
+        });
+      }
       return updated;
     },
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
-      void queryClient.invalidateQueries({ queryKey: ["profile"] });
-      toast(mode === "onboarding" ? "助手已就位" : "已保存", "success");
+      void queryClient.invalidateQueries({ queryKey: ["bootstrap", viewScope] });
+      void queryClient.invalidateQueries({ queryKey: scopedKey("profile", viewMemberId) });
+      toast(onboarding ? "助手已就位" : "已保存", "success");
       onClose();
     },
     onError: (error) => toast(error instanceof Error ? error.message : "保存失败", "error"),
   });
-
-  const onboarding = mode === "onboarding";
 
   return (
     <Modal
@@ -133,7 +143,7 @@ const CompanionForm = ({
           </div>
         </div>
 
-        {!onboarding && (
+        {!onboarding && isAdmin && (
           <div className="divide-y divide-border overflow-hidden rounded-[16px] bg-white shadow-soft">
             <div className="flex items-center justify-between gap-4 px-4 py-3">
               <span className="shrink-0 text-[14px] text-heading">模型档</span>

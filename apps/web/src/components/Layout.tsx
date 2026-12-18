@@ -1,9 +1,20 @@
 import type { Bootstrap } from "@shiguang/shared";
 import { useQueryClient } from "@tanstack/react-query";
 import { BookOpen, CalendarDays, MessageCircle, PanelRightClose, Sun } from "lucide-react";
-import { Suspense, useEffect, useMemo, useState, type ComponentType } from "react";
+import {
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+} from "react";
 import { Link, Navigate, Outlet, useLocation, useNavigate } from "react-router-dom";
-import { authErrorStatus, useBootstrap } from "../lib/auth";
+import { setCareDeniedHandler, setCareMemberId } from "../lib/api";
+import { authErrorStatus, useSelfBootstrap } from "../lib/auth";
+import { CareContext, defaultHomeRoute, useCare, type CareContextValue } from "../lib/care";
+import { clearPendingHandoff } from "../lib/handoff";
 import { RealtimeProvider } from "../lib/realtime";
 import { DESKTOP_MEDIA_QUERY, ShellActionsContext, type ShellActions } from "../lib/shell-actions";
 import { cn } from "../lib/utils";
@@ -13,6 +24,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ChatPane } from "../pages/ChatPage";
 import { CorridorPage } from "../pages/CorridorPage";
 import { CompanionDialog } from "./CompanionDialog";
+import { useToast } from "./toast";
 import { LogoMark, Spinner } from "./ui";
 
 type PanelTabKey = "briefing" | "corridor" | "memories";
@@ -35,7 +47,7 @@ const PANEL_TABS: Array<NavItem & { key: PanelTabKey }> = [
   },
   {
     key: "corridor",
-    href: "/",
+    href: "/corridor",
     label: "回廊",
     icon: Sun,
     match: (path) => path === "/" || path.startsWith("/corridor"),
@@ -95,9 +107,18 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
   const location = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { isCareView } = useCare();
   const isDesktop = useIsDesktop();
-  const [onboardingOpen, setOnboardingOpen] = useState(bootstrap.needs_onboarding);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const [panelCollapsed, setPanelCollapsed] = useState(false);
+
+  const fontScale = bootstrap.me.font_scale;
+  useEffect(() => {
+    document.documentElement.dataset.fontScale = fontScale;
+    return () => {
+      delete document.documentElement.dataset.fontScale;
+    };
+  }, [fontScale]);
 
   const isChatRoute = location.pathname === "/chat";
   const isSettingsRoute = location.pathname.startsWith("/settings");
@@ -117,16 +138,15 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
           location.state && typeof location.state === "object" && "from" in location.state
             ? (location.state as { from?: unknown }).from
             : undefined;
+        const fallbackFrom = defaultHomeRoute(bootstrap.me, isDesktop);
         const from = isSettingsRoute
           ? typeof existingFrom === "string" &&
             existingFrom.startsWith("/") &&
             !existingFrom.startsWith("/settings")
             ? existingFrom
-            : isDesktop
-              ? "/"
-              : "/chat"
+            : fallbackFrom
           : isDesktop && isChatRoute
-            ? "/"
+            ? "/corridor"
             : `${location.pathname}${location.search}`;
         navigate("/settings", { state: { from } });
       },
@@ -148,6 +168,7 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
       location.pathname,
       location.search,
       location.state,
+      bootstrap.me,
     ],
   );
 
@@ -165,7 +186,7 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
 
   return (
     <ShellActionsContext.Provider value={shellActions}>
-      <div className="h-dvh overflow-hidden">
+      <div data-font-scale={fontScale} className="h-dvh overflow-hidden">
         {isDesktop ? (
           <div className="h-full p-3">
             {panelCollapsed ? (
@@ -277,12 +298,12 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
         )}
 
         <CompanionDialog
-          open={onboardingOpen && bootstrap.needs_onboarding}
+          open={!isCareView && !onboardingDismissed && bootstrap.needs_onboarding}
           mode="onboarding"
           companion={bootstrap.companion}
           onClose={() => {
-            setOnboardingOpen(false);
-            void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
+            setOnboardingDismissed(true);
+            void queryClient.invalidateQueries({ queryKey: ["bootstrap", "self"] });
           }}
         />
       </div>
@@ -291,15 +312,88 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
 };
 
 export const AppLayout = () => {
-  const bootstrap = useBootstrap();
+  const bootstrap = useSelfBootstrap();
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
+  const [careMemberId, setCareMemberIdState] = useState<string | null>(null);
+  const careMemberIdRef = useRef<string | null>(null);
+
+  const setCareMember = useCallback((nextId: string | null) => {
+    careMemberIdRef.current = nextId;
+    setCareMemberId(nextId);
+    clearPendingHandoff();
+    setCareMemberIdState(nextId);
+  }, []);
+
+  const handleCareDenied = useCallback(
+    (deniedId: string) => {
+      if (careMemberIdRef.current !== deniedId) return;
+      setCareMember(null);
+      void queryClient.invalidateQueries({ queryKey: ["bootstrap", "self"] });
+      toast("已返回我的视角");
+    },
+    [queryClient, setCareMember, toast],
+  );
+
+  useEffect(() => {
+    setCareDeniedHandler(handleCareDenied);
+    return () => setCareDeniedHandler(null);
+  }, [handleCareDenied]);
+
+  useEffect(() => {
+    if (bootstrap.isError) {
+      careMemberIdRef.current = null;
+      setCareMemberId(null);
+      setCareMemberIdState(null);
+    }
+  }, [bootstrap.isError]);
+
+  const careMember = useMemo(() => {
+    if (!careMemberId || !bootstrap.data || bootstrap.data.me.role !== "admin") return null;
+    const found = bootstrap.data.members?.find((item) => item.id === careMemberId) ?? null;
+    if (!found || found.status !== "active" || !found.care_visible) return null;
+    return found;
+  }, [bootstrap.data, careMemberId]);
+
+  useEffect(() => {
+    if (!bootstrap.data || !careMemberId) return;
+    if (bootstrap.data.me.role !== "admin" || !careMember) {
+      setCareMember(null);
+      toast("已返回我的视角");
+    }
+  }, [bootstrap.data, careMember, careMemberId, setCareMember, toast]);
+
+  const selfId = bootstrap.data?.me.id ?? "self";
+  const effectiveCareId = careMember ? careMember.id : null;
+  const viewMemberId = effectiveCareId ?? selfId;
+
+  const careValue = useMemo<CareContextValue>(
+    () => ({
+      careMemberId: effectiveCareId,
+      viewMemberId,
+      viewScope: effectiveCareId ?? "self",
+      isCareView: Boolean(effectiveCareId),
+      careMember,
+      setCareMember,
+    }),
+    [effectiveCareId, viewMemberId, careMember, setCareMember],
+  );
+
   if (bootstrap.isPending) return <Splash />;
   if (bootstrap.isError) {
     if (authErrorStatus(bootstrap.error) === 401) return <Navigate to="/login" replace />;
     return <BootError onRetry={() => void bootstrap.refetch()} />;
   }
+
   return (
-    <RealtimeProvider>
-      <Shell bootstrap={bootstrap.data} />
-    </RealtimeProvider>
+    <CareContext.Provider value={careValue}>
+      <RealtimeProvider
+        careMemberId={effectiveCareId}
+        viewMemberId={viewMemberId}
+        onCareDenied={handleCareDenied}
+      >
+        <Shell bootstrap={bootstrap.data} />
+      </RealtimeProvider>
+    </CareContext.Provider>
   );
 };

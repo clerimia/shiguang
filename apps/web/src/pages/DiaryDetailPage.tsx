@@ -10,19 +10,21 @@ import { Markdown } from "../components/Markdown";
 import { useToast } from "../components/toast";
 import { Spinner } from "../components/ui";
 import { api } from "../lib/api";
+import { scopedKey, useCare } from "../lib/care";
 import { cn, formatDate } from "../lib/utils";
 
 export const DiaryDetailPage = () => {
   const { date = "" } = useParams();
   const queryClient = useQueryClient();
   const { toast } = useToast();
+  const { viewMemberId, isCareView } = useCare();
 
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState("");
   const [content, setContent] = useState("");
 
   const query = useQuery({
-    queryKey: ["diary", date],
+    queryKey: scopedKey("diary", viewMemberId, date),
     queryFn: () => api.diary(date),
     enabled: Boolean(date),
   });
@@ -30,7 +32,7 @@ export const DiaryDetailPage = () => {
 
   useEffect(() => {
     setEditing(false);
-  }, [date]);
+  }, [date, viewMemberId]);
 
   useEffect(() => {
     if (diary && !editing) {
@@ -46,9 +48,9 @@ export const DiaryDetailPage = () => {
         content_md: content,
       }),
     onSuccess: async (updated) => {
-      queryClient.setQueryData(["diary", date], updated);
+      queryClient.setQueryData(scopedKey("diary", viewMemberId, date), updated);
       setEditing(false);
-      await queryClient.invalidateQueries({ queryKey: ["diaries"] });
+      await queryClient.invalidateQueries({ queryKey: scopedKey("diaries", viewMemberId) });
       toast("日记已保存", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "保存失败", "error"),
@@ -57,8 +59,8 @@ export const DiaryDetailPage = () => {
   const regenerate = useMutation({
     mutationFn: () => api.generateDiary(date),
     onSuccess: async (res) => {
-      queryClient.setQueryData(["diary", date], res.diary);
-      await queryClient.invalidateQueries({ queryKey: ["diaries"] });
+      queryClient.setQueryData(scopedKey("diary", viewMemberId, date), res.diary);
+      await queryClient.invalidateQueries({ queryKey: scopedKey("diaries", viewMemberId) });
       toast("日记已更新", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "生成失败", "error"),
@@ -72,7 +74,7 @@ export const DiaryDetailPage = () => {
       save.mutate();
     },
     {
-      when: () => editing && dirty && !save.isPending,
+      when: () => !isCareView && editing && dirty && !save.isPending,
       allowInInput: true,
       description: "保存日记",
     },
@@ -90,7 +92,7 @@ export const DiaryDetailPage = () => {
             <ChevronLeft size={17} />
           </Link>
 
-          {diary && (
+          {diary && !isCareView && (
             <div className="flex items-center gap-2">
               {editing ? (
                 <>

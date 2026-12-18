@@ -136,6 +136,7 @@ export const preferencesSchema = memberSchema
   .strict();
 export type MemberPreferences = z.infer<typeof preferencesSchema>;
 export const membersResponseSchema = z.object({ members: z.array(memberSchema) });
+export type MembersResponse = z.infer<typeof membersResponseSchema>;
 export const inviteResponseSchema = z.object({ member: memberSchema, invite_url: z.string() });
 export type InviteResponse = z.infer<typeof inviteResponseSchema>;
 
@@ -143,6 +144,7 @@ export const bootstrapSchema = z.object({
   deployment_mode: z.enum(["solo", "household"]),
   me: memberSchema,
   members: z.array(memberSchema).optional(),
+  care_admin_name: z.string().optional(),
   companion: companionSchema,
   needs_onboarding: z.boolean(),
   server_time: isoTimestampSchema,

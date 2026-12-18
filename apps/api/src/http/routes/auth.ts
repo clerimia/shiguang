@@ -34,8 +34,15 @@ const candidateFor = async (c: Context<AppEnv>, email?: string) => {
 };
 
 const login = async (c: Context<AppEnv>, { id, ver }: { id: string; ver: number }) => {
-  if (!(await getRegistry(c.env).activate(id, ver))) throw unauthorized();
-  const { needs_onboarding } = await getHub(c.env, id).bootstrap();
+  const activated = await getRegistry(c.env).activate(id, ver);
+  if (!activated) throw unauthorized();
+  const hub = getHub(c.env, id);
+  let { needs_onboarding } = await hub.bootstrap();
+  if (activated.activatedNow && activated.ui_density === "simple" && needs_onboarding) {
+    const defaultName = c.env.HOUSEHOLD_NAME?.trim() || "拾光";
+    await hub.saveCompanion({ name: defaultName });
+    needs_onboarding = false;
+  }
   await setSession(c, id, ver);
   return c.json({ user: { id }, needs_onboarding } satisfies LoginResponse);
 };
@@ -76,15 +83,17 @@ authRoutes.post("/api/auth/logout", async (c) => {
 
 authRoutes.get("/api/bootstrap", async (c) => {
   const me = c.var.caller;
-  const [bootstrap, members] = await Promise.all([
+  const [bootstrap, members, careAdminName] = await Promise.all([
     getHub(c.env, c.var.targetHubId).bootstrap(),
     me.role === "admin" ? getRegistry(c.env).listMembers() : undefined,
+    me.role !== "admin" ? getRegistry(c.env).adminDisplayName() : undefined,
   ]);
   return c.json({
     ...bootstrap,
     deployment_mode: members?.length === 1 ? "solo" : "household",
     me,
     ...(members ? { members } : {}),
+    ...(careAdminName ? { care_admin_name: careAdminName } : {}),
   } satisfies Bootstrap);
 });
 

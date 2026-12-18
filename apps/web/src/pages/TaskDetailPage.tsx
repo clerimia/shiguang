@@ -18,6 +18,7 @@ import { MessageView } from "../components/MessageView";
 import { useToast } from "../components/toast";
 import { ConfirmDialog, Spinner, StatusPill } from "../components/ui";
 import { api } from "../lib/api";
+import { scopedKey, useCare } from "../lib/care";
 import { cn, formatDateTime, formatTime, groupByDay, sourceLabel } from "../lib/utils";
 
 type Entry =
@@ -39,9 +40,10 @@ export const TaskDetailPage = () => {
   const [cancelOpen, setCancelOpen] = useState(false);
   const queryClient = useQueryClient();
   const { toast } = useToast();
+  const { viewMemberId, isCareView } = useCare();
 
   const detail = useQuery({
-    queryKey: ["task", id],
+    queryKey: scopedKey("task", viewMemberId, id),
     queryFn: () => api.taskDetail(id),
     enabled: Boolean(id),
     refetchInterval: 6_000,
@@ -52,8 +54,8 @@ export const TaskDetailPage = () => {
       api.replyTask(id, { text: reply.trim(), client_event_id: crypto.randomUUID() }),
     onSuccess: async () => {
       setReply("");
-      await queryClient.invalidateQueries({ queryKey: ["task", id] });
-      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      await queryClient.invalidateQueries({ queryKey: scopedKey("task", viewMemberId, id) });
+      void queryClient.invalidateQueries({ queryKey: scopedKey("tasks", viewMemberId) });
     },
     onError: (error) => toast(error instanceof Error ? error.message : "发送失败", "error"),
   });
@@ -62,8 +64,8 @@ export const TaskDetailPage = () => {
     mutationFn: () => api.cancelTask(id),
     onSuccess: async () => {
       setCancelOpen(false);
-      await queryClient.invalidateQueries({ queryKey: ["task", id] });
-      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      await queryClient.invalidateQueries({ queryKey: scopedKey("task", viewMemberId, id) });
+      void queryClient.invalidateQueries({ queryKey: scopedKey("tasks", viewMemberId) });
       toast("任务已中止", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "操作失败", "error"),
@@ -123,7 +125,7 @@ export const TaskDetailPage = () => {
       <div
         className={cn(
           "min-h-0 flex-1 overflow-y-auto px-3 py-2 sm:px-4",
-          cancelled ? "scroll-pad-nav" : "scroll-pad-island",
+          cancelled || isCareView ? "scroll-pad-nav" : "scroll-pad-island",
         )}
       >
         <div className="single-col">
@@ -163,7 +165,7 @@ export const TaskDetailPage = () => {
                   <Settings size={15} />
                 </Link>
               )}
-              {active && (
+              {active && !isCareView && (
                 <Button variant="secondary" size="sm" onClick={() => setCancelOpen(true)}>
                   <Ban size={13} /> 中止
                 </Button>
@@ -267,7 +269,7 @@ export const TaskDetailPage = () => {
         </div>
       </div>
 
-      {!cancelled && (
+      {!cancelled && !isCareView && (
         <div className="floating-composer-wrap px-3 sm:px-4">
           <div className="single-col">
             <div className="floating-island pointer-events-auto flex items-end gap-2 rounded-[26px] p-1.5">
