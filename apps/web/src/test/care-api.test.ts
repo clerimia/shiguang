@@ -1,6 +1,13 @@
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { api, isMemberHubPath, mediaUrl, setCareDeniedHandler, setCareMemberId } from "../lib/api";
+import {
+  ApiRequestError,
+  api,
+  isMemberHubPath,
+  mediaUrl,
+  setCareDeniedHandler,
+  setCareMemberId,
+} from "../lib/api";
 import { defaultHomeRoute, scopedKey } from "../lib/care";
 
 const okJson = (data: unknown) =>
@@ -20,6 +27,7 @@ describe("care API scope and query isolation", () => {
   afterEach(() => {
     setCareMemberId(null);
     setCareDeniedHandler(null);
+    vi.unstubAllGlobals();
   });
 
   it("attaches X-Care-Member only to member hub endpoints and never to auth/household/me", async () => {
@@ -151,5 +159,49 @@ describe("care API scope and query isolation", () => {
     expect(defaultHomeRoute({ ui_density: "simple" }, true)).toBe("/");
     expect(defaultHomeRoute({ ui_density: "standard" }, false)).toBe("/");
     expect(defaultHomeRoute({ ui_density: "standard" }, true)).toBe("/");
+  });
+
+  it("converts non-JSON HTML 502/200 responses to ApiRequestError instead of JSON.parse SyntaxError", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response("<!DOCTYPE html><html><body>502 Bad Gateway</body></html>", {
+            status: 502,
+            headers: { "content-type": "text/html; charset=utf-8" },
+          }),
+      ),
+    );
+    const err502 = await api.startEmailOtp("mom@example.test").catch((e: unknown) => e);
+    expect(err502).toBeInstanceOf(ApiRequestError);
+    expect(err502).toMatchObject({
+      status: 502,
+      code: "REQUEST_FAILED",
+      message: "请求失败（502）",
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response("<!DOCTYPE html><html><body>SPA fallback</body></html>", {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8" },
+          }),
+      ),
+    );
+    const err200 = await api.authConfig().catch((e: unknown) => e);
+    expect(err200).toBeInstanceOf(ApiRequestError);
+    expect(err200).toMatchObject({
+      status: 200,
+      code: "INVALID_RESPONSE",
+      message: "服务返回了无效响应",
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(null, { status: 204 })),
+    );
+    await expect(api.logout()).resolves.toBeNull();
   });
 });

@@ -60,7 +60,7 @@ export class Auth0OtpProvider implements DirectEmailOtpProvider {
     let response: Response;
     try {
       response = await request(`${this.issuer}${path}`, {
-        redirect: "error",
+        redirect: "manual",
         signal: AbortSignal.timeout(10_000),
         ...(body
           ? {
@@ -74,12 +74,21 @@ export class Auth0OtpProvider implements DirectEmailOtpProvider {
             }
           : {}),
       });
-    } catch {
+    } catch (error) {
+      console.error("[shiguang] auth0 request failed", {
+        path,
+        name: error instanceof Error ? error.name : "Error",
+        message: error instanceof Error ? error.message : String(error),
+      });
       throw unavailable();
     }
     if (response.status === 429) throw new ApiError(429, "OTP_RATE_LIMIT", "请稍后再试");
     if (!response.ok) {
       if (path === "oauth/token" && [400, 401, 403].includes(response.status)) throw invalidOtp();
+      console.error("[shiguang] auth0 request failed", {
+        path,
+        status: response.status,
+      });
       throw unavailable();
     }
     return response;

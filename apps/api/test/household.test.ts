@@ -32,16 +32,17 @@ async function mockAuth0(overrides: Record<string, unknown> = {}, invalidSignatu
   )) as CryptoKeyPair;
   const publicKey = await crypto.subtle.exportKey("jwk", keys.publicKey);
   const calls: { path: string; headers: Headers; body: Record<string, string> }[] = [];
-  vi.stubGlobal("fetch", function (this: unknown, url: string, init: RequestInit) {
+  vi.stubGlobal("fetch", function (this: unknown, url: string, init?: RequestInit) {
     if (this !== globalThis) {
       throw new TypeError("Illegal invocation");
     }
+    new Request(url, init);
     return (async () => {
       const path = new URL(url).pathname;
       if (!url.startsWith(issuer)) throw new Error("Unexpected origin");
-      const body = JSON.parse(String(init.body ?? "{}"));
+      const body = JSON.parse(String(init?.body ?? "{}"));
       delete body.client_secret;
-      calls.push({ path, headers: new Headers(init.headers), body });
+      calls.push({ path, headers: new Headers(init?.headers), body });
       if (path === "/passwordless/start") return Response.json({});
       if (path === "/.well-known/jwks.json")
         return Response.json({ keys: [{ ...publicKey, kid: "local" }] });
@@ -130,6 +131,7 @@ beforeEach(async () => {
   initialHubs = await hubIds();
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -286,24 +288,36 @@ it("disabling and restoring a member never restores prior sessions", async () =>
 });
 
 it("maps provider throttling and outages without returning provider responses", async () => {
+  const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
   for (const [status, expected] of [
     [429, 429],
     [503, 502],
   ] as const) {
-    vi.stubGlobal("fetch", async () => new Response("provider detail", { status }));
+    vi.stubGlobal("fetch", function (this: unknown, url: string, init?: RequestInit) {
+      if (this !== globalThis) {
+        throw new TypeError("Illegal invocation");
+      }
+      new Request(url, init);
+      return Promise.resolve(new Response("provider detail", { status }));
+    });
     const result = await request("/api/auth/email/start", "", "POST", { email: adminEmail });
     expect(result.status).toBe(expected);
     expect(await result.text()).not.toContain("provider detail");
   }
+  expect(errorSpy).toHaveBeenCalledWith("[shiguang] auth0 request failed", {
+    path: "passwordless/start",
+    status: 503,
+  });
 });
 
 it("invokes global fetch with globalThis receiver and wraps synchronous fetch throws as 502", async () => {
   const receivers: unknown[] = [];
-  vi.stubGlobal("fetch", function (this: unknown) {
+  vi.stubGlobal("fetch", function (this: unknown, url: string, init?: RequestInit) {
     receivers.push(this);
     if (this !== globalThis) {
       throw new TypeError("Illegal invocation");
     }
+    new Request(url, init);
     return Promise.resolve(Response.json({}));
   });
 
@@ -318,17 +332,19 @@ it("invokes global fetch with globalThis receiver and wraps synchronous fetch th
       AUTH0_CLIENT_ID: "client",
       AUTH0_CLIENT_SECRET: "secret",
     },
-    function (this: unknown) {
+    function (this: unknown, url: string | URL | Request, init?: RequestInit) {
       customReceivers.push(this);
       if (this !== globalThis && this !== undefined) {
         throw new TypeError("Illegal invocation");
       }
+      new Request(url as RequestInfo, init);
       return Promise.resolve(Response.json({}));
     } as typeof fetch,
   );
   await expect(customProvider.startOtp(adminEmail)).resolves.toBeUndefined();
   expect(customReceivers).toEqual([undefined]);
 
+  const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
   vi.stubGlobal("fetch", function () {
     throw new TypeError("Illegal invocation");
   });
@@ -338,6 +354,59 @@ it("invokes global fetch with globalThis receiver and wraps synchronous fetch th
   expect(payload).toEqual({
     error: { code: "AUTH_UNAVAILABLE", message: "邮箱验证服务暂不可用" },
   });
+  expect(errorSpy).toHaveBeenCalledWith("[shiguang] auth0 request failed", {
+    path: "passwordless/start",
+    name: "TypeError",
+    message: "Illegal invocation",
+  });
+  expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(adminEmail);
+});
+
+it("rejects 3xx redirects under redirect:'manual' as 502 and logs sanitized diagnostics", async () => {
+  const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  const redirectModes: Array<string | undefined> = [];
+  vi.stubGlobal("fetch", function (this: unknown, url: string, init?: RequestInit) {
+    if (this !== globalThis) {
+      throw new TypeError("Illegal invocation");
+    }
+    new Request(url, init);
+    redirectModes.push(init?.redirect);
+    return Promise.resolve(
+      new Response("redirect body", {
+        status: 302,
+        headers: { location: "https://evil.example.test/steal" },
+      }),
+    );
+  });
+
+  const startRes = await request("/api/auth/email/start", "", "POST", { email: adminEmail });
+  expect(startRes.status).toBe(502);
+  expect(await startRes.json()).toEqual({
+    error: { code: "AUTH_UNAVAILABLE", message: "邮箱验证服务暂不可用" },
+  });
+  expect(redirectModes).toEqual(["manual"]);
+  expect(errorSpy).toHaveBeenCalledWith("[shiguang] auth0 request failed", {
+    path: "passwordless/start",
+    status: 302,
+  });
+  const startLog = JSON.stringify(errorSpy.mock.calls);
+  expect(startLog).not.toContain(adminEmail);
+  expect(startLog).not.toContain("evil.example.test");
+  expect(startLog).not.toContain("redirect body");
+
+  errorSpy.mockClear();
+  const verifyRes = await verify(adminEmail);
+  expect(verifyRes.status).toBe(502);
+  expect(await verifyRes.json()).toEqual({
+    error: { code: "AUTH_UNAVAILABLE", message: "邮箱验证服务暂不可用" },
+  });
+  expect(errorSpy).toHaveBeenCalledWith("[shiguang] auth0 request failed", {
+    path: "oauth/token",
+    status: 302,
+  });
+  const verifyLog = JSON.stringify(errorSpy.mock.calls);
+  expect(verifyLog).not.toContain(code);
+  expect(verifyLog).not.toContain(adminEmail);
 });
 
 const atoms = "/api/corridor/atoms";

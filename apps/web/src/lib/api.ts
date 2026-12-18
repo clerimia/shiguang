@@ -123,9 +123,20 @@ const request = async <T>(path: string, options: RequestOptions = {}): Promise<T
     onUnauthorized?.();
   }
   const text = await response.text();
-  const data = text ? (JSON.parse(text) as unknown) : null;
+  let data: unknown = null;
+  let invalidJson = false;
+  if (text) {
+    try {
+      data = JSON.parse(text) as unknown;
+    } catch {
+      invalidJson = true;
+    }
+  }
   if (!response.ok) {
-    const error = (data as { error?: { code?: string; message?: string } } | null)?.error;
+    const error =
+      data && typeof data === "object"
+        ? (data as { error?: { code?: string; message?: string } }).error
+        : undefined;
     if (response.status === 403 && careHeaderId && error?.code !== "CARE_READ_ONLY") {
       onCareDenied?.(careHeaderId);
     }
@@ -134,6 +145,9 @@ const request = async <T>(path: string, options: RequestOptions = {}): Promise<T
       error?.code ?? "REQUEST_FAILED",
       error?.message ?? `请求失败（${response.status}）`,
     );
+  }
+  if (invalidJson) {
+    throw new ApiRequestError(response.status, "INVALID_RESPONSE", "服务返回了无效响应");
   }
   return data as T;
 };
