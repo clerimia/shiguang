@@ -79,7 +79,13 @@ import {
   type ShiguangHost,
   type ShiguangUserInputData,
 } from "../agent/pi-extension";
-import { createShiguangModels, isMockEnv, resolveModelRef } from "../agent/pi-providers";
+import { ModelGuard } from "./model-guard";
+import {
+  completeMessage,
+  createShiguangModels,
+  isMockEnv,
+  resolveModelRef,
+} from "../agent/pi-providers";
 import { maxTurnsFor, profileFor } from "../agent/profile";
 import type { Env } from "../env";
 import { nextRunAt } from "../lib/cron";
@@ -239,9 +245,16 @@ interface RawSubmissionRow {
   entry_timestamp: number | null;
 }
 
+const scheduledInput = (prompt: string, planned: number | null, now: number) =>
+  planned !== null && now - planned > 5 * 60_000
+    ? `Late: scheduled=${new Date(planned).toISOString()} actual=${new Date(now).toISOString()}
+${prompt}`
+    : prompt;
+
 export class UserHub extends DurableObject<Env> {
   private db!: DurableObjectSqliteDatabase;
   private harness!: HarnessType;
+  private guard!: ModelGuard;
   private models!: ReturnType<typeof createShiguangModels>;
   private extension!: Extension;
   private ftsVirtual = false;
@@ -253,6 +266,12 @@ export class UserHub extends DurableObject<Env> {
   private readonly ready: Promise<void>;
 
   private readonly now = (): number => Date.now() + this.clockOffsetMs;
+
+  private async syncMemberBudget(): Promise<void> {
+    const limit = await getRegistry(this.env).dailyTokenLimitForHub(this.ctx.id.toString());
+    if (limit === null) await deleteSetting(this.db, "daily_token_limit");
+    else if (limit !== undefined) await setSetting(this.db, "daily_token_limit", limit, this.now());
+  }
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -279,7 +298,58 @@ export class UserHub extends DurableObject<Env> {
       this.allowExternalTools = await getRegistry(this.env).externalToolsEnabled(
         this.ctx.id.toString(),
       );
+      await this.syncMemberBudget();
       this.models = createShiguangModels(this.env);
+      this.guard = new ModelGuard(this.db, {
+        now: this.now,
+        timezone: this.timezone,
+        complete: (system, input, maxTokens) =>
+          completeMessage(
+            this.models,
+            resolveModelRef(this.env, "balanced"),
+            system,
+            input,
+            maxTokens,
+          ),
+        notify: async (id, text) => {
+          await this.postMessage({
+            channel: "chat",
+            parts: [{ type: "text", text }],
+            notified: true,
+            isFinal: true,
+            runAnswerId: id,
+            lineage: {
+              turn_id: newId("turn"),
+              trigger_type: "user_message",
+              trigger_source: "model_guard",
+              origin_message_id: null,
+              is_final: true,
+            },
+          });
+          await this.syncAlarm();
+        },
+        recovered: async (since) => {
+          const root = await this.harness.root(BACKGROUND_CONTEXT);
+          await root.submit(
+            {
+              type: "write",
+              requestId: `recovered:${since}`,
+              entry: {
+                kind: "shiguang.recovery",
+                data: { since },
+                model: [
+                  {
+                    role: "user",
+                    content: `[系统记录] 自 ${new Date(since).toISOString()} 起的模型服务中断已恢复。请根据上下文判断是否需要续接，避免重复执行已完成的操作。`,
+                    timestamp: this.now(),
+                  },
+                ],
+              },
+            },
+            BACKGROUND_CONTEXT,
+          );
+        },
+      });
       this.extension = createShiguangExtension(this.createHost());
       const registry = createRegistry();
       registry.install(this.extension);
@@ -292,6 +362,7 @@ export class UserHub extends DurableObject<Env> {
           settings: () => ({
             toolExecution: "sequential",
             afterFailedRun: "continue",
+            retry: { enabled: true, maxRetries: 2, baseDelayMs: 1000 },
           }),
           now: this.now,
           onWake: (wake) => {
@@ -392,6 +463,7 @@ export class UserHub extends DurableObject<Env> {
           piHeartbeat,
           wake.at,
           await nextTimerAt(this.db),
+          await this.guard.nextProbe(),
           await nextRoutineRunAt(this.db),
           nextDreaming > 0 ? nextDreaming : undefined,
           await nextPendingApprovalExpiryAt(this.db),
@@ -570,8 +642,7 @@ export class UserHub extends DurableObject<Env> {
     const memoryIndex = (await getMemoryFile(this.db, MEMORY_INDEX_PATH))?.content_md ?? "";
     const generated = await generateDailyBriefing(
       {
-        models: this.models,
-        modelRef: resolveModelRef(this.env, "balanced"),
+        guard: this.guard,
         isMock: isMockEnv(this.env),
       },
       {
@@ -612,8 +683,7 @@ export class UserHub extends DurableObject<Env> {
     const memoryIndex = (await getMemoryFile(this.db, MEMORY_INDEX_PATH))?.content_md ?? "";
     const generated = await generateCompanionDiary(
       {
-        models: this.models,
-        modelRef: resolveModelRef(this.env, "balanced"),
+        guard: this.guard,
         isMock: isMockEnv(this.env),
       },
       {
@@ -778,6 +848,7 @@ export class UserHub extends DurableObject<Env> {
 
   async sendChat(input: ChatSendRequest): Promise<AcceptedResponse> {
     await this.ready;
+    await this.syncMemberBudget();
     const text = input.text?.trim() ?? "";
     const handoffIds = input.handoff_root_ids ?? [];
     if (!text && handoffIds.length === 0) {
@@ -1635,6 +1706,13 @@ export class UserHub extends DurableObject<Env> {
     };
   }
 
+  async probeModel() {
+    await this.ready;
+    const status = await this.guard.probe("manual");
+    await this.syncAlarm();
+    return { status };
+  }
+
   async triggerDreaming(options?: {
     prompt?: string;
   }): Promise<{ accepted: true; workflow_id: string | null }> {
@@ -1849,6 +1927,7 @@ export class UserHub extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     await this.ready;
+    await this.syncMemberBudget();
     await this.syncAlarm(true);
     const now = this.now();
 
@@ -1856,10 +1935,11 @@ export class UserHub extends DurableObject<Env> {
       await updateApprovalPart(this.db, approval.id, "expired");
     }
 
+    await this.guard.probe();
     for (const timer of await dueTimers(this.db, now)) {
       await this.launchTaskConversation({
         title: `跟进：${truncate(timer.note ?? "定时提醒", 40)}`,
-        prompt: `[跟进闹钟] ${timer.note ?? "到点了"}`,
+        prompt: scheduledInput(`[跟进闹钟] ${timer.note ?? "到点了"}`, timer.due_at, now),
         source: "follow_up_timer",
         triggerType: "follow_up_timer",
         triggerSource: "timer",
@@ -1872,7 +1952,11 @@ export class UserHub extends DurableObject<Env> {
     for (const routine of await routinesDue(this.db, now)) {
       await this.launchTaskConversation({
         title: routine.title,
-        prompt: routine.prompt,
+        prompt: scheduledInput(
+          routine.prompt,
+          routine.next_run_at ? Date.parse(routine.next_run_at) : null,
+          now,
+        ),
         source: "routine_schedule",
         routineId: routine.id,
         triggerType: "routine_schedule",
@@ -1911,9 +1995,17 @@ export class UserHub extends DurableObject<Env> {
     if (!session) return;
     const now = this.now();
     const isTurnLimit = failure.reason === "turn_limit";
+    const limited = failure.detail === "daily_limit";
+    const suppressed =
+      limited ||
+      failure.detail === "hold" ||
+      failure.detail === "billing" ||
+      (await this.guard.isHeld());
     const summary = isTurnLimit
-      ? `超过最大步数仍未收敛（${failure.detail ?? ""}）`
-      : (failure.detail ?? failure.reason);
+      ? "已达到本次执行的步数上限。"
+      : limited
+        ? "今日用量已达上限。"
+        : "这次没能完成，请稍后再试。";
     const productionKind = isTurnLimit ? "degraded" : "failed";
 
     if (session.kind === "task") {
@@ -1938,7 +2030,7 @@ export class UserHub extends DurableObject<Env> {
             ? `dreaming:${session.id}`
             : `task:${session.id}`;
 
-    if (session.kind !== "dreaming") {
+    if (!suppressed && session.kind !== "dreaming") {
       await this.postMessage({
         channel,
         parts: [{ type: "text", text: summary }],
@@ -1958,7 +2050,7 @@ export class UserHub extends DurableObject<Env> {
     await recordRunTrace(
       this.db,
       {
-        id: `run_fail_${conversationId}_${Number(failure.taskId)}`,
+        id: `run_${conversationId}_${Number(failure.first ?? failure.taskId)}`,
         sessionId: session.id,
         triggerSource: session.trigger_source,
         batchedEventCount: Math.max(1, failure.inputs.length),
@@ -2013,6 +2105,7 @@ export class UserHub extends DurableObject<Env> {
   private createHost(): ShiguangHost {
     return {
       now: this.now,
+      guard: this.guard,
       readRunInputs: async (conversationId, firstEntryId, lastEntryId) => {
         if (firstEntryId === undefined) return [];
         const conv = await this.harness.conversation(conversationId, BACKGROUND_CONTEXT);

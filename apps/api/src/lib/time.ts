@@ -36,3 +36,24 @@ export const localDateKey = (timezone: string, atMs = Date.now()): string => {
   const offset = offsetMinutes(timezone, atMs);
   return new Date(atMs + offset * 60_000).toISOString().slice(0, 10);
 };
+
+// Resolve each midnight with its own UTC offset (a local day may last 23 or 25 hours).
+export const localDayRange = (timezone: string, now: number): [number, number] => {
+  const midnight = Date.parse(localDateKey(timezone, now) + "T00:00:00Z");
+  const boundary = (utc: number) => {
+    const candidate = utc - offsetMinutes(timezone, utc) * 60_000;
+    const corrected = utc - offsetMinutes(timezone, candidate) * 60_000;
+    if (candidate === corrected) return candidate;
+    // A transition can also skip or repeat midnight. Find the first instant of the date.
+    const date = new Date(utc).toISOString().slice(0, 10);
+    let lo = utc - 86_400_000;
+    let hi = utc + 86_400_000;
+    while (hi - lo > 1) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (localDateKey(timezone, mid) < date) lo = mid;
+      else hi = mid;
+    }
+    return hi;
+  };
+  return [boundary(midnight), boundary(midnight + 86_400_000)];
+};

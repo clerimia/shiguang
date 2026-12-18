@@ -4,7 +4,7 @@ export interface EmailInput {
   to: string;
   subject: string;
   body: string;
-  idempotencyKey?: string;
+  idempotencyKey: `approval:${string}`;
 }
 
 export interface EmailResult {
@@ -27,7 +27,7 @@ export const sendEmail = async (env: Env, input: EmailInput): Promise<EmailResul
     headers: {
       authorization: `Bearer ${env.RESEND_API_KEY}`,
       "content-type": "application/json",
-      ...(input.idempotencyKey ? { "Idempotency-Key": input.idempotencyKey } : {}),
+      "Idempotency-Key": input.idempotencyKey,
     },
     signal: AbortSignal.timeout(30_000),
     body: JSON.stringify({

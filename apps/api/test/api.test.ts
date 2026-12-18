@@ -8,7 +8,9 @@ import {
 } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { getHub } from "../src/durable/user-hub";
+import { emptyUsage } from "../src/agent/pi-providers";
 import { migrate, staleInstructionRewrites } from "../src/durable/schema";
+import { appendOutboxMessageIdempotent, markOutboxSent } from "../src/durable/repos/outbox";
 import type { Env } from "../src/env";
 
 const BASE = "https://shiguang.test";
@@ -807,8 +809,112 @@ describe("dreaming fork and memory guard", () => {
   });
 });
 
+it("allows an authenticated manual probe only after the automatic window closes", async () => {
+  const path = "/api/inspector/model/probe";
+  const post = { method: "POST" };
+  expect((await SELF.fetch(BASE + path, post)).status).toBe(401);
+  const cookie = await login();
+  const probe = async () => {
+    const response = await api(path, cookie, post);
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  expect(await probe()).toEqual({ status: "healthy" });
+  const hub = await adminHub(cookie);
+  await runInDurableObject(hub, async (instance) => {
+    await instance["guard"].observe(
+      { stopReason: "error", errorMessage: "billing", usage: emptyUsage() },
+      "chat",
+    );
+  });
+  expect(await probe()).toEqual({ status: "automatic" });
+  await hub.advanceClock(6 * 3600_000 + 1);
+  expect(await probe()).toEqual({ status: "recovered" });
+  expect(await probe()).toEqual({ status: "healthy" });
+});
+
+describe("outbox idempotency", () => {
+  it("keeps one sent message for repeated outage and daily notifications", async () => {
+    const typedEnv = env as unknown as Env;
+    const stub = typedEnv.USER_HUB.get(
+      typedEnv.USER_HUB.idFromName(`outbox-idempotency-${crypto.randomUUID()}`),
+    );
+
+    const outcome = await runInDurableObject(stub, async (instance, state) => {
+      await instance.bootstrap();
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      const lineage = {
+        turn_id: "turn_model_guard",
+        trigger_type: "user_message" as const,
+        trigger_source: "model_guard",
+        origin_message_id: null,
+        is_final: true,
+      };
+      const first = await appendOutboxMessageIdempotent(
+        db,
+        {
+          targetChannel: "chat",
+          parts: [{ type: "text", text: "我暂时连不上模型，稍后会自动尝试恢复。" }],
+          lineage,
+          notified: true,
+          runAnswerId: "outage:2026-12-18T04:00:00.000Z",
+        },
+        100,
+      );
+      await markOutboxSent(db, [first.message.id]);
+
+      const repeated = await appendOutboxMessageIdempotent(
+        db,
+        {
+          targetChannel: "chat",
+          parts: [{ type: "text", text: "不应覆盖已经写入的通知" }],
+          lineage,
+          notified: true,
+          runAnswerId: "outage:2026-12-18T04:00:00.000Z",
+        },
+        200,
+      );
+      await appendOutboxMessageIdempotent(
+        db,
+        {
+          targetChannel: "chat",
+          parts: [{ type: "text", text: "今天的用量已到上限，我们明天再聊。" }],
+          lineage,
+          notified: true,
+          runAnswerId: "daily:2026-12-18T00:00:00.000Z",
+        },
+        300,
+      );
+      const rows = await db.all<{
+        run_answer_id: string | null;
+        dispatch_status: string;
+        parts_json: string;
+      }>("SELECT run_answer_id, dispatch_status, parts_json FROM outbox ORDER BY created_at");
+      const indexes = await db.all<{ name: string; sql: string | null }>(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_outbox_run_answer'",
+      );
+      return { first, repeated, rows, indexes };
+    });
+
+    expect(outcome.first.inserted).toBe(true);
+    expect(outcome.repeated.inserted).toBe(false);
+    expect(outcome.repeated.message.id).toBe(outcome.first.message.id);
+    expect(outcome.repeated.message.dispatch_status).toBe("sent");
+    expect(outcome.repeated.message.parts).toEqual(outcome.first.message.parts);
+    expect(outcome.rows).toHaveLength(2);
+    expect(outcome.rows.map((row) => row.run_answer_id)).toEqual([
+      "outage:2026-12-18T04:00:00.000Z",
+      "daily:2026-12-18T00:00:00.000Z",
+    ]);
+    expect(outcome.rows[0]?.dispatch_status).toBe("sent");
+    expect(outcome.rows[1]?.dispatch_status).toBe("pending");
+    expect(outcome.indexes).toHaveLength(1);
+    expect(outcome.indexes[0]?.sql).toContain("run_answer_id");
+  });
+});
+
 describe("schema migration", () => {
-  it("upgrades a v1 database to v5 with pi-durable columns and drops retired tables", async () => {
+  it("upgrades a v1 database to v7 with pi-durable columns and drops retired tables", async () => {
     const typedEnv = env as unknown as Env;
     const stub = typedEnv.USER_HUB.get(typedEnv.USER_HUB.idFromName("legacy-v1"));
 
@@ -959,7 +1065,7 @@ describe("schema migration", () => {
     expect(outcome.session?.source).toBe("routine_schedule");
     expect(outcome.session?.trigger_type).toBe("system");
     expect(outcome.session?.conversation_id).toBeNull();
-    expect(outcome.versions).toEqual([1, 2, 3, 4, 5]);
+    expect(outcome.versions).toEqual([1, 2, 3, 4, 5, 6, 7]);
     expect(outcome.remainingLegacyTables).toEqual([]);
     expect(outcome.approvalsCols).toEqual(
       expect.arrayContaining(["tool_task_id", "edited_params_json", "execution_result_json"]),

@@ -113,6 +113,17 @@ export class HouseholdRegistry extends DurableObject<Env> {
     return allowed.some(({ id }) => this.env.USER_HUB.idFromName(id).toString() === hubId);
   }
 
+  async dailyTokenLimit(memberId: string): Promise<number | null | undefined> {
+    const row = await byId(this.db, memberId);
+    return row?.status === "active" ? row.daily_token_limit : undefined;
+  }
+
+  async dailyTokenLimitForHub(hubId: string): Promise<number | null | undefined> {
+    const rows = await this.db.all<MemberRow>(`SELECT * FROM members WHERE status = 'active'`);
+    const row = rows.find(({ id }) => this.env.USER_HUB.idFromName(id).toString() === hubId);
+    return row?.daily_token_limit;
+  }
+
   async listMembers() {
     return (await this.db.all<MemberRow>(`SELECT * FROM members ORDER BY created_at, rowid`)).map(
       publicMember,

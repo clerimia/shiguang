@@ -303,6 +303,63 @@ export const countActiveTasks = async (db: SqliteExecutor): Promise<number> => {
   return Number(row?.count ?? 0);
 };
 
+export const tokensInRange = async (
+  db: SqliteExecutor,
+  from: number,
+  until: number,
+): Promise<number> => {
+  const row = await db.get<{ total: number }>(
+    `SELECT COALESCE(SUM(tokens_used), 0) AS total FROM run_traces WHERE created_at >= ? AND created_at < ?`,
+    from,
+    until,
+  );
+  return row?.total ?? 0;
+};
+
+// Charge each generation before its tools can park for approval. The native
+// run's first entry stays fixed across tool rounds, including after eviction.
+export const accrueUsage = async (
+  db: SqliteExecutor,
+  run: { id: string; sessionId: string; source: string; request: string },
+  tokens: number,
+  dayStart: number,
+  now: number,
+): Promise<boolean> => {
+  // Claim the attempt in the caller's transaction before changing any day slice
+  // or breaker state. Closed v6 traces no longer carry individual attempt ids.
+  const inserted = await db.runCounted(
+    `INSERT INTO run_generation_requests (run_id, request_id, tokens_used, created_at)
+     SELECT ?, ?, ?, ? WHERE NOT EXISTS (
+       SELECT 1 FROM run_traces WHERE id = ? AND outcome <> 'deferred'
+     ) ON CONFLICT(run_id, request_id) DO NOTHING`,
+    run.id,
+    run.request,
+    tokens,
+    now,
+    run.id,
+  );
+  if (!inserted) return false;
+  // Close yesterday's slice when a parked run crosses midnight.
+  await db.run(
+    `UPDATE run_traces SET id = id || ':' || created_at, outcome = 'silent'
+       WHERE id = ? AND outcome = 'deferred' AND created_at < ?`,
+    run.id,
+    dayStart,
+  );
+  await db.run(
+    `INSERT INTO run_traces (id, session_id, trigger_source, batched_event_count, steps_count, duration_ms, tokens_used, outcome, created_at)
+     VALUES (?, ?, ?, 1, 1, 0, ?, 'deferred', ?)
+     ON CONFLICT(id) DO UPDATE SET tokens_used = tokens_used + excluded.tokens_used,
+       steps_count = steps_count + 1`,
+    run.id,
+    run.sessionId,
+    run.source,
+    tokens,
+    now,
+  );
+  return true;
+};
+
 export const recordRunTrace = async (
   db: SqliteExecutor,
   input: {
@@ -320,9 +377,13 @@ export const recordRunTrace = async (
 ): Promise<string> => {
   const id = input.id ?? newId("run");
   await db.run(
-    `INSERT OR IGNORE INTO run_traces
+    `INSERT INTO run_traces
       (id, session_id, trigger_source, batched_event_count, steps_count, duration_ms, tokens_used, outcome, production_kind, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET batched_event_count = excluded.batched_event_count,
+       steps_count = MAX(steps_count, excluded.steps_count), trigger_source = excluded.trigger_source, duration_ms = excluded.duration_ms,
+       outcome = excluded.outcome, production_kind = excluded.production_kind
+     WHERE run_traces.outcome = 'deferred'`,
     id,
     input.sessionId,
     input.triggerSource,

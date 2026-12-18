@@ -675,6 +675,11 @@ export type MemorySaveRequest = z.infer<typeof memorySaveSchema>;
 /* Inspector                                                           */
 /* ------------------------------------------------------------------ */
 
+export const modelProbeResponseSchema = z.object({
+  status: z.enum(["healthy", "automatic", "cooldown", "daily_limit", "failed", "recovered"]),
+});
+export type ModelProbeResponse = z.infer<typeof modelProbeResponseSchema>;
+
 export const inboxEventSchema = z.object({
   id: idSchema,
   target_session_id: idSchema,

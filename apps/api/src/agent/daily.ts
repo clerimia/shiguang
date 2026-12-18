@@ -1,5 +1,3 @@
-import type { Models } from "@earendil-works/pi-ai/models";
-import type { ModelRef } from "@earendil-works/pi-durable";
 import type {
   BriefingSection,
   CorridorAtom,
@@ -9,11 +7,10 @@ import type {
   UserMessage,
 } from "@shiguang/shared";
 import { truncate } from "../lib/text";
-import { completeSimpleText } from "./pi-providers";
+import type { ModelGuard } from "../durable/model-guard";
 
 export interface DailyLlmContext {
-  models: Models;
-  modelRef: ModelRef;
+  guard: Pick<ModelGuard, "text">;
   isMock: boolean;
 }
 
@@ -377,12 +374,8 @@ export const generateDailyBriefing = async (
       })),
       memory_index: truncate(input.memoryIndex, 2000),
     };
-    const text = await completeSimpleText(
-      llm.models,
-      llm.modelRef,
-      BRIEFING_SYSTEM,
-      JSON.stringify(payload),
-    );
+    const text = await llm.guard.text("briefing", BRIEFING_SYSTEM, JSON.stringify(payload));
+    if (!text) return buildMockBriefing(input);
     const parsed = sanitizeBriefing(extractJson(text), input.date);
     return parsed ?? buildMockBriefing(input);
   } catch (error) {
@@ -415,12 +408,8 @@ export const generateCompanionDiary = async (
       })),
       memory_index: truncate(input.memoryIndex, 1500),
     };
-    const text = await completeSimpleText(
-      llm.models,
-      llm.modelRef,
-      DIARY_SYSTEM,
-      JSON.stringify(payload),
-    );
+    const text = await llm.guard.text("diary", DIARY_SYSTEM, JSON.stringify(payload));
+    if (!text) return buildMockDiary(input);
     const parsed = sanitizeDiary(extractJson(text), input.date);
     return parsed ?? buildMockDiary(input);
   } catch (error) {

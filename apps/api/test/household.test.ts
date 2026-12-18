@@ -8,6 +8,7 @@ import {
 } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { getHub } from "../src/durable/user-hub";
+import { getRegistry } from "../src/durable/household-registry";
 import type { Env } from "../src/env";
 import { app } from "../src/http/app";
 import { base64UrlEncode } from "../src/lib/crypto";
@@ -294,6 +295,91 @@ const atoms = "/api/corridor/atoms";
 const memory = "/api/memories/file?path=MEMORY.md";
 const chat = "/api/chat/history";
 const tasks = "/api/tasks";
+
+it("keeps manual model probes admin-only and denies care writes", async () => {
+  const { admin, user, care, id } = await household();
+  const path = "/api/inspector/model/probe";
+  expect((await request(path, user, "POST")).status).toBe(403);
+  expect((await request(path, admin, "POST", undefined, care)).status).toBe(403);
+  expect((await request(`${path}?as_member=${id}`, admin, "POST")).status).toBe(403);
+  expect(await (await request(path, admin, "POST")).json()).toEqual({ status: "healthy" });
+  expect((await request("/api/model/probe", user, "POST")).status).toBe(200);
+  expect((await request("/api/model/probe", admin, "POST", undefined, care)).status).toBe(403);
+});
+
+it("applies invited and updated budgets independently to each member, including background runs", async () => {
+  const { admin, user, id } = await household();
+  const email = "limited@example.test";
+  const invitation = await request("/api/household/invite", admin, "POST", {
+    email,
+    daily_token_limit: 0,
+  });
+  const limitedId = (await invitation.json<{ member: Member }>()).member.id;
+  const limited = cookieOf(await verify(email));
+  expect(await getRegistry(bindings).dailyTokenLimit(limitedId)).toBe(0);
+  expect(
+    await runInDurableObject(getHub(bindings, limitedId), async (instance) => {
+      await instance.bootstrap();
+      return instance["db"].get<{ value: string }>(
+        "SELECT value FROM settings WHERE key='daily_token_limit'",
+      );
+    }),
+  ).toEqual({ value: "0" });
+  const send = async (cookie: string, memberId: string) => {
+    const response = await request("/api/chat/send", cookie, "POST", {
+      text: "测试用量",
+      client_event_id: crypto.randomUUID(),
+    });
+    expect(response.status).toBe(202);
+    return runInDurableObject(getHub(bindings, memberId), async (instance) => {
+      await instance["waitUntilQuiescent"]();
+      return instance["db"].get<{ total: number }>(
+        "SELECT COALESCE(SUM(tokens_used),0) AS total FROM run_traces",
+      );
+    });
+  };
+  const setLimit = async (memberId: string, limit: number | null) => {
+    expect(
+      (
+        await request(`/api/household/members/${memberId}`, admin, "PATCH", {
+          daily_token_limit: limit,
+        })
+      ).status,
+    ).toBe(200);
+  };
+  expect(await send(limited, limitedId)).toEqual({ total: 0 });
+  expect(await readText(chat, limited)).toContain("今天的用量已到上限");
+  const first = (await send(user, id))!.total;
+  expect(first).toBeGreaterThan(0);
+  await setLimit(id, first);
+  expect(await send(user, id)).toEqual({ total: first });
+  const hub = getHub(bindings, id);
+  const routine = await hub.createRoutineItem({
+    title: "检查用量",
+    prompt: "例程",
+    cron_expr: "* * * * *",
+  });
+  await runInDurableObject(hub, async (instance) => {
+    await instance["db"].run(
+      "UPDATE routines SET next_run_at=? WHERE id=?",
+      Date.now() - 1,
+      routine.id,
+    );
+    await instance.alarm();
+    await instance["waitUntilQuiescent"]();
+    expect(
+      await instance["db"].get(
+        "SELECT tokens_used,outcome FROM run_traces WHERE trigger_source=?",
+        routine.id,
+      ),
+    ).toEqual({ tokens_used: 0, outcome: "failed" });
+  });
+  await setLimit(limitedId, null);
+  expect((await send(limited, limitedId))!.total).toBeGreaterThan(0);
+  expect(await send(user, id)).toEqual({ total: first });
+  await setLimit(id, first + 1);
+  expect((await send(user, id))!.total).toBeGreaterThan(first);
+});
 async function readText(path: string, cookie: string, headers: Record<string, string> = {}) {
   const response = await request(path, cookie, "GET", undefined, headers);
   expect(response.status, path).toBe(200);

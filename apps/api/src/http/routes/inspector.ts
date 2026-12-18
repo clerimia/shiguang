@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { modelProbeResponseSchema } from "@shiguang/shared";
 import { z } from "zod";
 import { getHub } from "../../durable/user-hub";
 import type { AppEnv } from "../types";
@@ -19,4 +20,16 @@ inspectorRoutes.get("/api/inspector/overview", async (c) => {
 inspectorRoutes.post("/api/inspector/dreaming/trigger", async (c) => {
   const result = await getHub(c.env, c.var.targetHubId).triggerDreaming();
   return c.json(result, 202);
+});
+
+inspectorRoutes.post("/api/inspector/model/probe", async (c) => {
+  const result = await getHub(c.env, c.var.targetHubId).probeModel();
+  return c.json(modelProbeResponseSchema.parse(result));
+});
+
+// Personal recovery path. The auth middleware keeps this unavailable from a
+// delegated care view while allowing the member to recover their own hub.
+inspectorRoutes.post("/api/model/probe", async (c) => {
+  const result = await getHub(c.env, c.var.targetHubId).probeModel();
+  return c.json(modelProbeResponseSchema.parse(result));
 });
