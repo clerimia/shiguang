@@ -13,6 +13,7 @@ import type { Env } from "../src/env";
 import { app } from "../src/http/app";
 import { base64UrlEncode } from "../src/lib/crypto";
 import { issueSessionToken, SESSION_COOKIE, verifySessionToken } from "../src/lib/session";
+import { Auth0OtpProvider } from "../src/services/auth";
 
 const bindings = env as unknown as Env;
 const adminEmail = "admin@example.test";
@@ -31,32 +32,37 @@ async function mockAuth0(overrides: Record<string, unknown> = {}, invalidSignatu
   )) as CryptoKeyPair;
   const publicKey = await crypto.subtle.exportKey("jwk", keys.publicKey);
   const calls: { path: string; headers: Headers; body: Record<string, string> }[] = [];
-  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
-    const path = new URL(url).pathname;
-    if (!url.startsWith(issuer)) throw new Error("Unexpected origin");
-    const body = JSON.parse(String(init.body ?? "{}"));
-    delete body.client_secret;
-    calls.push({ path, headers: new Headers(init.headers), body });
-    if (path === "/passwordless/start") return Response.json({});
-    if (path === "/.well-known/jwks.json")
-      return Response.json({ keys: [{ ...publicKey, kid: "local" }] });
-    if (path !== "/oauth/token" || body.otp !== code) return new Response(null, { status: 400 });
-    const now = Math.floor(Date.now() / 1000);
-    const claims = {
-      iss: issuer,
-      aud: "client",
-      iat: now,
-      exp: now + 600,
-      email: body.username,
-      email_verified: true,
-      ...overrides,
-    };
-    const content = `${encode({ alg: "RS256", kid: "local" })}.${encode(claims)}`;
-    const sig = new Uint8Array(
-      await crypto.subtle.sign(algorithm, keys.privateKey, new TextEncoder().encode(content)),
-    );
-    if (invalidSignature) sig[0] = sig[0]! ^ 1;
-    return Response.json({ id_token: `${content}.${base64UrlEncode(sig)}` });
+  vi.stubGlobal("fetch", function (this: unknown, url: string, init: RequestInit) {
+    if (this !== globalThis) {
+      throw new TypeError("Illegal invocation");
+    }
+    return (async () => {
+      const path = new URL(url).pathname;
+      if (!url.startsWith(issuer)) throw new Error("Unexpected origin");
+      const body = JSON.parse(String(init.body ?? "{}"));
+      delete body.client_secret;
+      calls.push({ path, headers: new Headers(init.headers), body });
+      if (path === "/passwordless/start") return Response.json({});
+      if (path === "/.well-known/jwks.json")
+        return Response.json({ keys: [{ ...publicKey, kid: "local" }] });
+      if (path !== "/oauth/token" || body.otp !== code) return new Response(null, { status: 400 });
+      const now = Math.floor(Date.now() / 1000);
+      const claims = {
+        iss: issuer,
+        aud: "client",
+        iat: now,
+        exp: now + 600,
+        email: body.username,
+        email_verified: true,
+        ...overrides,
+      };
+      const content = `${encode({ alg: "RS256", kid: "local" })}.${encode(claims)}`;
+      const sig = new Uint8Array(
+        await crypto.subtle.sign(algorithm, keys.privateKey, new TextEncoder().encode(content)),
+      );
+      if (invalidSignature) sig[0] = sig[0]! ^ 1;
+      return Response.json({ id_token: `${content}.${base64UrlEncode(sig)}` });
+    })();
   });
   return calls;
 }
@@ -289,6 +295,49 @@ it("maps provider throttling and outages without returning provider responses", 
     expect(result.status).toBe(expected);
     expect(await result.text()).not.toContain("provider detail");
   }
+});
+
+it("invokes global fetch with globalThis receiver and wraps synchronous fetch throws as 502", async () => {
+  const receivers: unknown[] = [];
+  vi.stubGlobal("fetch", function (this: unknown) {
+    receivers.push(this);
+    if (this !== globalThis) {
+      throw new TypeError("Illegal invocation");
+    }
+    return Promise.resolve(Response.json({}));
+  });
+
+  const ok = await request("/api/auth/email/start", "", "POST", { email: adminEmail });
+  expect(ok.status).toBe(200);
+  expect(receivers).toEqual([globalThis]);
+
+  const customReceivers: unknown[] = [];
+  const customProvider = new Auth0OtpProvider(
+    {
+      AUTH0_DOMAIN: new URL(issuer).hostname,
+      AUTH0_CLIENT_ID: "client",
+      AUTH0_CLIENT_SECRET: "secret",
+    },
+    function (this: unknown) {
+      customReceivers.push(this);
+      if (this !== globalThis && this !== undefined) {
+        throw new TypeError("Illegal invocation");
+      }
+      return Promise.resolve(Response.json({}));
+    } as typeof fetch,
+  );
+  await expect(customProvider.startOtp(adminEmail)).resolves.toBeUndefined();
+  expect(customReceivers).toEqual([undefined]);
+
+  vi.stubGlobal("fetch", function () {
+    throw new TypeError("Illegal invocation");
+  });
+  const failed = await request("/api/auth/email/start", "", "POST", { email: adminEmail });
+  expect(failed.status).toBe(502);
+  const payload = await failed.json<{ error: { code: string; message: string } }>();
+  expect(payload).toEqual({
+    error: { code: "AUTH_UNAVAILABLE", message: "邮箱验证服务暂不可用" },
+  });
 });
 
 const atoms = "/api/corridor/atoms";
