@@ -161,6 +161,28 @@ const parseMockDirective = (text: string): ParsedMockDirective | null => {
   }
 };
 
+const mockImport = (path: string, image: boolean, messages: Message[]): ParsedMockDirective => {
+  const steps: MockStep[] = [{ tool: "memory_read", args: { path } }];
+  const read = messages.find((m) => m.role === "toolResult" && m.toolName === "memory_read");
+  const lines =
+    read?.role === "toolResult" ? extractTextContent(read.content).split("\n").slice(1) : [];
+  const facts = lines
+    .map((line) => line.trim())
+    .filter((line) => line && !/^(#|<!--|\[下载原件\]|\[mock\])/.test(line))
+    .slice(0, 3);
+  if (!image && facts.length) {
+    steps.push({
+      tool: "memory_write",
+      args: {
+        path: path.replace(/\.md$/, "-整理.md"),
+        content_md: `${facts.join("\n").slice(0, 500)}\n\n来源：${path}`,
+      },
+    });
+  }
+  const summary = image ? "图片已保存，模拟模型无法识别图片内容。" : "已读取导入笔记。";
+  return { steps, report: { summary, user_facing_message: summary } };
+};
+
 const buildReportArguments = (
   report: MockReport | undefined,
   defaultUserFacing: boolean,
@@ -426,7 +448,17 @@ export const createMockPiProvider = (): Provider<Api> => {
           const lastUser = lastUserIndex >= 0 ? context.messages[lastUserIndex] : undefined;
           const said =
             lastUser && lastUser.role === "user" ? extractTextContent(lastUser.content) : "";
-          const directive = parseMockDirective(said);
+          const directive =
+            payload &&
+            typeof payload === "object" &&
+            "importPath" in payload &&
+            typeof payload.importPath === "string"
+              ? mockImport(
+                  payload.importPath,
+                  "image" in payload && Boolean(payload.image),
+                  context.messages.slice(lastUserIndex + 1),
+                )
+              : parseMockDirective(said);
           const hasReportTool = getCurrentTools(context.messages).some(
             (tool) => tool.name === "report_result",
           );

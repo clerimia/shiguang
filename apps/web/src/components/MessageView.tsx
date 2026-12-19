@@ -1,6 +1,6 @@
 import type { MessagePart, OutboxMessage } from "@shiguang/shared";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Check, ChevronRight, CircleHelp, ListChecks, Sparkles, X } from "lucide-react";
+import { Check, ChevronRight, CircleHelp, ListChecks, Paperclip, Sparkles, X } from "lucide-react";
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
@@ -41,6 +41,15 @@ const TaskStatusPart = ({ part }: { part: Extract<MessagePart, { type: "task_sta
   const href = `/tasks/${encodeURIComponent(part.task_id)}`;
   return (
     <div className="space-y-1.5 py-0.5">
+      {part.attachment && (
+        <Link
+          className="flex min-w-0 items-center gap-2 text-sm text-heading hover:text-brand"
+          to={`/memories?path=${encodeURIComponent(part.attachment.path)}`}
+        >
+          <Paperclip size={15} className="shrink-0" />
+          <span className="truncate">{part.attachment.name}</span>
+        </Link>
+      )}
       <Link
         to={href}
         className="group flex items-start gap-3 rounded-2xl bg-muted/75 px-3.5 py-3 transition-colors hover:bg-muted"
@@ -139,16 +148,25 @@ const BriefingPart = ({ part }: { part: Extract<MessagePart, { type: "briefing" 
   );
 };
 
-const MemoryUpdatePart = ({ part }: { part: Extract<MessagePart, { type: "memory_update" }> }) => (
+const MemoryUpdatePart = ({
+  part,
+  taskId,
+}: {
+  part: Extract<MessagePart, { type: "memory_update" }>;
+  taskId: string | null;
+}) => (
   <div className="flex flex-col gap-1">
     {part.paths.map((path) => (
       <Link
         key={path}
-        to={`/memories?path=${encodeURIComponent(path)}`}
-        className="inline-flex w-fit items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-foreground"
+        to={`/memories?path=${encodeURIComponent(path)}${taskId ? "&diff=" + encodeURIComponent(taskId) : ""}`}
+        className="inline-flex w-fit max-w-full items-center gap-1 text-[11px] wrap-anywhere text-muted-foreground transition-colors hover:text-foreground"
       >
         <Sparkles size={12} className="shrink-0 text-warm" />
-        <span>记忆已更新：{shortPath(path)}</span>
+        <span>
+          记忆已更新：{shortPath(path)}
+          {taskId && " · 查看差异"}
+        </span>
         <ChevronRight size={12} className="shrink-0" />
       </Link>
     ))}
@@ -278,7 +296,7 @@ const ApprovalPart = ({ part }: { part: Extract<MessagePart, { type: "approval_r
   );
 };
 
-const PartView = ({ part }: { part: MessagePart }) => {
+const PartView = ({ part, message }: { part: MessagePart; message: OutboxMessage }) => {
   switch (part.type) {
     case "text":
       return <TextPart part={part} />;
@@ -289,7 +307,16 @@ const PartView = ({ part }: { part: MessagePart }) => {
     case "briefing":
       return <BriefingPart part={part} />;
     case "memory_update":
-      return <MemoryUpdatePart part={part} />;
+      return (
+        <MemoryUpdatePart
+          part={part}
+          taskId={
+            message.lineage.trigger_source === "memory_import"
+              ? message.target_channel.slice(5)
+              : null
+          }
+        />
+      );
     case "question":
       return <QuestionPart part={part} />;
   }
@@ -304,7 +331,7 @@ export const MessageView = ({
 }) => (
   <div className={cn("space-y-3", className)}>
     {message.parts.map((part, index) => (
-      <PartView key={`${part.type}-${index}`} part={part} />
+      <PartView key={`${part.type}-${index}`} part={part} message={message} />
     ))}
   </div>
 );

@@ -68,7 +68,7 @@ apps/
     src/durable/            UserHub DO、SQLite schema、repos
     src/agent/              prompts、tools、runner、dreaming、LLM adapter
     src/workflows/          可选 Task / Dreaming Workflows
-    src/services/           邮件、网页读取、搜索
+    src/services/           邮件、网页读取、搜索、记忆导入解析（memory-import.ts）
     test/                   Miniflare 集成测试
   web/                      React PWA
     src/pages/              简报 / 回廊 / 主对话 / 助手主页（动态·定时·日记） / 记忆 / 设置（含视界） / 登录

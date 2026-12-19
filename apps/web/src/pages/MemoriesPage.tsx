@@ -1,6 +1,7 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   FolderPlus,
+  FileUp,
   MessageCircle,
   Plus,
   ChevronLeft,
@@ -36,6 +37,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { DiffView } from "../components/DiffView";
 import { Markdown } from "../components/Markdown";
+import { MemoryImportDialog } from "../components/MemoryImportDialog";
 import { useToast } from "../components/toast";
 import { ConfirmDialog, Field, EmptyState, Modal, Spinner } from "../components/ui";
 import { ApiRequestError, api } from "../lib/api";
@@ -250,6 +252,7 @@ const MemoryHomeView = ({
   onOpenFolder: (folder: string) => void;
 }) => {
   const [creating, setCreating] = useState(false);
+  const [importing, setImporting] = useState(false);
   const { isCareView } = useCare();
   const bootstrap = useBootstrap();
   const companionName = bootstrap.data?.companion.name.trim() || "拾光";
@@ -279,6 +282,10 @@ const MemoryHomeView = ({
                   <FolderPlus />
                   新建文件夹
                 </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => setImporting(true)}>
+                  <FileUp />
+                  导入文件
+                </DropdownMenuItem>
                 <DropdownMenuItem onSelect={chat}>
                   <MessageCircle />
                   <span className="truncate">和{companionName}聊聊</span>
@@ -288,6 +295,13 @@ const MemoryHomeView = ({
           )}
         </header>
         <ProfileCard title={title} onOpen={() => onOpenFile(PROFILE_PATH)} />
+        {importing && !isCareView && (
+          <MemoryImportDialog
+            folders={folders}
+            onClose={() => setImporting(false)}
+            onImported={onOpenFolder}
+          />
+        )}
         {creating && !isCareView && (
           <NewMemoryDialog onClose={() => setCreating(false)} onCreated={onOpenFolder} />
         )}
@@ -461,7 +475,7 @@ export const MemoriesPage = () => {
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [conflictOpen, setConflictOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [diffTarget, setDiffTarget] = useState<{
+  const [historyDiff, setDiffTarget] = useState<{
     path: string;
     revision: MemoryRevision;
   } | null>(null);
@@ -476,6 +490,17 @@ export const MemoriesPage = () => {
     enabled: Boolean(path),
   });
   const file = fileQuery.data;
+  const diffRun = params.get("diff");
+  const linkedRevision = diffRun && file?.revisions.find((item) => item.source_run_id === diffRun);
+  const diffTarget =
+    file && linkedRevision ? { path: file.path, revision: linkedRevision } : historyDiff;
+  const closeDiff = () => {
+    setDiffTarget(null);
+    if (!diffRun) return;
+    const next = new URLSearchParams(params);
+    next.delete("diff");
+    setParams(next, { replace: true });
+  };
   const dirty = Boolean(file && content !== memoryBody(file.content_md));
   const protectedFile = path === PROFILE_PATH;
 
@@ -670,6 +695,9 @@ export const MemoriesPage = () => {
             <h1 className="text-[18px] leading-7 font-medium text-heading">
               {protectedFile ? title : file.title || shortPath(file.path)}
             </h1>
+            {diffRun && !linkedRevision && !fileQuery.isFetching && (
+              <p className="text-sm text-muted-foreground">最近版本中找不到这次变更</p>
+            )}
             <div className="mt-1 text-[11px] text-muted-foreground">
               {file.path} · v{file.version} · {timeAgo(file.updated_at)}
             </div>
@@ -773,11 +801,11 @@ export const MemoriesPage = () => {
 
       <Modal
         open={diffTarget !== null}
-        onClose={() => setDiffTarget(null)}
+        onClose={closeDiff}
         title="版本变更"
         size="lg"
         footer={
-          <Button variant="ghost" onClick={() => setDiffTarget(null)}>
+          <Button variant="ghost" onClick={closeDiff}>
             关闭
           </Button>
         }
@@ -787,7 +815,18 @@ export const MemoriesPage = () => {
             <div className="mb-3 text-[11px] text-muted-foreground">
               {diffTarget.path} · {formatDateTime(diffTarget.revision.created_at)}
             </div>
-            <DiffView prev={diffTarget.revision.prev_md} next={diffTarget.revision.next_md} />
+            <DiffView
+              prev={
+                diffTarget.revision.prev_md === null
+                  ? null
+                  : memoryBody(diffTarget.revision.prev_md)
+              }
+              next={
+                diffTarget.revision.next_md === null
+                  ? null
+                  : memoryBody(diffTarget.revision.next_md)
+              }
+            />
           </>
         )}
       </Modal>

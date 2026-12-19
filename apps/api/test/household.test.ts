@@ -1,5 +1,6 @@
 import {
   bootstrapSchema,
+  memoryImportResponseSchema,
   notificationCategory,
   type ChatHistoryResponse,
   type Member,
@@ -571,6 +572,67 @@ it("isolates two members and lets an observer read without marking a task seen",
   expect((await firstTask()).has_unseen_result).toBe(false);
   expect((await request(`/api/bootstrap?as_member=${id}`, other)).status).toBe(403);
 }, 15000);
+
+it("organizes a Markdown attachment through memory tools and posts a versioned receipt", async () => {
+  const { user, id } = await household();
+  const body = new FormData();
+  body.set("file", new File(["# 阅读\n我喜欢历史书。"], "读书.md"));
+  const response = await request("/api/memories/import", user, "POST", body);
+  expect(response.status).toBe(201);
+  const result = memoryImportResponseSchema.parse(await response.json());
+  expect(result.folder).toBe("偏好");
+  expect(result.task_id).toBeTruthy();
+  const history = async () => (await request(chat, user)).json<ChatHistoryResponse>();
+  await vi.waitFor(
+    async () => {
+      const receipt = (await history()).messages.find(
+        (message) => message.target_channel === "task:" + result.task_id,
+      );
+      expect(receipt?.lineage.trigger_source).toBe("memory_import");
+      const updated = receipt?.parts.find((part) => part.type === "memory_update");
+      expect(updated?.paths).toEqual(["偏好/读书-整理.md"]);
+    },
+    { timeout: 6000 },
+  );
+  const file = await getHub(bindings, id).memoryFile("偏好/读书-整理.md");
+  expect(file?.content_md).toContain("我喜欢历史书。");
+  expect(file?.revisions[0]?.source_run_id).toBe(result.task_id);
+  const card = (await history()).messages
+    .flatMap((m) => m.parts)
+    .find((p) => p.type === "task_status" && p.task_id === result.task_id);
+  expect(card).toMatchObject({ attachment: { name: "读书.md", path: result.file.path } });
+}, 15000);
+
+it("isolates imported originals, denies care writes and resolves duplicate names", async () => {
+  const { admin, user, id, care } = await household();
+  const form = new FormData();
+  form.set("file", new File(["我喜欢茶"], "笔记.txt"));
+  form.set("folder", "生活");
+  form.set("organize", "false");
+  const path = "/api/memories/import";
+  expect((await request(path, admin, "POST", form, care)).status).toBe(403);
+  const imports = await Promise.all(
+    [1, 2].map(async () => {
+      const response = await request(path, user, "POST", form);
+      expect(response.status).toBe(201);
+      return memoryImportResponseSchema.parse(await response.json());
+    }),
+  );
+  expect(new Set(imports.map((item) => item.file.path))).toEqual(
+    new Set(["生活/笔记.md", "生活/笔记-2.md"]),
+  );
+  for (const result of imports) {
+    expect(result.task_id).toBeUndefined();
+    expect(result.extracted_chars).toBe(4);
+    expect(result.r2_key.startsWith(`media/${id}/imports/`)).toBe(true);
+    const url = "/api/media/" + result.r2_key;
+    expect(await (await request(url, user)).text()).toBe("我喜欢茶");
+    expect((await request(url, admin)).status).toBe(403);
+    expect((await request(url, admin, "GET", undefined, care)).status).toBe(200);
+  }
+  form.set("folder", "instructions");
+  expect((await request(path, user, "POST", form)).status).toBe(400);
+});
 
 it("enforces member prefixes for R2 downloads, records and replies", async () => {
   const { admin, user, id, care } = await household();
