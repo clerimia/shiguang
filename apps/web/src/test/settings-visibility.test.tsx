@@ -1,5 +1,5 @@
 import type { Bootstrap, Member } from "@shiguang/shared";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { notifyManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createAgent } from "@ui-sdk/react/agent";
 import { act, Suspense } from "react";
 import { createRoot } from "react-dom/client";
@@ -8,7 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { CompanionDialog } from "../components/CompanionDialog";
 import { ToastProvider } from "../components/toast";
-import { visibleSettingsSections } from "../lib/care";
+import { CareContext, resolveSettingsSection, visibleSettingsSections } from "../lib/care";
+import { setCareMemberId } from "../lib/api";
 import { MemoriesPage } from "../pages/MemoriesPage";
 import { SettingsPage } from "../pages/SettingsPage";
 
@@ -47,6 +48,9 @@ describe("settings visibility and parent simple mode", () => {
   let queryClient: QueryClient;
 
   beforeEach(() => {
+    notifyManager.setNotifyFunction((callback) => {
+      act(callback);
+    });
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -59,7 +63,9 @@ describe("settings visibility and parent simple mode", () => {
     await act(async () => {
       root.unmount();
     });
+    notifyManager.setNotifyFunction((callback) => callback());
     container.remove();
+    setCareMemberId(null);
     vi.unstubAllGlobals();
   });
 
@@ -91,7 +97,7 @@ describe("settings visibility and parent simple mode", () => {
         </QueryClientProvider>,
       );
     });
-    await vi.waitFor(() => expect(container.textContent).toContain("助手资料"));
+    await vi.waitFor(() => expect(container.textContent).toContain("通用"));
     expect(container.textContent).not.toMatch(/每日简报|透明视界/);
     expect(paths.some((path) => /inspector|briefings/.test(path))).toBe(false);
   });
@@ -217,19 +223,17 @@ describe("settings visibility and parent simple mode", () => {
   it("filters allowed settings sections by role and density", () => {
     expect(visibleSettingsSections({ role: "admin", ui_density: "standard" })).toEqual([
       "account",
-      "household",
-      "companion",
       "model",
-      "shortcuts",
+      "connectors",
+      "general",
     ]);
     expect(visibleSettingsSections({ role: "member", ui_density: "simple" })).toEqual([
       "account",
-      "companion",
+      "general",
     ]);
     expect(visibleSettingsSections({ role: "member", ui_density: "standard" })).toEqual([
       "account",
-      "companion",
-      "shortcuts",
+      "general",
     ]);
   });
 
@@ -270,6 +274,7 @@ describe("settings visibility and parent simple mode", () => {
           };
           return jsonResponse(payload);
         }
+        if (path === "/api/push/config") return jsonResponse({ preferences: { enabled: false } });
         if (path === "/api/me/preferences" && method === "PATCH") {
           me = { ...me, ...(body as Partial<Member>) };
           return jsonResponse(me);
@@ -302,16 +307,16 @@ describe("settings visibility and parent simple mode", () => {
     });
 
     const requestedPaths = calls.map((c) => c.path);
-    expect(requestedPaths).not.toContain("/api/profile");
+    expect(requestedPaths).toEqual(["/api/bootstrap"]);
     expect(requestedPaths).not.toContain("/api/briefings");
     expect(requestedPaths).not.toContain("/api/inspector/overview?limit=20");
     expect(requestedPaths).not.toContain("/api/household/members");
 
     expect(container.textContent).toContain("账号与安全");
-    expect(container.textContent).toContain("助手资料");
+    expect(container.textContent).toContain("通用");
     expect(container.textContent).not.toContain("每日简报");
     expect(container.textContent).not.toContain("家庭成员");
-    expect(container.textContent).not.toContain("模型与预算");
+    expect(container.textContent).not.toContain("模型与用量");
     expect(container.textContent).not.toContain("透明视界");
     expect(container.textContent).not.toContain("快捷键");
     expect(container.textContent).not.toContain("老人模式");
@@ -338,6 +343,13 @@ describe("settings visibility and parent simple mode", () => {
       careSwitch.click();
     });
 
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[aria-label="返回"]')!.click(),
+    );
+    await act(async () =>
+      [...container.querySelectorAll("button")].find((btn) => btn.textContent === "通用")!.click(),
+    );
+    expect(container.textContent).not.toContain("快捷键");
     const normalRadio = [...container.querySelectorAll('[data-slot="radio"]')].find(
       (el) => el.textContent === "标准",
     ) as HTMLElement;
@@ -354,4 +366,396 @@ describe("settings visibility and parent simple mode", () => {
     expect(prefCalls[0]).toMatchObject({ body: { care_visible: false }, careHeader: null });
     expect(prefCalls[1]).toMatchObject({ body: { font_scale: "normal" }, careHeader: null });
   });
+
+  const admin = makeMember({ role: "admin", ui_density: "standard", font_scale: "normal" });
+  const companion = { name: "拾光", quiet_mode: true, focus_areas: [] };
+  const model = {
+    provider: "openai",
+    source: "ui",
+    masked_key: "sk-••••1234",
+    base_url: "https://api.openai.com/v1",
+    model: "test",
+    daily_token_budget: null,
+  };
+  const settings = {
+    "/api/bootstrap": { deployment_mode: "solo", me: admin, companion },
+    "/api/profile": { model_tier: null, cost_tier: null },
+    "/api/settings/model": model,
+    "/api/settings/usage": {
+      today: { calls: 0, total_tokens: 0, input_tokens: 0, output_tokens: 0 },
+      daily: [],
+      daily_token_budget: null,
+    },
+    "/api/settings/connectors": {
+      email: { enabled: false, source: "none", from_email: "me@example.test" },
+      search: { enabled: true, source: "env" },
+    },
+    "/api/memories/file": {
+      path: "instructions/instructions.md",
+      version: 4,
+      content_md: "原文",
+      updated_at: admin.updated_at,
+      revisions: [],
+    },
+    "/api/push/config": {
+      vapid_configured: false,
+      preferences: {
+        enabled: false,
+        categories: { approval: true, briefing: true, proactive: true },
+      },
+    },
+  };
+  async function show(section: string, overrides: Record<string, unknown> = {}, care = false) {
+    const responses: Record<string, unknown> = { ...settings, ...overrides };
+    const calls: Array<{ path: string; method: string; body: unknown; member: string | null }> = [];
+    const member = care ? makeMember({ id: "u_care" }) : null;
+    const id = member?.id ?? null;
+    setCareMemberId(id);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        const path = url.split("?")[0]!;
+        const method = init.method ?? "GET";
+        const body = init.body ? JSON.parse(String(init.body)) : undefined;
+        calls.push({ path, method, body, member: new Headers(init.headers).get("X-Care-Member") });
+        const data = responses[method + " " + path] ?? responses[path];
+        if (path === "/api/push/preferences") return jsonResponse({ preferences: body });
+        if (data instanceof Response) return data.clone();
+        return data ? jsonResponse(data) : jsonResponse({}, 404);
+      }),
+    );
+    await act(async () =>
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/settings?section=" + section]}>
+            <CareContext.Provider
+              value={{
+                isCareView: care,
+                careMemberId: id,
+                careMember: member,
+                viewScope: id ?? "self",
+                viewMemberId: id ?? admin.id,
+                setCareMember: vi.fn(),
+              }}
+            >
+              <ToastProvider>
+                <SettingsPage />
+              </ToastProvider>
+            </CareContext.Provider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      ),
+    );
+    await vi.waitFor(() => expect(container.querySelector("h1")).toBeTruthy());
+    return calls;
+  }
+  const click = async (name: string) => {
+    const el = [
+      ...document.querySelectorAll<HTMLElement>("button,[role=radio],[role=switch]"),
+    ].find((btn) => btn.getAttribute("aria-label") === name || btn.textContent === name);
+    expect(el, name).toBeTruthy();
+    await act(async () => el!.click());
+  };
+  it("maps old and forbidden links before mounting any section", () => {
+    const raw = [
+      null,
+      "account",
+      "household",
+      "companion",
+      "general",
+      "model",
+      "connectors",
+      "inspector",
+      "shortcuts",
+      "briefing",
+      "unknown",
+      "",
+    ];
+    for (const me of [admin, makeMember(), makeMember({ ui_density: "standard" })]) {
+      const isAdmin = me.role === "admin";
+      expect(raw.map((value) => resolveSettingsSection(value, me))).toEqual([
+        null,
+        "account",
+        "account",
+        "general",
+        "general",
+        isAdmin ? "model" : null,
+        isAdmin ? "connectors" : null,
+        isAdmin ? "model" : null,
+        me.ui_density === "simple" ? null : "general",
+        "briefing",
+        null,
+        null,
+      ]);
+    }
+  });
+  it.each(["passcode", "email_otp"])(
+    "shows the solo invitation only with OTP (%s)",
+    async (auth_mode) => {
+      const calls = await show("household", { "/api/auth/config": { auth_mode } });
+      await vi.waitFor(() => expect(container.textContent).toContain("退出登录"));
+      if (auth_mode === "email_otp")
+        await vi.waitFor(() => expect(container.textContent).toContain("邀请家人"));
+      expect(container.textContent).not.toContain("家庭成员");
+      expect(container.textContent?.match(/邀请家人/g)?.length ?? 0).toBe(
+        auth_mode === "passcode" ? 0 : 1,
+      );
+      expect(calls.map((c) => c.path)).not.toContain("/api/household/members");
+    },
+  );
+  it("keeps connector and model requests out of member navigation", async () => {
+    const calls = await show("connectors", {
+      "/api/bootstrap": { me: makeMember({ ui_density: "standard" }), companion },
+    });
+    expect(container.textContent).toContain("通用");
+    expect(calls.map((c) => c.path)).toEqual(["/api/bootstrap"]);
+  });
+  it("shows a masked placeholder, tests without saving, and validates provider changes", async () => {
+    const agent = createAgent();
+    const calls = await show("model", { "/api/settings/model/test": { ok: true, latency_ms: 39 } });
+    await vi.waitFor(() => expect(container.querySelector("input[type=password]")).toBeTruthy());
+    const input = container.querySelector<HTMLInputElement>("input[type=password]")!;
+    expect(input.value).toBe("");
+    expect(input.placeholder).toBe(model.masked_key);
+    expect(agent.snapshot().map((x) => x.label)).toEqual(
+      expect.arrayContaining(["提供商", "模型名", "模型测试连接"]),
+    );
+    await click("模型测试连接");
+    await vi.waitFor(() => expect(container.textContent).toContain("已连通 · 39ms"));
+    await click("兼容端点");
+    expect(container.querySelector('[aria-label="Base URL"]')?.getAttribute("aria-invalid")).toBe(
+      "true",
+    );
+    expect(container.querySelector<HTMLButtonElement>('[aria-label="保存模型"]')?.disabled).toBe(
+      true,
+    );
+    await click("Mock");
+    expect(container.querySelector("input[type=password]")).toBeNull();
+    expect(calls.some((c) => c.method === "PUT")).toBe(false);
+  });
+  it("clears only the override and hides untrusted test errors", async () => {
+    const calls = await show("model", {
+      "/api/settings/model/test": { ok: false, error: "trace private-key" },
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("清除"));
+    await click("模型测试连接");
+    await vi.waitFor(() => expect(container.textContent).toContain("请求失败"));
+    expect(container.textContent).not.toContain("private-key");
+    await click("清除");
+    await click("保存模型");
+    await vi.waitFor(() =>
+      expect(calls.find((c) => c.method === "PUT")?.body).toEqual({ api_key: "" }),
+    );
+  });
+  it("allows re-entry after decryption failure", async () => {
+    await show("model", {
+      "/api/settings/model": jsonResponse(
+        { error: { code: "SECRET_DECRYPT_FAILED", message: "失效" } },
+        409,
+      ),
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("密钥失效"));
+    expect(container.querySelector("input[type=password]")?.getAttribute("aria-invalid")).toBe(
+      "true",
+    );
+  });
+  it("scopes usage and memory to care, keeping settings read-only except assistant preferences", async () => {
+    const calls = await show(
+      "model",
+      {
+        "/api/auth/config": { auth_mode: "passcode" },
+        "/api/companion": { ...companion, quiet_mode: false },
+      },
+      true,
+    );
+    await vi.waitFor(() => expect(container.textContent).toContain("暂无用量记录"));
+    expect(
+      container.querySelector(
+        "input:not([aria-hidden]), [aria-label=保存模型], [aria-label=模型测试连接]",
+      ),
+    ).toBeNull();
+    expect(container.textContent).not.toMatch(/应用|探测恢复/);
+    await click("返回");
+    await click("连接器");
+    await vi.waitFor(() => expect(container.querySelector("textarea")?.readOnly).toBe(true));
+    expect(container.querySelector("input,[role=switch]")).toBeNull();
+    expect(container.querySelector("[aria-label^=保存]")).toBeNull();
+    expect(container.textContent).not.toContain("测试连接");
+    await click("返回");
+    await click("通用");
+    await vi.waitFor(() => expect(container.textContent).toContain("助手名称"));
+    expect(container.textContent).not.toMatch(/我的称呼|允许通知|字号/);
+    expect(
+      Object.fromEntries(
+        calls.filter((c) => c.path.startsWith("/api/settings/")).map((c) => [c.path, c.member]),
+      ),
+    ).toEqual({
+      "/api/settings/model": null,
+      "/api/settings/usage": "u_care",
+      "/api/settings/connectors": null,
+    });
+    expect(calls.find((c) => c.path.includes("memories"))?.member).toBe("u_care");
+    expect(calls.every((c) => c.method === "GET")).toBe(true);
+    await click("默认保持安静");
+    await click("保存");
+    await vi.waitFor(() =>
+      expect(calls.find((c) => c.path === "/api/companion")).toMatchObject({
+        member: "u_care",
+        method: "PUT",
+        body: { quiet_mode: false },
+      }),
+    );
+    await click("返回");
+    await click("账号与安全");
+    await vi.waitFor(() =>
+      expect(calls.find((c) => c.path === "/api/auth/config")?.member).toBeNull(),
+    );
+  });
+  it("tests and saves a single connector without submitting the other key", async () => {
+    const calls = await show("connectors", {
+      "/api/settings/connectors/test": { ok: true, latency_ms: 120 },
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("网页搜索"));
+    await click("启用邮件");
+    const key = container.querySelector<HTMLInputElement>('[aria-label="邮件 API Key"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        key,
+        "test-value",
+      );
+      key.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click("邮件测试连接");
+    await vi.waitFor(() => expect(container.textContent).toContain("已连通 · 120ms"));
+    expect(calls.find((c) => c.method === "POST")?.body).toEqual({
+      connector: "email",
+      enabled: true,
+      api_key: "test-value",
+    });
+    await click("保存邮件");
+    await vi.waitFor(() =>
+      expect(calls.find((c) => c.method === "PUT")?.body).toEqual({
+        email: { enabled: true, api_key: "test-value" },
+      }),
+    );
+  });
+  it("applies a zero budget independently and triggers recovery", async () => {
+    const calls = await show("model", { "/api/model/probe": { status: "recovered" } });
+    await vi.waitFor(() => expect(container.querySelector("input[type=number]")).toBeTruthy());
+    const budget = container.querySelector("input[type=number]")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(budget, "0");
+      budget.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click("应用");
+    await vi.waitFor(() =>
+      expect(calls.find((c) => c.method === "PUT")?.body).toEqual({ daily_token_budget: 0 }),
+    );
+    await click("探测恢复");
+    await vi.waitFor(() =>
+      expect(calls.find((c) => c.method === "POST")?.path).toBe("/api/model/probe"),
+    );
+  });
+  it("saves instructions with the opened version via Ctrl+S and keeps the draft on conflict", async () => {
+    const calls = await show("connectors", { "PUT /api/memories/file": jsonResponse({}, 409) });
+    await vi.waitFor(() => expect(container.querySelector("textarea")).toBeTruthy());
+    const editor = container.querySelector("textarea")!;
+    await act(async () => {
+      editor.focus();
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        editor,
+        "草稿",
+      );
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      editor.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "s",
+          code: "KeyS",
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("文件已在别处更新"));
+    expect(calls.find((c) => c.method === "PUT")?.body).toEqual({
+      path: "instructions/instructions.md",
+      expected_version: 4,
+      content_md: "草稿",
+    });
+    await click("保留我的草稿");
+    expect(editor.value).toBe("草稿");
+  });
+  it("saves both names through the matching endpoints and refreshes bootstrap", async () => {
+    const calls = await show("companion", {
+      "/api/me/preferences": admin,
+      "/api/companion": companion,
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("助手名称"));
+    await act(async () => {
+      for (const [label, value] of [
+        ["我的称呼", "小明"],
+        ["助手名称", "小光"],
+      ]) {
+        const field = container.querySelector('[aria-label="' + label + '"]')!;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+          field,
+          value,
+        );
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    });
+    await click("保存");
+    await vi.waitFor(() =>
+      expect(calls.filter((c) => c.path === "/api/bootstrap")).toHaveLength(2),
+    );
+    expect(calls.find((c) => c.path === "/api/me/preferences")).toMatchObject({
+      method: "PATCH",
+      body: { display_name: "小明" },
+      member: null,
+    });
+    expect(calls.find((c) => c.path === "/api/companion")).toMatchObject({
+      method: "PUT",
+      body: { name: "小光" },
+      member: null,
+    });
+  });
+  it.each(["granted", "denied", "ios"])(
+    "handles notification permissions and foreground fallback (%s)",
+    async (state) => {
+      const notification = {
+        permission: "default",
+        requestPermission: vi.fn(async () => (notification.permission = state)),
+      };
+      vi.stubGlobal("Notification", notification);
+      if (state === "ios") {
+        vi.spyOn(navigator, "userAgent", "get").mockReturnValue("iPhone");
+        vi.stubGlobal("matchMedia", () => ({ matches: false }));
+      }
+      const calls = await show("general");
+      await vi.waitFor(() =>
+        expect(container.querySelector('[aria-label="允许通知"]')?.hasAttribute("disabled")).toBe(
+          state === "ios",
+        ),
+      );
+      if (state !== "ios") await click("允许通知");
+      await vi.waitFor(() =>
+        expect(container.textContent).toContain(
+          state === "ios" ? "需添加到主屏幕" : state === "denied" ? "浏览器已阻止" : "仅前台提醒",
+        ),
+      );
+      if (state === "granted") {
+        expect(container.textContent).toContain("需要审批");
+        await click("每日简报");
+        await vi.waitFor(() =>
+          expect(calls.at(-1)?.body).toMatchObject({
+            enabled: true,
+            categories: { briefing: false },
+          }),
+        );
+      } else expect(calls.some((c) => c.method === "PUT")).toBe(false);
+    },
+  );
 });

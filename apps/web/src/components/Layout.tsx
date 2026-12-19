@@ -111,6 +111,7 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const [panelCollapsed, setPanelCollapsed] = useState(false);
 
+  const chatDraft = useRef("");
   const fontScale = bootstrap.me.font_scale;
   useEffect(() => {
     document.documentElement.dataset.fontScale = fontScale;
@@ -188,9 +189,13 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
       <div data-font-scale={fontScale} className="h-dvh overflow-hidden">
         {isDesktop ? (
           <div className="h-full p-3">
-            {panelCollapsed ? (
+            {isSettingsRoute ? (
+              <main className="relative flex h-full min-h-0 flex-col overflow-hidden rounded-[20px] border border-glass-border bg-modal-surface shadow-glass">
+                {rightContent}
+              </main>
+            ) : panelCollapsed ? (
               <div className="h-full min-h-0">
-                <ChatPane />
+                <ChatPane draftRef={chatDraft} />
               </div>
             ) : (
               <Resizable
@@ -200,7 +205,7 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
               >
                 <ResizablePanel id="chat-pane" defaultSize={46} minSize="380px" maxSize="65%">
                   <div className="h-full min-h-0">
-                    <ChatPane />
+                    <ChatPane draftRef={chatDraft} />
                   </div>
                 </ResizablePanel>
 
@@ -209,38 +214,33 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
                 <ResizablePanel id="context-pane" defaultSize={54} minSize="360px">
                   <section
                     aria-label="上下文面板"
-                    className={cn(
-                      "relative flex h-full min-h-0 flex-col overflow-hidden rounded-[20px] border border-glass-border shadow-glass",
-                      isSettingsRoute ? "bg-modal-surface" : "today-panel",
-                    )}
+                    className="today-panel relative flex h-full min-h-0 flex-col overflow-hidden rounded-[20px] border border-glass-border shadow-glass"
                   >
-                    {!isSettingsRoute && (
-                      <header className="relative z-20 flex shrink-0 items-center justify-center px-4 pt-3 pb-2">
-                        <Tabs
-                          value={activePanelTab}
-                          onValueChange={(next) => {
-                            const target = PANEL_TABS.find((item) => item.key === next);
-                            if (target) navigate(target.href);
-                          }}
-                        >
-                          <TabsList aria-label="面板切换">
-                            {PANEL_TABS.map((item) => (
-                              <TabsTrigger key={item.key} value={item.key}>
-                                {item.label}
-                              </TabsTrigger>
-                            ))}
-                          </TabsList>
-                        </Tabs>
-                        <button
-                          type="button"
-                          aria-label="收起右侧面板"
-                          onClick={() => setPanelCollapsed(true)}
-                          className="absolute right-4 flex size-8 items-center justify-center rounded-full border border-glass-border bg-white/75 text-foreground/75 shadow-soft backdrop-blur-md transition-colors hover:bg-white hover:text-heading"
-                        >
-                          <PanelRightClose size={15} />
-                        </button>
-                      </header>
-                    )}
+                    <header className="relative z-20 flex shrink-0 items-center justify-center px-4 pt-3 pb-2">
+                      <Tabs
+                        value={activePanelTab}
+                        onValueChange={(next) => {
+                          const target = PANEL_TABS.find((item) => item.key === next);
+                          if (target) navigate(target.href);
+                        }}
+                      >
+                        <TabsList aria-label="面板切换">
+                          {PANEL_TABS.map((item) => (
+                            <TabsTrigger key={item.key} value={item.key}>
+                              {item.label}
+                            </TabsTrigger>
+                          ))}
+                        </TabsList>
+                      </Tabs>
+                      <button
+                        type="button"
+                        aria-label="收起右侧面板"
+                        onClick={() => setPanelCollapsed(true)}
+                        className="absolute right-4 flex size-8 items-center justify-center rounded-full border border-glass-border bg-white/75 text-foreground/75 shadow-soft backdrop-blur-md transition-colors hover:bg-white hover:text-heading"
+                      >
+                        <PanelRightClose size={15} />
+                      </button>
+                    </header>
                     <main className="min-h-0 min-w-0 flex-1 overflow-hidden">
                       <div className="sr-only" aria-live="polite">
                         {PANEL_TABS.find((t) => t.key === activePanelTab)?.label ?? "详情"}
@@ -261,7 +261,7 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
               )}
             >
               <div className="sr-only" aria-live="polite">
-                {activeMobileNav.label}
+                {isSettingsRoute ? "设置" : activeMobileNav.label}
               </div>
               {rightContent}
             </main>

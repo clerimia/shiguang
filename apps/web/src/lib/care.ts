@@ -1,26 +1,37 @@
 import type { Member } from "@shiguang/shared";
 import { createContext, useContext } from "react";
 
-export type SettingsSection = "account" | "household" | "companion" | "model" | "shortcuts";
+export type SettingsSection = "account" | "model" | "connectors" | "general";
 
-const ADMIN_SECTIONS: SettingsSection[] = [
-  "account",
-  "household",
-  "companion",
-  "model",
-  "shortcuts",
-];
+type Viewer = Pick<Member, "role" | "ui_density">;
 
-const SIMPLE_MEMBER_SECTIONS: SettingsSection[] = ["account", "companion"];
+export const visibleSettingsSections = (me: Viewer): SettingsSection[] =>
+  me.role === "admin" ? ["account", "model", "connectors", "general"] : ["account", "general"];
 
-const STANDARD_MEMBER_SECTIONS: SettingsSection[] = ["account", "companion", "shortcuts"];
-
-export const visibleSettingsSections = (
-  me: Pick<Member, "role" | "ui_density">,
-): SettingsSection[] => {
-  if (me.role === "admin") return ADMIN_SECTIONS;
-  return me.ui_density === "simple" ? SIMPLE_MEMBER_SECTIONS : STANDARD_MEMBER_SECTIONS;
-};
+export function resolveSettingsSection(
+  raw: string | null,
+  me: Viewer,
+): SettingsSection | "briefing" | null {
+  switch (raw) {
+    case "account":
+    case "household":
+      return "account";
+    case "general":
+    case "companion":
+      return "general";
+    case "shortcuts":
+      return me.ui_density === "simple" ? null : "general";
+    case "inspector":
+    case "model":
+      return me.role === "admin" ? "model" : null;
+    case "connectors":
+      return me.role === "admin" ? "connectors" : null;
+    case "briefing":
+      return "briefing";
+    default:
+      return null;
+  }
+}
 
 export const defaultHomeRoute = (
   me: Pick<Member, "ui_density"> | undefined,

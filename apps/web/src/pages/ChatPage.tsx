@@ -95,7 +95,7 @@ const TypingDots = () => (
   </div>
 );
 
-export const ChatPane = () => {
+export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) => {
   const selfBootstrap = useSelfBootstrap();
   const bootstrap = useBootstrap();
   const { careMemberId, viewMemberId, isCareView, careMember, setCareMember } = useCare();
@@ -106,6 +106,12 @@ export const ChatPane = () => {
   const location = useLocation();
   const queryClient = useQueryClient();
   const [text, setText] = useState("");
+  useLayoutEffect(() => {
+    if (draftRef?.current) setText(draftRef.current);
+  }, [draftRef]);
+  useEffect(() => {
+    if (draftRef) draftRef.current = text;
+  }, [draftRef, text]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const deferredSearch = useDeferredValue(searchQuery.trim().toLowerCase());

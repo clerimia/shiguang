@@ -520,6 +520,18 @@
 }
 
 @layer utilities {
+  .settings-page [data-slot="switch"] {
+    position: relative;
+  }
+
+  .settings-page [data-slot="switch"]::after {
+    content: "";
+    position: absolute;
+    inset: 50% 0 auto;
+    translate: 0 -50%;
+    height: 44px;
+  }
+
   .single-col {
     width: 100%;
   }

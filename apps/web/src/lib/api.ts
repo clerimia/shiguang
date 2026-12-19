@@ -35,6 +35,7 @@ import type {
   SuccessResponse,
   ModelConfig,
   ModelConfigUpdate,
+  ModelProbeResponse,
   ModelTestResponse,
   NotificationPreferences,
   OutboxMessage,
@@ -190,6 +191,7 @@ export const api = {
       method: "DELETE",
       body: { endpoint },
     }),
+  probeModel: () => request<ModelProbeResponse>("/api/model/probe", { method: "POST" }),
   modelConfig: () => request<ModelConfig>("/api/settings/model"),
   updateModelConfig: (body: ModelConfigUpdate) =>
     request<ModelConfig>("/api/settings/model", { method: "PUT", body }),

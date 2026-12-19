@@ -4,10 +4,7 @@ import {
   MessageCircle,
   Plus,
   ChevronLeft,
-  ChevronRight,
-  Clock3,
   Folder,
-  History,
   PenLine,
   Save,
   Trash2,
@@ -16,12 +13,7 @@ import {
 import { useShortcut } from "@ui-sdk/react/shortcuts";
 import { useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import {
-  memoryFolderNameSchema,
-  type MemoryFile,
-  type MemoryFolder,
-  type MemoryRevision,
-} from "@shiguang/shared";
+import { memoryFolderNameSchema, type MemoryFile, type MemoryFolder } from "@shiguang/shared";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -34,13 +26,13 @@ import { emitChatDraft } from "../lib/handoff";
 import { useShellActions } from "../lib/shell-actions";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
-import { DiffView } from "../components/DiffView";
+import { MemoryHistory, MemoryConflict } from "../components/MemoryDialogs";
 import { Markdown } from "../components/Markdown";
 import { useToast } from "../components/toast";
 import { ConfirmDialog, Field, EmptyState, Modal, Spinner } from "../components/ui";
 import { ApiRequestError, api } from "../lib/api";
 import { scopedKey, useCare } from "../lib/care";
-import { formatDateTime, shortPath, stripMarkdownPreview, timeAgo } from "../lib/utils";
+import { shortPath, stripMarkdownPreview, timeAgo } from "../lib/utils";
 
 const PROFILE_PATH = "PROFILE.md";
 
@@ -460,11 +452,6 @@ export const MemoriesPage = () => {
   const [content, setContent] = useState("");
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [conflictOpen, setConflictOpen] = useState(false);
-  const [historyOpen, setHistoryOpen] = useState(false);
-  const [diffTarget, setDiffTarget] = useState<{
-    path: string;
-    revision: MemoryRevision;
-  } | null>(null);
   const queryClient = useQueryClient();
   const { toast } = useToast();
   const { viewMemberId, isCareView } = useCare();
@@ -481,10 +468,8 @@ export const MemoriesPage = () => {
 
   useEffect(() => {
     setEditVersion(null);
-    setHistoryOpen(false);
     setDeleteOpen(false);
     setConflictOpen(false);
-    setDiffTarget(null);
   }, [path, viewMemberId]);
 
   useEffect(() => {
@@ -623,11 +608,7 @@ export const MemoriesPage = () => {
                 </>
               ) : (
                 <>
-                  {file.revisions.length > 0 && (
-                    <CircleIconButton label="历史版本" onClick={() => setHistoryOpen(true)}>
-                      <History size={15} />
-                    </CircleIconButton>
-                  )}
+                  <MemoryHistory key={file.path} file={file} />
                   {!isCareView && (
                     <CircleIconButton label="编辑记忆" onClick={() => setEditVersion(file.version)}>
                       <PenLine size={15} />
@@ -704,39 +685,6 @@ export const MemoriesPage = () => {
         )}
       </div>
 
-      <Modal
-        open={historyOpen}
-        onClose={() => setHistoryOpen(false)}
-        title="历史版本"
-        footer={
-          <Button variant="ghost" onClick={() => setHistoryOpen(false)}>
-            关闭
-          </Button>
-        }
-      >
-        {file && (
-          <div className="divide-y divide-border rounded-2xl bg-white shadow-soft">
-            {file.revisions.map((revision) => (
-              <button
-                key={revision.id}
-                type="button"
-                className="flex w-full items-center justify-between gap-2 px-4 py-3 text-left text-[13px] text-foreground transition-colors hover:bg-muted"
-                onClick={() => {
-                  setHistoryOpen(false);
-                  setDiffTarget({ path: file.path, revision });
-                }}
-              >
-                <span className="flex items-center gap-2">
-                  <Clock3 size={14} className="text-muted-foreground" />
-                  {formatDateTime(revision.created_at)}
-                </span>
-                <ChevronRight size={14} className="text-muted-foreground" />
-              </button>
-            ))}
-          </div>
-        )}
-      </Modal>
-
       <ConfirmDialog
         open={deleteOpen}
         onClose={() => setDeleteOpen(false)}
@@ -747,50 +695,11 @@ export const MemoriesPage = () => {
         pending={remove.isPending}
       />
 
-      <Modal
+      <MemoryConflict
         open={conflictOpen}
         onClose={() => setConflictOpen(false)}
-        title="文件已在别处更新"
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => setConflictOpen(false)}>
-              保留我的草稿
-            </Button>
-            <Button
-              variant="brand"
-              onClick={() => {
-                setConflictOpen(false);
-                setEditVersion(null);
-              }}
-            >
-              载入最新版本
-            </Button>
-          </>
-        }
-      >
-        <p className="text-sm leading-6 text-foreground">这次保存没有写入。</p>
-      </Modal>
-
-      <Modal
-        open={diffTarget !== null}
-        onClose={() => setDiffTarget(null)}
-        title="版本变更"
-        size="lg"
-        footer={
-          <Button variant="ghost" onClick={() => setDiffTarget(null)}>
-            关闭
-          </Button>
-        }
-      >
-        {diffTarget && (
-          <>
-            <div className="mb-3 text-[11px] text-muted-foreground">
-              {diffTarget.path} · {formatDateTime(diffTarget.revision.created_at)}
-            </div>
-            <DiffView prev={diffTarget.revision.prev_md} next={diffTarget.revision.next_md} />
-          </>
-        )}
-      </Modal>
+        onReload={() => setEditVersion(null)}
+      />
     </div>
   );
 };
