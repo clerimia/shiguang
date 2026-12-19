@@ -1,8 +1,8 @@
-import type { MemoryFile, MemoryFolder, MemoryRevision } from "@shiguang/shared";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  BookMarked,
-  BookOpen,
+  FolderPlus,
+  MessageCircle,
+  Plus,
   ChevronLeft,
   ChevronRight,
   Clock3,
@@ -15,21 +15,34 @@ import {
 } from "lucide-react";
 import { useShortcut } from "@ui-sdk/react/shortcuts";
 import { useEffect, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import {
+  memoryFolderNameSchema,
+  type MemoryFile,
+  type MemoryFolder,
+  type MemoryRevision,
+} from "@shiguang/shared";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
+import { useBootstrap } from "../lib/auth";
+import { emitChatDraft } from "../lib/handoff";
+import { useShellActions } from "../lib/shell-actions";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { DiffView } from "../components/DiffView";
 import { Markdown } from "../components/Markdown";
 import { useToast } from "../components/toast";
-import { ConfirmDialog, EmptyState, Modal, Spinner } from "../components/ui";
+import { ConfirmDialog, Field, EmptyState, Modal, Spinner } from "../components/ui";
 import { ApiRequestError, api } from "../lib/api";
 import { scopedKey, useCare } from "../lib/care";
 import { formatDateTime, shortPath, stripMarkdownPreview, timeAgo } from "../lib/utils";
 
-const CORE_PATH = "MEMORY.md";
-const PROTECTED_PATHS = new Set([CORE_PATH, "instructions/instructions.md"]);
-
-const folderLabel = (name: string): string => (name === "instructions" ? "行为准则" : name);
+const PROFILE_PATH = "PROFILE.md";
 
 const CircleIconButton = ({
   label,
@@ -59,69 +72,225 @@ const CircleIconButton = ({
   </button>
 );
 
+const memoryBody = (content = "") =>
+  content.replace(/^\s*<!-- shiguang source:.*-->\s*$/gm, "").trimEnd();
+
+const NewMemoryDialog = ({
+  folder,
+  onClose,
+  onCreated,
+}: {
+  folder?: string;
+  onClose: () => void;
+  onCreated: (name: string) => void;
+}) => {
+  const [name, setName] = useState("");
+  const [body, setBody] = useState("");
+  const { viewMemberId } = useCare();
+  const client = useQueryClient();
+  const { toast } = useToast();
+  const title = folder ? "新建文件" : "新建文件夹";
+  const label = folder ? "文件名" : "文件夹名称";
+  const create = useMutation({
+    mutationFn: async () => {
+      const value = name.trim();
+      if (folder) {
+        const fileName = value.replace(/\.md$/i, "");
+        if (!/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$/u.test(fileName) || fileName.includes(".."))
+          throw new Error("文件名不可用");
+        const path = `${folder}/${fileName}.md`;
+        const result = await api.saveMemory(path, body, 0);
+        client.setQueryData(scopedKey("memory", viewMemberId, path), result.file);
+        return path;
+      }
+      if (!memoryFolderNameSchema.safeParse(value).success) throw new Error("文件夹名称不可用");
+      await api.createMemoryFolder({ name: value });
+      return value;
+    },
+    onSuccess: async (value) => {
+      await client.invalidateQueries({ queryKey: scopedKey("memories", viewMemberId) });
+      onClose();
+      onCreated(value);
+    },
+    onError: (error) =>
+      toast(
+        folder && error instanceof ApiRequestError && error.status === 409
+          ? "文件已存在"
+          : error.message,
+        "error",
+      ),
+  });
+  return (
+    <Modal
+      open
+      title={title}
+      size="sm"
+      onClose={onClose}
+      footer={
+        <Button
+          variant="brand"
+          disabled={!name.trim() || create.isPending}
+          onClick={() => create.mutate()}
+        >
+          创建
+        </Button>
+      }
+    >
+      <Field label={label}>
+        <Input
+          aria-label={label}
+          value={name}
+          maxLength={80}
+          onChange={(event) => setName(event.target.value)}
+        />
+      </Field>
+      {folder && (
+        <Textarea
+          aria-label="文件内容"
+          value={body}
+          onChange={(event) => setBody(event.target.value)}
+        />
+      )}
+    </Modal>
+  );
+};
+
+const ProfileCard = ({ title, onOpen }: { title: string; onOpen: () => void }) => {
+  const { viewMemberId, isCareView } = useCare();
+  const queryKey = scopedKey("memory", viewMemberId, PROFILE_PATH);
+  const profile = useQuery({ queryKey, queryFn: () => api.memoryFile(PROFILE_PATH) });
+  const [draft, setDraft] = useState<{ content: string; version: number } | null>(null);
+  const client = useQueryClient();
+  const { toast } = useToast();
+  const save = useMutation({
+    mutationFn: (edit: NonNullable<typeof draft>) =>
+      api.saveMemory(PROFILE_PATH, edit.content, edit.version),
+    onSuccess: ({ file }) => {
+      client.setQueryData(queryKey, file);
+      setDraft(null);
+      toast("已保存", "success");
+    },
+    onError: (error) => {
+      if (error instanceof ApiRequestError && error.status === 409) {
+        void profile.refetch();
+        toast("档案已更新，取消编辑可查看最新版", "error");
+      } else toast(error.message, "error");
+    },
+  });
+  const file = profile.data;
+  const body = memoryBody(file?.content_md);
+  return (
+    <section className="today-card p-5">
+      <header className="flex items-center justify-between gap-2">
+        <h2 className="min-w-0 text-[16px] font-medium wrap-anywhere text-heading">{title}</h2>
+        {!isCareView && file && !draft && (
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-label="编辑档案"
+            onClick={() => setDraft({ content: body, version: file.version })}
+          >
+            <PenLine size={16} />
+          </Button>
+        )}
+      </header>
+      {draft && !isCareView ? (
+        <>
+          <Textarea
+            aria-label="档案内容"
+            className="mt-3 min-h-32 resize-y border-0 bg-transparent p-0 shadow-none"
+            value={draft.content}
+            disabled={save.isPending}
+            onChange={(event) => setDraft({ ...draft, content: event.target.value })}
+          />
+          <div className="mt-3 flex justify-end gap-2">
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={save.isPending}
+              onClick={() => setDraft(null)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="brand"
+              size="sm"
+              disabled={save.isPending || draft.content === body}
+              onClick={() => save.mutate(draft)}
+            >
+              保存
+            </Button>
+          </div>
+        </>
+      ) : (
+        <button
+          type="button"
+          aria-label="查看档案"
+          className="mt-2 block w-full text-left text-sm leading-6 wrap-anywhere whitespace-pre-line text-foreground"
+          onClick={onOpen}
+        >
+          {profile.isPending ? <Spinner /> : stripMarkdownPreview(body, 320) || "暂无内容"}
+        </button>
+      )}
+    </section>
+  );
+};
+
 const MemoryHomeView = ({
   folders,
   treePending,
-  viewMemberId,
+  title,
   onOpenFile,
   onOpenFolder,
 }: {
   folders: MemoryFolder[];
   treePending: boolean;
-  viewMemberId: string;
+  title: string;
   onOpenFile: (path: string) => void;
   onOpenFolder: (folder: string) => void;
 }) => {
-  const coreQuery = useQuery({
-    queryKey: scopedKey("memory", viewMemberId, CORE_PATH),
-    queryFn: () => api.memoryFile(CORE_PATH),
-  });
-  const coreFile = coreQuery.data;
-
+  const [creating, setCreating] = useState(false);
+  const { isCareView } = useCare();
+  const bootstrap = useBootstrap();
+  const companionName = bootstrap.data?.companion.name.trim() || "拾光";
+  const navigate = useNavigate();
+  const shell = useShellActions();
+  const chat = () => {
+    emitChatDraft("帮我一起整理最近的记忆吧。");
+    if (!shell?.isDesktop) navigate("/chat?draft=1");
+  };
   return (
     <div className="scroll-pad-nav h-full min-h-0 overflow-y-auto px-3 pt-2 sm:px-4">
       <div className="single-col">
-        <h1 className="mb-4 text-[20px] leading-7 font-medium tracking-[-0.02em] text-heading">
-          记忆
-        </h1>
-
-        <button
-          type="button"
-          onClick={() => onOpenFile(CORE_PATH)}
-          className="w-full rounded-[24px] bg-white/85 p-5 text-left shadow-lg transition-colors hover:bg-white/95"
-        >
-          <div className="flex items-center justify-between gap-3">
-            <span className="flex min-w-0 items-center gap-2.5">
-              <span className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-warm-soft text-warm-ink">
-                <BookOpen size={16} />
-              </span>
-              <span className="truncate text-[16px] leading-6 font-medium text-heading">
-                {coreFile?.title || "记忆索引"}
-              </span>
-            </span>
-            <ChevronRight size={16} className="shrink-0 text-muted-foreground" />
-          </div>
-
-          <div className="mt-1.5 text-[11px] text-muted-foreground">
-            {coreFile ? `更新于 ${timeAgo(coreFile.updated_at)}` : "MEMORY.md"}
-          </div>
-
-          <div className="my-3 border-t border-border" />
-
-          {coreQuery.isPending ? (
-            <div className="flex justify-center py-6">
-              <Spinner className="text-muted-foreground/50" />
-            </div>
-          ) : (
-            <p className="mask-fade-b line-clamp-4 min-h-16 text-[13px] leading-5 whitespace-pre-line text-foreground/80">
-              {coreFile?.content_md.trim()
-                ? stripMarkdownPreview(coreFile.content_md, 220)
-                : "暂无内容"}
-            </p>
+        <header className="mb-4 flex items-center justify-between">
+          <h1 className="text-[20px] leading-7 font-medium tracking-[-0.02em] text-heading">
+            记忆
+          </h1>
+          {!isCareView && (
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                aria-label="记忆操作"
+                className="flex size-9 items-center justify-center rounded-full bg-white/80 text-heading shadow-soft hover:bg-white"
+              >
+                <Plus size={18} />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="max-w-[calc(100vw-2rem)]">
+                <DropdownMenuItem onSelect={() => setCreating(true)}>
+                  <FolderPlus />
+                  新建文件夹
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={chat}>
+                  <MessageCircle />
+                  <span className="truncate">和{companionName}聊聊</span>
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
           )}
-        </button>
-
-        <div className="mt-6 mb-3 text-[12px] font-medium text-muted-foreground">全部</div>
+        </header>
+        <ProfileCard title={title} onOpen={() => onOpenFile(PROFILE_PATH)} />
+        {creating && !isCareView && (
+          <NewMemoryDialog onClose={() => setCreating(false)} onCreated={onOpenFolder} />
+        )}
 
         {treePending && (
           <div className="flex justify-center py-8">
@@ -129,11 +298,7 @@ const MemoryHomeView = ({
           </div>
         )}
 
-        {!treePending && folders.length === 0 && (
-          <EmptyState title="还没有分类记忆" className="py-10" />
-        )}
-
-        <div className="grid grid-cols-2 gap-3">
+        <div className="mt-5 grid grid-cols-2 gap-3">
           {folders.map((folder) => (
             <button
               key={folder.name}
@@ -141,12 +306,10 @@ const MemoryHomeView = ({
               onClick={() => onOpenFolder(folder.name)}
               className="flex min-h-[108px] flex-col justify-between rounded-[20px] bg-white/75 p-4 text-left shadow-lg transition-colors hover:bg-white/90"
             >
-              <span className="flex size-8 items-center justify-center rounded-xl bg-secondary/70 text-foreground/80">
-                {folder.name === "instructions" ? <BookMarked size={16} /> : <Folder size={16} />}
-              </span>
-              <div className="min-w-0 pt-3">
+              <Folder size={21} className="text-warm-ink" />
+              <div className="w-full min-w-0 pt-3">
                 <div className="truncate text-[14px] leading-5 font-medium text-heading">
-                  {folderLabel(folder.name)}
+                  {folder.name}
                 </div>
                 <div className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
                   {folder.files.length} 项
@@ -174,6 +337,23 @@ const MemoryFolderView = ({
   onOpenFile: (path: string) => void;
 }) => {
   const files = folder?.files ?? [];
+  const { isCareView } = useCare();
+  const [creating, setCreating] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const client = useQueryClient();
+  const { toast } = useToast();
+  const remove = useMutation({
+    mutationFn: () => api.deleteMemoryFolder(folderName),
+    onSuccess: async () => {
+      await client.invalidateQueries({ queryKey: scopedKey("memories", viewMemberId) });
+      onBack();
+    },
+    onError: (error) => {
+      void client.invalidateQueries({ queryKey: scopedKey("memories", viewMemberId) });
+      setDeleting(false);
+      toast(error.message, "error");
+    },
+  });
   const previewTargets = files.slice(0, 20);
   const fileQueries = useQueries({
     queries: previewTargets.map((item) => ({
@@ -190,26 +370,51 @@ const MemoryFolderView = ({
           <CircleIconButton label="返回记忆首页" onClick={onBack}>
             <ChevronLeft size={17} />
           </CircleIconButton>
-          <h1 className="min-w-0 truncate text-[18px] leading-7 font-medium text-heading">
-            {folderLabel(folderName)}
+          <h1 className="min-w-0 flex-1 truncate text-[18px] leading-7 font-medium text-heading">
+            {folderName}
           </h1>
-        </header>
-
-        {files.length === 0 ? (
-          <EmptyState
-            title="这个文件夹还是空的"
-            action={
-              <Button variant="secondary" size="sm" onClick={onBack}>
-                回到全部记忆
+          {!isCareView && folder && (
+            <>
+              {files.length === 0 && (
+                <CircleIconButton label="删除文件夹" destructive onClick={() => setDeleting(true)}>
+                  <Trash2 size={16} />
+                </CircleIconButton>
+              )}
+              <Button
+                variant="brand"
+                size="sm"
+                className="shrink-0"
+                onClick={() => setCreating(true)}
+              >
+                <Plus size={14} />
+                新建文件
               </Button>
-            }
+            </>
+          )}
+        </header>
+        {creating && !isCareView && (
+          <NewMemoryDialog
+            folder={folderName}
+            onCreated={onOpenFile}
+            onClose={() => setCreating(false)}
           />
+        )}
+        <ConfirmDialog
+          open={deleting && !isCareView}
+          onClose={() => setDeleting(false)}
+          onConfirm={() => remove.mutate()}
+          pending={remove.isPending}
+          title="删除这个空文件夹？"
+          confirmLabel="删除"
+        />
+        {files.length === 0 ? (
+          <EmptyState title="暂无文件" />
         ) : (
           <div className="grid grid-cols-2 gap-3">
             {files.map((item, index) => {
               const loaded = index < previewTargets.length ? fileQueries[index]?.data : undefined;
               const preview = loaded?.content_md.trim()
-                ? stripMarkdownPreview(loaded.content_md, 160)
+                ? stripMarkdownPreview(memoryBody(loaded.content_md), 160)
                 : "";
               return (
                 <button
@@ -224,7 +429,6 @@ const MemoryFolderView = ({
                   <div className="mt-1 shrink-0 text-[11px] text-muted-foreground">
                     更新于 {timeAgo(item.updated_at)}
                   </div>
-                  <div className="my-2.5 shrink-0 border-t border-border" />
                   <p className="mask-fade-b min-h-0 flex-1 overflow-hidden text-[12px] leading-[18px] whitespace-pre-line text-foreground/75">
                     {preview || "…"}
                   </p>
@@ -240,11 +444,19 @@ const MemoryFolderView = ({
 
 export const MemoriesPage = () => {
   const [params, setParams] = useSearchParams();
-  const path = params.get("path");
+  const requestedPath = params.get("path");
+  const path =
+    requestedPath === "MEMORY.md" || requestedPath?.startsWith("instructions/")
+      ? null
+      : requestedPath;
+  const bootstrap = useBootstrap();
+  const { careMember } = useCare();
+  const title = `我对${careMember?.display_name ?? bootstrap.data?.me.display_name ?? "你"}的了解`;
   const folderParam = params.get("folder");
   const fromFolder = params.get("from");
 
-  const [editing, setEditing] = useState(false);
+  const [editVersion, setEditVersion] = useState<number | null>(null);
+  const editing = editVersion !== null;
   const [content, setContent] = useState("");
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [conflictOpen, setConflictOpen] = useState(false);
@@ -264,11 +476,11 @@ export const MemoriesPage = () => {
     enabled: Boolean(path),
   });
   const file = fileQuery.data;
-  const dirty = Boolean(file && content !== file.content_md);
-  const protectedFile = Boolean(path && PROTECTED_PATHS.has(path));
+  const dirty = Boolean(file && content !== memoryBody(file.content_md));
+  const protectedFile = path === PROFILE_PATH;
 
   useEffect(() => {
-    setEditing(false);
+    setEditVersion(null);
     setHistoryOpen(false);
     setDeleteOpen(false);
     setConflictOpen(false);
@@ -276,7 +488,7 @@ export const MemoriesPage = () => {
   }, [path, viewMemberId]);
 
   useEffect(() => {
-    if (file && !editing) setContent(file.content_md);
+    if (file && !editing) setContent(memoryBody(file.content_md));
   }, [file, editing]);
 
   const navigateHome = () => setParams({}, { replace: false });
@@ -287,7 +499,7 @@ export const MemoriesPage = () => {
   };
 
   const backTargetFolder =
-    fromFolder || (file && file.folder && file.path !== CORE_PATH ? file.folder : "");
+    fromFolder || (file && file.folder && file.path !== PROFILE_PATH ? file.folder : "");
 
   const navigateBackFromFile = () => {
     if (backTargetFolder) {
@@ -300,13 +512,14 @@ export const MemoriesPage = () => {
   const save = useMutation({
     mutationFn: () => {
       if (!file) throw new Error("文件尚未载入");
-      return api.saveMemory(file.path, content, file.version);
+      if (editVersion === null) throw new Error("未开始编辑");
+      return api.saveMemory(file.path, content, editVersion);
     },
     onSuccess: async (result) => {
       if (path) {
         queryClient.setQueryData<MemoryFile>(scopedKey("memory", viewMemberId, path), result.file);
       }
-      setEditing(false);
+      setEditVersion(null);
       await queryClient.invalidateQueries({ queryKey: scopedKey("memories", viewMemberId) });
       toast("记忆已保存", "success");
     },
@@ -354,6 +567,7 @@ export const MemoriesPage = () => {
     const activeFolder = folders.find((f) => f.name === folderParam);
     return (
       <MemoryFolderView
+        key={viewMemberId + ":" + folderParam}
         folderName={folderParam}
         folder={activeFolder}
         viewMemberId={viewMemberId}
@@ -368,7 +582,8 @@ export const MemoriesPage = () => {
       <MemoryHomeView
         folders={folders}
         treePending={tree.isPending}
-        viewMemberId={viewMemberId}
+        key={viewMemberId}
+        title={title}
         onOpenFile={(nextPath) => navigateFile(nextPath)}
         onOpenFolder={(name) => navigateFolder(name)}
       />
@@ -391,8 +606,8 @@ export const MemoriesPage = () => {
                     variant="secondary"
                     size="sm"
                     onClick={() => {
-                      setEditing(false);
-                      setContent(file.content_md);
+                      setEditVersion(null);
+                      setContent(memoryBody(file.content_md));
                     }}
                   >
                     <X size={13} /> 取消
@@ -414,7 +629,7 @@ export const MemoriesPage = () => {
                     </CircleIconButton>
                   )}
                   {!isCareView && (
-                    <CircleIconButton label="编辑记忆" onClick={() => setEditing(true)}>
+                    <CircleIconButton label="编辑记忆" onClick={() => setEditVersion(file.version)}>
                       <PenLine size={15} />
                     </CircleIconButton>
                   )}
@@ -451,9 +666,9 @@ export const MemoriesPage = () => {
         )}
 
         {file && (
-          <div className="rounded-[24px] bg-white/85 p-5 shadow-lg">
+          <div className="today-card p-5 wrap-anywhere">
             <h1 className="text-[18px] leading-7 font-medium text-heading">
-              {file.title || shortPath(file.path)}
+              {protectedFile ? title : file.title || shortPath(file.path)}
             </h1>
             <div className="mt-1 text-[11px] text-muted-foreground">
               {file.path} · v{file.version} · {timeAgo(file.updated_at)}
@@ -468,19 +683,18 @@ export const MemoriesPage = () => {
               <span>被 {file.references.length} 次运行引用</span>
             </div>
 
-            <div className="my-4 border-t border-border" />
-
             {editing ? (
               <Textarea
+                aria-label="记忆内容"
                 value={content}
                 spellCheck={false}
-                className="min-h-[45vh] resize-y rounded-2xl bg-muted px-4 py-3 font-mono text-sm leading-6 focus-visible:bg-white"
+                className="mt-4 min-h-[45vh] resize-y border-0 bg-transparent p-0 font-mono text-sm leading-6 shadow-none"
                 onChange={(event) => setContent(event.target.value)}
               />
             ) : (
-              <article className="min-h-32">
-                {file.content_md.trim() ? (
-                  <Markdown content={file.content_md} />
+              <article className="mt-4 min-h-32">
+                {memoryBody(file.content_md) ? (
+                  <Markdown content={memoryBody(file.content_md)} />
                 ) : (
                   <p className="text-sm text-muted-foreground">空</p>
                 )}
@@ -546,7 +760,7 @@ export const MemoriesPage = () => {
               variant="brand"
               onClick={() => {
                 setConflictOpen(false);
-                setEditing(false);
+                setEditVersion(null);
               }}
             >
               载入最新版本

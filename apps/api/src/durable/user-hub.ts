@@ -50,6 +50,7 @@ import type {
   MessageLineage,
   ModelTier,
   NotificationPreferences,
+  OnboardingCompleteRequest,
   OutboxMessage,
   PushSubscribeRequest,
   ProfileSettings,
@@ -131,18 +132,23 @@ import {
   upsertDiary,
 } from "./repos/daily";
 import {
+  createMemoryFolder,
+  deleteMemoryFolder,
   deleteMemoryFile,
   getMemoryFile,
   getMemoryRow,
   getMemoryTree,
   INSTRUCTIONS_PATH,
+  hasPersonalMemory,
+  isProtectedMemory,
+  PROFILE_PATH,
   latestRevisionTimestampForRun,
   listMemoryFiles,
   MEMORY_INDEX_PATH,
   memoryRevisionsForRun,
   recordMemoryReference,
   saveMemoryFileByUser,
-  writeMemoryFileByAgent,
+  writeMemoryFile,
 } from "./repos/memory";
 import {
   appendOutboxMessageIdempotent,
@@ -204,6 +210,7 @@ import { isFtsVirtual, migrate, seedDatabase } from "./schema";
 
 import { IMAGE_KEY_PATTERN } from "../services/media";
 import type { SessionPayload } from "../lib/session";
+import type { SqliteExecutor } from "./sqlite";
 import { getRegistry } from "./household-registry";
 
 type SocketSession = SessionPayload & { careId?: string };
@@ -272,6 +279,23 @@ export class UserHub extends DurableObject<Env> {
 
   private readonly now = (): number => Date.now() + this.clockOffsetMs;
 
+  private async syncDisplayName(): Promise<void> {
+    const { previous, name } = await this.db.transaction(async (tx) => ({
+      previous: await getSetting(tx, "onboarding_previous_name"),
+      name: await getSetting(tx, "user_display_name"),
+    }));
+    const displayName = await getRegistry(this.env).displayNameForHub(
+      this.ctx.id.toString(),
+      previous && name ? { previous, name } : undefined,
+    );
+    if (!displayName) return;
+    await this.db.transaction(async (tx) => {
+      if (name !== (await getSetting(tx, "user_display_name"))) return;
+      if (previous) await deleteSetting(tx, "onboarding_previous_name");
+      if (displayName !== name) await setSetting(tx, "user_display_name", displayName, this.now());
+    });
+  }
+
   private async syncMemberBudget() {
     const [memberLimit, budget, current] = await Promise.all([
       getRegistry(this.env).dailyTokenLimitForHub(this.ctx.id.toString()),
@@ -320,6 +344,7 @@ export class UserHub extends DurableObject<Env> {
       this.allowExternalTools = await getRegistry(this.env).externalToolsEnabled(
         this.ctx.id.toString(),
       );
+      await this.syncDisplayName();
       await this.syncMemberBudget();
       this.models = createRuntimeModels(async () => (await runtimeModel(this.env)).modelEnv);
       this.guard = new ModelGuard(this.db, {
@@ -447,8 +472,8 @@ export class UserHub extends DurableObject<Env> {
     return this.env.TIMEZONE?.trim() || "Asia/Shanghai";
   }
 
-  private async nextBriefingAt(from: number): Promise<number> {
-    const companion = await getCompanion(this.db);
+  private async nextBriefingAt(from: number, db: SqliteExecutor = this.db): Promise<number> {
+    const companion = await getCompanion(db);
     const [hour = "3", minute = "0"] = companion.briefing_time.split(":");
     return nextDailyAt(Number(hour), Number(minute), this.timezone, from);
   }
@@ -560,12 +585,72 @@ export class UserHub extends DurableObject<Env> {
   /* Bootstrap & companion                                            */
   /* ---------------------------------------------------------------- */
 
+  async refreshDisplayName() {
+    await this.ready;
+    await this.syncDisplayName();
+  }
+
+  private async needsOnboarding(db: SqliteExecutor, companion: Companion) {
+    return (
+      !companion.name.trim() &&
+      !(await getSetting(db, "onboarding_completed")) &&
+      !(await hasPersonalMemory(db))
+    );
+  }
+
+  async completeOnboarding(input: OnboardingCompleteRequest, currentName: string) {
+    await this.ready;
+    const now = this.now();
+    const welcome = await this.db.transaction(async (tx) => {
+      if (!(await this.needsOnboarding(tx, await getCompanion(tx)))) return null;
+      const { user_display_name: name = currentName, companion_name, ...preferences } = input;
+      const companion = await updateCompanion(tx, { ...preferences, name: companion_name }, now);
+      await setSetting(tx, "user_display_name", name, now);
+      // Keep the registry rename replayable until the other Durable Object acknowledges it.
+      if (name !== currentName) await setSetting(tx, "onboarding_previous_name", currentName, now);
+      await setSetting(tx, "onboarding_completed", 1, now);
+      await setSetting(tx, "next_dreaming_at", await this.nextBriefingAt(now, tx), now);
+      const focus = companion.focus_areas.join("、");
+      const profile = focus
+        ? `我记得${name}最近在关注${focus}。`
+        : `我和${name}刚认识。我会慢慢了解你。`;
+      await writeMemoryFile(tx, { path: PROFILE_PATH, content_md: profile }, "system", null, now);
+      const text = `${name}，你好，我是${companion.name}。${focus ? `你提到的「${focus}」，我记下了。` : "很高兴认识你。"}想聊的时候，我就在这里。`;
+      return appendOutboxMessageIdempotent(
+        tx,
+        {
+          targetChannel: "chat",
+          parts: [{ type: "text", text }],
+          notified: true,
+          runAnswerId: "onboarding:welcome",
+          lineage: {
+            turn_id: newId("turn"),
+            trigger_type: "user_message",
+            trigger_source: "onboarding",
+            origin_message_id: null,
+            is_final: true,
+          },
+        },
+        now,
+      );
+    });
+    await this.syncDisplayName();
+    await this.syncAlarm();
+    if (
+      welcome?.inserted &&
+      (await this.broadcast({ type: "outbox.message", message: welcome.message }))
+    ) {
+      await markOutboxSent(this.db, [welcome.message.id]);
+    }
+  }
+
   async bootstrap(): Promise<Pick<Bootstrap, "companion" | "needs_onboarding" | "server_time">> {
     await this.ready;
+    if (await getSetting(this.db, "onboarding_previous_name")) await this.syncDisplayName();
     const companion = await getCompanion(this.db);
     return {
       companion,
-      needs_onboarding: companion.name.trim().length === 0,
+      needs_onboarding: await this.needsOnboarding(this.db, companion),
       server_time: toIso(this.now())!,
     };
   }
@@ -1542,6 +1627,16 @@ export class UserHub extends DurableObject<Env> {
     return getMemoryTree(this.db);
   }
 
+  async createFolder(name: string) {
+    await this.ready;
+    return this.db.transaction((tx) => createMemoryFolder(tx, name, this.now()));
+  }
+
+  async deleteFolder(name: string) {
+    await this.ready;
+    return this.db.transaction((tx) => deleteMemoryFolder(tx, name));
+  }
+
   async memoryFile(path: string): Promise<MemoryFile | null> {
     await this.ready;
     const safePath = safeMemoryPath(path);
@@ -1553,10 +1648,12 @@ export class UserHub extends DurableObject<Env> {
   ): Promise<{ ok: true; file: MemoryFile } | { ok: false; conflict: MemoryFile }> {
     await this.ready;
     const path = safeMemoryPath(input.path);
-    const result = await saveMemoryFileByUser(
-      this.db,
-      { path, contentMd: input.content_md, expectedVersion: input.expected_version },
-      this.now(),
+    const result = await this.db.transaction((tx) =>
+      saveMemoryFileByUser(
+        tx,
+        { path, contentMd: input.content_md, expectedVersion: input.expected_version },
+        this.now(),
+      ),
     );
     return "conflict" in result
       ? { ok: false, conflict: result.conflict }
@@ -1566,7 +1663,7 @@ export class UserHub extends DurableObject<Env> {
   async removeMemory(path: string): Promise<boolean> {
     await this.ready;
     const safePath = safeMemoryPath(path);
-    if (safePath === MEMORY_INDEX_PATH || safePath === INSTRUCTIONS_PATH) {
+    if (isProtectedMemory(safePath)) {
       throw new ApiError(400, "PROTECTED_FILE", "核心记忆文件不能删除，可以编辑");
     }
     return (
@@ -1755,6 +1852,7 @@ export class UserHub extends DurableObject<Env> {
         newAtoms,
         taskConclusions,
         memoryFiles,
+        userDisplayName: await getSetting(this.db, "user_display_name"),
         watermarkLabel: watermark > 0 ? toIso(watermark) : null,
         timezone: this.timezone,
         now,
@@ -2220,6 +2318,7 @@ export class UserHub extends DurableObject<Env> {
         await recordMemoryReference(this.db, INSTRUCTIONS_PATH, sessionId, now);
         await recordMemoryReference(this.db, MEMORY_INDEX_PATH, sessionId, now);
         return {
+          userDisplayName: await getSetting(this.db, "user_display_name"),
           instructions: instructionsRow?.content_md ?? "",
           memoryIndex: memoryIndexRow?.content_md ?? "",
         };
@@ -2281,7 +2380,7 @@ export class UserHub extends DurableObject<Env> {
             expected_version: null,
           };
         }
-        return writeMemoryFileByAgent(
+        return writeMemoryFile(
           this.db,
           {
             path: safe,

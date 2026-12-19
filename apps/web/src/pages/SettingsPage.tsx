@@ -17,8 +17,6 @@ import {
   LogOut,
   Plus,
   Sparkles,
-  Sun,
-  Telescope,
   User,
   Users,
   X,
@@ -29,7 +27,6 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { RadioChipGroup } from "@/components/ui/radio-group";
 import { Switch } from "@/components/ui/switch";
-import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "../components/toast";
 import { ConfirmDialog, Field, Modal, Spinner } from "../components/ui";
 import { api, setCareMemberId } from "../lib/api";
@@ -44,15 +41,12 @@ import {
 import { clearPendingHandoff } from "../lib/handoff";
 import { useShellActions } from "../lib/shell-actions";
 import { cn } from "../lib/utils";
-import { InspectorPage } from "./InspectorPage";
 
 const SECTION_TITLE: Record<SettingsSection, string> = {
   account: "账号与安全",
   household: "家庭成员",
   companion: "助手资料",
-  briefing: "每日简报",
   model: "模型与预算",
-  inspector: "透明视界",
   shortcuts: "快捷键",
 };
 
@@ -84,21 +78,14 @@ const MEMBER_STATUS_META: Record<Member["status"], { label: string; dot: string;
   disabled: { label: "已停用", dot: "bg-muted-foreground/45", text: "text-muted-foreground" },
 };
 
-const DELEGATED_SECTIONS = new Set<SettingsSection>([
-  "companion",
-  "briefing",
-  "model",
-  "inspector",
-]);
+const DELEGATED_SECTIONS = new Set<SettingsSection>(["companion", "model"]);
 
 const parseSection = (raw: string | null): SettingsSection | null => {
   switch (raw) {
     case "account":
     case "household":
     case "companion":
-    case "briefing":
     case "model":
-    case "inspector":
     case "shortcuts":
       return raw;
     default:
@@ -213,15 +200,6 @@ export const SettingsPage = () => {
     queryFn: api.profileSettings,
     enabled: Boolean(isAdmin),
   });
-  const briefingsQuery = useQuery({
-    queryKey: scopedKey("briefings", viewMemberId),
-    queryFn: api.briefings,
-  });
-  const inspectorSummary = useQuery({
-    queryKey: scopedKey("inspector", viewMemberId),
-    queryFn: () => api.inspector(20),
-    enabled: Boolean(isAdmin),
-  });
   const membersQuery = useQuery({
     queryKey: ["household", "members"],
     queryFn: api.listMembers,
@@ -232,9 +210,6 @@ export const SettingsPage = () => {
   const [quietDraft, setQuietDraft] = useState(companion?.quiet_mode ?? true);
   const [focusAreasDraft, setFocusAreasDraft] = useState<string[]>(companion?.focus_areas ?? []);
   const [focusInput, setFocusInput] = useState("");
-
-  const [briefingTimeDraft, setBriefingTimeDraft] = useState(companion?.briefing_time ?? "07:30");
-  const [prefDraft, setPrefDraft] = useState("");
 
   const [modelTier, setModelTier] = useState<ModelTier | null>(null);
   const [costTier, setCostTier] = useState<CostTier | null>(null);
@@ -261,14 +236,7 @@ export const SettingsPage = () => {
     setNameDraft(companion.name);
     setQuietDraft(companion.quiet_mode);
     setFocusAreasDraft(companion.focus_areas);
-    setBriefingTimeDraft(companion.briefing_time);
   }, [companion]);
-
-  useEffect(() => {
-    if (briefingsQuery.data) {
-      setPrefDraft(briefingsQuery.data.preference);
-    }
-  }, [briefingsQuery.data]);
 
   useEffect(() => {
     if (profileQuery.data) {
@@ -286,21 +254,6 @@ export const SettingsPage = () => {
       }),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["bootstrap", viewScope] });
-      toast("已保存", "success");
-    },
-    onError: (error) => toast(error instanceof Error ? error.message : "保存失败", "error"),
-  });
-
-  const saveBriefing = useMutation({
-    mutationFn: async () => {
-      await api.updateCompanion({ briefing_time: briefingTimeDraft });
-      await api.updateBriefingPreference(prefDraft.trim());
-    },
-    onSuccess: async () => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["bootstrap", viewScope] }),
-        queryClient.invalidateQueries({ queryKey: scopedKey("briefings", viewMemberId) }),
-      ]);
       toast("已保存", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "保存失败", "error"),
@@ -483,17 +436,7 @@ export const SettingsPage = () => {
     COST_TIERS,
   )}`;
 
-  const inspectorBadge = inspectorSummary.data
-    ? inspectorSummary.data.stats.pending_approvals > 0
-      ? `${inspectorSummary.data.stats.pending_approvals} 待确认`
-      : inspectorSummary.data.stats.active_tasks > 0
-        ? `${inspectorSummary.data.stats.active_tasks} 运行中`
-        : "正常"
-    : undefined;
-
   const members = membersQuery.data?.members ?? selfBootstrap.data?.members ?? [];
-  const showSystemGroup =
-    allowedSections.includes("inspector") || allowedSections.includes("shortcuts");
 
   const headerTitle = section
     ? isCareView && careMember && DELEGATED_SECTIONS.has(section)
@@ -544,12 +487,6 @@ export const SettingsPage = () => {
                   value={companionName}
                   onClick={() => openSection("companion")}
                 />
-                <SettingsRowButton
-                  icon={<Sun size={17} />}
-                  label="每日简报"
-                  value={companion?.briefing_time ?? "07:30"}
-                  onClick={() => openSection("briefing")}
-                />
                 {allowedSections.includes("model") && (
                   <SettingsRowButton
                     icon={<Cpu size={17} />}
@@ -561,25 +498,15 @@ export const SettingsPage = () => {
               </div>
             </section>
 
-            {showSystemGroup && (
+            {allowedSections.includes("shortcuts") && (
               <section>
                 <h2 className="mb-2 pl-2 text-[12px] font-medium text-muted-foreground">系统</h2>
                 <div className="divide-y divide-border overflow-hidden rounded-[20px] bg-white shadow-soft">
-                  {allowedSections.includes("inspector") && (
-                    <SettingsRowButton
-                      icon={<Telescope size={17} />}
-                      label="透明视界"
-                      value={inspectorBadge}
-                      onClick={() => openSection("inspector")}
-                    />
-                  )}
-                  {allowedSections.includes("shortcuts") && (
-                    <SettingsRowButton
-                      icon={<Keyboard size={17} />}
-                      label="快捷键"
-                      onClick={() => openSection("shortcuts")}
-                    />
-                  )}
+                  <SettingsRowButton
+                    icon={<Keyboard size={17} />}
+                    label="快捷键"
+                    onClick={() => openSection("shortcuts")}
+                  />
                 </div>
               </section>
             )}
@@ -839,44 +766,6 @@ export const SettingsPage = () => {
           </div>
         )}
 
-        {section === "briefing" && (
-          <div className="space-y-4">
-            <section className="divide-y divide-border overflow-hidden rounded-[20px] bg-white shadow-soft">
-              <label className="flex items-center justify-between gap-4 px-4 py-3.5">
-                <span className="shrink-0 text-[14px] text-heading">推送时间</span>
-                <Input
-                  type="time"
-                  value={briefingTimeDraft}
-                  className="h-8 w-auto border-0 bg-transparent px-0 text-right shadow-none focus-visible:bg-transparent focus-visible:ring-0"
-                  onChange={(event) => setBriefingTimeDraft(event.target.value)}
-                />
-              </label>
-
-              <div className="px-4 py-3.5">
-                <div className="mb-2 text-[14px] text-heading">内容偏好</div>
-                <Textarea
-                  rows={4}
-                  value={prefDraft}
-                  placeholder="例如：只保留最重要的两三件事，不要堆长清单。"
-                  className="min-h-28 resize-y bg-muted"
-                  onChange={(event) => setPrefDraft(event.target.value)}
-                />
-              </div>
-            </section>
-
-            <div className="flex justify-end">
-              <Button
-                variant="brand"
-                className="rounded-full px-5"
-                disabled={saveBriefing.isPending}
-                onClick={() => saveBriefing.mutate()}
-              >
-                {saveBriefing.isPending ? <Spinner /> : null} 保存
-              </Button>
-            </div>
-          </div>
-        )}
-
         {section === "model" && isAdmin && (
           <div className="space-y-4">
             <section className="divide-y divide-border overflow-hidden rounded-[20px] bg-white shadow-soft">
@@ -914,8 +803,6 @@ export const SettingsPage = () => {
             </div>
           </div>
         )}
-
-        {section === "inspector" && isAdmin && <InspectorPage embedded />}
 
         {section === "shortcuts" && <ShortcutsList />}
       </div>

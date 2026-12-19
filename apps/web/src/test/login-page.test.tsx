@@ -101,6 +101,7 @@ describe("LoginPage", () => {
       if (path === "/api/auth/config") {
         return jsonResponse({
           auth_mode: "passcode",
+          has_session_cookie: false,
           household_name: "拾光",
         } satisfies AuthConfig);
       }
@@ -124,6 +125,7 @@ describe("LoginPage", () => {
       expect(container.querySelector("#passcode")).toBeTruthy();
     });
 
+    expect(fetchMock.mock.calls.map(([url]) => url)).not.toContain("/api/bootstrap");
     const input = container.querySelector<HTMLInputElement>("#passcode")!;
     await setInputValue(input, "shiguang");
     const form = container.querySelector("form")!;

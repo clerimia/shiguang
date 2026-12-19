@@ -58,7 +58,7 @@ export const App = () => (
       <Route path="/diaries/:date" element={<DiaryDetailPage />} />
       <Route path="/memories" element={<MemoriesPage />} />
       <Route path="/settings" element={<SettingsPage />} />
-      <Route path="/inspector" element={<Navigate to="/settings?section=inspector" replace />} />
+      <Route path="/inspector" element={<Navigate to="/settings" replace />} />
     </Route>
     <Route path="*" element={<Navigate to="/" replace />} />
   </Routes>

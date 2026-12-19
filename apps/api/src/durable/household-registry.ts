@@ -171,6 +171,24 @@ export class HouseholdRegistry extends DurableObject<Env> {
     return row?.daily_token_limit;
   }
 
+  async displayNameForHub(hubId: string, rename?: { previous: string; name: string }) {
+    return this.db.transaction(async (tx) => {
+      const rows = await tx.all<MemberRow>(`SELECT * FROM members WHERE status = 'active'`);
+      const row = rows.find(({ id }) => this.env.USER_HUB.idFromName(id).toString() === hubId);
+      if (!row) return undefined;
+      if (rename && row.display_name === rename.previous) {
+        await tx.run(
+          "UPDATE members SET display_name=?, updated_at=? WHERE id=?",
+          rename.name,
+          Date.now(),
+          row.id,
+        );
+        row.display_name = rename.name;
+      }
+      return row.display_name;
+    });
+  }
+
   async listMembers() {
     return (await this.db.all<MemberRow>(`SELECT * FROM members ORDER BY created_at, rowid`)).map(
       publicMember,

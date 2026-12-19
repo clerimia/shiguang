@@ -35,7 +35,6 @@ export const LoginPage = () => {
 
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const bootstrap = useSelfBootstrap();
 
   const authConfig = useQuery({
     queryKey: ["auth-config"],
@@ -43,6 +42,9 @@ export const LoginPage = () => {
     retry: 1,
     staleTime: 60_000,
   });
+  const bootstrap = useSelfBootstrap(
+    Boolean(authConfig.data && authConfig.data.has_session_cookie !== false),
+  );
 
   useEffect(() => {
     setCareMemberId(null);

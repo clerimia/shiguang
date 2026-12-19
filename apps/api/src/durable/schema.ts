@@ -551,6 +551,11 @@ const MIGRATIONS: Migration[] = [
       WHERE t.requests_json IS NOT NULL AND r.type = 'text'`);
     await db.exec(`UPDATE run_traces SET requests_json = NULL WHERE requests_json IS NOT NULL`);
   },
+  async (db) => {
+    await db.exec(`CREATE TABLE IF NOT EXISTS memory_folders (
+      name TEXT PRIMARY KEY, created_at INTEGER NOT NULL
+    )`);
+  },
 ];
 
 export const migrate = async (db: SqliteExecutor): Promise<void> => {

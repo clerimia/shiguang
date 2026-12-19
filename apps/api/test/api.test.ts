@@ -914,7 +914,7 @@ describe("outbox idempotency", () => {
 });
 
 describe("schema migration", () => {
-  it("upgrades a v1 database to v7 with pi-durable columns and drops retired tables", async () => {
+  it("upgrades a v1 database to v8 with pi-durable columns and drops retired tables", async () => {
     const typedEnv = env as unknown as Env;
     const stub = typedEnv.USER_HUB.get(typedEnv.USER_HUB.idFromName("legacy-v1"));
 
@@ -924,6 +924,7 @@ describe("schema migration", () => {
       const now = Date.now();
 
       for (const table of [
+        "memory_folders",
         "session_messages",
         "sessions",
         "outbox",
@@ -1065,7 +1066,7 @@ describe("schema migration", () => {
     expect(outcome.session?.source).toBe("routine_schedule");
     expect(outcome.session?.trigger_type).toBe("system");
     expect(outcome.session?.conversation_id).toBeNull();
-    expect(outcome.versions).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(outcome.versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
     expect(outcome.remainingLegacyTables).toEqual([]);
     expect(outcome.approvalsCols).toEqual(
       expect.arrayContaining(["tool_task_id", "edited_params_json", "execution_result_json"]),

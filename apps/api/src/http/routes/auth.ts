@@ -1,10 +1,11 @@
 import { Hono, type Context } from "hono";
-import { deleteCookie } from "hono/cookie";
+import { deleteCookie, getCookie } from "hono/cookie";
 import {
   companionUpdateSchema,
   emailStartSchema,
   emailVerifySchema,
   loginSchema,
+  onboardingCompleteSchema,
   type AuthConfig,
   type Bootstrap,
   type LoginResponse,
@@ -23,6 +24,7 @@ export const authRoutes = new Hono<AppEnv>();
 authRoutes.get("/api/auth/config", (c) =>
   c.json({
     auth_mode: authMode(c.env),
+    has_session_cookie: Boolean(getCookie(c, SESSION_COOKIE)),
     household_name: c.env.HOUSEHOLD_NAME ?? "拾光",
   } satisfies AuthConfig),
 );
@@ -95,6 +97,12 @@ authRoutes.get("/api/bootstrap", async (c) => {
     ...(members ? { members } : {}),
     ...(careAdminName ? { care_admin_name: careAdminName } : {}),
   } satisfies Bootstrap);
+});
+
+authRoutes.post("/api/onboarding/complete", async (c) => {
+  const input = await readJson(c, onboardingCompleteSchema);
+  await getHub(c.env, c.var.caller.id).completeOnboarding(input, c.var.caller.display_name);
+  return c.json({ ok: true });
 });
 
 authRoutes.get("/api/companion", async (c) =>

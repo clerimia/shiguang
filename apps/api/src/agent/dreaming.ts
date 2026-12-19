@@ -3,6 +3,7 @@ import { localDateKey } from "../lib/time";
 import { truncate } from "../lib/text";
 
 export interface DreamingPromptInput {
+  userDisplayName?: string | null;
   newAtoms: CorridorAtom[];
   taskConclusions: Array<{ sessionId: string; title: string; text: string }>;
   memoryFiles: MemoryFileSummary[];
@@ -98,12 +99,13 @@ ${atomsSection}
 2. 近期后台任务结论：
 ${tasksSection}
 
-3. 现有长期记忆文件列表（写或删任何已存在的文件前，必须先调用 memory_read 读取最新版以获取版本基线；禁止修改 instructions/ 下的行为准则，禁止删除 MEMORY.md）：
+3. 现有长期记忆文件列表（写或删任何已存在的文件前，必须先调用 memory_read 读取最新版以获取版本基线；禁止修改 instructions/ 下的行为准则，禁止删除 MEMORY.md 和 PROFILE.md）：
 ${filesSection}
 
 整理步骤建议：
 - 先用 memory_list / memory_read 阅读需要核对或合并的现有记忆文件（以及 MEMORY.md 总目录）；
 - 用 memory_write 增量沉淀长期有效的偏好、关系、项目与结论（写分卷文件时请同步维护 MEMORY.md 索引）；用 memory_delete 清理明确过时或合并后的冗余文件；
+- MEMORY.md 只维护内部索引和长期摘要。仅当出现新的可靠事实时，先读 PROFILE.md，再以我的第一人称温和增补「我对${input.userDisplayName ?? "你"}的了解」正文，保留用户的修订。只写背景、当前关注与偏好习惯，不重复标题，严禁写成机器日志；
 - 若有值得用户清晨一眼看到的今日重点，可调用 publish_briefing 发布晨间简报；
 - 最后必须调用 report_result 结束（summary 必填概括本次整理结果；除非确需主动提醒，通常不填 user_facing_message 保持夜间安静）。`;
 };

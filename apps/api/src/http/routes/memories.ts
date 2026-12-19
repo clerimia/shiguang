@@ -1,8 +1,12 @@
 import { Hono } from "hono";
-import { memorySaveSchema } from "@shiguang/shared";
+import {
+  memorySaveSchema,
+  memoryFolderNameSchema,
+  memoryFolderCreateSchema,
+} from "@shiguang/shared";
 import { z } from "zod";
 import { getHub } from "../../durable/user-hub";
-import { badRequest, notFound } from "../../lib/errors";
+import { badRequest, conflict, notFound } from "../../lib/errors";
 import type { AppEnv } from "../types";
 import { readJson, readQuery } from "../validate";
 
@@ -13,6 +17,21 @@ export const memoryRoutes = new Hono<AppEnv>();
 memoryRoutes.get("/api/memories", async (c) => {
   const tree = await getHub(c.env, c.var.targetHubId).memoryTree();
   return c.json(tree);
+});
+
+memoryRoutes.post("/api/memories/folders", async (c) => {
+  const { name } = await readJson(c, memoryFolderCreateSchema);
+  if (!(await getHub(c.env, c.var.targetHubId).createFolder(name))) throw conflict("文件夹已存在");
+  return c.json({ ok: true }, 201);
+});
+
+memoryRoutes.delete("/api/memories/folders/:name", async (c) => {
+  const parsed = memoryFolderNameSchema.safeParse(c.req.param("name"));
+  if (!parsed.success) throw badRequest("文件夹名称不可用");
+  const result = await getHub(c.env, c.var.targetHubId).deleteFolder(parsed.data);
+  if (result === "nonempty") throw conflict("只能删除空文件夹");
+  if (result === "missing") throw notFound("文件夹不存在");
+  return c.json({ ok: true });
 });
 
 memoryRoutes.get("/api/memories/file", async (c) => {
