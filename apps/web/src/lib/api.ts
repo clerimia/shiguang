@@ -9,6 +9,10 @@ import type {
   Companion,
   CompanionDiary,
   CompanionUpdate,
+  ConnectionTestResponse,
+  ConnectorTest,
+  ConnectorsConfig,
+  ConnectorsConfigUpdate,
   CorridorAtom,
   CorridorListResponse,
   CorridorThread,
@@ -26,6 +30,9 @@ import type {
   MembersResponse,
   MemoryFile,
   MemoryTree,
+  ModelConfig,
+  ModelConfigUpdate,
+  ModelTestResponse,
   OutboxMessage,
   ProfileSettings,
   ProfileSettingsResponse,
@@ -34,6 +41,7 @@ import type {
   RoutineDetail,
   RoutineSetupSession,
   RoutineUpdateRequest,
+  SettingsUsage,
   Task,
   TaskDetail,
   TaskReplyRequest,
@@ -64,7 +72,8 @@ const MEMBER_HUB_PATH_PATTERN =
 
 const pathWithoutQuery = (path: string): string => path.split("?")[0] ?? path;
 
-export const isMemberHubPath = (path: string): boolean => MEMBER_HUB_PATH_PATTERN.test(path);
+export const isMemberHubPath = (path: string): boolean =>
+  pathWithoutQuery(path) === "/api/settings/usage" || MEMBER_HUB_PATH_PATTERN.test(path);
 
 const isPublicAuthPath = (path: string): boolean => {
   const pathname = pathWithoutQuery(path);
@@ -162,6 +171,17 @@ const qs = (params: Record<string, string | number | undefined | null>): string 
 };
 
 export const api = {
+  modelConfig: () => request<ModelConfig>("/api/settings/model"),
+  updateModelConfig: (body: ModelConfigUpdate) =>
+    request<ModelConfig>("/api/settings/model", { method: "PUT", body }),
+  testModel: (body: ModelConfigUpdate = {}) =>
+    request<ModelTestResponse>("/api/settings/model/test", { method: "POST", body }),
+  connectorsConfig: () => request<ConnectorsConfig>("/api/settings/connectors"),
+  updateConnectorsConfig: (body: ConnectorsConfigUpdate) =>
+    request<ConnectorsConfig>("/api/settings/connectors", { method: "PUT", body }),
+  testConnector: (body: ConnectorTest) =>
+    request<ConnectionTestResponse>("/api/settings/connectors/test", { method: "POST", body }),
+  settingsUsage: () => request<SettingsUsage>("/api/settings/usage"),
   authConfig: () => request<AuthConfig>("/api/auth/config"),
   login: (passcode: string) =>
     request<LoginResponse>("/api/auth/login", {

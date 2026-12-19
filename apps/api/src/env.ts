@@ -30,6 +30,7 @@ export interface Env {
   LLM_MODEL_BALANCED?: string;
   LLM_MODEL_DEEP?: string;
   LLM_BASE_URL?: string;
+  DAILY_TOKEN_BUDGET?: string;
   RESEND_API_KEY?: string;
   TAVILY_API_KEY?: string;
 }

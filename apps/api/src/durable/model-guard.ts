@@ -36,6 +36,7 @@ const readState = async (db: SqliteExecutor): Promise<Outage> => {
 };
 
 interface GuardHost {
+  syncBudget?(): Promise<number | null>;
   now(): number;
   timezone: string;
   notify(id: string, text: string): Promise<void>;
@@ -67,6 +68,7 @@ export class ModelGuard {
   }
 
   async check(mainChat: boolean): Promise<void> {
+    await this.host.syncBudget?.();
     const now = this.host.now();
     const blocked = await this.db.transaction(async (tx) => {
       if ((await readState(tx)).since !== undefined) return "hold";
@@ -90,8 +92,9 @@ export class ModelGuard {
     if (message.stopReason === "aborted" || error === "daily_limit" || error === "hold") return;
     const held = await this.db.transaction(async (tx) => {
       const tokens = message.usage.totalTokens;
+      let traceId: string;
       if (typeof run === "string") {
-        await recordRunTrace(
+        traceId = await recordRunTrace(
           tx,
           {
             sessionId: "main",
@@ -104,11 +107,23 @@ export class ModelGuard {
           },
           now,
         );
-      } else if (
-        !(await accrueUsage(tx, run, tokens, localDayRange(this.host.timezone, now)[0], now))
-      ) {
-        return;
+      } else {
+        if (!(await accrueUsage(tx, run, tokens, localDayRange(this.host.timezone, now)[0], now)))
+          return;
+        traceId = run.id;
       }
+      // v7 moved request IDs to run_generation_requests. Keep only bounded
+      // numeric totals in the existing JSON column on each local-day trace.
+      await tx.run(
+        `UPDATE run_traces SET requests_json=json_object(
+        'input',COALESCE(json_extract(requests_json,'$.input'),0)+?,
+        'output',COALESCE(json_extract(requests_json,'$.output'),0)+?,
+        'calls',COALESCE(json_extract(requests_json,'$.calls')+1,steps_count))
+        WHERE id=?`,
+        message.usage.input + message.usage.cacheRead + message.usage.cacheWrite,
+        message.usage.output,
+        traceId,
+      );
       const state = await readState(tx);
       // Only a successful probe may clear a hold. Earlier requests can still be in flight.
       if (state.since !== undefined) return;
@@ -167,6 +182,7 @@ export class ModelGuard {
   }
 
   async probe(mode: "alarm" | "manual" = "alarm"): Promise<ModelProbeResponse["status"]> {
+    await this.host.syncBudget?.();
     const now = this.host.now();
     const claim = await this.db.transaction(async (tx) => {
       const state = await readState(tx);

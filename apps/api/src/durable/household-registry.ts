@@ -10,6 +10,7 @@ import {
 } from "@shiguang/shared";
 import type { Env } from "../env";
 import type { SqliteExecutor } from "./sqlite";
+import type { HouseholdConfig } from "../services/runtime-config";
 
 type MemberRow = Omit<
   Member,
@@ -31,6 +32,9 @@ const publicMember = ({ session_version: _version, ...row }: MemberRow): Member 
 });
 
 const migrate = async (db: SqliteExecutor) => {
+  await db.exec(`CREATE TABLE IF NOT EXISTS household_config (
+    key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL
+  )`);
   await db.exec(`CREATE TABLE IF NOT EXISTS members (
     id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL,
     role TEXT NOT NULL CHECK(role IN ('admin','member')),
@@ -51,11 +55,46 @@ const byId = (db: SqliteExecutor, id: string) =>
 
 export class HouseholdRegistry extends DurableObject<Env> {
   private readonly db: DurableObjectSqliteDatabase;
+  private readonly configCache = new Map<
+    keyof HouseholdConfig,
+    { value: string | null; expires: number }
+  >();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.db = new DurableObjectSqliteDatabase(ctx.storage);
     void ctx.blockConcurrencyWhile(() => migrate(this.db));
+  }
+
+  // Cache ciphertext only on the single writer, so even warm hubs see the next write.
+  async readConfig(key: keyof HouseholdConfig) {
+    const cached = this.configCache.get(key);
+    if (cached && cached.expires > Date.now()) return cached.value;
+    const row = await this.db.get<{ value_json: string }>(
+      "SELECT value_json FROM household_config WHERE key=?",
+      key,
+    );
+    const value = row?.value_json ?? null;
+    this.configCache.set(key, { value, expires: Date.now() + 5000 });
+    return value;
+  }
+
+  async writeConfig(
+    key: keyof HouseholdConfig,
+    previous: string | null,
+    config: HouseholdConfig[keyof HouseholdConfig],
+  ) {
+    const changed = await this.db.runCounted(
+      `INSERT INTO household_config(key,value_json,updated_at) VALUES(?,?,?)
+       ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at
+       WHERE household_config.value_json IS ?`,
+      key,
+      JSON.stringify(config),
+      Date.now(),
+      previous,
+    );
+    this.configCache.delete(key);
+    return changed > 0;
   }
 
   // The deployment configuration seeds the first administrator only. Changing
