@@ -1,184 +1,139 @@
-import type { Companion, CostTier, ModelTier } from "@shiguang/shared";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import type { Bootstrap } from "@shiguang/shared";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { RadioChipGroup } from "@/components/ui/radio-group";
 import { Switch } from "@/components/ui/switch";
 import { api } from "../lib/api";
-import { useSelfBootstrap } from "../lib/auth";
-import { scopedKey, useCare } from "../lib/care";
+import { scopedKey } from "../lib/care";
+import { useShellActions } from "../lib/shell-actions";
 import { useToast } from "./toast";
-import { Modal, Spinner } from "./ui";
+import { Field, Modal, Spinner } from "./ui";
 
-interface CompanionDialogProps {
-  open: boolean;
-  mode: "onboarding" | "settings";
-  companion: Companion | null;
-  onClose: () => void;
-  onLogout?: () => void;
-  logoutPending?: boolean;
-}
-
-const MODEL_TIERS: Array<{ value: ModelTier; label: string }> = [
-  { value: "fast", label: "快" },
-  { value: "balanced", label: "均衡" },
-  { value: "deep", label: "深" },
-];
-
-const COST_TIERS: Array<{ value: CostTier; label: string }> = [
-  { value: "economy", label: "省" },
-  { value: "standard", label: "标准" },
-  { value: "premium", label: "足" },
-];
-
-export const CompanionDialog = (props: CompanionDialogProps) =>
-  props.open ? <CompanionForm {...props} /> : null;
-
-const CompanionForm = ({
-  open,
-  mode,
-  companion,
+export const CompanionDialog = ({
+  bootstrap,
   onClose,
-  onLogout,
-  logoutPending,
-}: CompanionDialogProps) => {
-  const [name, setName] = useState(companion?.name ?? "");
-  const [briefingTime, setBriefingTime] = useState(companion?.briefing_time ?? "07:30");
-  const [quietMode, setQuietMode] = useState(companion?.quiet_mode ?? true);
+}: {
+  bootstrap: Bootstrap;
+  onClose: () => void;
+}) => {
+  const { me, companion } = bootstrap;
+  const [step, setStep] = useState(1);
+  const [user, setUser] = useState(me.display_name);
+  const [name, setName] = useState(companion.name.trim() || "拾光");
+  const [focus, setFocus] = useState("");
+  const [time, setTime] = useState(companion.briefing_time);
+  const [quiet, setQuiet] = useState(companion.quiet_mode);
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const shell = useShellActions();
   const { toast } = useToast();
-  const selfBootstrap = useSelfBootstrap();
-  const { viewMemberId, viewScope } = useCare();
-  const isAdmin = selfBootstrap.data?.me.role === "admin";
-  const onboarding = mode === "onboarding";
-
-  const profile = useQuery({
-    queryKey: scopedKey("profile", viewMemberId),
-    queryFn: api.profileSettings,
-    enabled: !onboarding && isAdmin,
-  });
-  const [modelTier, setModelTier] = useState<ModelTier | null>(null);
-  const [costTier, setCostTier] = useState<CostTier | null>(null);
-  useEffect(() => {
-    if (!profile.data) return;
-    setModelTier(profile.data.model_tier);
-    setCostTier(profile.data.cost_tier);
-  }, [profile.data]);
-
-  const mutation = useMutation({
-    mutationFn: async () => {
-      const updated = await api.updateCompanion({
-        name: name.trim(),
-        briefing_time: briefingTime,
-        quiet_mode: quietMode,
-      });
-      if (!onboarding && isAdmin) {
-        await api.updateProfileSettings({
-          model_tier: modelTier,
-          cost_tier: costTier,
-        });
-      }
-      return updated;
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["bootstrap", viewScope] });
-      void queryClient.invalidateQueries({ queryKey: scopedKey("profile", viewMemberId) });
-      toast(onboarding ? "助手已就位" : "已保存", "success");
+  const complete = useMutation({
+    mutationFn: (skipPreferences: boolean) =>
+      api.completeOnboarding({
+        user_display_name: user.trim(),
+        companion_name: name.trim(),
+        ...(focus.trim() ? { focus_areas: [focus.trim()] } : {}),
+        ...(skipPreferences ? {} : { briefing_time: time, quiet_mode: quiet }),
+      }),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["bootstrap", "self"] }),
+        ...["chat", "memories", "memory", "briefings"].map((key) =>
+          queryClient.invalidateQueries({ queryKey: scopedKey(key, me.id) }),
+        ),
+      ]);
+      if (!shell?.isDesktop) navigate("/chat", { replace: true });
       onClose();
     },
-    onError: (error) => toast(error instanceof Error ? error.message : "保存失败", "error"),
+    onError: (error) => toast(error.message, "error"),
   });
-
+  const skip = () => {
+    if (step === 2) {
+      setFocus("");
+      setStep(3);
+    } else complete.mutate(true);
+  };
   return (
     <Modal
-      open={open}
-      onClose={onClose}
-      title={onboarding ? "命名助手" : "设置"}
+      open
+      size="sm"
+      title={["初次见面", "最近在忙什么？", "每日简报"][step - 1]}
+      onClose={() => {
+        if (!complete.isPending) onClose();
+      }}
       footer={
-        <>
-          <Button variant="ghost" onClick={onClose}>
-            取消
-          </Button>
-          <Button
-            variant="brand"
-            disabled={!name.trim() || mutation.isPending}
-            onClick={() => mutation.mutate()}
-          >
-            {mutation.isPending ? <Spinner /> : null}
-            {onboarding ? "开始" : "保存"}
-          </Button>
-        </>
-      }
-    >
-      <div className="space-y-4">
-        <div className="divide-y divide-border overflow-hidden rounded-[16px] bg-white shadow-soft">
-          <label className="flex items-center justify-between gap-4 px-4 py-3">
-            <span className="shrink-0 text-[14px] text-heading">名字</span>
-            <Input
-              value={name}
-              maxLength={40}
-              autoFocus
-              placeholder="拾光"
-              className="h-8 max-w-48 border-0 bg-transparent px-0 text-right shadow-none focus-visible:bg-transparent focus-visible:ring-0"
-              onChange={(event) => setName(event.target.value)}
-            />
-          </label>
-
-          <label className="flex items-center justify-between gap-4 px-4 py-3">
-            <span className="shrink-0 text-[14px] text-heading">晨间简报</span>
-            <Input
-              type="time"
-              value={briefingTime}
-              className="h-8 w-auto border-0 bg-transparent px-0 text-right shadow-none focus-visible:bg-transparent focus-visible:ring-0"
-              onChange={(event) => setBriefingTime(event.target.value)}
-            />
-          </label>
-
-          <div className="flex items-center justify-between gap-4 px-4 py-3">
-            <label htmlFor="quiet-mode" className="text-[14px] text-heading">
-              默认保持安静
-            </label>
-            <Switch id="quiet-mode" checked={quietMode} onCheckedChange={setQuietMode} />
+        <div className="flex w-full items-center gap-2">
+          {step > 1 && (
+            <Button variant="ghost" disabled={complete.isPending} onClick={() => setStep(step - 1)}>
+              上一步
+            </Button>
+          )}
+          <div className="ml-auto flex gap-2">
+            {step > 1 && (
+              <Button variant="ghost" disabled={complete.isPending} onClick={skip}>
+                跳过
+              </Button>
+            )}
+            <Button
+              variant="brand"
+              disabled={complete.isPending || !user.trim() || !name.trim() || (step === 3 && !time)}
+              onClick={() => (step === 3 ? complete.mutate(false) : setStep(step + 1))}
+            >
+              {complete.isPending && <Spinner />}
+              {step === 3 ? "完成" : "下一步"}
+            </Button>
           </div>
         </div>
-
-        {!onboarding && isAdmin && (
-          <div className="divide-y divide-border overflow-hidden rounded-[16px] bg-white shadow-soft">
-            <div className="flex items-center justify-between gap-4 px-4 py-3">
-              <span className="shrink-0 text-[14px] text-heading">模型档</span>
-              <RadioChipGroup
-                aria-label="模型档"
-                defaultLabel="默认"
-                value={modelTier}
-                options={MODEL_TIERS}
-                onChange={(value) => setModelTier(value)}
-              />
-            </div>
-            <div className="flex items-center justify-between gap-4 px-4 py-3">
-              <span className="shrink-0 text-[14px] text-heading">成本档</span>
-              <RadioChipGroup
-                aria-label="成本档"
-                defaultLabel="默认"
-                value={costTier}
-                options={COST_TIERS}
-                onChange={(value) => setCostTier(value)}
-              />
-            </div>
-          </div>
-        )}
-
-        {!onboarding && onLogout && (
-          <button
-            type="button"
-            disabled={logoutPending}
-            onClick={onLogout}
-            className="w-full rounded-[16px] bg-white py-3 text-center text-[14px] font-medium text-destructive shadow-soft transition-colors hover:bg-white/80 disabled:opacity-45"
-          >
-            {logoutPending ? "正在退出…" : "退出登录"}
-          </button>
-        )}
-      </div>
+      }
+    >
+      {step === 1 && (
+        <>
+          <Field label="怎么称呼你">
+            <Input
+              aria-label="怎么称呼你"
+              maxLength={40}
+              value={user}
+              onChange={(event) => setUser(event.target.value)}
+            />
+          </Field>
+          <Field label="给助手起个名字">
+            <Input
+              aria-label="给助手起个名字"
+              maxLength={40}
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+            />
+          </Field>
+        </>
+      )}
+      {step === 2 && (
+        <Field label="希望我记住的事">
+          <Input
+            aria-label="希望我记住的事"
+            maxLength={40}
+            value={focus}
+            onChange={(event) => setFocus(event.target.value)}
+          />
+        </Field>
+      )}
+      {step === 3 && (
+        <>
+          <Field label="简报时间">
+            <Input
+              aria-label="简报时间"
+              type="time"
+              value={time}
+              onChange={(event) => setTime(event.target.value)}
+            />
+          </Field>
+          <label className="flex items-center justify-between py-2 text-sm">
+            安静模式
+            <Switch aria-label="安静模式" checked={quiet} onCheckedChange={setQuiet} />
+          </label>
+        </>
+      )}
     </Modal>
   );
 };

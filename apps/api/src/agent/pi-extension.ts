@@ -48,7 +48,7 @@ import type { ModelGuard } from "../durable/model-guard";
 import { rejectPayload } from "./pi-providers";
 import type { ApprovalExecutionResult, ApprovalRow } from "../durable/repos/approvals";
 import type { MemoryDeleteOutcome } from "../durable/repos/memory";
-import { MEMORY_INDEX_PATH } from "../durable/repos/memory";
+import { isProtectedMemory, MEMORY_INDEX_PATH } from "../durable/repos/memory";
 import { isValidCron, nextRunAt } from "../lib/cron";
 import { safeMemoryPath, truncate } from "../lib/text";
 import { localDateKey } from "../lib/time";
@@ -189,7 +189,9 @@ export interface ShiguangHost {
     lastEntryId: number | undefined,
   ) => Promise<ShiguangUserInputData[]>;
   getCompanion(): Promise<Companion>;
-  getSystemMemory(sessionId: string): Promise<{ instructions: string; memoryIndex: string }>;
+  getSystemMemory(
+    sessionId: string,
+  ): Promise<{ instructions: string; memoryIndex: string; userDisplayName?: string | null }>;
   getActiveTasks(): Promise<ActiveTaskSummary[]>;
 
   searchCorridor(query: string, limit: number): Promise<CorridorAtom[]>;
@@ -647,7 +649,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
   const memoryDelete = defineTool({
     name: "memory_delete",
     description:
-      "删除已过时或被合并的长期记忆 Markdown 文件（禁止删除 MEMORY.md 与 instructions/）。删除前必须先 memory_read 获取版本号。",
+      "删除已过时或被合并的长期记忆 Markdown 文件（禁止删除 PROFILE.md、MEMORY.md 与 instructions/）。删除前必须先 memory_read 获取版本号。",
     parameters: obj({
       path: str({ description: "要删除的记忆文件路径" }),
       expected_version: opt(int({ description: "基于的版本号" })),
@@ -655,7 +657,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
     execute: async (args, api, context) => {
       const meta = await readMeta(api, context);
       const safe = safeMemoryPath(args.path);
-      if (safe === MEMORY_INDEX_PATH || safe.startsWith("instructions/")) {
+      if (isProtectedMemory(safe) || safe.startsWith("instructions/")) {
         return textResult(`核心或准则记忆文件禁止删除：${safe}`, true);
       }
 
@@ -1036,13 +1038,14 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
         { snapshot: input.read.snapshot.bind(input.read), conversationId: input.conversationId },
         context,
       );
-      const [companion, { instructions }] = await Promise.all([
+      const [companion, { instructions, userDisplayName }] = await Promise.all([
         host.getCompanion(),
         host.getSystemMemory(meta.sessionId),
       ]);
       return buildCorePromptSection({
         companion,
         instructions,
+        userDisplayName,
         session: {
           id: meta.sessionId,
           kind: meta.kind,

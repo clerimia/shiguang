@@ -26,6 +26,9 @@ import type {
   MembersResponse,
   MemoryFile,
   MemoryTree,
+  MemoryFolderCreateRequest,
+  OnboardingCompleteRequest,
+  SuccessResponse,
   OutboxMessage,
   ProfileSettings,
   ProfileSettingsResponse,
@@ -60,7 +63,7 @@ interface RequestOptions extends Omit<RequestInit, "body"> {
 }
 
 const MEMBER_HUB_PATH_PATTERN =
-  /^\/api\/(?:bootstrap|companion|corridor|chat|approvals|tasks|routines|routine-setup|profile|memories|inspector|briefings|diaries|media)(?:\/|\?|$)/;
+  /^\/api\/(?:bootstrap|onboarding|companion|corridor|chat|approvals|tasks|routines|routine-setup|profile|memories|inspector|briefings|diaries|media)(?:\/|\?|$)/;
 
 const pathWithoutQuery = (path: string): string => path.split("?")[0] ?? path;
 
@@ -198,6 +201,9 @@ export const api = {
   updateMyPreferences: (input: MemberPreferences) =>
     request<Member>("/api/me/preferences", { method: "PATCH", body: input }),
 
+  completeOnboarding: (input: OnboardingCompleteRequest) =>
+    request<SuccessResponse>("/api/onboarding/complete", { method: "POST", body: input }),
+
   updateCompanion: (update: CompanionUpdate) =>
     request<Companion>("/api/companion", { method: "PUT", body: update }),
 
@@ -271,6 +277,12 @@ export const api = {
   updateProfileSettings: (input: ProfileSettings) =>
     request<ProfileSettingsResponse>("/api/profile", { method: "PUT", body: input }),
 
+  createMemoryFolder: (input: MemoryFolderCreateRequest) =>
+    request<SuccessResponse>("/api/memories/folders", { method: "POST", body: input }),
+  deleteMemoryFolder: (name: string) =>
+    request<SuccessResponse>(`/api/memories/folders/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    }),
   memoryTree: () => request<MemoryTree>("/api/memories"),
   memoryFile: (path: string) => request<MemoryFile>(`/api/memories/file${qs({ path })}`),
   saveMemory: (path: string, contentMd: string, expectedVersion: number) =>

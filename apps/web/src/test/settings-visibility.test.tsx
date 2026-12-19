@@ -1,12 +1,20 @@
 import type { Bootstrap, Member } from "@shiguang/shared";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act } from "react";
+import { createAgent } from "@ui-sdk/react/agent";
+import { act, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { App } from "../App";
+import { CompanionDialog } from "../components/CompanionDialog";
 import { ToastProvider } from "../components/toast";
 import { visibleSettingsSections } from "../lib/care";
+import { MemoriesPage } from "../pages/MemoriesPage";
 import { SettingsPage } from "../pages/SettingsPage";
+
+vi.mock("../components/Layout", async () => ({
+  AppLayout: (await import("react-router-dom")).Outlet,
+}));
 
 const jsonResponse = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -52,6 +60,158 @@ describe("settings visibility and parent simple mode", () => {
       root.unmount();
     });
     container.remove();
+    vi.unstubAllGlobals();
+  });
+
+  it("redirects /inspector to settings without loading retired sections", async () => {
+    const me = makeMember({ role: "admin", ui_density: "standard" });
+    const paths: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        paths.push(url);
+        if (url === "/api/bootstrap")
+          return jsonResponse({
+            me,
+            companion: { name: "小光", focus_areas: [], quiet_mode: true },
+          });
+        return jsonResponse({ members: [me] });
+      }),
+    );
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/inspector"]}>
+            <ToastProvider>
+              <Suspense fallback={null}>
+                <App />
+              </Suspense>
+            </ToastProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("助手资料"));
+    expect(container.textContent).not.toMatch(/每日简报|透明视界/);
+    expect(paths.some((path) => /inspector|briefings/.test(path))).toBe(false);
+  });
+
+  it("edits the visible profile against the version opened before a refresh", async () => {
+    const me = makeMember();
+    queryClient.setQueryData(["bootstrap", "self"], { me, companion: { name: "小光" } });
+    const key = ["memory", "self", "PROFILE.md"];
+    const profile = {
+      path: "PROFILE.md",
+      version: 3,
+      content_md: "旧内容\n\n<!-- shiguang source: system -->\n",
+    };
+    const saved: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        if (url === "/api/memories")
+          return jsonResponse({ folders: [{ name: "旅行", files: [] }] });
+        if (url === "/api/memories/file" && init.method === "PUT") {
+          saved.push(JSON.parse(String(init.body)));
+          return jsonResponse({ file: { ...profile, version: 4 } }, 409);
+        }
+        return jsonResponse(profile);
+      }),
+    );
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <ToastProvider>
+              <MemoriesPage />
+            </ToastProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("旧内容"));
+    expect(container.textContent).toContain("我对妈妈的了解");
+    expect(container.textContent).toContain("旅行");
+    expect(container.textContent).not.toMatch(/shiguang source|MEMORY\.md/);
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[aria-label="编辑档案"]')!.click(),
+    );
+    const editor = container.querySelector("textarea")!;
+    expect(editor.value).toBe("旧内容");
+    await act(async () => {
+      queryClient.setQueryData(key, { ...profile, version: 4 });
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        editor,
+        "我的草稿",
+      );
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () =>
+      [...container.querySelectorAll("button")].find((b) => b.textContent === "保存")!.click(),
+    );
+    await vi.waitFor(() =>
+      expect(saved).toEqual([{ path: "PROFILE.md", content_md: "我的草稿", expected_version: 3 }]),
+    );
+    expect(editor.value).toBe("我的草稿");
+  });
+
+  it("offers named controls and skips optional onboarding steps in one request", async () => {
+    const me = makeMember({ ui_density: "standard" });
+    const bootstrap: Bootstrap = {
+      me,
+      deployment_mode: "household",
+      needs_onboarding: true,
+      server_time: me.created_at,
+      companion: {
+        name: "",
+        avatar_url: null,
+        quiet_mode: true,
+        briefing_time: "07:30",
+        focus_areas: [],
+        created_at: me.created_at,
+        updated_at: me.updated_at,
+      },
+    };
+    const fetchMock = vi.fn(async (_path: string, _init: RequestInit) =>
+      jsonResponse({ ok: true }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const agent = createAgent();
+    const close = vi.fn();
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <ToastProvider>
+              <CompanionDialog bootstrap={bootstrap} onClose={close} />
+            </ToastProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    const labels = agent.snapshot().map((item) => item.label);
+    expect(labels).toEqual(expect.arrayContaining(["怎么称呼你", "给助手起个名字"]));
+    const click = async (text: string) => {
+      const button = [...document.querySelectorAll("button")].find(
+        (item) => item.textContent === text,
+      );
+      expect(button).toBeTruthy();
+      await act(async () => {
+        button!.click();
+      });
+    };
+    await click("下一步");
+    expect(document.body.textContent).toContain("希望我记住的事");
+    await click("跳过");
+    expect(document.body.textContent).toContain("安静模式");
+    await click("跳过");
+    await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/onboarding/complete");
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1].body))).toEqual({
+      user_display_name: "妈妈",
+      companion_name: "拾光",
+    });
   });
 
   it("filters allowed settings sections by role and density", () => {
@@ -59,20 +219,16 @@ describe("settings visibility and parent simple mode", () => {
       "account",
       "household",
       "companion",
-      "briefing",
       "model",
-      "inspector",
       "shortcuts",
     ]);
     expect(visibleSettingsSections({ role: "member", ui_density: "simple" })).toEqual([
       "account",
       "companion",
-      "briefing",
     ]);
     expect(visibleSettingsSections({ role: "member", ui_density: "standard" })).toEqual([
       "account",
       "companion",
-      "briefing",
       "shortcuts",
     ]);
   });
@@ -114,9 +270,6 @@ describe("settings visibility and parent simple mode", () => {
           };
           return jsonResponse(payload);
         }
-        if (path === "/api/briefings") {
-          return jsonResponse({ briefing_time: "07:30", preference: "", items: [] });
-        }
         if (path === "/api/me/preferences" && method === "PATCH") {
           me = { ...me, ...(body as Partial<Member>) };
           return jsonResponse(me);
@@ -150,12 +303,13 @@ describe("settings visibility and parent simple mode", () => {
 
     const requestedPaths = calls.map((c) => c.path);
     expect(requestedPaths).not.toContain("/api/profile");
+    expect(requestedPaths).not.toContain("/api/briefings");
     expect(requestedPaths).not.toContain("/api/inspector/overview?limit=20");
     expect(requestedPaths).not.toContain("/api/household/members");
 
     expect(container.textContent).toContain("账号与安全");
     expect(container.textContent).toContain("助手资料");
-    expect(container.textContent).toContain("每日简报");
+    expect(container.textContent).not.toContain("每日简报");
     expect(container.textContent).not.toContain("家庭成员");
     expect(container.textContent).not.toContain("模型与预算");
     expect(container.textContent).not.toContain("透明视界");

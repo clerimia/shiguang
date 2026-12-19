@@ -8,6 +8,7 @@ import type {
   MemoryWriteOutcome,
 } from "@shiguang/shared";
 import { newId, toIso } from "@shiguang/shared";
+import { badRequest, notFound } from "../../lib/errors";
 import { markdownTitle } from "../../lib/text";
 import type { SqliteExecutor } from "../sqlite";
 
@@ -35,8 +36,12 @@ interface ReferenceRow {
   created_at: number;
 }
 
+export const PROFILE_PATH = "PROFILE.md";
 export const MEMORY_INDEX_PATH = "MEMORY.md";
 export const INSTRUCTIONS_PATH = "instructions/instructions.md";
+
+export const isProtectedMemory = (path: string) =>
+  path === PROFILE_PATH || path === MEMORY_INDEX_PATH || path === INSTRUCTIONS_PATH;
 
 const SOURCE_PREFIX = "<!-- shiguang source:";
 
@@ -130,6 +135,7 @@ export const seedMemoryFiles = async (db: SqliteExecutor, now: number): Promise<
 - 回答时优先引用记忆和回廊中的具体事实，而不是泛泛而谈。
 `;
   const rows: Array<[string, string]> = [
+    [PROFILE_PATH, ""],
     [MEMORY_INDEX_PATH, memoryIndex],
     [INSTRUCTIONS_PATH, instructions],
   ];
@@ -153,13 +159,60 @@ export const listMemoryFiles = async (db: SqliteExecutor): Promise<MemoryFileSum
   return rows.map(mapSummary);
 };
 
+export const hasPersonalMemory = async (db: SqliteExecutor) =>
+  Boolean(
+    await db.get(
+      `SELECT 1 FROM memory_files
+    WHERE updated_by != 'system' OR path NOT IN (?, ?, ?) OR (path = ? AND trim(content_md) != '')
+    UNION ALL SELECT 1 FROM memory_folders
+    UNION ALL SELECT 1 FROM memory_revisions LIMIT 1`,
+      PROFILE_PATH,
+      MEMORY_INDEX_PATH,
+      INSTRUCTIONS_PATH,
+      PROFILE_PATH,
+    ),
+  );
+
+const folderHasFiles = async (db: SqliteExecutor, name: string) =>
+  Boolean(
+    await db.get(
+      `SELECT 1 FROM memory_files WHERE folder = ?
+    OR (? = '其他' AND folder = '' AND path NOT IN (?, ?)) LIMIT 1`,
+      name,
+      name,
+      MEMORY_INDEX_PATH,
+      PROFILE_PATH,
+    ),
+  );
+
+export const createMemoryFolder = async (db: SqliteExecutor, name: string, now: number) => {
+  if (await folderHasFiles(db, name)) return false;
+  return (
+    (await db.runCounted(
+      "INSERT OR IGNORE INTO memory_folders (name, created_at) VALUES (?, ?)",
+      name,
+      now,
+    )) === 1
+  );
+};
+
+export const deleteMemoryFolder = async (db: SqliteExecutor, name: string) => {
+  if (await folderHasFiles(db, name)) return "nonempty";
+  return (await db.runCounted("DELETE FROM memory_folders WHERE name = ?", name))
+    ? "deleted"
+    : "missing";
+};
+
 export const getMemoryTree = async (db: SqliteExecutor): Promise<MemoryTree> => {
   const rows = await db.all<{ path: string; folder: string; title: string; updated_at: number }>(
     `SELECT path, folder, title, updated_at FROM memory_files ORDER BY folder, path`,
   );
   const folders = new Map<string, MemoryFileSummary[]>();
+  for (const { name } of await db.all<{ name: string }>("SELECT name FROM memory_folders")) {
+    folders.set(name, []);
+  }
   for (const row of rows) {
-    if (row.path === MEMORY_INDEX_PATH) continue;
+    if (isProtectedMemory(row.path) || /^instructions\//i.test(row.path)) continue;
     const name = row.folder || "其他";
     const files = folders.get(name) ?? [];
     files.push(mapSummary(row));
@@ -168,11 +221,7 @@ export const getMemoryTree = async (db: SqliteExecutor): Promise<MemoryTree> => 
   return {
     core_index_path: MEMORY_INDEX_PATH,
     folders: [...folders.entries()]
-      .sort(([a], [b]) => {
-        if (a === "instructions") return -1;
-        if (b === "instructions") return 1;
-        return a.localeCompare(b, "zh-CN");
-      })
+      .sort(([a], [b]) => a.localeCompare(b, "zh-CN"))
       .map(([name, files]) => ({ name, files })),
   };
 };
@@ -265,7 +314,21 @@ export const saveMemoryFileByUser = async (
   now: number,
 ): Promise<{ file: MemoryFile } | { conflict: MemoryFile }> => {
   const row = await getMemoryRow(db, input.path);
-  if (!row) throw new Error("记忆文件不存在");
+  if (!row) {
+    if (input.expectedVersion !== 0) throw notFound("记忆文件不存在");
+    const folder = folderOf(input.path);
+    if (!folder || /^instructions\//i.test(input.path) || input.path.includes("//")) {
+      throw badRequest("请在主题文件夹中新建文件");
+    }
+    if (
+      !(await db.get("SELECT 1 FROM memory_folders WHERE name = ?", folder)) &&
+      !(await folderHasFiles(db, folder))
+    ) {
+      throw notFound("文件夹不存在");
+    }
+    await writeMemoryFile(db, { path: input.path, content_md: input.contentMd }, "user", null, now);
+    return { file: (await getMemoryFile(db, input.path))! };
+  }
   if (row.version !== input.expectedVersion) {
     return { conflict: (await getMemoryFile(db, input.path))! };
   }
@@ -298,7 +361,7 @@ export interface MemoryWriteOp {
   expected_version?: number | null;
 }
 
-export const writeMemoryFileByAgent = async (
+export const writeMemoryFile = async (
   db: SqliteExecutor,
   op: MemoryWriteOp,
   actor: string,
@@ -380,6 +443,7 @@ export const deleteMemoryFile = async (
   now: number,
   expectedVersion?: number | null,
 ): Promise<MemoryDeleteOutcome> => {
+  if (isProtectedMemory(path)) throw badRequest("核心记忆文件不能删除，可以编辑");
   const existing = await getMemoryRow(db, path);
   if (!existing) return { status: "missing", path };
   if (

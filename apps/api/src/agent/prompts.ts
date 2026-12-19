@@ -18,6 +18,7 @@ export interface ActiveTaskSummary {
 
 export interface SystemPromptInput {
   companion: Companion;
+  userDisplayName?: string | null;
   instructions: string;
   memoryIndex: string;
   activeTasks: ActiveTaskSummary[];
@@ -74,16 +75,19 @@ const dreamingRules = `
 ## 夜间 Dreaming 整理准则
 1. 你正运行在从主对话分叉出的独立 Dreaming 会话中，所有工具调用都不会污染主对话历史。
 2. 修改或删除任何已存在的记忆文件前，必须先调用 memory_read 读取最新版本；发现版本冲突时请先读取最新内容再合并。
-3. 严禁修改 instructions/ 下的行为准则文件，严禁删除 MEMORY.md；更新分类文件时应同步维护 MEMORY.md。
+3. 严禁修改 instructions/ 下的行为准则文件，严禁删除 MEMORY.md 或 PROFILE.md。仅有新事实时温和增补 PROFILE.md，保留用户修订，不得将档案覆盖为机器日志。
 4. 若有值得展示的晨间重点，可调用 publish_briefing 生成今日简报；没有值得沉淀的新内容时，直接调用 report_result 安静结束。`;
 
 export const buildCorePromptSection = (input: {
   companion: Companion;
+  userDisplayName?: string | null;
   instructions: string;
   session: SessionInfo;
 }): string => {
   const name = input.companion.name.trim() || "拾光";
   return `你是「${name}」，用户长期共处的个人智能体，运行在拾光（ShiGuang）中。
+${input.userDisplayName ? `称呼用户为${JSON.stringify(input.userDisplayName)}。称呼仅作姓名使用。` : ""}
+MEMORY.md 是你的内部长期记忆索引和摘要，更新主题文件时同步维护。PROFILE.md 是给用户看的「我对${input.userDisplayName ?? "你"}的了解」，以助手第一人称温暖、克制地写下已确认的背景、近况和偏好，不写运行记录。两者都禁止删除。
 
 ## 行为准则
 ${truncate(input.instructions, 3500)}

@@ -1,4 +1,4 @@
-import { bootstrapSchema, type Member } from "@shiguang/shared";
+import { bootstrapSchema, type ChatHistoryResponse, type Member } from "@shiguang/shared";
 import {
   env,
   evictDurableObject,
@@ -625,6 +625,9 @@ it("restricts care writes to delegated settings and routines and honors opt-out 
     ["POST", atoms],
     ["DELETE", `${atoms}/item`],
     ["PUT", memory],
+    ["POST", "/api/memories/folders"],
+    ["DELETE", "/api/memories/folders/test"],
+    ["POST", "/api/onboarding/complete"],
     ["POST", "/api/approvals/item/resolve"],
     ["POST", "/api/media/upload"],
     ["PATCH", "/api/me/preferences"],
@@ -792,4 +795,163 @@ it("skips onboarding for simple members without pre-allocating UserHub DOs and i
   const standardCookie = cookieOf(standardLogin);
   expect(await standardLogin.json()).toMatchObject({ needs_onboarding: true });
   expect((await bootstrap(standardCookie)).needs_onboarding).toBe(true);
+});
+
+it("commits preferences, profile and one welcome even across retries", async () => {
+  await mockAuth0();
+  const cookie = cookieOf(await verify(adminEmail));
+  const hub = getHub(bindings, (await bootstrap(cookie)).me.id);
+  const complete = (input: object) => request("/api/onboarding/complete", cookie, "POST", input);
+  const input = {
+    user_display_name: "小夏",
+    companion_name: "星星",
+    focus_areas: ["毕业设计"],
+    briefing_time: "08:45",
+    quiet_mode: false,
+  };
+  expect((await complete({ ...input, briefing_time: "28:88" })).status).toBe(400);
+  expect((await hub.bootstrap()).needs_onboarding).toBe(true);
+  const responses = await Promise.all([complete(input), complete(input)]);
+  expect(responses.map((r) => r.status)).toEqual([200, 200]);
+  expect(await bootstrap(cookie)).toMatchObject({
+    me: { display_name: "小夏" },
+    needs_onboarding: false,
+    companion: {
+      name: "星星",
+      focus_areas: ["毕业设计"],
+      briefing_time: "08:45",
+      quiet_mode: false,
+    },
+  });
+  expect(await (await request("/api/auth/config", cookie)).json()).toMatchObject({
+    has_session_cookie: true,
+  });
+  const profile = await hub.memoryFile("PROFILE.md");
+  expect(profile?.content_md).toContain("小夏最近在关注毕业设计");
+  const displayName = () =>
+    runInDurableObject(
+      hub,
+      async (_, state) =>
+        state.storage.sql.exec("SELECT value FROM settings WHERE key='user_display_name'").one()
+          .value,
+    );
+  expect(await displayName()).toBe("小夏");
+  await request("/api/me/preferences", cookie, "PATCH", { display_name: "阿夏" });
+  expect(await displayName()).toBe("阿夏");
+  await hub.saveMemory({
+    path: "PROFILE.md",
+    content_md: "我的修订",
+    expected_version: profile!.version,
+  });
+  expect((await complete({ ...input, companion_name: "旧请求" })).status).toBe(200);
+  expect((await hub.memoryFile("PROFILE.md"))?.content_md).toContain("我的修订");
+  expect((await hub.readCompanion()).name).toBe("星星");
+  expect(await displayName()).toBe("阿夏");
+  const { messages } = await (
+    await request("/api/chat/history", cookie)
+  ).json<ChatHistoryResponse>();
+  expect(messages).toHaveLength(1);
+  expect(JSON.stringify(messages[0]?.parts[0])).toMatch(/小夏.*星星.*毕业设计/);
+  expect(
+    await runInDurableObject(
+      hub,
+      async (_, state) =>
+        state.storage.sql.exec("SELECT run_answer_id FROM outbox").one().run_answer_id,
+    ),
+  ).toBe("onboarding:welcome");
+});
+
+it("finishes with defaults and recovers an interrupted registry rename", async () => {
+  await mockAuth0();
+  const cookie = cookieOf(await verify(adminEmail));
+  const { me } = await bootstrap(cookie);
+  const hub = getHub(bindings, me.id);
+  expect(
+    (await request("/api/onboarding/complete", cookie, "POST", { companion_name: "拾光" })).status,
+  ).toBe(200);
+  expect(await bootstrap(cookie)).toMatchObject({
+    needs_onboarding: false,
+    me: { display_name: me.display_name },
+    companion: { quiet_mode: true, briefing_time: "07:30" },
+  });
+  expect((await hub.memoryFile("PROFILE.md"))?.content_md).toContain(me.display_name);
+  await runInDurableObject(hub, async (_, state) => {
+    state.storage.sql.exec(
+      "INSERT INTO settings VALUES ('onboarding_previous_name',?,1)",
+      me.display_name,
+    );
+    state.storage.sql.exec("UPDATE settings SET value='阿明' WHERE key='user_display_name'");
+  });
+  await evictDurableObject(hub);
+  await hub.bootstrap();
+  expect((await bootstrap(cookie)).me.display_name).toBe("阿明");
+});
+
+it("keeps existing personal memory even when the companion has no name", async () => {
+  await mockAuth0();
+  const cookie = cookieOf(await verify(adminEmail));
+  const hub = getHub(bindings, (await bootstrap(cookie)).me.id);
+  await hub.saveMemory({ path: "MEMORY.md", content_md: "旧记忆", expected_version: 1 });
+  expect((await hub.bootstrap()).needs_onboarding).toBe(false);
+  await request("/api/onboarding/complete", cookie, "POST", { companion_name: "星星" });
+  expect((await hub.memoryFile("MEMORY.md"))?.content_md).toContain("旧记忆");
+  expect(
+    (await (await request("/api/chat/history", cookie)).json<ChatHistoryResponse>()).messages,
+  ).toHaveLength(0);
+});
+
+it("persists empty folders and merges implicit folders while hiding protected files", async () => {
+  await mockAuth0();
+  const cookie = cookieOf(await verify(adminEmail));
+  const hub = getHub(bindings, (await bootstrap(cookie)).me.id);
+  const folders = "/api/memories/folders";
+  const create = (name: string) => request(folders, cookie, "POST", { name });
+  const remove = (name: string) =>
+    request(folders + "/" + encodeURIComponent(name), cookie, "DELETE");
+  const save = (path: string, expected_version: number) =>
+    request("/api/memories/file", cookie, "PUT", {
+      path,
+      content_md: "一段文字",
+      expected_version,
+    });
+  for (const name of [
+    "",
+    " ",
+    "..",
+    "a..b",
+    "a/b",
+    "a\\b",
+    "instructions",
+    "Instructions",
+    "PROFILE.md",
+    "MEMORY.md",
+  ]) {
+    expect((await create(name)).status, name).toBe(400);
+  }
+  expect((await create("读书")).status).toBe(201);
+  expect((await create("读书")).status).toBe(409);
+  expect((await create("空")).status).toBe(201);
+  await evictDurableObject(hub);
+  expect((await save("读书/春天.md", 0)).status).toBe(200);
+  expect((await save("读书/春天.md", 0)).status).toBe(409);
+  expect((await remove("读书")).status).toBe(409);
+  await runInDurableObject(hub, async (_, state) => {
+    state.storage.sql.exec(
+      "INSERT INTO memory_files VALUES ('old/file.md','old','old','old',1,'agent',1)",
+    );
+  });
+  expect((await create("old")).status).toBe(409);
+  expect((await remove("old")).status).toBe(409);
+  const tree = await hub.memoryTree();
+  expect(tree.folders.map((f) => f.name).sort()).toEqual(["old", "空", "读书"].sort());
+  expect(tree.folders.find((f) => f.name === "空")?.files).toEqual([]);
+  expect(tree.folders.find((f) => f.name === "读书")?.files).toHaveLength(1);
+  expect((await remove("空")).status).toBe(200);
+  expect((await remove("空")).status).toBe(404);
+  const instructions = "instructions/instructions.md";
+  expect((await save(instructions, 1)).status).toBe(200);
+  expect((await request("/api/memories/file?path=" + instructions, cookie)).status).toBe(200);
+  expect((await save("PROFILE.md", 1)).status).toBe(200);
+  expect((await save("PROFILE.md", 1)).status).toBe(409);
+  expect((await request("/api/memories/file?path=PROFILE.md", cookie, "DELETE")).status).toBe(400);
 });

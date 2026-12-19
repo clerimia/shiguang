@@ -89,6 +89,7 @@ export const emailSchema = z.string().trim().toLowerCase().max(254).pipe(z.email
 export const authConfigSchema = z.object({
   auth_mode: z.enum(["passcode", "email_otp"]),
   household_name: z.string(),
+  has_session_cookie: z.boolean().optional(),
 });
 export type AuthConfig = z.infer<typeof authConfigSchema>;
 export const emailStartSchema = z.object({ email: emailSchema });
@@ -131,10 +132,25 @@ export const updateMemberSchema = presentation
   .strict();
 export type UpdateMemberRequest = z.infer<typeof updateMemberSchema>;
 export const preferencesSchema = memberSchema
-  .pick({ care_visible: true, font_scale: true })
+  .pick({ care_visible: true, font_scale: true, display_name: true })
   .partial()
   .strict();
 export type MemberPreferences = z.infer<typeof preferencesSchema>;
+export const onboardingCompleteSchema = companionUpdateSchema
+  .pick({ focus_areas: true, quiet_mode: true })
+  .extend({
+    user_display_name: memberSchema.shape.display_name.optional(),
+    companion_name: companionUpdateSchema.shape.name.unwrap(),
+    briefing_time: z
+      .string()
+      .regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/)
+      .optional(),
+  })
+  .strict();
+export type OnboardingCompleteRequest = z.infer<typeof onboardingCompleteSchema>;
+export const successResponseSchema = z.object({ ok: z.literal(true) });
+export type SuccessResponse = z.infer<typeof successResponseSchema>;
+
 export const membersResponseSchema = z.object({ members: z.array(memberSchema) });
 export type MembersResponse = z.infer<typeof membersResponseSchema>;
 export const inviteResponseSchema = z.object({ member: memberSchema, invite_url: z.string() });
@@ -591,6 +607,19 @@ export const memoryFileSummarySchema = z.object({
 });
 export type MemoryFileSummary = z.infer<typeof memoryFileSummarySchema>;
 
+export const memoryFolderNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(80)
+  .regex(/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$/u)
+  .refine(
+    (name) => !name.includes("..") && !/^(instructions|memory\.md|profile\.md)$/i.test(name),
+    "文件夹名称不可用",
+  );
+export const memoryFolderCreateSchema = z.object({ name: memoryFolderNameSchema }).strict();
+export type MemoryFolderCreateRequest = z.infer<typeof memoryFolderCreateSchema>;
+
 export const memoryFolderSchema = z.object({
   name: z.string(),
   files: z.array(memoryFileSummarySchema),
@@ -669,7 +698,7 @@ export type MemoryWriteOutcome = z.infer<typeof memoryWriteOutcomeSchema>;
 export const memorySaveSchema = z.object({
   path: z.string().trim().min(1).max(200),
   content_md: z.string().max(200_000),
-  expected_version: z.number().int().positive(),
+  expected_version: z.number().int().nonnegative(),
 });
 export type MemorySaveRequest = z.infer<typeof memorySaveSchema>;
 

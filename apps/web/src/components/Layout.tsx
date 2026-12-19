@@ -106,7 +106,6 @@ const BootError = ({ onRetry }: { onRetry: () => void }) => (
 const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
   const location = useLocation();
   const navigate = useNavigate();
-  const queryClient = useQueryClient();
   const { isCareView } = useCare();
   const isDesktop = useIsDesktop();
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
@@ -297,15 +296,12 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
           </div>
         )}
 
-        <CompanionDialog
-          open={!isCareView && !onboardingDismissed && bootstrap.needs_onboarding}
-          mode="onboarding"
-          companion={bootstrap.companion}
-          onClose={() => {
-            setOnboardingDismissed(true);
-            void queryClient.invalidateQueries({ queryKey: ["bootstrap", "self"] });
-          }}
-        />
+        {!isCareView &&
+          bootstrap.me.ui_density !== "simple" &&
+          !onboardingDismissed &&
+          bootstrap.needs_onboarding && (
+            <CompanionDialog bootstrap={bootstrap} onClose={() => setOnboardingDismissed(true)} />
+          )}
       </div>
     </ShellActionsContext.Provider>
   );

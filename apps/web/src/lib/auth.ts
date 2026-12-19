@@ -2,8 +2,9 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "./api";
 import { useCare } from "./care";
 
-export const useSelfBootstrap = () =>
+export const useSelfBootstrap = (enabled = true) =>
   useQuery({
+    enabled,
     queryKey: ["bootstrap", "self"],
     queryFn: () => api.bootstrap(null),
     retry: false,

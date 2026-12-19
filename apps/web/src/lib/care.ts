@@ -1,27 +1,19 @@
 import type { Member } from "@shiguang/shared";
 import { createContext, useContext } from "react";
 
-export type SettingsSection =
-  "account" | "household" | "companion" | "briefing" | "model" | "inspector" | "shortcuts";
+export type SettingsSection = "account" | "household" | "companion" | "model" | "shortcuts";
 
 const ADMIN_SECTIONS: SettingsSection[] = [
   "account",
   "household",
   "companion",
-  "briefing",
   "model",
-  "inspector",
   "shortcuts",
 ];
 
-const SIMPLE_MEMBER_SECTIONS: SettingsSection[] = ["account", "companion", "briefing"];
+const SIMPLE_MEMBER_SECTIONS: SettingsSection[] = ["account", "companion"];
 
-const STANDARD_MEMBER_SECTIONS: SettingsSection[] = [
-  "account",
-  "companion",
-  "briefing",
-  "shortcuts",
-];
+const STANDARD_MEMBER_SECTIONS: SettingsSection[] = ["account", "companion", "shortcuts"];
 
 export const visibleSettingsSections = (
   me: Pick<Member, "role" | "ui_density">,
