@@ -104,8 +104,11 @@ describe("settings visibility and parent simple mode", () => {
 
   it("offers import only to the owner and rejects invalid files before upload", async () => {
     const me = makeMember();
-    queryClient.setQueryData(["bootstrap", "self"], { me, companion: { name: "小光" } });
-    const fetchMock = vi.fn(async () => jsonResponse({ folders: [], content_md: "" }));
+    const bootstrap = { me, companion: { name: "小光" } };
+    queryClient.setQueryData(["bootstrap", "self"], bootstrap);
+    const fetchMock = vi.fn(async (url: string) =>
+      jsonResponse(url === "/api/bootstrap" ? bootstrap : { folders: [], content_md: "" }),
+    );
     vi.stubGlobal("fetch", fetchMock);
     const render = (care: boolean) =>
       act(async () => {
@@ -118,8 +121,8 @@ describe("settings visibility and parent simple mode", () => {
                     isCareView: care,
                     careMember: care ? me : null,
                     careMemberId: care ? me.id : null,
-                    viewMemberId: "self",
-                    viewScope: "self",
+                    viewMemberId: care ? me.id : "self",
+                    viewScope: care ? me.id : "self",
                     setCareMember: vi.fn(),
                   }}
                 >
