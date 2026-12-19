@@ -29,3 +29,9 @@ TAVILY_API_KEY=
 # (useful on the Workers Free plan; see wrangler.jsonc).
 USE_WORKFLOWS=true
 TIMEZONE=Asia/Shanghai
+
+# Optional Web Push. P-256 uncompressed public key and private scalar (base64url).
+VAPID_PUBLIC_KEY=
+VAPID_PRIVATE_KEY=
+# mailto: or HTTPS contact URI
+VAPID_SUBJECT=

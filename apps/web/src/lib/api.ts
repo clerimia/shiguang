@@ -36,9 +36,12 @@ import type {
   ModelConfig,
   ModelConfigUpdate,
   ModelTestResponse,
+  NotificationPreferences,
   OutboxMessage,
   ProfileSettings,
   ProfileSettingsResponse,
+  PushConfig,
+  PushSubscribeRequest,
   Routine,
   RoutineCreateRequest,
   RoutineDetail,
@@ -71,7 +74,7 @@ interface RequestOptions extends Omit<RequestInit, "body"> {
 }
 
 const MEMBER_HUB_PATH_PATTERN =
-  /^\/api\/(?:bootstrap|onboarding|companion|corridor|chat|approvals|tasks|routines|routine-setup|profile|memories|inspector|briefings|diaries|media)(?:\/|\?|$)/;
+  /^\/api\/(?:bootstrap|onboarding|companion|corridor|chat|approvals|tasks|routines|routine-setup|profile|memories|inspector|briefings|diaries|media|push)(?:\/|\?|$)/;
 
 const pathWithoutQuery = (path: string): string => path.split("?")[0] ?? path;
 
@@ -174,6 +177,19 @@ const qs = (params: Record<string, string | number | undefined | null>): string 
 };
 
 export const api = {
+  pushConfig: () => request<PushConfig>("/api/push/config"),
+  updateNotificationPreferences: (body: NotificationPreferences) =>
+    request<{ preferences: NotificationPreferences }>("/api/push/preferences", {
+      method: "PUT",
+      body,
+    }),
+  subscribePush: (body: PushSubscribeRequest) =>
+    request<{ subscription_count: number }>("/api/push/subscribe", { method: "POST", body }),
+  unsubscribePush: (endpoint: string) =>
+    request<{ subscription_count: number }>("/api/push/subscribe", {
+      method: "DELETE",
+      body: { endpoint },
+    }),
   modelConfig: () => request<ModelConfig>("/api/settings/model"),
   updateModelConfig: (body: ModelConfigUpdate) =>
     request<ModelConfig>("/api/settings/model", { method: "PUT", body }),

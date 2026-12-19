@@ -1,7 +1,9 @@
 import type { ChatHistoryResponse, WsFrame } from "@shiguang/shared";
-import { wsFrameSchema } from "@shiguang/shared";
+import { notificationCategory, wsFrameSchema } from "@shiguang/shared";
 import { useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { api } from "./api";
+import { canNotify, notifyMessage } from "./notifications";
 
 type RealtimeStatus = "connecting" | "online" | "offline";
 
@@ -38,9 +40,26 @@ export const RealtimeProvider = ({
 
     const handleFrame = (frame: WsFrame) => {
       if (frame.type === "ping") return;
-      if (frame.type === "outbox.message") {
+      if (
+        frame.type === "outbox.message" ||
+        frame.type === "message.created" ||
+        frame.type === "approval.created"
+      ) {
         const message = frame.message;
         if (message.notified) {
+          if (canNotify(careMemberId) && notificationCategory(message)) {
+            void queryClient
+              .fetchQuery({
+                queryKey: ["push", viewMemberId],
+                queryFn: api.pushConfig,
+                staleTime: 0,
+                retry: false,
+              })
+              .then(({ preferences }) => {
+                if (!disposed) return notifyMessage(message, preferences, careMemberId);
+              })
+              .catch(() => {});
+          }
           queryClient.setQueryData<ChatHistoryResponse>(["chat", viewMemberId], (current) => {
             if (!current) return current;
             if (current.messages.some((item) => item.id === message.id)) return current;
@@ -98,6 +117,7 @@ export const RealtimeProvider = ({
         wasOnline = true;
       };
       socket.onmessage = (event) => {
+        if (disposed) return;
         try {
           const parsed = wsFrameSchema.safeParse(JSON.parse(String(event.data)));
           if (parsed.success) handleFrame(parsed.data);

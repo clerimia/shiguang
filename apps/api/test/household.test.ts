@@ -1,4 +1,9 @@
-import { bootstrapSchema, type ChatHistoryResponse, type Member } from "@shiguang/shared";
+import {
+  bootstrapSchema,
+  notificationCategory,
+  type ChatHistoryResponse,
+  type Member,
+} from "@shiguang/shared";
 import {
   env,
   evictDurableObject,
@@ -629,6 +634,9 @@ it("restricts care writes to delegated settings and routines and honors opt-out 
     ["DELETE", "/api/memories/folders/test"],
     ["POST", "/api/onboarding/complete"],
     ["POST", "/api/approvals/item/resolve"],
+    ["PUT", "/api/push/preferences"],
+    ["POST", "/api/push/subscribe"],
+    ["DELETE", "/api/push/subscribe"],
     ["POST", "/api/media/upload"],
     ["PATCH", "/api/me/preferences"],
     ["POST", tasks],
@@ -710,6 +718,41 @@ async function connect(cookie: string, target?: string) {
   await vi.waitFor(() => expect(messages.length).toBeGreaterThan(0));
   return { ws, messages, closed };
 }
+
+it("schedules offline push with an observer but skips it when the owner is connected", async () => {
+  const { admin, user, id } = await household();
+  const hub = getHub(bindings, id);
+  const observer = await connect(admin, id);
+  const post = () =>
+    runInDurableObject(hub, async (instance) => {
+      const push = vi
+        .spyOn(instance as unknown as { pushOffline: () => Promise<void> }, "pushOffline")
+        .mockResolvedValue();
+      try {
+        await instance["postMessage"]({
+          channel: "chat",
+          parts: [{ type: "text", text: "timer" }],
+          notified: true,
+          isFinal: true,
+          lineage: {
+            turn_id: "turn",
+            trigger_type: "follow_up_timer",
+            trigger_source: "timer",
+            origin_message_id: null,
+            is_final: true,
+          },
+        });
+        return push.mock.calls.length;
+      } finally {
+        push.mockRestore();
+      }
+    });
+  expect(await post()).toBe(1);
+  const owner = await connect(user);
+  expect(await post()).toBe(0);
+  owner.ws.close();
+  observer.ws.close();
+});
 
 it("keeps observers out of delivery receipts and rechecks consent and revocation on live sockets", async () => {
   const { admin, user, id } = await household();
@@ -851,6 +894,7 @@ it("commits preferences, profile and one welcome even across retries", async () 
     await request("/api/chat/history", cookie)
   ).json<ChatHistoryResponse>();
   expect(messages).toHaveLength(1);
+  expect(notificationCategory(messages[0]!)).toBeNull();
   expect(JSON.stringify(messages[0]?.parts[0])).toMatch(/小夏.*星星.*毕业设计/);
   expect(
     await runInDurableObject(
