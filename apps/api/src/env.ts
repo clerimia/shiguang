@@ -17,8 +17,11 @@ export interface Env {
   EMAIL_PROVIDER?: string;
   EMAIL_FROM?: string;
   TIMEZONE?: string;
+  VAPID_PUBLIC_KEY?: string;
+  VAPID_SUBJECT?: string;
 
   /* secrets */
+  VAPID_PRIVATE_KEY?: string;
   AUTH0_CLIENT_SECRET?: string;
   APP_PASSCODE?: string;
   SESSION_SECRET?: string;

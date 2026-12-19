@@ -10,6 +10,7 @@ import { householdRoutes } from "./routes/household";
 import { inspectorRoutes } from "./routes/inspector";
 import { mediaRoutes } from "./routes/media";
 import { memoryRoutes } from "./routes/memories";
+import { pushRoutes } from "./routes/push";
 import { taskRoutes } from "./routes/tasks";
 import type { AppEnv } from "./types";
 
@@ -26,6 +27,7 @@ app.route("/", dailyRoutes);
 app.route("/", chatRoutes);
 app.route("/", taskRoutes);
 app.route("/", memoryRoutes);
+app.route("/", pushRoutes);
 app.route("/", inspectorRoutes);
 app.route("/", mediaRoutes);
 
