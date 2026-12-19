@@ -728,6 +728,109 @@ export const modelProbeResponseSchema = z.object({
 });
 export type ModelProbeResponse = z.infer<typeof modelProbeResponseSchema>;
 
+export const modelProviderSchema = z.enum(["anthropic", "openai", "openai_compatible", "mock"]);
+export type ModelProvider = z.infer<typeof modelProviderSchema>;
+const apiKeySchema = z
+  .string()
+  .trim()
+  .max(4096)
+  .regex(/^[\x21-\x7e]*$/)
+  .optional();
+const budgetSchema = z.number().int().nonnegative().nullable();
+const keyStatusSchema = z.object({
+  configured: z.boolean(),
+  source: z.enum(["ui", "env", "none"]),
+  masked_key: z.string().nullable(),
+});
+const baseUrlSchema = z
+  .string()
+  .trim()
+  .max(2048)
+  .refine((value) => {
+    if (!value) return true;
+    try {
+      const url = new URL(value);
+      return (
+        url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash
+      );
+    } catch {
+      return false;
+    }
+  }, "请输入 HTTPS 服务地址");
+
+export const modelConfigUpdateSchema = z
+  .object({
+    provider: modelProviderSchema.nullable().optional(),
+    base_url: baseUrlSchema.optional(),
+    model: z.string().trim().max(256).optional(),
+    api_key: apiKeySchema,
+    daily_token_budget: budgetSchema.optional(),
+  })
+  .strict();
+export type ModelConfigUpdate = z.infer<typeof modelConfigUpdateSchema>;
+export const modelConfigSchema = keyStatusSchema.extend({
+  provider: modelProviderSchema,
+  base_url: z.string(),
+  model: z.string(),
+  daily_token_budget: budgetSchema,
+});
+export type ModelConfig = z.infer<typeof modelConfigSchema>;
+
+const searchUpdateSchema = z
+  .object({ api_key: apiKeySchema, enabled: z.boolean().optional() })
+  .strict();
+const emailUpdateSchema = searchUpdateSchema.extend({
+  from_email: z.union([z.string().trim().max(320).email(), z.literal("")]).optional(),
+});
+export const connectorsConfigUpdateSchema = z
+  .object({
+    email: emailUpdateSchema.optional(),
+    search: searchUpdateSchema.optional(),
+  })
+  .strict();
+export type ConnectorsConfigUpdate = z.infer<typeof connectorsConfigUpdateSchema>;
+const connectorStatusSchema = keyStatusSchema.extend({
+  enabled: z.boolean(),
+  error: z.literal("SECRET_DECRYPT_FAILED").optional(),
+});
+export const connectorsConfigSchema = z.object({
+  email: connectorStatusSchema.extend({ from_email: z.string() }),
+  search: connectorStatusSchema,
+});
+export type ConnectorsConfig = z.infer<typeof connectorsConfigSchema>;
+export const connectorTestSchema = z.discriminatedUnion("connector", [
+  emailUpdateSchema.extend({ connector: z.literal("email") }),
+  searchUpdateSchema.extend({ connector: z.literal("search") }),
+]);
+export type ConnectorTest = z.infer<typeof connectorTestSchema>;
+export const connectionTestResponseSchema = z.object({
+  ok: z.boolean(),
+  latency_ms: z.number().int().nonnegative(),
+  error: z.string().optional(),
+});
+export const modelTestResponseSchema = connectionTestResponseSchema.extend({ model: z.string() });
+export type ConnectionTestResponse = z.infer<typeof connectionTestResponseSchema>;
+export type ModelTestResponse = z.infer<typeof modelTestResponseSchema>;
+
+const usageCount = z.number().int().nonnegative();
+const usageTotalsSchema = z.object({
+  input_tokens: usageCount,
+  output_tokens: usageCount,
+  total_tokens: usageCount,
+  calls: usageCount,
+  unclassified_tokens: usageCount,
+});
+export const settingsUsageSchema = z.object({
+  today: usageTotalsSchema,
+  last_7_days: usageTotalsSchema,
+  last_30_days: usageTotalsSchema,
+  daily: z.array(usageTotalsSchema.extend({ date: z.string() })),
+  daily_token_budget: budgetSchema,
+  budget_exhausted: z.boolean(),
+  circuit_open: z.boolean(),
+});
+export type SettingsUsage = z.infer<typeof settingsUsageSchema>;
+
 export const inboxEventSchema = z.object({
   id: idSchema,
   target_session_id: idSchema,

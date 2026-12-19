@@ -769,6 +769,7 @@ export const createLightweightAnthropicProvider = (
             streamOptions?.fetch ?? ((input, init) => globalThis.fetch(input, init));
           const response = await fetchImpl(endpoint, {
             method: "POST",
+            redirect: "manual",
             headers: mergeRequestHeaders(
               {
                 "content-type": "application/json",
@@ -987,6 +988,7 @@ export const createLightweightOpenAiProvider = (
             streamOptions?.fetch ?? ((input, init) => globalThis.fetch(input, init));
           const response = await fetchImpl(endpoint, {
             method: "POST",
+            redirect: "manual",
             headers: mergeRequestHeaders(
               {
                 "content-type": "application/json",
@@ -1170,6 +1172,52 @@ export const createShiguangModels = (
   );
   return models;
 };
+
+// Persist the tier in Harness checkpoints. Resolve both catalog and credentials
+// together at dispatch, including retries and conversations resumed after approval.
+const RUNTIME_PROVIDER_ID = "shiguang-runtime";
+export const runtimeRef = (tier: ModelTier): ModelRef => ({
+  provider: RUNTIME_PROVIDER_ID,
+  modelId: tier,
+});
+
+export function createRuntimeModels(load: () => Promise<Parameters<typeof resolveModelRef>[0]>) {
+  const models = createShiguangModels();
+  const template = models.getModel(MOCK_PROVIDER_ID, MOCK_MODEL_ID)!;
+  models.getModel = (provider, id) => ({
+    ...template,
+    provider,
+    id,
+    name: id,
+    input: ["text", "image"],
+  });
+  models.streamSimple = (model, context, options) => {
+    const stream = createAssistantMessageEventStream();
+    queueMicrotask(async () => {
+      try {
+        const env = await load();
+        // Older conversations stored a concrete provider/model pair.
+        const tier =
+          model.provider === RUNTIME_PROVIDER_ID
+            ? (model.id as ModelTier)
+            : ((["fast", "balanced", "deep"] as const).find(
+                (t) => resolveModelRef(env, t).modelId === model.id,
+              ) ?? "balanced");
+        const ref = resolveModelRef(env, tier);
+        const registry = createShiguangModels(env);
+        const resolved = registry.getModel(ref.provider, ref.modelId);
+        if (!resolved) throw new ModelError("request rejected");
+        const events = registry.streamSimple(resolved, context, options);
+        for await (const event of events) stream.push(event);
+        stream.end(await events.result());
+      } catch (error) {
+        emitStreamError(stream, model, error, Boolean(options?.signal?.aborted));
+      }
+    });
+    return stream;
+  };
+  return models;
+}
 
 export const completeMessage = async (
   models: Models,
