@@ -1,5 +1,7 @@
 import type { Env } from "../env";
 import { htmlToText, truncate } from "../lib/text";
+import { runtimeConnectors } from "./runtime-config";
+import { connectorFetch } from "./connector-fetch";
 
 const MAX_HTML_BYTES = 2_000_000;
 
@@ -39,24 +41,31 @@ interface TavilyResponse {
   error?: string;
 }
 
-export const searchWeb = async (env: Env, query: string): Promise<string> => {
-  if (!env.TAVILY_API_KEY) {
-    return "联网搜索未配置（缺少 TAVILY_API_KEY）。可以改用 web_fetch 读取已知 URL。";
-  }
-  const response = await fetch("https://api.tavily.com/search", {
+export async function tavilySearch(key: string, query: string, limit: number) {
+  const response = await connectorFetch("https://api.tavily.com/search", {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    redirect: "manual",
+    headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
     signal: AbortSignal.timeout(30_000),
     body: JSON.stringify({
-      api_key: env.TAVILY_API_KEY,
       query,
-      max_results: 5,
+      max_results: limit,
       search_depth: "basic",
     }),
-  });
-  const data = (await response.json()) as TavilyResponse;
-  if (!response.ok) throw new Error(`搜索服务返回 ${response.status}：${data.error ?? ""}`);
-  const results = data.results ?? [];
+  }).catch(() => null);
+  if (!response) throw new Error("搜索服务连接失败");
+  if (!response.ok) throw new Error(`搜索服务返回 ${response.status}`);
+  const data = await response.json<TavilyResponse>().catch(() => null);
+  if (!Array.isArray(data?.results) || data.error) throw new Error("搜索服务响应无效");
+  return data.results;
+}
+
+export const searchWeb = async (env: Env, query: string): Promise<string> => {
+  const { view, searchKey } = await runtimeConnectors(env);
+  if (view.search.error) return "请管理员重新录入搜索密钥。";
+  if (!view.search.enabled || !searchKey)
+    return "联网搜索未启用。可以改用 web_fetch 读取已知 URL。";
+  const results = await tavilySearch(searchKey, query, 5);
   if (results.length === 0) return "没有搜索到结果。";
   return results
     .map(

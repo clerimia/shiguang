@@ -8,7 +8,7 @@ import {
   setCareDeniedHandler,
   setCareMemberId,
 } from "../lib/api";
-import { defaultHomeRoute, scopedKey } from "../lib/care";
+import { defaultHomeRoute, scopedKey, settingsKeys } from "../lib/care";
 
 const okJson = (data: unknown) =>
   new Response(JSON.stringify(data), {
@@ -71,6 +71,35 @@ describe("care API scope and query isolation", () => {
     for (const call of controlPlaneCalls) {
       expect(call.careHeader, call.path).toBeNull();
     }
+  });
+
+  it("scopes only usage to the selected member across the seven settings endpoints", async () => {
+    const mock = vi.fn<typeof fetch>(async () => okJson({}));
+    vi.stubGlobal("fetch", mock);
+    setCareMemberId(memberId);
+    await api.modelConfig();
+    await api.updateModelConfig({ provider: "mock" });
+    await api.testModel();
+    await api.connectorsConfig();
+    await api.updateConnectorsConfig({ search: { enabled: false } });
+    await api.testConnector({ connector: "email" });
+    await api.settingsUsage();
+    expect(
+      mock.mock.calls.map(([path, init]) => [
+        path,
+        init?.method ?? "GET",
+        new Headers(init?.headers).get("X-Care-Member"),
+      ]),
+    ).toEqual([
+      ["/api/settings/model", "GET", null],
+      ["/api/settings/model", "PUT", null],
+      ["/api/settings/model/test", "POST", null],
+      ["/api/settings/connectors", "GET", null],
+      ["/api/settings/connectors", "PUT", null],
+      ["/api/settings/connectors/test", "POST", null],
+      ["/api/settings/usage", "GET", memberId],
+    ]);
+    expect(settingsKeys.usage(memberId)).not.toEqual(settingsKeys.usage("self"));
   });
 
   it("matches member hub paths accurately", () => {
