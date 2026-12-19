@@ -25,7 +25,7 @@ householdRoutes.patch("/api/household/members/:id", async (c) => {
   if (member === false) throw forbidden("不能停用管理员");
   if (!member) throw notFound("成员不存在");
   if (input.display_name && member.status === "active") {
-    await getHub(c.env, member.id).refreshMemberSettings();
+    await getHub(c.env, member.id).refreshDisplayName();
   }
   return c.json(member);
 });
@@ -40,7 +40,7 @@ householdRoutes.patch("/api/me/preferences", async (c) => {
   const member = await getRegistry(c.env).update(c.var.caller.id, input);
   if (!member) throw notFound("成员不存在");
   if (input.display_name && member.status === "active") {
-    await getHub(c.env, member.id).refreshMemberSettings();
+    await getHub(c.env, member.id).refreshDisplayName();
   }
   return c.json(member);
 });

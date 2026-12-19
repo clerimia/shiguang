@@ -81,12 +81,7 @@ import {
   type ShiguangUserInputData,
 } from "../agent/pi-extension";
 import { ModelGuard } from "./model-guard";
-import {
-  completeMessage,
-  createShiguangModels,
-  isMockEnv,
-  resolveModelRef,
-} from "../agent/pi-providers";
+import { completeMessage, createRuntimeModels, isMockEnv, runtimeRef } from "../agent/pi-providers";
 import { maxTurnsFor, profileFor } from "../agent/profile";
 import type { Env } from "../env";
 import { nextRunAt } from "../lib/cron";
@@ -94,6 +89,7 @@ import { ApiError, conflict } from "../lib/errors";
 import { safeMemoryPath, truncate } from "../lib/text";
 import { localDateKey, nextDailyAt } from "../lib/time";
 import { sendEmail } from "../services/email";
+import { householdBudget, runtimeModel } from "../services/runtime-config";
 import { fetchPageText, searchWeb } from "../services/web";
 import {
   countPendingApprovals,
@@ -201,6 +197,7 @@ import {
   setSetting,
   updateCompanion,
 } from "./repos/settings";
+import { readUsage } from "./repos/usage";
 import { isFtsVirtual, migrate, seedDatabase } from "./schema";
 
 import { IMAGE_KEY_PATTERN } from "../services/media";
@@ -262,7 +259,7 @@ export class UserHub extends DurableObject<Env> {
   private db!: DurableObjectSqliteDatabase;
   private harness!: HarnessType;
   private guard!: ModelGuard;
-  private models!: ReturnType<typeof createShiguangModels>;
+  private models!: ReturnType<typeof createRuntimeModels>;
   private extension!: Extension;
   private ftsVirtual = false;
   private allowExternalTools = false;
@@ -274,24 +271,44 @@ export class UserHub extends DurableObject<Env> {
 
   private readonly now = (): number => Date.now() + this.clockOffsetMs;
 
-  private async syncMemberSettings(): Promise<void> {
+  private async syncDisplayName(): Promise<void> {
     const { previous, name } = await this.db.transaction(async (tx) => ({
       previous: await getSetting(tx, "onboarding_previous_name"),
       name: await getSetting(tx, "user_display_name"),
     }));
-    const member = await getRegistry(this.env).memberSettingsForHub(
+    const displayName = await getRegistry(this.env).displayNameForHub(
       this.ctx.id.toString(),
       previous && name ? { previous, name } : undefined,
     );
-    if (!member) return;
-    const { limit, displayName } = member;
+    if (!displayName) return;
     await this.db.transaction(async (tx) => {
       if (name !== (await getSetting(tx, "user_display_name"))) return;
       if (previous) await deleteSetting(tx, "onboarding_previous_name");
       if (displayName !== name) await setSetting(tx, "user_display_name", displayName, this.now());
-      if (limit === null) await deleteSetting(tx, "daily_token_limit");
-      else await setSetting(tx, "daily_token_limit", limit, this.now());
     });
+  }
+
+  private async syncMemberBudget() {
+    const [memberLimit, budget, current] = await Promise.all([
+      getRegistry(this.env).dailyTokenLimitForHub(this.ctx.id.toString()),
+      householdBudget(this.env),
+      getSetting(this.db, "daily_token_limit"),
+    ]);
+    if (memberLimit === undefined && budget === null)
+      return current === null ? null : Number(current);
+    const limit =
+      memberLimit == null ? budget : budget === null ? memberLimit : Math.min(memberLimit, budget);
+    if (limit === null) {
+      if (current !== null) await deleteSetting(this.db, "daily_token_limit");
+    } else if (String(limit) !== current)
+      await setSetting(this.db, "daily_token_limit", limit, this.now());
+    return limit;
+  }
+
+  async settingsUsage() {
+    await this.ready;
+    const limit = await this.syncMemberBudget();
+    return readUsage(this.db, this.timezone, this.now(), limit, await this.guard.isHeld());
   }
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -319,19 +336,15 @@ export class UserHub extends DurableObject<Env> {
       this.allowExternalTools = await getRegistry(this.env).externalToolsEnabled(
         this.ctx.id.toString(),
       );
-      await this.syncMemberSettings();
-      this.models = createShiguangModels(this.env);
+      await this.syncDisplayName();
+      await this.syncMemberBudget();
+      this.models = createRuntimeModels(async () => (await runtimeModel(this.env)).modelEnv);
       this.guard = new ModelGuard(this.db, {
+        syncBudget: () => this.syncMemberBudget(),
         now: this.now,
         timezone: this.timezone,
         complete: (system, input, maxTokens) =>
-          completeMessage(
-            this.models,
-            resolveModelRef(this.env, "balanced"),
-            system,
-            input,
-            maxTokens,
-          ),
+          completeMessage(this.models, runtimeRef("balanced"), system, input, maxTokens),
         notify: async (id, text) => {
           await this.postMessage({
             channel: "chat",
@@ -513,7 +526,7 @@ export class UserHub extends DurableObject<Env> {
       ...(settings.model_tier ? { modelTier: settings.model_tier } : {}),
       ...(settings.cost_tier ? { costTier: settings.cost_tier } : {}),
     });
-    const modelRef: ModelRef = resolveModelRef(this.env, profile.model_tier);
+    const modelRef: ModelRef = runtimeRef(profile.model_tier);
     const tools = toolsForSet(profile.tool_set, this.extension.tools ?? []).filter(
       (tool) => this.allowExternalTools || tool.name !== "send_email",
     );
@@ -564,9 +577,9 @@ export class UserHub extends DurableObject<Env> {
   /* Bootstrap & companion                                            */
   /* ---------------------------------------------------------------- */
 
-  async refreshMemberSettings() {
+  async refreshDisplayName() {
     await this.ready;
-    await this.syncMemberSettings();
+    await this.syncDisplayName();
   }
 
   private async needsOnboarding(db: SqliteExecutor, companion: Companion) {
@@ -613,7 +626,7 @@ export class UserHub extends DurableObject<Env> {
         now,
       );
     });
-    await this.syncMemberSettings();
+    await this.syncDisplayName();
     await this.syncAlarm();
     if (
       welcome?.inserted &&
@@ -625,7 +638,7 @@ export class UserHub extends DurableObject<Env> {
 
   async bootstrap(): Promise<Pick<Bootstrap, "companion" | "needs_onboarding" | "server_time">> {
     await this.ready;
-    if (await getSetting(this.db, "onboarding_previous_name")) await this.syncMemberSettings();
+    if (await getSetting(this.db, "onboarding_previous_name")) await this.syncDisplayName();
     const companion = await getCompanion(this.db);
     return {
       companion,
@@ -724,7 +737,7 @@ export class UserHub extends DurableObject<Env> {
     const generated = await generateDailyBriefing(
       {
         guard: this.guard,
-        isMock: isMockEnv(this.env),
+        isMock: isMockEnv((await runtimeModel(this.env)).modelEnv),
       },
       {
         date: targetDate,
@@ -765,7 +778,7 @@ export class UserHub extends DurableObject<Env> {
     const generated = await generateCompanionDiary(
       {
         guard: this.guard,
-        isMock: isMockEnv(this.env),
+        isMock: isMockEnv((await runtimeModel(this.env)).modelEnv),
       },
       {
         date: targetDate,
@@ -929,7 +942,6 @@ export class UserHub extends DurableObject<Env> {
 
   async sendChat(input: ChatSendRequest): Promise<AcceptedResponse> {
     await this.ready;
-    await this.syncMemberSettings();
     const text = input.text?.trim() ?? "";
     const handoffIds = input.handoff_root_ids ?? [];
     if (!text && handoffIds.length === 0) {
@@ -2021,7 +2033,6 @@ export class UserHub extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     await this.ready;
-    await this.syncMemberSettings();
     await this.syncAlarm(true);
     const now = this.now();
 

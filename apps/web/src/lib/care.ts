@@ -30,6 +30,12 @@ export const defaultHomeRoute = (
 export const scopedKey = (name: string, viewMemberId: string, ...rest: unknown[]) =>
   [name, viewMemberId, ...rest] as const;
 
+export const settingsKeys = {
+  model: ["settings", "model"] as const,
+  connectors: ["settings", "connectors"] as const,
+  usage: (viewMemberId: string) => scopedKey("settings-usage", viewMemberId),
+};
+
 export interface CareContextValue {
   careMemberId: string | null;
   viewMemberId: string;
