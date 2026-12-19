@@ -104,6 +104,8 @@ describe("care API scope and query isolation", () => {
 
   it("matches member hub paths accurately", () => {
     expect(isMemberHubPath("/api/bootstrap")).toBe(true);
+    expect(isMemberHubPath("/api/push/config")).toBe(true);
+    expect(isMemberHubPath("/api/push/subscribe")).toBe(true);
     expect(isMemberHubPath("/api/corridor/atoms?limit=30")).toBe(true);
     expect(isMemberHubPath("/api/media/media/u_1/a.png")).toBe(true);
     expect(isMemberHubPath("/api/auth/login")).toBe(false);

@@ -49,7 +49,9 @@ import type {
   MemoryTree,
   MessageLineage,
   ModelTier,
+  NotificationPreferences,
   OutboxMessage,
+  PushSubscribeRequest,
   ProfileSettings,
   ProfileSettingsResponse,
   Routine,
@@ -66,7 +68,7 @@ import type {
   UserMessage,
   WsFrame,
 } from "@shiguang/shared";
-import { newId, toIso } from "@shiguang/shared";
+import { newId, notificationFor, toIso } from "@shiguang/shared";
 import { generateCompanionDiary, generateDailyBriefing } from "../agent/daily";
 import { buildDreamingUserPrompt } from "../agent/dreaming";
 import {
@@ -88,8 +90,14 @@ import { ApiError, conflict } from "../lib/errors";
 import { safeMemoryPath, truncate } from "../lib/text";
 import { localDateKey, nextDailyAt } from "../lib/time";
 import { sendEmail } from "../services/email";
+import { sendWebPush, vapidConfig } from "../services/push";
 import { householdBudget, runtimeModel } from "../services/runtime-config";
 import { fetchPageText, searchWeb } from "../services/web";
+import {
+  getNotificationPreferences,
+  getPushSubscriptions,
+  updateSubscriptions,
+} from "./repos/push";
 import {
   countPendingApprovals,
   createApprovalIfAbsent,
@@ -1851,6 +1859,67 @@ export class UserHub extends DurableObject<Env> {
   /* Realtime                                                         */
   /* ---------------------------------------------------------------- */
 
+  async pushSettings() {
+    await this.ready;
+    return {
+      preferences: await getNotificationPreferences(this.db),
+      subscription_count: (await getPushSubscriptions(this.db)).length,
+    };
+  }
+
+  async updateNotificationPreferences(preferences: NotificationPreferences) {
+    await this.ready;
+    await setSetting(this.db, "notification_prefs", JSON.stringify(preferences), this.now());
+    return { preferences };
+  }
+
+  async subscribePush(input: PushSubscribeRequest, userAgent: string) {
+    await this.ready;
+    const now = this.now();
+    return updateSubscriptions(this.db, now, (current) => [
+      ...current.filter((item) => item.endpoint !== input.endpoint),
+      { ...input, user_agent: userAgent.slice(0, 512), created_at: new Date(now).toISOString() },
+    ]);
+  }
+
+  async unsubscribePush(endpoint: string) {
+    await this.ready;
+    return updateSubscriptions(this.db, this.now(), (current) =>
+      current.filter((item) => item.endpoint !== endpoint),
+    );
+  }
+
+  private async pushOffline(message: OutboxMessage) {
+    const config = vapidConfig(this.env);
+    if (!config) return;
+    const payload = notificationFor(message, await getNotificationPreferences(this.db));
+    if (!payload) return;
+    const subscriptions = await getPushSubscriptions(this.db);
+    await Promise.all(
+      subscriptions.map(async (subscription) => {
+        try {
+          const status = await sendWebPush(config, subscription, payload);
+          if (status === 404 || status === 410) {
+            // A new registration may have replaced this endpoint during fetch.
+            await updateSubscriptions(this.db, this.now(), (current) =>
+              current.filter(
+                (item) =>
+                  item.endpoint !== subscription.endpoint ||
+                  item.created_at !== subscription.created_at ||
+                  item.keys.auth !== subscription.keys.auth ||
+                  item.keys.p256dh !== subscription.keys.p256dh,
+              ),
+            );
+          } else if (status < 200 || status >= 300) {
+            console.warn("Push service returned", status);
+          }
+        } catch {
+          console.warn("Web Push delivery failed");
+        }
+      }),
+    );
+  }
+
   override async fetch(request: Request): Promise<Response> {
     await this.ready;
     const upgrade = request.headers.get("Upgrade");
@@ -2091,8 +2160,14 @@ export class UserHub extends DurableObject<Env> {
       },
       this.now(),
     );
-    if (inserted && (await this.broadcast({ type: "outbox.message", message }))) {
-      await markOutboxSent(this.db, [message.id]);
+    if (inserted) {
+      if (await this.broadcast({ type: "outbox.message", message })) {
+        await markOutboxSent(this.db, [message.id]);
+      } else if (message.notified) {
+        this.ctx.waitUntil(
+          this.pushOffline(message).catch(() => console.warn("Push settings unavailable")),
+        );
+      }
     }
     return message;
   }

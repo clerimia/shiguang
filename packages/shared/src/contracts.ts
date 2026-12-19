@@ -342,6 +342,52 @@ export const outboxMessageSchema = z.object({
 });
 export type OutboxMessage = z.infer<typeof outboxMessageSchema>;
 
+export const notificationPreferencesSchema = z.object({
+  enabled: z.boolean(),
+  categories: z.object({
+    approval: z.boolean(),
+    briefing: z.boolean(),
+    proactive: z.boolean(),
+  }),
+});
+export type NotificationPreferences = z.infer<typeof notificationPreferencesSchema>;
+export const defaultNotificationPreferences: NotificationPreferences = {
+  enabled: false,
+  categories: { approval: true, briefing: true, proactive: true },
+};
+
+export const pushUnsubscribeSchema = z.object({
+  endpoint: z
+    .url({ protocol: /^https$/ })
+    .max(4096)
+    .pipe(
+      z.string().refine((value) => {
+        const url = new URL(value);
+        return !url.username && !url.password && !url.hash;
+      }),
+    ),
+});
+export const pushSubscribeSchema = pushUnsubscribeSchema.extend({
+  keys: z.object({
+    p256dh: z.string().regex(/^B[A-Za-z0-9_-]{86}$/),
+    auth: z.string().regex(/^[A-Za-z0-9_-]{22}$/),
+  }),
+});
+export type PushSubscribeRequest = z.infer<typeof pushSubscribeSchema>;
+export const pushSubscriptionSchema = pushSubscribeSchema.extend({
+  user_agent: z.string().max(512),
+  created_at: isoTimestampSchema,
+});
+export type PushSubscriptionRecord = z.infer<typeof pushSubscriptionSchema>;
+
+export const pushConfigSchema = z.object({
+  vapid_configured: z.boolean(),
+  vapid_public_key: z.string().nullable(),
+  preferences: notificationPreferencesSchema,
+  subscription_count: z.number().int().min(0).max(10),
+});
+export type PushConfig = z.infer<typeof pushConfigSchema>;
+
 /* ------------------------------------------------------------------ */
 /* Chat                                                                */
 /* ------------------------------------------------------------------ */
@@ -884,6 +930,8 @@ export const wsFrameSchema = z.discriminatedUnion("type", [
     delta_text: z.string(),
   }),
   z.object({ type: z.literal("outbox.message"), message: outboxMessageSchema }),
+  z.object({ type: z.literal("message.created"), message: outboxMessageSchema }),
+  z.object({ type: z.literal("approval.created"), message: outboxMessageSchema }),
   z.object({
     type: z.literal("task.status_update"),
     task_id: idSchema,
