@@ -5,6 +5,9 @@ import {
   executionProfileSchema,
   inspectorOverviewSchema,
   memoryWriteOutcomeSchema,
+  MEMORY_IMPORT_LIMIT,
+  memoryImportOptionsSchema,
+  memoryImportFileSchema,
   messagePartSchema,
   outboxMessageSchema,
   routineCreateSchema,
@@ -22,6 +25,28 @@ const lineage = {
 };
 
 describe("contracts", () => {
+  it("validates import names, sizes and protected folders before upload", () => {
+    for (const name of [
+      "a.MD",
+      "a.txt",
+      "a.docx",
+      "a.pdf",
+      "a.jpeg",
+      "a.jpg",
+      "图.png",
+      "a.gif",
+      "a.webp",
+    ])
+      expect(memoryImportFileSchema.safeParse({ name, size: MEMORY_IMPORT_LIMIT }).success).toBe(
+        true,
+      );
+    for (const name of ["旧版.doc", "../a.txt", "file", "a.exe"])
+      expect(memoryImportFileSchema.safeParse({ name, size: 5 }).success).toBe(false);
+    for (const size of [0, MEMORY_IMPORT_LIMIT + 1])
+      expect(memoryImportFileSchema.safeParse({ name: "a.md", size }).success).toBe(false);
+    expect(memoryImportOptionsSchema.parse({})).toEqual({ organize: true });
+    expect(memoryImportOptionsSchema.safeParse({ folder: "instructions" }).success).toBe(false);
+  });
   it("requires text or handoff ids when sending a chat message", () => {
     expect(chatSendSchema.safeParse({}).success).toBe(false);
     expect(chatSendSchema.safeParse({ text: "   " }).success).toBe(false);

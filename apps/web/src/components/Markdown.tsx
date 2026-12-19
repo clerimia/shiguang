@@ -1,6 +1,7 @@
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { cn } from "../lib/utils";
+import { mediaUrl } from "../lib/api";
 
 export const Markdown = ({ content, className }: { content: string; className?: string }) => (
   <div className={cn("prose-shiguang", className)}>
@@ -8,7 +9,7 @@ export const Markdown = ({ content, className }: { content: string; className?: 
       remarkPlugins={[remarkGfm]}
       components={{
         a: ({ children, href }) => (
-          <a href={href} target="_blank" rel="noreferrer noopener">
+          <a href={mediaUrl(href)} target="_blank" rel="noreferrer noopener">
             {children}
           </a>
         ),

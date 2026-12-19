@@ -181,6 +181,7 @@ export const EmailApprovalSignal = defineSignal({
 /* ------------------------------------------------------------------ */
 
 export interface ShiguangHost {
+  readImportImage(key: string): Promise<{ type: string; data: string }>;
   guard: Pick<ModelGuard, "check" | "observe" | "text">;
   now?: () => number;
   readRunInputs?: (
@@ -394,6 +395,25 @@ const mutateRunBuffer = async (
   }, context);
 };
 
+export const attachImportImage = (
+  payload: Record<string, unknown>,
+  messages: unknown[],
+  image: { type: string; data: string },
+) => {
+  const index = messages.findIndex(
+    (item) => item && typeof item === "object" && "role" in item && item.role === "user",
+  );
+  const user = messages[index] as { content: string } | undefined;
+  if (typeof user?.content !== "string") throw new Error("缺少附件消息");
+  const block =
+    "system" in payload
+      ? { type: "image", source: { type: "base64", media_type: image.type, data: image.data } }
+      : { type: "image_url", image_url: { url: `data:${image.type};base64,${image.data}` } };
+  const attached = [...messages];
+  attached[index] = { ...user, content: [{ type: "text", text: user.content }, block] };
+  return { ...payload, messages: attached };
+};
+
 const formatTriggerLines = (inputs: ShiguangUserInputData[]): string[] =>
   inputs.map((item) => {
     switch (item.trigger_type) {
@@ -566,6 +586,8 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       const meta = await readMeta(api, context);
       const safe = safeMemoryPath(args.path);
       if (!args.content_md.trim()) return textResult("path 与 content_md 都不能为空。");
+      if (meta.importPath && (safe === meta.importPath || /^instructions\//i.test(safe)))
+        return textResult("保留原始附件和行为准则，请写入独立笔记。", true);
       if (meta.kind === "dreaming" && safe.startsWith("instructions/")) {
         return textResult("夜间 Dreaming 禁止修改 instructions/ 下的行为准则文件。", true);
       }
@@ -583,7 +605,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
         ...(expectedVersion !== undefined ? { expectedVersion } : {}),
         actor: meta.kind === "dreaming" ? "dreaming" : "agent",
         sourceRunId: meta.sessionId,
-        requireBaselineForExisting: meta.kind === "dreaming",
+        requireBaselineForExisting: meta.kind === "dreaming" || Boolean(meta.importPath),
       });
 
       if (outcome.status === "written") {
@@ -1237,11 +1259,38 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       }
       if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
       const maxOutputTokens = COST_BUDGETS[meta.profileCostTier].maxOutputTokens;
-      const record = payload as Record<string, unknown>;
+      let record = payload as Record<string, unknown>;
+      if (typeof meta.importPath === "string") {
+        const live = await api.snapshot(LiveDoc, api.conversationId, context);
+        const { inputs } = await readActiveRunInputs(api, live?.run?.first, undefined, context);
+        const importing = inputs.some((item) => item.trigger_source === "memory_import");
+        if (importing && !Array.isArray(record.messages)) {
+          // The offline provider only submits a model identifier.
+          return {
+            payload: {
+              ...record,
+              importPath: meta.importPath,
+              image: Boolean(meta.importImageKey),
+            },
+          };
+        }
+        if (
+          importing &&
+          typeof meta.importImageKey === "string" &&
+          Array.isArray(record.messages)
+        ) {
+          try {
+            const image = await host.readImportImage(meta.importImageKey);
+            record = attachImportImage(record, record.messages, image);
+          } catch (error) {
+            return rejectPayload(error);
+          }
+        }
+      }
       if (typeof record.max_tokens === "number" && record.max_tokens > maxOutputTokens) {
         return { payload: { ...record, max_tokens: maxOutputTokens } };
       }
-      return undefined;
+      return record === payload ? undefined : { payload: record };
     },
     afterResponse: async (message, api, context) => {
       const meta = await readMeta(api, context);
@@ -1348,7 +1397,10 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       }
       parts.push(...bufferedParts);
 
-      const notified = meta.inTimeline || (meta.notifyToTimeline && Boolean(userFacing));
+      const notified =
+        meta.inTimeline ||
+        (meta.notifyToTimeline &&
+          (Boolean(userFacing) || lineage.trigger_source === "memory_import"));
       if (parts.length > 0) {
         await host.postOutboxMessage({
           channel: meta.channel,
