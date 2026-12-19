@@ -46,6 +46,10 @@ export const RealtimeProvider = ({
         frame.type === "approval.created"
       ) {
         const message = frame.message;
+        if (message.parts.some((part) => part.type === "memory_update")) {
+          void queryClient.invalidateQueries({ queryKey: ["memories", viewMemberId] });
+          void queryClient.invalidateQueries({ queryKey: ["memory", viewMemberId] });
+        }
         if (message.notified) {
           if (canNotify(careMemberId) && notificationCategory(message)) {
             void queryClient

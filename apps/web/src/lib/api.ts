@@ -29,6 +29,8 @@ import type {
   MemberPreferences,
   MembersResponse,
   MemoryFile,
+  MemoryImportOptions,
+  MemoryImportResponse,
   MemoryTree,
   MemoryFolderCreateRequest,
   OnboardingCompleteRequest,
@@ -322,6 +324,13 @@ export const api = {
       method: "DELETE",
     }),
   memoryTree: () => request<MemoryTree>("/api/memories"),
+  importMemory: (file: File, options: MemoryImportOptions) => {
+    const body = new FormData();
+    body.set("file", file);
+    if (options.folder) body.set("folder", options.folder);
+    body.set("organize", String(options.organize));
+    return request<MemoryImportResponse>("/api/memories/import", { method: "POST", body });
+  },
   memoryFile: (path: string) => request<MemoryFile>(`/api/memories/file${qs({ path })}`),
   saveMemory: (path: string, contentMd: string, expectedVersion: number) =>
     request<{ file: MemoryFile }>("/api/memories/file", {

@@ -102,6 +102,119 @@ describe("settings visibility and parent simple mode", () => {
     expect(paths.some((path) => /inspector|briefings/.test(path))).toBe(false);
   });
 
+  it("offers import only to the owner and rejects invalid files before upload", async () => {
+    const me = makeMember();
+    queryClient.setQueryData(["bootstrap", "self"], { me, companion: { name: "小光" } });
+    const fetchMock = vi.fn(async () => jsonResponse({ folders: [], content_md: "" }));
+    vi.stubGlobal("fetch", fetchMock);
+    const render = (care: boolean) =>
+      act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter>
+              <ToastProvider>
+                <CareContext.Provider
+                  value={{
+                    isCareView: care,
+                    careMember: care ? me : null,
+                    careMemberId: care ? me.id : null,
+                    viewMemberId: "self",
+                    viewScope: "self",
+                    setCareMember: vi.fn(),
+                  }}
+                >
+                  <MemoriesPage />
+                </CareContext.Provider>
+              </ToastProvider>
+            </MemoryRouter>
+          </QueryClientProvider>,
+        );
+      });
+    await render(true);
+    expect(container.querySelector('[aria-label="记忆操作"]')).toBeNull();
+    await render(false);
+    const agent = createAgent();
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[aria-label="记忆操作"]')!.click(),
+    );
+    const menu = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (item) => item.textContent === "导入文件",
+    );
+    expect(menu).toBeTruthy();
+    await act(async () => menu!.click());
+    expect(agent.snapshot().map((item) => item.label)).toContain("导入后整理");
+    const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+    for (const [name, size, reason] of [
+      ["legacy.doc", 1, "DOCX"],
+      ["large.pdf", 10485761, "10 MB"],
+      ["empty.md", 0, "文件为空"],
+    ] as const) {
+      const file = new File([new Uint8Array(size)], name);
+      Object.defineProperty(input, "files", { configurable: true, value: [file] });
+      await act(async () => {
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(document.querySelector('[role="dialog"] [role="alert"]')?.textContent).toContain(
+        reason,
+      );
+      expect(
+        [...document.querySelectorAll("button")].find((item) => item.textContent === "导入")
+          ?.disabled,
+      ).toBe(true);
+    }
+    expect(fetchMock).not.toHaveBeenCalledWith("/api/memories/import", expect.anything());
+  });
+
+  it("keeps the linked import revision open through navigation until dismissed", async () => {
+    const me = makeMember();
+    const now = new Date().toISOString();
+    queryClient.setQueryData(["bootstrap", "self"], { me, companion: { name: "小光" } });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        jsonResponse(
+          url === "/api/memories"
+            ? { folders: [] }
+            : {
+                title: "阅读",
+                path: "偏好/阅读.md",
+                content_md: "新内容",
+                updated_at: now,
+                version: 2,
+                references: [],
+                revisions: [
+                  {
+                    id: "rev_1",
+                    source_run_id: "task_1",
+                    prev_md: null,
+                    next_md: "导入的内容",
+                    created_at: now,
+                  },
+                ],
+              },
+        ),
+      ),
+    );
+    await act(async () =>
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/memories?path=偏好/阅读.md&diff=task_1"]}>
+            <ToastProvider>
+              <MemoriesPage />
+            </ToastProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      ),
+    );
+    await vi.waitFor(() =>
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain("导入的内容"),
+    );
+    await act(async () =>
+      [...document.querySelectorAll("button")].find((item) => item.textContent === "关闭")!.click(),
+    );
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull());
+  });
+
   it("edits the visible profile against the version opened before a refresh", async () => {
     const me = makeMember();
     queryClient.setQueryData(["bootstrap", "self"], { me, companion: { name: "小光" } });

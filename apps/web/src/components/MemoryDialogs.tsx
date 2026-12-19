@@ -6,13 +6,27 @@ import { DiffView } from "./DiffView";
 import { Button } from "./ui/button";
 import { Modal } from "./ui";
 
-export function MemoryHistory({ file }: { file: MemoryFile }) {
+export function MemoryHistory({
+  file,
+  linkedRevision,
+  onCloseDiff,
+  formatContent,
+}: {
+  file: MemoryFile;
+  linkedRevision?: MemoryRevision;
+  onCloseDiff?: () => void;
+  formatContent?: (value: string) => string;
+}) {
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [diffTarget, setDiffTarget] = useState<{
-    path: string;
-    revision: MemoryRevision;
-  } | null>(null);
-
+  const [selected, setSelected] = useState<MemoryRevision>();
+  const revision = linkedRevision ?? selected;
+  function closeDiff() {
+    setSelected(undefined);
+    onCloseDiff?.();
+  }
+  function body(value: string | null) {
+    return value !== null && formatContent ? formatContent(value) : value;
+  }
   if (!file.revisions.length) return null;
   return (
     <>
@@ -34,45 +48,43 @@ export function MemoryHistory({ file }: { file: MemoryFile }) {
           </Button>
         }
       >
-        {file && (
-          <div className="divide-y divide-border rounded-2xl bg-white shadow-soft">
-            {file.revisions.map((revision) => (
-              <button
-                key={revision.id}
-                type="button"
-                className="flex w-full items-center justify-between gap-2 px-4 py-3 text-left text-[13px] text-foreground transition-colors hover:bg-muted"
-                onClick={() => {
-                  setHistoryOpen(false);
-                  setDiffTarget({ path: file.path, revision });
-                }}
-              >
-                <span className="flex items-center gap-2">
-                  <Clock3 size={14} className="text-muted-foreground" />
-                  {formatDateTime(revision.created_at)}
-                </span>
-                <ChevronRight size={14} className="text-muted-foreground" />
-              </button>
-            ))}
-          </div>
-        )}
+        <div className="divide-y divide-border rounded-2xl bg-white shadow-soft">
+          {file.revisions.map((revision) => (
+            <button
+              key={revision.id}
+              type="button"
+              className="flex w-full items-center justify-between gap-2 px-4 py-3 text-left text-[13px] text-foreground transition-colors hover:bg-muted"
+              onClick={() => {
+                setHistoryOpen(false);
+                setSelected(revision);
+              }}
+            >
+              <span className="flex items-center gap-2">
+                <Clock3 size={14} className="text-muted-foreground" />
+                {formatDateTime(revision.created_at)}
+              </span>
+              <ChevronRight size={14} className="text-muted-foreground" />
+            </button>
+          ))}
+        </div>
       </Modal>
       <Modal
-        open={diffTarget !== null}
-        onClose={() => setDiffTarget(null)}
+        open={!!revision}
+        onClose={closeDiff}
         title="版本变更"
         size="lg"
         footer={
-          <Button variant="ghost" onClick={() => setDiffTarget(null)}>
+          <Button variant="ghost" onClick={closeDiff}>
             关闭
           </Button>
         }
       >
-        {diffTarget && (
+        {revision && (
           <>
             <div className="mb-3 text-[11px] text-muted-foreground">
-              {diffTarget.path} · {formatDateTime(diffTarget.revision.created_at)}
+              {file.path} · {formatDateTime(revision.created_at)}
             </div>
-            <DiffView prev={diffTarget.revision.prev_md} next={diffTarget.revision.next_md} />
+            <DiffView prev={body(revision.prev_md)} next={body(revision.next_md)} />
           </>
         )}
       </Modal>

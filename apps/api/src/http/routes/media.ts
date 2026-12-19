@@ -1,6 +1,6 @@
 import { Hono } from "hono";
-import { badRequest, notFound } from "../../lib/errors";
-import { assertMemberImage, r2MediaStore } from "../../services/media";
+import { badRequest, forbidden, notFound } from "../../lib/errors";
+import { assertMemberImage, IMPORT_KEY_PATTERN, r2MediaStore } from "../../services/media";
 import type { AppEnv } from "../types";
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
@@ -28,10 +28,23 @@ mediaRoutes.post("/api/media/upload", async (c) => {
 
 mediaRoutes.get("/api/media/:key{.+}", async (c) => {
   const key = c.req.param("key");
-  assertMemberImage(key, c.var.targetHubId);
+  const imported = IMPORT_KEY_PATTERN.exec(key);
+  if (imported) {
+    if (imported[1] !== c.var.targetHubId) throw forbidden();
+  } else assertMemberImage(key, c.var.targetHubId);
   const object = await r2MediaStore(c.env.MEDIA).get(key);
   if (!object) throw notFound("图片不存在");
   return new Response(object.body, {
-    headers: { "content-type": object.contentType, etag: object.etag },
+    headers: {
+      "content-type": object.contentType,
+      etag: object.etag,
+      ...(imported
+        ? {
+            "content-disposition": "attachment",
+            "x-content-type-options": "nosniff",
+            "cache-control": "private, no-store",
+          }
+        : {}),
+    },
   });
 });

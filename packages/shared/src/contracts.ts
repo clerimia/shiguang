@@ -239,6 +239,7 @@ export type TextPart = z.infer<typeof textPartSchema>;
 
 export const taskStatusPartSchema = z.object({
   type: z.literal("task_status"),
+  attachment: z.object({ name: z.string(), path: z.string() }).optional(),
   task_id: idSchema,
   title: z.string(),
   status: taskStatusSchema,
@@ -715,6 +716,51 @@ export const memoryFileSchema = z.object({
   revisions: z.array(memoryRevisionSchema),
 });
 export type MemoryFile = z.infer<typeof memoryFileSchema>;
+
+export const MEMORY_IMPORT_LIMIT = 10 * 1024 * 1024;
+export const MEMORY_IMPORT_TYPES = {
+  md: "text/markdown",
+  txt: "text/plain",
+  pdf: "application/pdf",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+} as const;
+
+export const memoryImportFileSchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(1)
+    .max(255, "文件名过长")
+    .refine(
+      (name) =>
+        !/[\\/\r\n]/.test(name) &&
+        /\.[^.]+$/.test(name) &&
+        Object.hasOwn(MEMORY_IMPORT_TYPES, name.split(".").pop()!.toLowerCase()),
+      "支持 MD、TXT、PDF、DOCX 和常见图片，DOC 请先转为 DOCX 或 PDF",
+    ),
+  size: z.number().int().positive("文件为空").max(MEMORY_IMPORT_LIMIT, "文件不能超过 10 MB"),
+});
+
+export const memoryImportOptionsSchema = z.object({
+  folder: memoryFolderNameSchema.optional(),
+  organize: z.boolean().default(true),
+});
+export type MemoryImportOptions = z.infer<typeof memoryImportOptionsSchema>;
+
+export const memoryImportResponseSchema = z.object({
+  file: memoryFileSchema,
+  folder: memoryFolderNameSchema,
+  r2_key: z.string().min(1),
+  extracted_chars: z.number().int().nonnegative(),
+  task_id: idSchema.optional(),
+  warning: z.string().optional(),
+});
+export type MemoryImportResponse = z.infer<typeof memoryImportResponseSchema>;
 
 /**
  * Result of a memory write. `conflict` means the file changed after the writer

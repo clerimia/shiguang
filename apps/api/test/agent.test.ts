@@ -160,6 +160,7 @@ const createTestHarness = async (options: HarnessTestOptions = {}) => {
 
   const harnessRef: { current?: HarnessType } = {};
   const host: ShiguangHost = {
+    readImportImage: async () => ({ type: "image/png", data: "AA==" }),
     guard: { check: async () => {}, observe: async () => {}, text: async () => undefined },
     now: () => Date.now(),
     readRunInputs: async (conversationId, firstEntryId, lastEntryId) => {

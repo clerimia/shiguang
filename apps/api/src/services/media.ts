@@ -3,6 +3,9 @@ import { badRequest, forbidden } from "../lib/errors";
 export const IMAGE_KEY_PATTERN =
   /^media\/(u_[A-Za-z0-9_-]{21})\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:png|jpg|webp|gif)$/;
 
+export const IMPORT_KEY_PATTERN =
+  /^media\/(u_[A-Za-z0-9_-]{21})\/imports\/[0-9a-f-]{36}\.(?:md|txt|pdf|docx|png|jpe?g|webp|gif)$/;
+
 export function assertMemberImage(key: string, memberId: string) {
   const match = IMAGE_KEY_PATTERN.exec(key);
   if (!match) throw badRequest("媒体 key 不合法");

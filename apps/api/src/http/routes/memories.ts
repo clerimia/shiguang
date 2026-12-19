@@ -1,5 +1,8 @@
 import { Hono } from "hono";
 import {
+  MEMORY_IMPORT_LIMIT,
+  memoryImportOptionsSchema,
+  type MemoryImportResponse,
   memorySaveSchema,
   memoryFolderNameSchema,
   memoryFolderCreateSchema,
@@ -7,12 +10,63 @@ import {
 import { z } from "zod";
 import { getHub } from "../../durable/user-hub";
 import { badRequest, conflict, notFound } from "../../lib/errors";
+import { classifyImport, parseMemoryImport } from "../../services/memory-import";
 import type { AppEnv } from "../types";
 import { readJson, readQuery } from "../validate";
 
 const pathQuerySchema = z.object({ path: z.string().min(1).max(200) });
 
 export const memoryRoutes = new Hono<AppEnv>();
+
+memoryRoutes.post("/api/memories/import", async (c) => {
+  if (Number(c.req.header("content-length")) > MEMORY_IMPORT_LIMIT + 64 * 1024)
+    throw badRequest("文件不能超过 10 MB");
+  const form = await c.req.formData().catch(() => null);
+  const file = form?.get("file");
+  if (!form || !(file instanceof File) || form.getAll("file").length !== 1)
+    throw badRequest("请选择一个文件");
+  const organize = z.stringbool().safeParse(form.get("organize") ?? "true");
+  if (!organize.success) throw badRequest("整理选项无效");
+  const options = memoryImportOptionsSchema.safeParse({
+    folder: form.get("folder") || undefined,
+    organize: organize.data,
+  });
+  if (!options.success) throw badRequest("文件夹名称不可用");
+  const { name, extension, type, text, warning } = await parseMemoryImport(file);
+  const folder = options.data.folder ?? classifyImport(name, text);
+  const key = `media/${c.var.targetHubId}/imports/${crypto.randomUUID()}.${extension}`;
+  const hub = getHub(c.env, c.var.targetHubId);
+  await c.env.MEDIA.put(key, file.stream(), { httpMetadata: { contentType: type } });
+  let saved;
+  try {
+    saved = await hub.importMemory({ name, key, folder, text, warning });
+  } catch (error) {
+    await c.env.MEDIA.delete(key);
+    throw error;
+  }
+  const result: MemoryImportResponse = {
+    file: saved,
+    folder,
+    r2_key: key,
+    extracted_chars: text.length,
+    ...(warning ? { warning } : {}),
+  };
+  if (options.data.organize && !warning) {
+    try {
+      const task = await hub.organizeImport({
+        name,
+        path: saved.path,
+        imageKey: type.startsWith("image/") ? key : null,
+        automatic: !options.data.folder,
+      });
+      result.task_id = task.id;
+      if (text.length > 14000) result.warning = "全文已保存，自动整理读取前 1.4 万字";
+    } catch {
+      result.warning = "文件已保存，整理任务启动失败";
+    }
+  }
+  return c.json(result, 201);
+});
 
 memoryRoutes.get("/api/memories", async (c) => {
   const tree = await getHub(c.env, c.var.targetHubId).memoryTree();
