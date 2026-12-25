@@ -425,9 +425,7 @@ describe("RFC-0004 TaskScheduler (Timer -> Inbox -> Scheduler)", () => {
         evening_briefing_time TEXT NOT NULL DEFAULT '21:00', timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
       )`);
-      await db.exec(
-        `INSERT INTO bot_profile (id, created_at, updated_at) VALUES (1, 1000, 1000)`,
-      );
+      await db.exec(`INSERT INTO bot_profile (id, created_at, updated_at) VALUES (1, 1000, 1000)`);
       await db.exec(`CREATE TABLE tasks (
         id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, prompt TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'queued', source TEXT NOT NULL DEFAULT 'user_request',

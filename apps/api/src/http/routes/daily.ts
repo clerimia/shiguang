@@ -23,7 +23,9 @@ dailyRoutes.get("/api/briefings", async (c) => c.json(await getHub(c.env).listBr
 
 dailyRoutes.put("/api/briefings/preference", async (c) => {
   const body = await readJson(c, briefingPreferenceUpdateSchema);
-  return c.json(await getHub(c.env).updateBriefingPreference(body.preference, body.period ?? "morning"));
+  return c.json(
+    await getHub(c.env).updateBriefingPreference(body.preference, body.period ?? "morning"),
+  );
 });
 
 dailyRoutes.post("/api/briefings/generate", async (c) => {

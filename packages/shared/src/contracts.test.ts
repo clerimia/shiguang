@@ -111,14 +111,18 @@ describe("shared contracts (single-user v1)", () => {
     expect(parsed.bot.timezone).toBe("Asia/Shanghai");
     expect(botUpdateSchema.safeParse({ evening_briefing_time: "21:30" }).success).toBe(true);
     expect(botUpdateSchema.safeParse({ evening_briefing_time: "25:00" }).success).toBe(false);
-    expect(accountSettingsSchema.safeParse({ auth_mode: "passcode", session_version: 1 }).success).toBe(true);
+    expect(
+      accountSettingsSchema.safeParse({ auth_mode: "passcode", session_version: 1 }).success,
+    ).toBe(true);
   });
 
   it("validates Stream Chrono entries, attachments, tags, threads, capture webhook, and handoff", () => {
     expect(createStreamEntrySchema.safeParse({}).success).toBe(false);
     expect(createStreamEntrySchema.safeParse({ content: "  " }).success).toBe(false);
     expect(createStreamEntrySchema.safeParse({ content: "今天想到一个点子" }).success).toBe(true);
-    expect(createStreamEntrySchema.safeParse({ image_r2_key: "stream/img_1.png" }).success).toBe(true);
+    expect(createStreamEntrySchema.safeParse({ image_r2_key: "stream/img_1.png" }).success).toBe(
+      true,
+    );
     expect(
       createStreamEntrySchema.safeParse({
         attachments: [{ kind: "link", url: "https://example.com/post" }],
@@ -389,9 +393,9 @@ describe("shared contracts (single-user v1)", () => {
       text: "顺便加价格对比",
       strategy: "steer",
     });
-    expect(
-      taskReplySchema.parse({ text: "完成后补充摘要", strategy: "enqueue" }).strategy,
-    ).toBe("enqueue");
+    expect(taskReplySchema.parse({ text: "完成后补充摘要", strategy: "enqueue" }).strategy).toBe(
+      "enqueue",
+    );
 
     const trigger = taskTriggerSchema.parse({
       id: "trg_1",
@@ -624,7 +628,9 @@ describe("shared contracts (single-user v1)", () => {
     });
     expect(caps.feishu.webhook_path).toBe("/api/channels/feishu/webhook");
     expect(capabilityTestSchema.safeParse({ capability: "machine" }).success).toBe(true);
-    expect(capabilityTestSchema.safeParse({ capability: "feishu", app_id: "cli_1" }).success).toBe(true);
+    expect(capabilityTestSchema.safeParse({ capability: "feishu", app_id: "cli_1" }).success).toBe(
+      true,
+    );
   });
 
   it("validates Memory import, search, write outcomes, execution profiles, and Inspector", () => {
@@ -649,9 +655,9 @@ describe("shared contracts (single-user v1)", () => {
       }).success,
     ).toBe(true);
 
-    expect(
-      runConclusionSchema.safeParse({ kind: "partial", summary: "找到两本" }).success,
-    ).toBe(true);
+    expect(runConclusionSchema.safeParse({ kind: "partial", summary: "找到两本" }).success).toBe(
+      true,
+    );
     expect(
       executionProfileSchema.safeParse({
         model_tier: "deep",

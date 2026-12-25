@@ -6,15 +6,7 @@ import type {
   StreamThreadSummary,
 } from "@shiguang/shared";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  CalendarDays,
-  Plus,
-  Search,
-  SlidersHorizontal,
-  Sparkles,
-  Tag,
-  X,
-} from "lucide-react";
+import { CalendarDays, Plus, Search, SlidersHorizontal, Sparkles, Tag, X } from "lucide-react";
 import {
   useCallback,
   useDeferredValue,
@@ -69,10 +61,7 @@ import {
 import { cn, dayKey, firstLine } from "@/lib/utils";
 
 type ActivePill =
-  | { kind: "all" }
-  | { kind: "pinned" }
-  | { kind: "threads" }
-  | { kind: "tag"; name: string };
+  { kind: "all" } | { kind: "pinned" } | { kind: "threads" } | { kind: "tag"; name: string };
 
 const KIND_OPTIONS: Array<{ value: StreamAttachmentKind | "all"; label: string }> = [
   { value: "all", label: "全部" },
@@ -97,7 +86,10 @@ const isTypingTarget = (target: EventTarget | null): boolean => {
   return Boolean(target.closest('[contenteditable="true"]'));
 };
 
-const offlineToEntry = (item: OfflineStreamCapture, threads: StreamThreadSummary[]): StreamEntry => {
+const offlineToEntry = (
+  item: OfflineStreamCapture,
+  threads: StreamThreadSummary[],
+): StreamEntry => {
   const matchedThread = item.thread_id
     ? threads.find((thread) => thread.id === item.thread_id)
     : undefined;
@@ -161,7 +153,9 @@ export const StreamPage = () => {
   const [newSheetThreadId, setNewSheetThreadId] = useState<string | undefined>(undefined);
   const [newSheetFiles, setNewSheetFiles] = useState<File[] | undefined>(undefined);
   const [newSheetContent, setNewSheetContent] = useState<string | undefined>(undefined);
-  const [newSheetLinks, setNewSheetLinks] = useState<Array<{ url: string; title?: string }> | undefined>(undefined);
+  const [newSheetLinks, setNewSheetLinks] = useState<
+    Array<{ url: string; title?: string }> | undefined
+  >(undefined);
   const [detailEntry, setDetailEntry] = useState<StreamEntry | null>(null);
   const [shareTarget, setShareTarget] = useState<{
     entry?: StreamEntry | null;
@@ -202,7 +196,15 @@ export const StreamPage = () => {
   const pinnedOnly = pill.kind === "pinned" ? true : undefined;
 
   const feedQueryKey = useMemo(
-    () => ["stream", deferredSearch, selectedDate, kindFilter, activeTag ?? "", Boolean(pinnedOnly)] as const,
+    () =>
+      [
+        "stream",
+        deferredSearch,
+        selectedDate,
+        kindFilter,
+        activeTag ?? "",
+        Boolean(pinnedOnly),
+      ] as const,
     [deferredSearch, selectedDate, kindFilter, activeTag, pinnedOnly],
   );
 
@@ -368,7 +370,8 @@ export const StreamPage = () => {
             item.content.toLowerCase().includes(q) ||
             item.tags.some((t) => t.toLowerCase().includes(q)) ||
             item.links.some(
-              (l) => l.url.toLowerCase().includes(q) || (l.title?.toLowerCase().includes(q) ?? false),
+              (l) =>
+                l.url.toLowerCase().includes(q) || (l.title?.toLowerCase().includes(q) ?? false),
             );
           if (!hit) return false;
         }
@@ -386,10 +389,7 @@ export const StreamPage = () => {
   }, [visibleOfflineEntries]);
 
   const orderedEntries = useMemo(() => {
-    const combined = [
-      ...visibleOfflineEntries.map((pair) => pair.entry),
-      ...serverEntries,
-    ];
+    const combined = [...visibleOfflineEntries.map((pair) => pair.entry), ...serverEntries];
     return combined.sort((a, b) => Date.parse(b.happened_at) - Date.parse(a.happened_at));
   }, [visibleOfflineEntries, serverEntries]);
 
@@ -434,8 +434,7 @@ export const StreamPage = () => {
   };
 
   const togglePin = useMutation({
-    mutationFn: (entry: StreamEntry) =>
-      api.updateStreamEntry(entry.id, { pinned: !entry.pinned }),
+    mutationFn: (entry: StreamEntry) => api.updateStreamEntry(entry.id, { pinned: !entry.pinned }),
     onSuccess: async (updated) => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["stream"] }),
@@ -755,7 +754,9 @@ export const StreamPage = () => {
         ref={scrollRef}
         className="scroll-pad-island min-h-0 flex-1 overflow-y-auto px-3 pt-1 sm:px-4"
       >
-        <div className={cn("single-col", groups.length >= 3 && pill.kind !== "threads" && "lg:pr-12")}>
+        <div
+          className={cn("single-col", groups.length >= 3 && pill.kind !== "threads" && "lg:pr-12")}
+        >
           {pill.kind === "threads" ? (
             <ThreadsListView
               threads={threads}

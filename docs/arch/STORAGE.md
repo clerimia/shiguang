@@ -1,13 +1,13 @@
 # RFC-0001：五处隔离存储域、Vault、Agent 工作区与产出物生命周期
 
-| 字段 | 值 |
-| :--- | :--- |
-| **RFC 编号** | `RFC-0001` |
-| **状态** | Accepted |
-| **覆盖范围** | `apps/api/src/durable`、`apps/api/src/agent`、`packages/shared` |
-| **所属总架构** | [RFC-0000 总体架构](../ARCHITECTURE.md) |
-| **关联 RFC** | [RFC-0002 工具面与安全门禁](TOOLS.md) · [RFC-0003 Machine 多设备协议](MACHINE.md) · [RFC-0004 任务编排与调度](TASKS.md) |
-| **更新日期** | `2026-12-25` |
+| 字段           | 值                                                                                                                      |
+| :------------- | :---------------------------------------------------------------------------------------------------------------------- |
+| **RFC 编号**   | `RFC-0001`                                                                                                              |
+| **状态**       | Accepted                                                                                                                |
+| **覆盖范围**   | `apps/api/src/durable`、`apps/api/src/agent`、`packages/shared`                                                         |
+| **所属总架构** | [RFC-0000 总体架构](../ARCHITECTURE.md)                                                                                 |
+| **关联 RFC**   | [RFC-0002 工具面与安全门禁](TOOLS.md) · [RFC-0003 Machine 多设备协议](MACHINE.md) · [RFC-0004 任务编排与调度](TASKS.md) |
+| **更新日期**   | `2026-12-25`                                                                                                            |
 
 > 本文关键词 **必须（MUST）**、**禁止（MUST NOT）**、**应该（SHOULD）**、**可选（MAY）** 遵循 RFC 2119 语义。
 
@@ -51,13 +51,13 @@
 
 ### 4.1 五处隔离存储域矩阵
 
-| 存储域 | 物理落点 | 访问与写入权限 | 生命周期与职责 |
-| :--- | :--- | :--- | :--- |
-| **`Stream`（第 1 层原始轨迹）** | DO SQLite `stream_entries` / `stream_threads` / `stream_attachments` / `stream_tags` / `stream_entry_tags` + R2 `stream/` | 用户录入/编辑/删除（含 `happened_at` 与 `client_event_id` 幂等）；Bot **仅限只读**检索或按用户引用读取 | 只追加不篡改（Bot 侧），第一事实源，录入绝不触发 AI |
-| **`Memory`（第 2/3 层长期记忆）** | DO SQLite `memory_files` / `memory_revisions` | 用户与 Bot 共读共写（乐观锁 + 修订历史） | 长期保留，面向 Bot 理解用户的背景知识；非交付物、非临时中转 |
-| **`Vault`（敏感资料库）** | DO SQLite 加密表（HKDF + AES-256-GCM） | 仅经延迟工具 `vault_read` / `vault_save` 受控取用 | 长期加密保存，归属个人资料/安全设置，不新增顶层核心概念 |
-| **`Agent Workspace`（内部工作区）** | ① 云端 R2 `agent/` 前缀（带 TTL）<br>② Home VPS 持久磁盘工作台 | 仅 Bot 内部使用，**禁止**暴露在用户 `Artifacts` 列表 | ① 云端/MCP 超限输出溢写与任务暂存（到期自动清理）<br>② 持久工具链、仓库、缓存、脚本与命令溢写 |
-| **`Artifacts`（正式交付台）** | DO SQLite 元数据/轻文本 + R2 `artifacts/` | 用户为主消费者；**普通写/改/删工具无权触碰** | 长期保留、不可变版本链（`v1 → v2`），仅经 `publish_artifact` 原子发布 |
+| 存储域                              | 物理落点                                                                                                                  | 访问与写入权限                                                                                         | 生命周期与职责                                                                                |
+| :---------------------------------- | :------------------------------------------------------------------------------------------------------------------------ | :----------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------- |
+| **`Stream`（第 1 层原始轨迹）**     | DO SQLite `stream_entries` / `stream_threads` / `stream_attachments` / `stream_tags` / `stream_entry_tags` + R2 `stream/` | 用户录入/编辑/删除（含 `happened_at` 与 `client_event_id` 幂等）；Bot **仅限只读**检索或按用户引用读取 | 只追加不篡改（Bot 侧），第一事实源，录入绝不触发 AI                                           |
+| **`Memory`（第 2/3 层长期记忆）**   | DO SQLite `memory_files` / `memory_revisions`                                                                             | 用户与 Bot 共读共写（乐观锁 + 修订历史）                                                               | 长期保留，面向 Bot 理解用户的背景知识；非交付物、非临时中转                                   |
+| **`Vault`（敏感资料库）**           | DO SQLite 加密表（HKDF + AES-256-GCM）                                                                                    | 仅经延迟工具 `vault_read` / `vault_save` 受控取用                                                      | 长期加密保存，归属个人资料/安全设置，不新增顶层核心概念                                       |
+| **`Agent Workspace`（内部工作区）** | ① 云端 R2 `agent/` 前缀（带 TTL）<br>② Home VPS 持久磁盘工作台                                                            | 仅 Bot 内部使用，**禁止**暴露在用户 `Artifacts` 列表                                                   | ① 云端/MCP 超限输出溢写与任务暂存（到期自动清理）<br>② 持久工具链、仓库、缓存、脚本与命令溢写 |
+| **`Artifacts`（正式交付台）**       | DO SQLite 元数据/轻文本 + R2 `artifacts/`                                                                                 | 用户为主消费者；**普通写/改/删工具无权触碰**                                                           | 长期保留、不可变版本链（`v1 → v2`），仅经 `publish_artifact` 原子发布                         |
 
 **归属判据**：
 
@@ -134,13 +134,13 @@
 
 ### 与 Today 存储模型的对照取舍
 
-| 维度 | Today（多租户 SaaS） | 拾光（单人自部署） | 取舍依据 |
-| :--- | :--- | :--- | :--- |
-| **正式交付** | `storage://user/`（`fileId` + `versionId`） | `Artifacts`（DO SQLite + R2 `artifacts/`） | 同构：普通写/改/删不可碰交付区，只经显式原子发布生成不可变版本 |
-| **内部工作区** | `storage://agent/` + 临时 `sandbox://` | R2 `agent/`（TTL 溢写/暂存）+ Home VPS 持久工作台 | 拾光的 Home VPS 是长期持有的持久算力资源，不是用完即毁的临时沙箱 |
-| **长期记忆** | `/memories` | 三层类文件系统 `Memory` + Dreaming | 延续单人可读可改体验，与交付物和 `Vault` 严格隔离 |
-| **敏感资料** | 独立 `Vault` | DO SQLite 加密 `Vault` | 防止证件/抬头污染普通记忆、草稿区或泄露至执行机 |
-| **跨机直传** | `TodayCopy` 跨区搬运 | 砍掉 `transfer.put` 直传协议 | 单人场景低频且维护成本高；需持久化固化成果统一走 `publish_artifact` |
+| 维度           | Today（多租户 SaaS）                        | 拾光（单人自部署）                                | 取舍依据                                                            |
+| :------------- | :------------------------------------------ | :------------------------------------------------ | :------------------------------------------------------------------ |
+| **正式交付**   | `storage://user/`（`fileId` + `versionId`） | `Artifacts`（DO SQLite + R2 `artifacts/`）        | 同构：普通写/改/删不可碰交付区，只经显式原子发布生成不可变版本      |
+| **内部工作区** | `storage://agent/` + 临时 `sandbox://`      | R2 `agent/`（TTL 溢写/暂存）+ Home VPS 持久工作台 | 拾光的 Home VPS 是长期持有的持久算力资源，不是用完即毁的临时沙箱    |
+| **长期记忆**   | `/memories`                                 | 三层类文件系统 `Memory` + Dreaming                | 延续单人可读可改体验，与交付物和 `Vault` 严格隔离                   |
+| **敏感资料**   | 独立 `Vault`                                | DO SQLite 加密 `Vault`                            | 防止证件/抬头污染普通记忆、草稿区或泄露至执行机                     |
+| **跨机直传**   | `TodayCopy` 跨区搬运                        | 砍掉 `transfer.put` 直传协议                      | 单人场景低频且维护成本高；需持久化固化成果统一走 `publish_artifact` |
 
 ---
 

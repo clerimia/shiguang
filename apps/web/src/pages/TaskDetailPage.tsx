@@ -1,4 +1,9 @@
-import type { OutboxMessage, TaskRunStatus, TaskUpdateStrategy, UserMessage } from "@shiguang/shared";
+import type {
+  OutboxMessage,
+  TaskRunStatus,
+  TaskUpdateStrategy,
+  UserMessage,
+} from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -258,7 +263,9 @@ export const TaskDetailPage = () => {
                             <Loader2 size={13} className="animate-spin" />
                           )}
                         </span>
-                        {index < steps.length - 1 && <span className="my-1 w-px flex-1 bg-border" />}
+                        {index < steps.length - 1 && (
+                          <span className="my-1 w-px flex-1 bg-border" />
+                        )}
                       </div>
                       <div className="min-w-0 flex-1 pb-3.5 last:pb-0">
                         <div className="flex flex-wrap items-baseline gap-2">

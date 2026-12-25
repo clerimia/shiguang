@@ -161,7 +161,9 @@ export const renderShareCardBlob = async (source: ShareCardSource): Promise<Blob
   const entry = source.entry ?? null;
   const thread = source.thread ?? null;
   const items = thread
-    ? [...thread.items].sort((a, b) => Date.parse(a.happened_at) - Date.parse(b.happened_at)).slice(0, 6)
+    ? [...thread.items]
+        .sort((a, b) => Date.parse(a.happened_at) - Date.parse(b.happened_at))
+        .slice(0, 6)
     : entry
       ? [entry]
       : [];

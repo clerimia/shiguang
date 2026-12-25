@@ -65,67 +65,70 @@ beforeEach(async () => {
 describe("Stream Chrono backend", () => {
   it("migrates legacy v4 image_r2_key and root_id replies into attachments and threads idempotently", async () => {
     const { USER_HUB } = bindings;
-    await runInDurableObject(USER_HUB.get(USER_HUB.idFromName("mig-v5-test")), async (hub, state) => {
-      await hub.bootstrap();
-      const db = new DurableObjectSqliteDatabase(state.storage);
+    await runInDurableObject(
+      USER_HUB.get(USER_HUB.idFromName("mig-v5-test")),
+      async (hub, state) => {
+        await hub.bootstrap();
+        const db = new DurableObjectSqliteDatabase(state.storage);
 
-      // Insert legacy rows simulating v4 state (happened_at = 0, image_r2_key set, root_id reply)
-      await db.run(
-        `INSERT INTO stream_entries
+        // Insert legacy rows simulating v4 state (happened_at = 0, image_r2_key set, root_id reply)
+        await db.run(
+          `INSERT INTO stream_entries
           (id, root_id, content, image_r2_key, happened_at, pinned, thread_id, deleted_at, created_at, updated_at)
          VALUES (?, NULL, ?, ?, 0, 0, NULL, NULL, ?, ?)`,
-        "legacy_root",
-        "第一行标题\n第二行正文",
-        "media/owner/11111111-1111-4111-8111-111111111111.png",
-        1000,
-        1000,
-      );
-      await db.run(
-        `INSERT INTO stream_entries
+          "legacy_root",
+          "第一行标题\n第二行正文",
+          "media/owner/11111111-1111-4111-8111-111111111111.png",
+          1000,
+          1000,
+        );
+        await db.run(
+          `INSERT INTO stream_entries
           (id, root_id, content, image_r2_key, happened_at, pinned, thread_id, deleted_at, created_at, updated_at)
          VALUES (?, ?, ?, NULL, 0, 0, NULL, NULL, ?, ?)`,
-        "legacy_reply",
-        "legacy_root",
-        "这是一条旧追记",
-        2000,
-        2000,
-      );
+          "legacy_reply",
+          "legacy_root",
+          "这是一条旧追记",
+          2000,
+          2000,
+        );
 
-      // Run v5 migration twice to confirm idempotency
-      await migrateStreamChronoV5(db, 5000);
-      await migrateStreamChronoV5(db, 6000);
+        // Run v5 migration twice to confirm idempotency
+        await migrateStreamChronoV5(db, 5000);
+        await migrateStreamChronoV5(db, 6000);
 
-      const rootRow = await db.get<{
-        happened_at: number;
-        thread_id: string | null;
-      }>(`SELECT happened_at, thread_id FROM stream_entries WHERE id = 'legacy_root'`);
-      const replyRow = await db.get<{
-        happened_at: number;
-        root_id: string | null;
-        thread_id: string | null;
-      }>(`SELECT happened_at, root_id, thread_id FROM stream_entries WHERE id = 'legacy_reply'`);
+        const rootRow = await db.get<{
+          happened_at: number;
+          thread_id: string | null;
+        }>(`SELECT happened_at, thread_id FROM stream_entries WHERE id = 'legacy_root'`);
+        const replyRow = await db.get<{
+          happened_at: number;
+          root_id: string | null;
+          thread_id: string | null;
+        }>(`SELECT happened_at, root_id, thread_id FROM stream_entries WHERE id = 'legacy_reply'`);
 
-      expect(rootRow?.happened_at).toBe(1000);
-      expect(replyRow?.happened_at).toBe(2000);
-      expect(rootRow?.thread_id).toBeTruthy();
-      expect(replyRow?.thread_id).toBe(rootRow?.thread_id);
-      expect(replyRow?.root_id).toBeNull();
+        expect(rootRow?.happened_at).toBe(1000);
+        expect(replyRow?.happened_at).toBe(2000);
+        expect(rootRow?.thread_id).toBeTruthy();
+        expect(replyRow?.thread_id).toBe(rootRow?.thread_id);
+        expect(replyRow?.root_id).toBeNull();
 
-      const attachments = await db.all<{ kind: string; r2_key: string }>(
-        `SELECT kind, r2_key FROM stream_attachments WHERE entry_id = 'legacy_root'`,
-      );
-      expect(attachments).toHaveLength(1);
-      expect(attachments[0]).toEqual({
-        kind: "image",
-        r2_key: "media/owner/11111111-1111-4111-8111-111111111111.png",
-      });
+        const attachments = await db.all<{ kind: string; r2_key: string }>(
+          `SELECT kind, r2_key FROM stream_attachments WHERE entry_id = 'legacy_root'`,
+        );
+        expect(attachments).toHaveLength(1);
+        expect(attachments[0]).toEqual({
+          kind: "image",
+          r2_key: "media/owner/11111111-1111-4111-8111-111111111111.png",
+        });
 
-      const thread = await db.get<{ title: string }>(
-        `SELECT title FROM stream_threads WHERE id = ?`,
-        rootRow!.thread_id,
-      );
-      expect(thread?.title).toBe("第一行标题");
-    });
+        const thread = await db.get<{ title: string }>(
+          `SELECT title FROM stream_threads WHERE id = ?`,
+          rootRow!.thread_id,
+        );
+        expect(thread?.title).toBe("第一行标题");
+      },
+    );
   });
 
   it("supports happened_at ordering, composite cursor pagination, idempotent client_event_id, inline tags, and bare URL extraction", async () => {
@@ -180,12 +183,16 @@ describe("Stream Chrono backend", () => {
     const e4 = streamEntrySchema.parse(await r4.json());
 
     // Paginate 2 at a time and verify zero duplicates and exact order
-    const p1 = streamListResponseSchema.parse(await (await api(cookie, "/api/stream?limit=2")).json());
+    const p1 = streamListResponseSchema.parse(
+      await (await api(cookie, "/api/stream?limit=2")).json(),
+    );
     expect(p1.items).toHaveLength(2);
     expect(p1.next_cursor).toBeTruthy();
 
     const p2 = streamListResponseSchema.parse(
-      await (await api(cookie, `/api/stream?limit=2&cursor=${encodeURIComponent(p1.next_cursor!)}`)).json(),
+      await (
+        await api(cookie, `/api/stream?limit=2&cursor=${encodeURIComponent(p1.next_cursor!)}`)
+      ).json(),
     );
     expect(p2.items).toHaveLength(2);
     expect(p2.next_cursor).toBeNull();
@@ -217,7 +224,10 @@ describe("Stream Chrono backend", () => {
 
     // Valid PNG
     const pngForm = new FormData();
-    pngForm.set("file", new File([new Uint8Array([137, 80, 78, 71])], "pic.png", { type: "image/png" }));
+    pngForm.set(
+      "file",
+      new File([new Uint8Array([137, 80, 78, 71])], "pic.png", { type: "image/png" }),
+    );
     const pngRes = await api(cookie, "/api/stream/media", { method: "POST", body: pngForm });
     expect(pngRes.status).toBe(201);
     const pngData = (await pngRes.json()) as { kind: string; r2_key: string; url: string };
@@ -230,7 +240,10 @@ describe("Stream Chrono backend", () => {
 
     // Valid Audio with codecs param + duration_ms
     const audioForm = new FormData();
-    audioForm.set("file", new File([new Uint8Array([1, 2, 3, 4])], "voice.webm", { type: "audio/webm;codecs=opus" }));
+    audioForm.set(
+      "file",
+      new File([new Uint8Array([1, 2, 3, 4])], "voice.webm", { type: "audio/webm;codecs=opus" }),
+    );
     audioForm.set("duration_ms", "4500");
     const audioRes = await api(cookie, "/api/stream/media", { method: "POST", body: audioForm });
     expect(audioRes.status).toBe(201);
@@ -244,7 +257,10 @@ describe("Stream Chrono backend", () => {
 
     // Valid PDF -> forced download attachment
     const pdfForm = new FormData();
-    pdfForm.set("file", new File([new Uint8Array([37, 80, 68, 70])], "notes.pdf", { type: "application/pdf" }));
+    pdfForm.set(
+      "file",
+      new File([new Uint8Array([37, 80, 68, 70])], "notes.pdf", { type: "application/pdf" }),
+    );
     const pdfRes = await api(cookie, "/api/stream/media", { method: "POST", body: pdfForm });
     expect(pdfRes.status).toBe(201);
     const pdfData = (await pdfRes.json()) as { kind: string; r2_key: string; url: string };
@@ -366,11 +382,17 @@ describe("Stream Chrono backend", () => {
     );
     expect(hitByTag.items.map((i) => i.id)).toEqual([m1.id]);
 
-    expect((await api(cookie, `/api/stream/tags/${tag.id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await api(cookie, `/api/stream/tags/${tag.id}`, { method: "DELETE" })).status).toBe(
+      200,
+    );
     // Delete thread unlinks moments without deleting them
-    expect((await api(cookie, `/api/stream/threads/${thread.id}`, { method: "DELETE" })).status).toBe(200);
+    expect(
+      (await api(cookie, `/api/stream/threads/${thread.id}`, { method: "DELETE" })).status,
+    ).toBe(200);
 
-    const remaining = streamListResponseSchema.parse(await (await api(cookie, "/api/stream")).json());
+    const remaining = streamListResponseSchema.parse(
+      await (await api(cookie, "/api/stream")).json(),
+    );
     expect(remaining.items.map((i) => i.id).sort()).toEqual([m1.id, m2.id].sort());
     expect(remaining.items.every((i) => i.thread_id === null)).toBe(true);
     expect(remaining.items.find((i) => i.id === m1.id)?.tags).toEqual([]);
@@ -502,7 +524,10 @@ describe("Stream Chrono backend", () => {
     form.set("thread_title", "会议速记");
     form.set("pinned", "true");
     form.set("client_event_id", "evt_mp_cap_0001");
-    form.set("file", new File([new Uint8Array([137, 80, 78, 71])], "board.png", { type: "image/png" }));
+    form.set(
+      "file",
+      new File([new Uint8Array([137, 80, 78, 71])], "board.png", { type: "image/png" }),
+    );
 
     const res1 = await api("", "/api/stream/capture", {
       method: "POST",
@@ -523,7 +548,10 @@ describe("Stream Chrono backend", () => {
     const dupForm = new FormData();
     dupForm.set("content", "重复推送");
     dupForm.set("client_event_id", "evt_mp_cap_0001");
-    dupForm.set("file", new File([new Uint8Array([137, 80, 78, 71])], "dup.png", { type: "image/png" }));
+    dupForm.set(
+      "file",
+      new File([new Uint8Array([137, 80, 78, 71])], "dup.png", { type: "image/png" }),
+    );
     const resDup = await api("", "/api/stream/capture", {
       method: "POST",
       body: dupForm,
@@ -539,8 +567,14 @@ describe("Stream Chrono backend", () => {
     multiForm.append("tags", "复盘");
     multiForm.set("url", "https://example.com/ref");
     multiForm.set("duration_ms", "3200");
-    multiForm.append("files", new File([new Uint8Array([37, 80, 68, 70])], "doc.pdf", { type: "application/pdf" }));
-    multiForm.append("files", new File([new Uint8Array([1, 2, 3])], "memo.webm", { type: "audio/webm;codecs=opus" }));
+    multiForm.append(
+      "files",
+      new File([new Uint8Array([37, 80, 68, 70])], "doc.pdf", { type: "application/pdf" }),
+    );
+    multiForm.append(
+      "files",
+      new File([new Uint8Array([1, 2, 3])], "memo.webm", { type: "audio/webm;codecs=opus" }),
+    );
 
     const multiRes = await api("", "/api/stream/capture", {
       method: "POST",
@@ -581,7 +615,9 @@ describe("Stream Chrono backend", () => {
     expect(isSafeExternalUrl("https://example.com/article")?.hostname).toBe("example.com");
 
     expect(
-      extractHtmlTitle(`<html><head><meta property="og:title" content="Hello &amp; World" /><title>Fallback</title></head></html>`),
+      extractHtmlTitle(
+        `<html><head><meta property="og:title" content="Hello &amp; World" /><title>Fallback</title></head></html>`,
+      ),
     ).toBe("Hello & World");
     expect(extractHtmlTitle(`<html><head><title>Plain &lt;Title&gt;</title></head></html>`)).toBe(
       "Plain <Title>",

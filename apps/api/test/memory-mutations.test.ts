@@ -36,7 +36,13 @@ describe("Memory mutations", () => {
       const content = "# Notes\nOriginal";
       const bot = (body: string, expected?: number) =>
         db.transaction((tx) =>
-          writeMemoryFile(tx, { path, content_md: body, expected_version: expected }, "agent", "run_a", now),
+          writeMemoryFile(
+            tx,
+            { path, content_md: body, expected_version: expected },
+            "agent",
+            "run_a",
+            now,
+          ),
         );
       expect(await bot(content, 1)).toMatchObject({ status: "conflict", version: 0 });
       expect(await bot(content)).toEqual({ status: "written", path, version: 1 });
@@ -46,9 +52,15 @@ describe("Memory mutations", () => {
       expect(await getMemoryFile(db, path)).toEqual(first);
 
       const saved = await db.transaction((tx) =>
-        saveMemoryFileByUser(tx, { path, contentMd: first.content_md, expectedVersion: 1 }, now + 1),
+        saveMemoryFileByUser(
+          tx,
+          { path, contentMd: first.content_md, expectedVersion: 1 },
+          now + 1,
+        ),
       );
-      expect(saved).toMatchObject({ file: { version: 2, source: { actor: "user", run_id: null } } });
+      expect(saved).toMatchObject({
+        file: { version: 2, source: { actor: "user", run_id: null } },
+      });
       const second = (await getMemoryFile(db, path))!;
       expect(second.revisions).toMatchObject([
         { prev_md: first.content_md, next_md: second.content_md, source_run_id: null },
@@ -76,7 +88,9 @@ describe("Memory mutations", () => {
         await expect(save(name)).rejects.toThrow("请在主题文件夹中新建文件");
       }
       for (const name of [PROFILE_PATH, MEMORY_INDEX_PATH, INSTRUCTIONS_PATH]) {
-        await expect(db.transaction((tx) => deleteMemoryFile(tx, name, "user", null, now, 1))).rejects.toThrow("不能删除");
+        await expect(
+          db.transaction((tx) => deleteMemoryFile(tx, name, "user", null, now, 1)),
+        ).rejects.toThrow("不能删除");
       }
       await createMemoryFolder(db, "topics", now);
       expect(await save(path)).toMatchObject({ file: { version: 1, title: "note" } });
@@ -88,12 +102,20 @@ describe("Memory mutations", () => {
     await withDatabase(async (db) => {
       await createMemoryFolder(db, "topics", now);
       const save = (body: string, time: number) =>
-        db.transaction((tx) => saveMemoryFileByUser(tx, { path, contentMd: body, expectedVersion: 0 }, time));
+        db.transaction((tx) =>
+          saveMemoryFileByUser(tx, { path, contentMd: body, expectedVersion: 0 }, time),
+        );
       await save("old", now);
       const remove = (version: number) =>
         db.transaction((tx) => deleteMemoryFile(tx, path, "agent", "run_b", now + 2, version));
       const update = await db.transaction((tx) =>
-        writeMemoryFile(tx, { path, content_md: "new", title: "Edited", expected_version: 1 }, "dreaming", "run_a", now + 1),
+        writeMemoryFile(
+          tx,
+          { path, content_md: "new", title: "Edited", expected_version: 1 },
+          "dreaming",
+          "run_a",
+          now + 1,
+        ),
       );
       expect(update).toMatchObject({ status: "written", version: 2 });
       const current = (await getMemoryFile(db, path))!;
@@ -109,13 +131,20 @@ describe("Memory mutations", () => {
       expect(await remove(1)).toMatchObject({ status: "conflict", version: 3 });
       const recreated = (await getMemoryFile(db, path))!;
       expect(recreated.revisions).toHaveLength(4);
-      expect(recreated.revisions[1]).toMatchObject({ prev_md: current.content_md, next_md: null, source_run_id: "run_b" });
+      expect(recreated.revisions[1]).toMatchObject({
+        prev_md: current.content_md,
+        next_md: null,
+        source_run_id: "run_b",
+      });
     });
   });
 
   it("requires the displayed version on HTTP DELETE and reports conflicts as 409", async () => {
     const hub = getHub(bindings);
-    const token = await issueSessionToken(bindings.SESSION_SECRET!, await hub.currentSessionVersion());
+    const token = await issueSessionToken(
+      bindings.SESSION_SECRET!,
+      await hub.currentSessionVersion(),
+    );
     const remove = (version: string, name = path) =>
       app.request(
         `/api/memories/file?path=${encodeURIComponent(name)}${version && `&expected_version=${version}`}`,
@@ -125,12 +154,16 @@ describe("Memory mutations", () => {
     await hub.createFolder("topics");
     await hub.saveMemory({ path, content_md: "first", expected_version: 0 });
     await hub.saveMemory({ path, content_md: "second", expected_version: 1 });
-    for (const version of ["", "0", "-1", "1.5", "abc"]) expect((await remove(version)).status).toBe(400);
+    for (const version of ["", "0", "-1", "1.5", "abc"])
+      expect((await remove(version)).status).toBe(400);
     expect((await remove("1", PROFILE_PATH)).status).toBe(400);
     const stale = await remove("1");
     expect(stale.status).toBe(409);
     expect(await stale.json()).toMatchObject({ error: { code: "VERSION_CONFLICT" } });
-    expect(await hub.memoryFile(path)).toMatchObject({ version: 2, content_md: expect.stringContaining("second") });
+    expect(await hub.memoryFile(path)).toMatchObject({
+      version: 2,
+      content_md: expect.stringContaining("second"),
+    });
     expect(await (await remove("2")).json()).toEqual({ ok: true });
     expect(await hub.memoryFile(path)).toBeNull();
     expect((await remove("2")).status).toBe(404);

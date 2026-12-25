@@ -235,9 +235,9 @@ describe("BriefingPage dual briefings", () => {
         true,
       ),
     );
-    expect(calls.find((c) => c.path === "/api/settings/general" && c.method === "PUT")?.body).toEqual(
-      { evening_briefing_time: "21:45" },
-    );
+    expect(
+      calls.find((c) => c.path === "/api/settings/general" && c.method === "PUT")?.body,
+    ).toEqual({ evening_briefing_time: "21:45" });
   });
 
   it("omits manual generate-briefing buttons in populated and empty states", async () => {

@@ -366,11 +366,7 @@ curl -X POST "${endpoint}" \\
     <div id="stream-capture" tabIndex={-1}>
       <SectionTitle title="拾光外部速记">
         {query.data &&
-          (query.data.enabled ? (
-            <Status tone="success">已启用</Status>
-          ) : (
-            <Status>未启用</Status>
-          ))}
+          (query.data.enabled ? <Status tone="success">已启用</Status> : <Status>未启用</Status>)}
       </SectionTitle>
       <Card>
         {query.isPending ? (

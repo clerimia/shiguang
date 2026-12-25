@@ -34,15 +34,7 @@ import { settingsKeys } from "./sections";
 import { Card, FormRow, LoadingRows, Retry, SectionTitle, Status } from "./SettingsUi";
 import { UsageSettings } from "./UsageSettings";
 
-const THINKING_ORDER: ThinkingLevel[] = [
-  "off",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-];
+const THINKING_ORDER: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 const THINKING_LABELS: Record<ThinkingLevel, string> = {
   off: "关",
@@ -203,7 +195,7 @@ function ModelComboInput({
       </div>
       <AutocompleteContent
         sideOffset={6}
-        className="pointer-events-auto z-30 min-w-[var(--anchor-width)] max-h-[var(--available-height,280px)] animate-fade overflow-y-auto rounded-xl border border-glass-border bg-popover p-1 text-foreground shadow-float backdrop-blur-md outline-none"
+        className="pointer-events-auto z-30 max-h-[var(--available-height,280px)] min-w-[var(--anchor-width)] animate-fade overflow-y-auto rounded-xl border border-glass-border bg-popover p-1 text-foreground shadow-float backdrop-blur-md outline-none"
       >
         <AutocompleteList>
           {models.map((item) => (
@@ -420,9 +412,7 @@ function EndpointCard({
                   aria-label="拉取模型"
                   className="shrink-0"
                   disabled={
-                    discover.isPending ||
-                    clear ||
-                    (provider === "openai_compatible" && !url.trim())
+                    discover.isPending || clear || (provider === "openai_compatible" && !url.trim())
                   }
                   onClick={() => discover.mutate()}
                 >
@@ -499,7 +489,9 @@ function AdvancedRoutingCard({
     tierModels.fast !== savedTierModels.fast ||
     tierModels.balanced !== savedTierModels.balanced ||
     tierModels.deep !== savedTierModels.deep;
-  const overrideCount = SCENARIO_ROUTES.filter((item) => Boolean(savedTierModels[item.value])).length;
+  const overrideCount = SCENARIO_ROUTES.filter((item) =>
+    Boolean(savedTierModels[item.value]),
+  ).length;
 
   const save = useMutation({
     mutationFn: async () => {
@@ -597,11 +589,7 @@ export function ModelSettings() {
           ) : query.isError && !failed ? (
             <Retry onRetry={() => void query.refetch()} />
           ) : (
-            <EndpointCard
-              config={config}
-              discovered={discovered}
-              onDiscovered={setDiscovered}
-            />
+            <EndpointCard config={config} discovered={discovered} onDiscovered={setDiscovered} />
           )}
         </Card>
       </div>

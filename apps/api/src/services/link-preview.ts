@@ -75,7 +75,10 @@ export function isSafeExternalUrl(rawUrl: string): URL | null {
   // Catch non-decimal IPv4 notations like 0177.0.0.1 or 0x7f.0.0.1
   if (/^(?:0x[0-9a-f]+|0[0-7]+|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|\d+)){1,3}$/i.test(hostname)) {
     const parts = hostname.split(".");
-    if (parts.length !== 4 || parts.some((p) => /^0x/i.test(p) || (p.length > 1 && p.startsWith("0")))) {
+    if (
+      parts.length !== 4 ||
+      parts.some((p) => /^0x/i.test(p) || (p.length > 1 && p.startsWith("0")))
+    ) {
       return null;
     }
   }
@@ -99,11 +102,15 @@ export function decodeHtmlEntities(input: string): string {
   return input
     .replaceAll(/&#x([0-9a-fA-F]+);/g, (_, hex: string) => {
       const code = parseInt(hex, 16);
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "";
     })
     .replaceAll(/&#(\d+);/g, (_, dec: string) => {
       const code = parseInt(dec, 10);
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : "";
     })
     .replaceAll("&amp;", "&")
     .replaceAll("&lt;", "<")
@@ -141,7 +148,10 @@ export function extractHtmlTitle(html: string): string | null {
   return null;
 }
 
-async function readBoundedText(body: ReadableStream<Uint8Array> | null, limit: number): Promise<string> {
+async function readBoundedText(
+  body: ReadableStream<Uint8Array> | null,
+  limit: number,
+): Promise<string> {
   if (!body) return "";
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];

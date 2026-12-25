@@ -83,7 +83,10 @@ const REJECTED_EXTENSIONS = new Set([
   "py",
 ]);
 
-export function classifyStreamUpload(rawMimeType: string, filename?: string): StreamUploadSpec | null {
+export function classifyStreamUpload(
+  rawMimeType: string,
+  filename?: string,
+): StreamUploadSpec | null {
   const baseMime = (rawMimeType.split(";")[0] ?? "").trim().toLowerCase();
   const extMatch = filename ? /\.([a-zA-Z0-9]+)$/.exec(filename.trim()) : null;
   const fileExt = extMatch?.[1]?.toLowerCase() ?? "";
@@ -115,7 +118,12 @@ export function classifyStreamUpload(rawMimeType: string, filename?: string): St
   // Some browsers send empty mime type for .md / .csv files.
   if (!baseMime) {
     if (fileExt === "md") {
-      return { kind: "file", ext: "md", mimeType: "text/markdown", maxBytes: MAX_STREAM_FILE_BYTES };
+      return {
+        kind: "file",
+        ext: "md",
+        mimeType: "text/markdown",
+        maxBytes: MAX_STREAM_FILE_BYTES,
+      };
     }
     if (fileExt === "csv") {
       return { kind: "file", ext: "csv", mimeType: "text/csv", maxBytes: MAX_STREAM_FILE_BYTES };
@@ -138,7 +146,11 @@ export function assertOwnerImage(key: string) {
 }
 
 export interface MediaStore {
-  put(key: string, body: ReadableStream | ArrayBuffer | Uint8Array | string, contentType: string): Promise<void>;
+  put(
+    key: string,
+    body: ReadableStream | ArrayBuffer | Uint8Array | string,
+    contentType: string,
+  ): Promise<void>;
   get(key: string): Promise<{ body: ReadableStream; contentType: string; etag: string } | null>;
   delete(key: string): Promise<void>;
 }

@@ -84,7 +84,9 @@ export function MachinesCard({ nodes }: { nodes: MachineNode[] }) {
           <div className="px-4 py-6 text-center text-sm text-muted-foreground">暂无设备</div>
         ) : (
           nodes.map((node) => {
-            const duplicate = nodes.some((other) => other.id !== node.id && other.name === node.name);
+            const duplicate = nodes.some(
+              (other) => other.id !== node.id && other.name === node.name,
+            );
             const label = duplicate ? `${node.name} (${node.id})` : node.name;
             return (
               <MachineRow
@@ -219,8 +221,7 @@ function MachineDialog({
   const [pairing, setPairing] = useState<MachinePairing | null>(null);
   const [rotatedToken, setRotatedToken] = useState<MachineTokenRotateResponse | null>(null);
 
-  const sshValidation =
-    os !== "windows" && sshTarget.trim() ? validateSshTarget(sshTarget) : null;
+  const sshValidation = os !== "windows" && sshTarget.trim() ? validateSshTarget(sshTarget) : null;
   const sshError = sshValidation && !sshValidation.ok ? sshValidation.error : null;
 
   const save = useMutation({
@@ -293,12 +294,7 @@ function MachineDialog({
   if (command.action === "create") {
     const valid = Boolean(name.trim()) && !sshError;
     return (
-      <Modal
-        open
-        size="md"
-        title="添加设备"
-        onClose={() => !save.isPending && onClose()}
-      >
+      <Modal open size="md" title="添加设备" onClose={() => !save.isPending && onClose()}>
         <form
           onSubmit={(event) => {
             event.preventDefault();
@@ -378,12 +374,7 @@ function MachineDialog({
   if (command.action === "rename") {
     const valid = Boolean(name.trim()) && name.trim() !== command.node.name;
     return (
-      <Modal
-        open
-        size="sm"
-        title="重命名设备"
-        onClose={() => !save.isPending && onClose()}
-      >
+      <Modal open size="sm" title="重命名设备" onClose={() => !save.isPending && onClose()}>
         <form
           onSubmit={(event) => {
             event.preventDefault();
@@ -564,7 +555,10 @@ function PairingStepDialog({
               installShPath: pairing.install_sh_path,
             });
           } catch (error) {
-            return { ok: false as const, error: error instanceof Error ? error.message : "命令无效" };
+            return {
+              ok: false as const,
+              error: error instanceof Error ? error.message : "命令无效",
+            };
           }
         })()
       : null;

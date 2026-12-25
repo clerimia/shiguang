@@ -1,20 +1,6 @@
 import type { Bootstrap } from "@shiguang/shared";
-import {
-  BookOpen,
-  CalendarDays,
-  Layers,
-  MessageCircle,
-  PanelRightClose,
-  Sun,
-} from "lucide-react";
-import {
-  Suspense,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ComponentType,
-} from "react";
+import { BookOpen, CalendarDays, Layers, MessageCircle, PanelRightClose, Sun } from "lucide-react";
+import { Suspense, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { Link, Navigate, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Resizable, ResizableHandle, ResizablePanel } from "@/components/ui/resizable";

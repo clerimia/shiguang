@@ -134,10 +134,12 @@ describe("Model discovery, same-origin guard, and per-tier tier_models", () => {
   });
 
   it("blocks cross-origin key reuse and rejects redirects without leaking saved key", async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation(
-      async () =>
-        new Response(null, { status: 302, headers: { location: "https://evil.example.test" } }),
-    );
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockImplementation(
+        async () =>
+          new Response(null, { status: 302, headers: { location: "https://evil.example.test" } }),
+      );
     vi.stubGlobal("fetch", fetchMock);
 
     const hub = getHub(bindings);
@@ -179,7 +181,9 @@ describe("Model discovery, same-origin guard, and per-tier tier_models", () => {
   it("falls back to pi-ai catalog when an official endpoint returns 404", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn<typeof fetch>().mockImplementation(async () => new Response("Not Found", { status: 404 })),
+      vi
+        .fn<typeof fetch>()
+        .mockImplementation(async () => new Response("Not Found", { status: 404 })),
     );
 
     const hub = getHub(bindings);

@@ -572,8 +572,7 @@ const rebuildTaskRunsV3 = async (db: SqliteExecutor): Promise<void> => {
       }
       await db.exec(V3_TASK_RUNS_DDL("task_runs_v3"));
       const colNames = new Set(cols.map((c) => c.name));
-      const selectExpr = (name: string, fallback: string) =>
-        colNames.has(name) ? name : fallback;
+      const selectExpr = (name: string, fallback: string) => (colNames.has(name) ? name : fallback);
       await db.exec(
         `INSERT OR IGNORE INTO task_runs_v3
           (id, task_id, trigger_id, dedupe_key, session_kind, conversation_id, status,
@@ -757,11 +756,7 @@ const migrateLegacyTriggersAndRoutines = async (db: SqliteExecutor, now: number)
         now,
         now,
       );
-      await db.run(
-        `UPDATE timers SET status = 'done', updated_at = ? WHERE id = ?`,
-        now,
-        timer.id,
-      );
+      await db.run(`UPDATE timers SET status = 'done', updated_at = ? WHERE id = ?`, now, timer.id);
     }
   }
 };
@@ -903,7 +898,12 @@ export const migrate = async (db: SqliteExecutor): Promise<void> => {
 
   // v4 (re-entrant): machine role & trust_mode (RFC-0003) + SOUL.md migration.
   await ensureColumn(db, "machine_nodes", "role", "TEXT NOT NULL DEFAULT 'companion'");
-  await ensureColumn(db, "machine_nodes", "trust_mode", "TEXT NOT NULL DEFAULT 'confirm_high_risk'");
+  await ensureColumn(
+    db,
+    "machine_nodes",
+    "trust_mode",
+    "TEXT NOT NULL DEFAULT 'confirm_high_risk'",
+  );
   await migrateLegacyInstructionsToSoul(db, now);
 
   // v5 (re-entrant): Chrono-inspired Stream schema + lossless v4 -> v5 migration.
@@ -1059,11 +1059,7 @@ export const migrateStreamChronoV5 = async (db: SqliteExecutor, now: number): Pr
         root.created_at,
         Math.max(root.updated_at, now),
       );
-      await db.run(
-        `UPDATE stream_entries SET thread_id = ? WHERE id = ?`,
-        threadId,
-        root.id,
-      );
+      await db.run(`UPDATE stream_entries SET thread_id = ? WHERE id = ?`, threadId, root.id);
     }
     await db.run(
       `UPDATE stream_entries
@@ -1098,10 +1094,7 @@ export const migrateStreamChronoV5 = async (db: SqliteExecutor, now: number): Pr
         filename: string | null;
         title: string | null;
         domain: string | null;
-      }>(
-        `SELECT filename, title, domain FROM stream_attachments WHERE entry_id = ?`,
-        entry.id,
-      );
+      }>(`SELECT filename, title, domain FROM stream_attachments WHERE entry_id = ?`, entry.id);
       const parts = [
         entry.content,
         entry.thread_title ?? "",

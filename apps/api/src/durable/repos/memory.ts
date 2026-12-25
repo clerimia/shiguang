@@ -103,7 +103,12 @@ const upsertMemoryFts = async (
   content: string,
 ): Promise<void> => {
   await db.run(`DELETE FROM memory_fts WHERE path = ?`, path);
-  await db.run(`INSERT INTO memory_fts (path, title, content) VALUES (?, ?, ?)`, path, title, content);
+  await db.run(
+    `INSERT INTO memory_fts (path, title, content) VALUES (?, ?, ?)`,
+    path,
+    title,
+    content,
+  );
 };
 
 const removeMemoryFts = async (db: SqliteExecutor, path: string): Promise<void> => {
@@ -452,11 +457,22 @@ export const writeMemoryFile = async (
   const missingBaseline =
     expected === null &&
     existing &&
-    (actor === "dreaming" || op.requireBaselineForExisting || (actor === "agent" && existing.updated_by === "user"));
+    (actor === "dreaming" ||
+      op.requireBaselineForExisting ||
+      (actor === "agent" && existing.updated_by === "user"));
   if (missingBaseline || (expected !== null && expected !== existing?.version)) {
-    return { status: "conflict", path, version: existing?.version ?? 0, expected_version: expected };
+    return {
+      status: "conflict",
+      path,
+      version: existing?.version ?? 0,
+      expected_version: expected,
+    };
   }
-  if (actor !== "user" && existing && stripAnnotation(existing.content_md) === stripAnnotation(op.content_md)) {
+  if (
+    actor !== "user" &&
+    existing &&
+    stripAnnotation(existing.content_md) === stripAnnotation(op.content_md)
+  ) {
     return { status: "unchanged", path, version: existing.version };
   }
   const version = await persistMemoryFile(db, existing, op, actor, sourceRunId, now);
@@ -486,7 +502,12 @@ export const deleteMemoryFile = async (
   const existing = await getMemoryRow(db, path);
   if (!existing) return { status: "missing", path };
   if (existing.version !== expectedVersion) {
-    return { status: "conflict", path, version: existing.version, expected_version: expectedVersion };
+    return {
+      status: "conflict",
+      path,
+      version: existing.version,
+      expected_version: expectedVersion,
+    };
   }
   const deleted = await db.runCounted(
     `DELETE FROM memory_files WHERE path = ? AND version = ?`,
@@ -496,7 +517,12 @@ export const deleteMemoryFile = async (
   if (!deleted) {
     const current = await getMemoryRow(db, path);
     if (!current) return { status: "missing", path };
-    return { status: "conflict", path, version: current.version, expected_version: expectedVersion };
+    return {
+      status: "conflict",
+      path,
+      version: current.version,
+      expected_version: expectedVersion,
+    };
   }
   await removeMemoryFts(db, path);
   await insertRevision(db, path, existing.content_md, null, sourceRunId, now);

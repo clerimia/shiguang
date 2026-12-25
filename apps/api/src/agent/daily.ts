@@ -167,7 +167,9 @@ const buildMockEveningBriefing = (input: DailyBriefingInput): GeneratedBriefing 
     const items = [
       ...doneTasks.map((task) => ({
         title: truncate(task.title, 48),
-        detail: task.latest_conclusion?.summary ? truncate(task.latest_conclusion.summary, 64) : "已完成",
+        detail: task.latest_conclusion?.summary
+          ? truncate(task.latest_conclusion.summary, 64)
+          : "已完成",
       })),
       ...openTasks.map((task) => ({
         title: truncate(task.title, 48),
@@ -243,7 +245,9 @@ const buildMockBriefing = (input: DailyBriefingInput): GeneratedBriefing => {
       })),
       ...recentDone.slice(0, 3 - Math.min(3, openTasks.length)).map((task) => ({
         title: truncate(task.title, 48),
-        detail: task.latest_conclusion?.summary ? truncate(task.latest_conclusion.summary, 64) : "已完成",
+        detail: task.latest_conclusion?.summary
+          ? truncate(task.latest_conclusion.summary, 64)
+          : "已完成",
       })),
     ];
     sections.push({

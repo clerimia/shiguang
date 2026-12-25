@@ -1,11 +1,6 @@
 import type { BriefingPeriod } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  CalendarDays,
-  Moon,
-  SlidersHorizontal,
-  Sun,
-} from "lucide-react";
+import { CalendarDays, Moon, SlidersHorizontal, Sun } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";

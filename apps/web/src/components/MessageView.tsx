@@ -1,6 +1,15 @@
 import type { ArtifactRevision, MessagePart, OutboxMessage } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowUp, Check, ChevronDown, ChevronRight, CircleHelp, ListChecks, Sparkles, X } from "lucide-react";
+import {
+  ArrowUp,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  CircleHelp,
+  ListChecks,
+  Sparkles,
+  X,
+} from "lucide-react";
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
@@ -107,7 +116,13 @@ const TaskStatusPart = ({ part }: { part: Extract<MessagePart, { type: "task_sta
   );
 };
 
-const ArtifactPartPreview = ({ rev, title }: { rev: ArtifactRevision | undefined; title?: string }) => {
+const ArtifactPartPreview = ({
+  rev,
+  title,
+}: {
+  rev: ArtifactRevision | undefined;
+  title?: string;
+}) => {
   if (!rev) return null;
   if (rev.mime_type.startsWith("image/") && rev.download_url) {
     return (
@@ -188,11 +203,17 @@ const ArtifactPart = ({ part }: { part: Extract<MessagePart, { type: "artifact" 
           <ChevronDown size={12} className={cn("transition-transform", open && "rotate-180")} />
         </CollapsibleTrigger>
         <CollapsiblePanel>
-          {open && (detail.isPending ? (
-            <div className="flex items-center gap-2 px-3.5 py-2 text-xs text-muted-foreground">
-              <Spinner className="size-3.5" /> 加载中…
-            </div>
-          ) : <ArtifactPartPreview rev={detail.data?.current_revision} title={current?.title ?? part.title} />)}
+          {open &&
+            (detail.isPending ? (
+              <div className="flex items-center gap-2 px-3.5 py-2 text-xs text-muted-foreground">
+                <Spinner className="size-3.5" /> 加载中…
+              </div>
+            ) : (
+              <ArtifactPartPreview
+                rev={detail.data?.current_revision}
+                title={current?.title ?? part.title}
+              />
+            ))}
         </CollapsiblePanel>
       </Collapsible>
     </div>

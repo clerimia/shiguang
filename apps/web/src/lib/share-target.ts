@@ -31,17 +31,19 @@ export const consumeSharedPayload = async (): Promise<SharedTargetPayload | null
   let db: IDBDatabase | null = null;
   try {
     db = await openDb();
-    const record = await new Promise<Partial<SharedTargetPayload> | undefined>((resolve, reject) => {
-      const tx = db!.transaction(STORE_NAME, "readwrite");
-      const store = tx.objectStore(STORE_NAME);
-      const getReq = store.get(RECORD_KEY);
-      getReq.onsuccess = () => {
-        const value = getReq.result as Partial<SharedTargetPayload> | undefined;
-        if (value) store.delete(RECORD_KEY);
-        resolve(value);
-      };
-      getReq.onerror = () => reject(getReq.error);
-    });
+    const record = await new Promise<Partial<SharedTargetPayload> | undefined>(
+      (resolve, reject) => {
+        const tx = db!.transaction(STORE_NAME, "readwrite");
+        const store = tx.objectStore(STORE_NAME);
+        const getReq = store.get(RECORD_KEY);
+        getReq.onsuccess = () => {
+          const value = getReq.result as Partial<SharedTargetPayload> | undefined;
+          if (value) store.delete(RECORD_KEY);
+          resolve(value);
+        };
+        getReq.onerror = () => reject(getReq.error);
+      },
+    );
     if (!record) return null;
     const files = Array.isArray(record.files)
       ? record.files.filter((item): item is File => item instanceof File)

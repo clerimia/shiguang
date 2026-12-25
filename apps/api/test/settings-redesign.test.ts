@@ -48,13 +48,25 @@ describe("Settings redesign backend", () => {
     // 1. Fresh DB exposes crisp DEFAULT_SOUL_MD via /api/settings/soul and /instructions alias.
     const getSoulRes = await app.request("/api/settings/soul", { headers: { cookie } }, bindings);
     expect(getSoulRes.status).toBe(200);
-    const soulFile = (await getSoulRes.json()) as { path: string; content_md: string; version: number };
+    const soulFile = (await getSoulRes.json()) as {
+      path: string;
+      content_md: string;
+      version: number;
+    };
     expect(soulFile.path).toBe(SOUL_PATH);
     expect(soulFile.content_md).toContain("身份与气质");
 
-    const aliasRes = await app.request("/api/settings/instructions", { headers: { cookie } }, bindings);
+    const aliasRes = await app.request(
+      "/api/settings/instructions",
+      { headers: { cookie } },
+      bindings,
+    );
     expect(aliasRes.status).toBe(200);
-    const aliasFile = (await aliasRes.json()) as { path: string; content_md: string; version: number };
+    const aliasFile = (await aliasRes.json()) as {
+      path: string;
+      content_md: string;
+      version: number;
+    };
     expect(aliasFile.path).toBe(SOUL_PATH);
     expect(aliasFile.version).toBe(soulFile.version);
 
@@ -76,7 +88,10 @@ describe("Settings redesign backend", () => {
       {
         method: "PUT",
         headers: { cookie, "content-type": "application/json" },
-        body: JSON.stringify({ content_md: "# SOUL\n偏爱极简直接的中文回复。", expected_version: soulFile.version }),
+        body: JSON.stringify({
+          content_md: "# SOUL\n偏爱极简直接的中文回复。",
+          expected_version: soulFile.version,
+        }),
       },
       bindings,
     );
@@ -111,7 +126,9 @@ describe("Settings redesign backend", () => {
       expect(migrated.path).toBe(SOUL_PATH);
       expect(migrated.content_md).toContain("只用要点回答");
       expect(migrated.version).toBe(3);
-      expect(await db.get(`SELECT path FROM memory_files WHERE path = ?`, INSTRUCTIONS_PATH)).toBeUndefined();
+      expect(
+        await db.get(`SELECT path FROM memory_files WHERE path = ?`, INSTRUCTIONS_PATH),
+      ).toBeUndefined();
     });
 
     // 5. Untouched system DEFAULT_INSTRUCTIONS_MD migrates to crisp DEFAULT_SOUL_MD.
@@ -127,7 +144,9 @@ describe("Settings redesign backend", () => {
       );
       const migrated = await ensureSoulFile(db, Date.now());
       expect(migrated.content_md).toBe(DEFAULT_SOUL_MD);
-      expect(await db.get(`SELECT path FROM memory_files WHERE path = ?`, INSTRUCTIONS_PATH)).toBeUndefined();
+      expect(
+        await db.get(`SELECT path FROM memory_files WHERE path = ?`, INSTRUCTIONS_PATH),
+      ).toBeUndefined();
     });
 
     // 5b. Older system-seeded v1 instructions with outdated wording also migrate to DEFAULT_SOUL_MD.
@@ -143,7 +162,9 @@ describe("Settings redesign backend", () => {
       );
       const migrated = await ensureSoulFile(db, Date.now());
       expect(migrated.content_md).toBe(DEFAULT_SOUL_MD);
-      expect(await db.get(`SELECT path FROM memory_files WHERE path = ?`, INSTRUCTIONS_PATH)).toBeUndefined();
+      expect(
+        await db.get(`SELECT path FROM memory_files WHERE path = ?`, INSTRUCTIONS_PATH),
+      ).toBeUndefined();
     });
 
     // 6. Core prompt injects SOUL.md section header while keeping Dreaming rules protecting SOUL.md.
@@ -160,7 +181,13 @@ describe("Settings redesign backend", () => {
         updated_at: new Date().toISOString(),
       },
       instructions: "# SOUL\n克制温和",
-      session: { id: "s1", kind: "dreaming", title: "Dreaming", status: "running", source: "dreaming_schedule" },
+      session: {
+        id: "s1",
+        kind: "dreaming",
+        title: "Dreaming",
+        status: "running",
+        source: "dreaming_schedule",
+      },
     });
     expect(core).toContain("## 人格与偏好（SOUL.md）");
     expect(core).toContain("SOUL.md");
@@ -301,7 +328,9 @@ describe("Settings redesign backend", () => {
     const lowProfile = profileFor({ kind: "channel_root", thinkingLevel: "off" });
     const highProfile = profileFor({ kind: "channel_root", thinkingLevel: "high" });
     expect(maxTurnsFor(highProfile, "high")).toBeGreaterThan(maxTurnsFor(lowProfile, "off"));
-    expect(maxOutputTokensFor(highProfile, "high")).toBeGreaterThan(maxOutputTokensFor(lowProfile, "off"));
+    expect(maxOutputTokensFor(highProfile, "high")).toBeGreaterThan(
+      maxOutputTokensFor(lowProfile, "off"),
+    );
   });
 
   it("enforces single-primary atomic demotion for machine roles and serves public installer endpoints", async () => {
@@ -357,21 +386,35 @@ describe("Settings redesign backend", () => {
     expect(promoted.trust_mode).toBe("autonomous");
     expect(promoted.is_default).toBe(true);
 
-    const listRes = await app.request("/api/settings/capabilities/machines", { headers: { cookie } }, bindings);
-    const { items } = (await listRes.json()) as { items: Array<{ id: string; role: string; is_default?: boolean }> };
+    const listRes = await app.request(
+      "/api/settings/capabilities/machines",
+      { headers: { cookie } },
+      bindings,
+    );
+    const { items } = (await listRes.json()) as {
+      items: Array<{ id: string; role: string; is_default?: boolean }>;
+    };
     const vps1 = items.find((i) => i.id === pair1.node.id)!;
     expect(vps1.role).toBe("companion");
     expect(vps1.is_default).toBe(false);
 
     // Public installer endpoints work WITHOUT cookie and return exact headers/SHA-256.
-    const bundleRes = await app.request("http://127.0.0.1:8787/api/machine/bundle.mjs", {}, bindings);
+    const bundleRes = await app.request(
+      "http://127.0.0.1:8787/api/machine/bundle.mjs",
+      {},
+      bindings,
+    );
     expect(bundleRes.status).toBe(200);
     expect(bundleRes.headers.get("content-type")).toContain("application/javascript");
     expect(bundleRes.headers.get("x-content-sha256")).toBe(MACHINE_BUNDLE_SHA256);
     expect(bundleRes.headers.get("cache-control")).toBe("no-store");
     expect(await bundleRes.text()).toBe(MACHINE_BUNDLE_JS);
 
-    const shRes = await app.request("https://shiguang.example.com/api/machine/install.sh", {}, bindings);
+    const shRes = await app.request(
+      "https://shiguang.example.com/api/machine/install.sh",
+      {},
+      bindings,
+    );
     expect(shRes.status).toBe(200);
     expect(shRes.headers.get("content-type")).toContain("text/x-sh");
     expect(shRes.headers.get("cache-control")).toBe("no-store");
@@ -379,7 +422,11 @@ describe("Settings redesign backend", () => {
     expect(shText).toContain("https://shiguang.example.com/api/machine/bundle.mjs");
     expect(shText).toContain(MACHINE_BUNDLE_SHA256);
 
-    const ps1Res = await app.request("https://shiguang.example.com/api/machine/install.ps1", {}, bindings);
+    const ps1Res = await app.request(
+      "https://shiguang.example.com/api/machine/install.ps1",
+      {},
+      bindings,
+    );
     expect(ps1Res.status).toBe(200);
     expect(ps1Res.headers.get("content-type")).toContain("text/plain");
     expect(ps1Res.headers.get("cache-control")).toBe("no-store");

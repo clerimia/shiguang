@@ -76,7 +76,9 @@ settingsRoutes.get("/usage", async (c) => {
 });
 
 /* Group 3: Capabilities & Connectors */
-settingsRoutes.get("/capabilities", async (c) => c.json(await getHub(c.env).getCapabilitiesConfig()));
+settingsRoutes.get("/capabilities", async (c) =>
+  c.json(await getHub(c.env).getCapabilitiesConfig()),
+);
 settingsRoutes.put("/capabilities/search", async (c) => {
   const input = await readJson(c, searchCapabilityUpdateSchema);
   return c.json(await getHub(c.env).saveSearchCapability(input));
@@ -85,7 +87,9 @@ settingsRoutes.put("/capabilities/feishu", async (c) => {
   const input = await readJson(c, feishuConfigUpdateSchema);
   return c.json(await getHub(c.env).saveFeishuConfig(input));
 });
-settingsRoutes.get("/capabilities/mcp", async (c) => c.json({ items: await getHub(c.env).listMcpServers() }));
+settingsRoutes.get("/capabilities/mcp", async (c) =>
+  c.json({ items: await getHub(c.env).listMcpServers() }),
+);
 settingsRoutes.post("/capabilities/mcp", async (c) => {
   const input = await readJson(c, mcpServerCreateSchema);
   return c.json(await getHub(c.env).createMcpServer(input), 201);
@@ -100,14 +104,18 @@ settingsRoutes.delete("/capabilities/mcp/:id", async (c) => {
   const ok = await getHub(c.env).deleteMcpServer(c.req.param("id"));
   return c.json({ ok });
 });
-settingsRoutes.get("/capabilities/skills", async (c) => c.json({ items: await getHub(c.env).listSkillItems() }));
+settingsRoutes.get("/capabilities/skills", async (c) =>
+  c.json({ items: await getHub(c.env).listSkillItems() }),
+);
 settingsRoutes.patch("/capabilities/skills/:id", async (c) => {
   const input = await readJson(c, skillUpdateSchema);
   const updated = await getHub(c.env).updateSkillEnabled(c.req.param("id"), input.enabled);
   if (!updated) throw notFound("Skill 不存在");
   return c.json(updated);
 });
-settingsRoutes.get("/capabilities/machines", async (c) => c.json({ items: await getHub(c.env).listMachineNodes() }));
+settingsRoutes.get("/capabilities/machines", async (c) =>
+  c.json({ items: await getHub(c.env).listMachineNodes() }),
+);
 settingsRoutes.post("/capabilities/machines", async (c) => {
   const input = await readJson(c, machineRegisterSchema);
   return c.json(await getHub(c.env).registerMachine(input), 201);
@@ -125,7 +133,9 @@ settingsRoutes.delete("/capabilities/machines/:id", async (c) =>
 settingsRoutes.post("/capabilities/machines/:id/rotate-token", async (c) =>
   c.json(await getHub(c.env).rotateMachineTokenForNode(c.req.param("id"))),
 );
-settingsRoutes.get("/capabilities/machine", async (c) => c.json({ machine: await getHub(c.env).getMachineNode() }));
+settingsRoutes.get("/capabilities/machine", async (c) =>
+  c.json({ machine: await getHub(c.env).getMachineNode() }),
+);
 settingsRoutes.patch("/capabilities/machine", async (c) => {
   const input = await readJson(c, machineNodeUpdateSchema);
   return c.json({ machine: await getHub(c.env).updateMachineNode(input) });

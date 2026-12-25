@@ -171,8 +171,7 @@ const qs = (params: Record<string, string | number | boolean | undefined | null>
 };
 
 export interface GeneralSettingsUpdate
-  extends Omit<BotUpdate, "name">,
-    Omit<OwnerPreferencesUpdate, "display_name"> {
+  extends Omit<BotUpdate, "name">, Omit<OwnerPreferencesUpdate, "display_name"> {
   owner_display_name?: OwnerPreferencesUpdate["display_name"];
   bot_name?: BotUpdate["name"];
   notifications?: NotificationPreferences;
@@ -204,8 +203,7 @@ export const api = {
     }),
 
   /* Stream (拾光) */
-  listStream: (params: StreamListQuery) =>
-    request<StreamListResponse>(`/api/stream${qs(params)}`),
+  listStream: (params: StreamListQuery) => request<StreamListResponse>(`/api/stream${qs(params)}`),
   createStreamEntry: (input: CreateStreamEntryRequest) =>
     request<StreamEntry>("/api/stream", { method: "POST", body: input }),
   getStreamEntry: (id: string) =>
@@ -461,10 +459,13 @@ export const api = {
       body,
     }),
   reissueMachinePairing: (id: string) =>
-    request<MachinePairing>(`/api/settings/capabilities/machines/${encodeURIComponent(id)}/pairing`, {
-      method: "POST",
-      cache: "no-store",
-    }),
+    request<MachinePairing>(
+      `/api/settings/capabilities/machines/${encodeURIComponent(id)}/pairing`,
+      {
+        method: "POST",
+        cache: "no-store",
+      },
+    ),
   patchMachine: (id: string, body: MachinePatch) =>
     request<MachineNode>(`/api/settings/capabilities/machines/${encodeURIComponent(id)}`, {
       method: "PATCH",
@@ -484,11 +485,14 @@ export const api = {
       cache: "no-store",
     }),
   machineBrowser: (id: string, body: MachineBrowserInput) =>
-    request<MachineBrowserResult>(`/api/settings/capabilities/machines/${encodeURIComponent(id)}/browser`, {
-      method: "POST",
-      cache: "no-store",
-      body,
-    }),
+    request<MachineBrowserResult>(
+      `/api/settings/capabilities/machines/${encodeURIComponent(id)}/browser`,
+      {
+        method: "POST",
+        cache: "no-store",
+        body,
+      },
+    ),
 
   testCapability: (body: CapabilityTestRequest) =>
     request<ConnectionTestResponse>("/api/settings/capabilities/test", {

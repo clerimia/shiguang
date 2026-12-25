@@ -308,10 +308,30 @@ export interface ShiguangHost {
   readArtifact(id: string, version?: number): Promise<ArtifactDetail | null>;
 
   /* VPS Machine */
-  machineList(input: { path?: string; recursive?: boolean; maxEntries?: number }): Promise<MachineListResult>;
-  machineRead(input: { path: string; offset?: number; maxBytes?: number; encoding?: "utf8" | "base64" }): Promise<MachineReadResult>;
-  machineWrite(input: { path: string; content: string; encoding?: "utf8" | "base64"; createDirs?: boolean; append?: boolean }): Promise<MachineWriteResult>;
-  machineExec(input: { command: string; cwd?: string; timeoutMs?: number; maxOutputBytes?: number }): Promise<MachineExecResult>;
+  machineList(input: {
+    path?: string;
+    recursive?: boolean;
+    maxEntries?: number;
+  }): Promise<MachineListResult>;
+  machineRead(input: {
+    path: string;
+    offset?: number;
+    maxBytes?: number;
+    encoding?: "utf8" | "base64";
+  }): Promise<MachineReadResult>;
+  machineWrite(input: {
+    path: string;
+    content: string;
+    encoding?: "utf8" | "base64";
+    createDirs?: boolean;
+    append?: boolean;
+  }): Promise<MachineWriteResult>;
+  machineExec(input: {
+    command: string;
+    cwd?: string;
+    timeoutMs?: number;
+    maxOutputBytes?: number;
+  }): Promise<MachineExecResult>;
 
   /* MCP */
   listMcpServersInfo(): Promise<
@@ -380,11 +400,7 @@ export interface ShiguangHost {
     }>
   >;
 
-  listSchedules(filter: {
-    enabled?: boolean;
-    kind?: TriggerKind;
-    limit?: number;
-  }): Promise<
+  listSchedules(filter: { enabled?: boolean; kind?: TriggerKind; limit?: number }): Promise<
     Array<{
       id: string;
       task_id: string;
@@ -536,7 +552,8 @@ const formatStreamEntries = (entries: StreamEntry[]): string => {
       const attachParts = entry.attachments.map((a) => {
         if (a.kind === "link") return `[链接] ${a.title || a.domain || a.url || ""}`.trim();
         if (a.kind === "audio") {
-          const sec = a.duration_ms !== null ? ` ${Math.max(1, Math.round(a.duration_ms / 1000))}s` : "";
+          const sec =
+            a.duration_ms !== null ? ` ${Math.max(1, Math.round(a.duration_ms / 1000))}s` : "";
           return `[语音${sec}]`;
         }
         if (a.kind === "file") return `[文件] ${a.filename || a.mime_type || ""}`.trim();
@@ -774,13 +791,16 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       await mutateRunBuffer(api, context, (buf) => {
         buf.memoryVersions = { ...buf.memoryVersions, [file.path]: file.version };
       });
-      return textResult(`# ${file.title}（版本 ${file.version}）\n\n${truncate(file.content_md, 14_000)}`);
+      return textResult(
+        `# ${file.title}（版本 ${file.version}）\n\n${truncate(file.content_md, 14_000)}`,
+      );
     },
   });
 
   const memoryWrite = defineTool({
     name: "memory_write",
-    description: "创建或覆盖写入一个长期记忆 Markdown 文件。写入前必须先 memory_read 获取版本基线。",
+    description:
+      "创建或覆盖写入一个长期记忆 Markdown 文件。写入前必须先 memory_read 获取版本基线。",
     parameters: obj({
       path: str({ description: "文件路径，如 people/mentor.md" }),
       content_md: str({ description: "完整 Markdown 正文" }),
@@ -922,7 +942,9 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       mime_type: opt(str()),
       language: opt(str()),
       summary: opt(str({ description: "一句话产出摘要" })),
-      content_text: opt(str({ description: "文本/代码/JSON 正文（与 source_machine_path 二选一）" })),
+      content_text: opt(
+        str({ description: "文本/代码/JSON 正文（与 source_machine_path 二选一）" }),
+      ),
       source_machine_path: opt(str({ description: "个人 VPS 工作区相对路径，拉取其内容并发布" })),
       change_note: opt(str({ description: "版本变更说明" })),
     }),
@@ -1061,11 +1083,16 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
           maxEntries: args.max_entries ?? 200,
         });
         if (res.entries.length === 0) return textResult(`目录 ${res.path} 为空。`);
-        const lines = res.entries.map((e) => `${e.kind === "dir" ? "[DIR]" : "[FILE]"} ${e.path} (${e.sizeBytes}B)`);
+        const lines = res.entries.map(
+          (e) => `${e.kind === "dir" ? "[DIR]" : "[FILE]"} ${e.path} (${e.sizeBytes}B)`,
+        );
         if (res.truncated) lines.push("...（已截断）");
         return textResult(lines.join("\n"));
       } catch (err) {
-        return textResult(`VPS 调用失败：${err instanceof Error ? err.message : String(err)}`, true);
+        return textResult(
+          `VPS 调用失败：${err instanceof Error ? err.message : String(err)}`,
+          true,
+        );
       }
     },
   });
@@ -1090,7 +1117,10 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
           `${truncate(res.content, 16_000)}${res.truncated ? "\n\n...（内容已截断）" : ""}`,
         );
       } catch (err) {
-        return textResult(`VPS 读取失败：${err instanceof Error ? err.message : String(err)}`, true);
+        return textResult(
+          `VPS 读取失败：${err instanceof Error ? err.message : String(err)}`,
+          true,
+        );
       }
     },
   });
@@ -1197,7 +1227,9 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
             lines.push(`  - ${t.name}${t.description ? `：${t.description}` : ""}`);
           }
         } catch (err) {
-          lines.push(`## ${s.name} (server_id=${s.id}) — 获取失败：${err instanceof Error ? err.message : String(err)}`);
+          lines.push(
+            `## ${s.name} (server_id=${s.id}) — 获取失败：${err instanceof Error ? err.message : String(err)}`,
+          );
         }
       }
       return textResult(lines.join("\n"));
@@ -1228,9 +1260,16 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
         }
       }
       try {
-        const res = await host.callMcpTool(args.server_id.trim(), args.tool_name.trim(), parsedArgs);
+        const res = await host.callMcpTool(
+          args.server_id.trim(),
+          args.tool_name.trim(),
+          parsedArgs,
+        );
         if (approvalId) {
-          await host.recordApprovalExecution(approvalId, { ok: !res.isError, preview: truncate(res.text, 500) });
+          await host.recordApprovalExecution(approvalId, {
+            ok: !res.isError,
+            preview: truncate(res.text, 500),
+          });
         }
         return textResult(truncate(res.text, 12_000), res.isError);
       } catch (err) {
@@ -1361,7 +1400,9 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
         `- 指令：${truncate(task.prompt, 1200)}`,
       ];
       if (task.latest_conclusion) {
-        lines.push(`- 最新结论（${task.latest_conclusion.kind}）：${truncate(task.latest_conclusion.summary, 800)}`);
+        lines.push(
+          `- 最新结论（${task.latest_conclusion.kind}）：${truncate(task.latest_conclusion.summary, 800)}`,
+        );
       }
       if (artifacts.length > 0) {
         lines.push(
@@ -1369,7 +1410,12 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
         );
       }
       if (runs.length > 0) {
-        lines.push(`- 最近运行：${runs.slice(0, 5).map((r) => `${r.id}[${r.status}]`).join("、")}`);
+        lines.push(
+          `- 最近运行：${runs
+            .slice(0, 5)
+            .map((r) => `${r.id}[${r.status}]`)
+            .join("、")}`,
+        );
       }
       if (messages.length > 0) {
         lines.push("- 最近消息：");
@@ -1492,7 +1538,10 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       ];
       if (recent_runs.length > 0) {
         lines.push(
-          `- 最近运行：${recent_runs.slice(0, 5).map((r) => `${r.id}[${r.status}]`).join("、")}`,
+          `- 最近运行：${recent_runs
+            .slice(0, 5)
+            .map((r) => `${r.id}[${r.status}]`)
+            .join("、")}`,
         );
       }
       return textResult(lines.join("\n"));
@@ -1677,7 +1726,10 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       const res = await host.removeSchedule(scheduleId);
       if (!res.ok) {
         if (res.reason === "is_system") {
-          return textResult("系统内置节律受保护，禁止删除；可用 schedule_update 调整时间、推送端或启停。", true);
+          return textResult(
+            "系统内置节律受保护，禁止删除；可用 schedule_update 调整时间、推送端或启停。",
+            true,
+          );
         }
         return textResult(`定时规则不存在：${scheduleId}`, true);
       }
@@ -1793,14 +1845,15 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
               type: "question",
               text: questionText,
               ...(questionOptions.length > 0 ? { options: questionOptions } : {}),
-              ...(meta.kind === "task"
-                ? { task_id: meta.taskId, run_id: meta.runId || null }
-                : {}),
+              ...(meta.kind === "task" ? { task_id: meta.taskId, run_id: meta.runId || null } : {}),
             }),
           ];
         }
       });
-      return { output: [{ type: "text" as const, text: "结论已记录。" }], control: { terminate: true } };
+      return {
+        output: [{ type: "text" as const, text: "结论已记录。" }],
+        control: { terminate: true },
+      };
     },
   });
 
@@ -1871,9 +1924,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
           source: meta.source,
         },
         triggerLines:
-          formattedTriggers.length > 0
-            ? formattedTriggers
-            : [`- 运行触发：${meta.triggerSource}`],
+          formattedTriggers.length > 0 ? formattedTriggers : [`- 运行触发：${meta.triggerSource}`],
         now: host.now?.() ?? Date.now(),
         timezone: meta.timezone,
       });
@@ -1885,9 +1936,10 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
   /* MCP HITL Approval Hook (ToolPark + ApprovalSignal)                */
   /* ---------------------------------------------------------------- */
 
-  const evaluateApprovalNeed = async (
-    call: { name: string; arguments: JsonObject },
-  ): Promise<{
+  const evaluateApprovalNeed = async (call: {
+    name: string;
+    arguments: JsonObject;
+  }): Promise<{
     summary: string;
     riskLevel: RiskLevel;
     editableFields: EditableField[];
@@ -1907,7 +1959,10 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
             key: "arguments_json",
             label: "参数 JSON",
             type: "textarea",
-            value: typeof call.arguments.arguments_json === "string" ? call.arguments.arguments_json : "{}",
+            value:
+              typeof call.arguments.arguments_json === "string"
+                ? call.arguments.arguments_json
+                : "{}",
           },
         ],
         payload: {
@@ -2013,10 +2068,14 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
         };
       }
 
-      const decision = state.kind === "expired" ? "expired" : state.value.approved ? "approved" : "rejected";
+      const decision =
+        state.kind === "expired" ? "expired" : state.value.approved ? "approved" : "rejected";
       const edits = state.kind !== "expired" && state.value.edited_params_json;
       const approval = await host.finalizeApproval(
-        approvalId, decision, api.now(), edits ? JSON.parse(edits) : undefined,
+        approvalId,
+        decision,
+        api.now(),
+        edits ? JSON.parse(edits) : undefined,
       );
       if (meta.kind === "task") {
         await host.updateRunStatus(meta.runId, "running", api.now());
@@ -2073,10 +2132,18 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
         const importing = inputs.some((item) => item.trigger_source === "memory_import");
         if (importing && !Array.isArray(record.messages)) {
           return {
-            payload: { ...record, importPath: meta.importPath, image: Boolean(meta.importImageKey) },
+            payload: {
+              ...record,
+              importPath: meta.importPath,
+              image: Boolean(meta.importImageKey),
+            },
           };
         }
-        if (importing && typeof meta.importImageKey === "string" && Array.isArray(record.messages)) {
+        if (
+          importing &&
+          typeof meta.importImageKey === "string" &&
+          Array.isArray(record.messages)
+        ) {
           try {
             const image = await host.readImportImage(meta.importImageKey);
             record = attachImportImage(record, record.messages, image);
@@ -2114,11 +2181,11 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
         Number(run.last),
         context,
       );
-      const { lineage, sourceStreamIds, batchedCount: inputCount } = resolveLineageFromInputs(
-        meta,
-        inputs,
-        true,
-      );
+      const {
+        lineage,
+        sourceStreamIds,
+        batchedCount: inputCount,
+      } = resolveLineageFromInputs(meta, inputs, true);
       const batchedCount = Math.max(inputCount, inputs.length + callbacks.length);
 
       let conclusion: RunConclusion;
@@ -2205,8 +2272,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
 
       const userFacing = conclusion.user_facing_message?.trim() ?? "";
       const bufferedParts = (activeBuf?.parts ?? []) as MessagePart[];
-      const hasQuestion =
-        meta.kind === "task" && bufferedParts.some((p) => p.type === "question");
+      const hasQuestion = meta.kind === "task" && bufferedParts.some((p) => p.type === "question");
       const parts: MessagePart[] = [];
       if (userFacing) {
         parts.push(
@@ -2234,10 +2300,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
         if (hasQuestion) {
           const questionParts = bufferedParts.filter((p) => p.type === "question");
           const projectedParts: MessagePart[] = userFacing
-            ? [
-                copyJson({ type: "text", text: userFacing }) as MessagePart,
-                ...questionParts,
-              ]
+            ? [copyJson({ type: "text", text: userFacing }) as MessagePart, ...questionParts]
             : questionParts;
           await host.postOutboxMessage({
             channel: `chat:${meta.targetChannel}`,

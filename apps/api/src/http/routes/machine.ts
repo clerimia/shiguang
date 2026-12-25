@@ -74,7 +74,8 @@ machineRoutes.get("/api/machine/install.ps1", (c) => {
 machineRoutes.post("/api/machine/pair", async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = machinePairSchema.safeParse(body);
-  if (!parsed.success) return c.json({ error: { code: "BAD_REQUEST", message: "配对码无效" } }, 400);
+  if (!parsed.success)
+    return c.json({ error: { code: "BAD_REQUEST", message: "配对码无效" } }, 400);
   const result = await getHub(c.env).redeemMachinePairing(parsed.data.pairing_code);
   return c.json(result);
 });

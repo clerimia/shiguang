@@ -268,8 +268,7 @@ export const createTaskRow = async (
       : input.kind === "routine" && scheduleStatus === "active"
         ? earliestRunAt(crons, new Date(now), tz)
         : null;
-  const status: TaskStatus =
-    input.status ?? (input.kind === "routine" ? "scheduled" : "queued");
+  const status: TaskStatus = input.status ?? (input.kind === "routine" ? "scheduled" : "queued");
 
   await db.run(
     `INSERT INTO tasks
@@ -375,7 +374,9 @@ export const updateTaskRow = async (
   const effort = patch.effort ?? normalizeEffort(existing.effort);
   const targetChannel = patch.target_channel ?? normalizeChannel(existing.target_channel);
   const scheduleStatus =
-    existing.kind === "routine" ? (patch.schedule_status ?? existing.schedule_status ?? "active") : null;
+    existing.kind === "routine"
+      ? (patch.schedule_status ?? existing.schedule_status ?? "active")
+      : null;
   const nextRun =
     existing.kind === "routine" && scheduleStatus === "active"
       ? crons.length > 0
@@ -423,10 +424,7 @@ export const deleteTaskRow = async (
   id: string,
   _now?: number,
 ): Promise<boolean> => {
-  const changed = await db.runCounted(
-    `DELETE FROM tasks WHERE id = ? AND is_system = 0`,
-    id,
-  );
+  const changed = await db.runCounted(`DELETE FROM tasks WHERE id = ? AND is_system = 0`, id);
   return changed > 0;
 };
 
@@ -474,10 +472,7 @@ export const hasActiveRunForTask = async (
   return Number(row?.count ?? 0) > 0;
 };
 
-export const listQueuedTaskRuns = async (
-  db: SqliteExecutor,
-  limit = 20,
-): Promise<TaskRunRow[]> =>
+export const listQueuedTaskRuns = async (db: SqliteExecutor, limit = 20): Promise<TaskRunRow[]> =>
   db.all<TaskRunRow>(
     `SELECT * FROM task_runs
       WHERE status = 'queued' AND session_kind IN ('task','dreaming')

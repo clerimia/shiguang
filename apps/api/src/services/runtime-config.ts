@@ -67,9 +67,7 @@ const STREAM_CAPTURE_ENDPOINT = "/api/stream/capture" as const;
 const formatCaptureTokenPreview = (token: string): string =>
   token.length > 11 ? `sg_cap_****${token.slice(-4)}` : "****";
 
-export async function getStreamCaptureSettings(
-  db: SqliteExecutor,
-): Promise<StreamCaptureSettings> {
+export async function getStreamCaptureSettings(db: SqliteExecutor): Promise<StreamCaptureSettings> {
   const { stored } = await readJsonConfig<StoredStreamCaptureConfig>(db, STREAM_CAPTURE_KEY);
   const enabled = Boolean(stored.token_enc);
   return {
@@ -325,10 +323,12 @@ export async function resolveRuntimeModel(
     LLM_BASE_URL: baseUrl,
     ANTHROPIC_API_KEY: active && anthropic ? secret.value : undefined,
     LLM_API_KEY: active && !anthropic ? secret.value : undefined,
-    AGENT_MODEL: !next.model && !tm?.deep && (anthropic || sameFamily) ? env.AGENT_MODEL : undefined,
+    AGENT_MODEL:
+      !next.model && !tm?.deep && (anthropic || sameFamily) ? env.AGENT_MODEL : undefined,
     LLM_MODEL: next.model || (sameFamily ? env.LLM_MODEL : undefined),
     LLM_MODEL_FAST: tm?.fast || next.model || (sameFamily ? env.LLM_MODEL_FAST : undefined),
-    LLM_MODEL_BALANCED: tm?.balanced || next.model || (sameFamily ? env.LLM_MODEL_BALANCED : undefined),
+    LLM_MODEL_BALANCED:
+      tm?.balanced || next.model || (sameFamily ? env.LLM_MODEL_BALANCED : undefined),
     LLM_MODEL_DEEP: tm?.deep || next.model || (sameFamily ? env.LLM_MODEL_DEEP : undefined),
     LLM_THINKING_LEVEL: next.thinking_level ?? undefined,
   };

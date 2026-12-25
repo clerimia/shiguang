@@ -65,9 +65,7 @@ const jsonResponse = (body: unknown, status = 200) =>
 
 const setInputValue = (el: HTMLInputElement | HTMLTextAreaElement, value: string) => {
   const proto =
-    el instanceof HTMLTextAreaElement
-      ? HTMLTextAreaElement.prototype
-      : HTMLInputElement.prototype;
+    el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
   const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
   setter?.call(el, value);
   el.dispatchEvent(new Event("input", { bubbles: true }));
@@ -188,7 +186,13 @@ describe("StreamPage Chrono UI", () => {
 
   it("renders single FAB, timeline rail, tags, thread drawer in ascending order, and lossless handoff", async () => {
     const tags: StreamTag[] = [
-      { id: "tag_1", name: "出行", color_token: null, count: 2, created_at: "2026-12-01T00:00:00.000Z" },
+      {
+        id: "tag_1",
+        name: "出行",
+        color_token: null,
+        count: 2,
+        created_at: "2026-12-01T00:00:00.000Z",
+      },
     ];
     const threads: StreamThreadSummary[] = [
       {
@@ -252,7 +256,8 @@ describe("StreamPage Chrono UI", () => {
       if (url === "/api/stream" && init?.method === "POST") {
         return jsonResponse(makeEntry({ id: "m_created", content: "新增记录" }), 201);
       }
-      if (url.startsWith("/api/stream")) return jsonResponse({ items: feedItems, next_cursor: null });
+      if (url.startsWith("/api/stream"))
+        return jsonResponse({ items: feedItems, next_cursor: null });
       return jsonResponse({});
     });
 
@@ -284,8 +289,12 @@ describe("StreamPage Chrono UI", () => {
     expect(container.textContent).toContain("PDF");
     expect(container.textContent).toContain("#出行");
     // Resting share + more action rail
-    expect(container.querySelectorAll('button[aria-label="分享记录"]').length).toBeGreaterThanOrEqual(1);
-    expect(container.querySelectorAll('button[aria-label="更多操作"]').length).toBeGreaterThanOrEqual(1);
+    expect(
+      container.querySelectorAll('button[aria-label="分享记录"]').length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(
+      container.querySelectorAll('button[aria-label="更多操作"]').length,
+    ).toBeGreaterThanOrEqual(1);
 
     // Open ShareMomentModal (zero public links)
     const shareBtn = container.querySelector<HTMLButtonElement>('button[aria-label="分享记录"]')!;
@@ -298,7 +307,9 @@ describe("StreamPage Chrono UI", () => {
     expect(document.body.textContent).toContain("复制文字");
     expect(document.body.textContent).toContain("导出 PDF");
     expect(document.body.textContent).not.toContain("/share/");
-    const closeShare = document.querySelector<HTMLButtonElement>('[role="dialog"] button[aria-label="关闭"]')!;
+    const closeShare = document.querySelector<HTMLButtonElement>(
+      '[role="dialog"] button[aria-label="关闭"]',
+    )!;
     await act(async () => {
       closeShare.click();
     });
@@ -341,15 +352,21 @@ describe("StreamPage Chrono UI", () => {
       nowBtn.click();
     });
 
-    const textarea = document.querySelector<HTMLTextAreaElement>('textarea[placeholder*="记下此刻的想法"]')!;
+    const textarea = document.querySelector<HTMLTextAreaElement>(
+      'textarea[placeholder*="记下此刻的想法"]',
+    )!;
     await act(async () => {
       setInputValue(textarea, "补录一条想法 #灵感");
     });
-    const saveBtn = [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "保存")!;
+    const saveBtn = [...document.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "保存",
+    )!;
     await act(async () => {
       saveBtn.click();
     });
-    await waitFor(() => fetchSpy.mock.calls.some(([u, i]) => u === "/api/stream" && i?.method === "POST"));
+    await waitFor(() =>
+      fetchSpy.mock.calls.some(([u, i]) => u === "/api/stream" && i?.method === "POST"),
+    );
 
     // Click thread chip to open chronological Thread Drawer
     const threadBtn = [...container.querySelectorAll("button")].find((b) =>
@@ -493,7 +510,9 @@ describe("GeneralSettings Stream Capture Webhook card", () => {
     await act(async () => {
       generateBtn.click();
     });
-    await waitFor(() => container.textContent?.includes("sg_cap_secret_plaintext_token_1234") ?? false);
+    await waitFor(
+      () => container.textContent?.includes("sg_cap_secret_plaintext_token_1234") ?? false,
+    );
     expect(container.textContent).toContain("已启用");
     expect(container.textContent).toContain("轮换密钥");
     expect(container.textContent).toContain("停用");

@@ -62,8 +62,7 @@ describe("machineCommands", () => {
     });
     expect(res).toEqual({
       ok: true,
-      command:
-        `ssh -- 'root@1.2.3.4' "curl -fsSL https://shiguang.example.com/api/machine/install.sh | bash -s -- --code 'CODE_ABC'"`,
+      command: `ssh -- 'root@1.2.3.4' "curl -fsSL https://shiguang.example.com/api/machine/install.sh | bash -s -- --code 'CODE_ABC'"`,
     });
 
     const withPort = buildSshPushCommand({
@@ -73,8 +72,7 @@ describe("machineCommands", () => {
     });
     expect(withPort).toEqual({
       ok: true,
-      command:
-        `ssh -p 2222 -- 'ops@10.0.0.8' "curl -fsSL https://shiguang.example.com/api/machine/install.sh | bash -s -- --code 'CODE'\\\\''XYZ'"`,
+      command: `ssh -p 2222 -- 'ops@10.0.0.8' "curl -fsSL https://shiguang.example.com/api/machine/install.sh | bash -s -- --code 'CODE'\\\\''XYZ'"`,
     });
 
     expect(

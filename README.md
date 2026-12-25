@@ -8,15 +8,15 @@
 
 ## 七个核心概念
 
-| 概念 | 作用 |
-| :--- | :--- |
-| **Bot（常驻智能体）** | 跨端统一的个人助手本体，逻辑常驻、空闲休眠。 |
-| **Stream（拾光）** | 零打扰的个人时间轴；支持文字、多图、语音、文件、链接、标签与命名线索，纯落库不触发 AI。 |
-| **Chat（对话）** | 每个传输通道（**Channel**，如 Web/PWA 与飞书个人私聊）各自对应 1 条独立连续根主线，共享同一 Bot 的记忆、产出物与任务池。 |
-| **Task（任务）** | 统一的异步与定时工作单元，涵盖一次性后台任务、单次预约、周期 **Routine** 与内置系统节律；支持中途纠偏与结论回流。 |
-| **Memory（记忆）** | 三层类文件系统：不可变原始轨迹 → 主题目录文本记忆（可读可改）→ 轻量常驻索引 + `Dreaming`。 |
-| **Capabilities（能力）** | 复用标准 **MCP** 与 **Skills**，并抽象暴露个人 Linux VPS（**Machine**）。 |
-| **Artifacts（产出物）** | 显式原子发布、独立于对话与 VPS 草稿区留存的工作成果（文档/代码/简报/数据/文件）。 |
+| 概念                     | 作用                                                                                                                     |
+| :----------------------- | :----------------------------------------------------------------------------------------------------------------------- |
+| **Bot（常驻智能体）**    | 跨端统一的个人助手本体，逻辑常驻、空闲休眠。                                                                             |
+| **Stream（拾光）**       | 零打扰的个人时间轴；支持文字、多图、语音、文件、链接、标签与命名线索，纯落库不触发 AI。                                  |
+| **Chat（对话）**         | 每个传输通道（**Channel**，如 Web/PWA 与飞书个人私聊）各自对应 1 条独立连续根主线，共享同一 Bot 的记忆、产出物与任务池。 |
+| **Task（任务）**         | 统一的异步与定时工作单元，涵盖一次性后台任务、单次预约、周期 **Routine** 与内置系统节律；支持中途纠偏与结论回流。        |
+| **Memory（记忆）**       | 三层类文件系统：不可变原始轨迹 → 主题目录文本记忆（可读可改）→ 轻量常驻索引 + `Dreaming`。                               |
+| **Capabilities（能力）** | 复用标准 **MCP** 与 **Skills**，并抽象暴露个人 Linux VPS（**Machine**）。                                                |
+| **Artifacts（产出物）**  | 显式原子发布、独立于对话与 VPS 草稿区留存的工作成果（文档/代码/简报/数据/文件）。                                        |
 
 同时保留**早晚双简报（`/briefing`）与助手陪伴日记（`/diaries/:date`）**，形成「早计划、晚复盘、晚间衔接日记」的日常节律。
 
@@ -77,17 +77,17 @@ pnpm dev
 
 ## 常用脚本
 
-| 命令 | 作用 |
-| :--- | :--- |
-| `pnpm dev` | 构建 Web，并行启动 Worker（8787）与 Vite（5173） |
-| `pnpm dev:api` / `pnpm dev:web` | 单独启动后端 / 前端 |
-| `pnpm build` | 构建 Web 并 dry-run 打包 Worker |
-| `pnpm typecheck` | 四个 workspace 类型检查 |
-| `pnpm lint` / `pnpm lint:fix` | ESLint（flat config） |
-| `pnpm format` / `pnpm format:check` | Prettier |
-| `pnpm test` | 运行 shared / machine / api / web 全部测试 |
-| `pnpm test:api` / `pnpm test:web` | 仅运行后端 / 前端测试 |
-| `pnpm deploy` | 构建 Web 后 `wrangler deploy` |
+| 命令                                | 作用                                             |
+| :---------------------------------- | :----------------------------------------------- |
+| `pnpm dev`                          | 构建 Web，并行启动 Worker（8787）与 Vite（5173） |
+| `pnpm dev:api` / `pnpm dev:web`     | 单独启动后端 / 前端                              |
+| `pnpm build`                        | 构建 Web 并 dry-run 打包 Worker                  |
+| `pnpm typecheck`                    | 四个 workspace 类型检查                          |
+| `pnpm lint` / `pnpm lint:fix`       | ESLint（flat config）                            |
+| `pnpm format` / `pnpm format:check` | Prettier                                         |
+| `pnpm test`                         | 运行 shared / machine / api / web 全部测试       |
+| `pnpm test:api` / `pnpm test:web`   | 仅运行后端 / 前端测试                            |
+| `pnpm deploy`                       | 构建 Web 后 `wrangler deploy`                    |
 
 ---
 
@@ -95,16 +95,16 @@ pnpm dev
 
 > 页内保存的模型与连接器配置优先级高于环境变量；清空页内配置时平滑回退到对应环境变量。
 
-| 变量 | 必需 | 说明 |
-| :--- | :--- | :--- |
-| `APP_PASSCODE` | 本地口令模式必填 | 单人登录口令 |
-| `SESSION_SECRET` | 是 | ≥ 32 字节随机字符串（HMAC 会话签名与页内密钥加密） |
-| `ANTHROPIC_API_KEY` / `LLM_API_KEY` | 否 | Anthropic 或 OpenAI 兼容网关密钥；缺失时回退 Mock |
-| `LLM_PROVIDER` / `LLM_BASE_URL` / `LLM_MODEL` | 否 | 模型供应商、端点与默认模型（支持分档覆盖） |
-| `DAILY_TOKEN_BUDGET` | 否 | 每日 Token 预算上限 |
-| `TAVILY_API_KEY` | 否 | 联网搜索密钥（缺失时仍可读取已知 URL） |
-| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | 否 | 离线 Web Push 密钥；未配时自动降级为仅前台通知 |
-| `TIMEZONE` | 否 | 定时任务、双简报与 Dreaming 时区，默认 `Asia/Shanghai` |
+| 变量                                                       | 必需             | 说明                                                   |
+| :--------------------------------------------------------- | :--------------- | :----------------------------------------------------- |
+| `APP_PASSCODE`                                             | 本地口令模式必填 | 单人登录口令                                           |
+| `SESSION_SECRET`                                           | 是               | ≥ 32 字节随机字符串（HMAC 会话签名与页内密钥加密）     |
+| `ANTHROPIC_API_KEY` / `LLM_API_KEY`                        | 否               | Anthropic 或 OpenAI 兼容网关密钥；缺失时回退 Mock      |
+| `LLM_PROVIDER` / `LLM_BASE_URL` / `LLM_MODEL`              | 否               | 模型供应商、端点与默认模型（支持分档覆盖）             |
+| `DAILY_TOKEN_BUDGET`                                       | 否               | 每日 Token 预算上限                                    |
+| `TAVILY_API_KEY`                                           | 否               | 联网搜索密钥（缺失时仍可读取已知 URL）                 |
+| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | 否               | 离线 Web Push 密钥；未配时自动降级为仅前台通知         |
+| `TIMEZONE`                                                 | 否               | 定时任务、双简报与 Dreaming 时区，默认 `Asia/Shanghai` |
 
 飞书个人私聊、MCP/Skills 与 VPS Machine（`apps/machine`）均可在「设置 → 能力」页内配置；人格文件 `SOUL.md` 与「拾光外部速记」Webhook 位于「设置 → 通用」。
 

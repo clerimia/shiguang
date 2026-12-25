@@ -7,12 +7,7 @@ import {
   type MachineRole,
   type MachineTrustMode,
 } from "./machine";
-export {
-  machineRoleSchema,
-  machineTrustModeSchema,
-  type MachineRole,
-  type MachineTrustMode,
-};
+export { machineRoleSchema, machineTrustModeSchema, type MachineRole, type MachineTrustMode };
 
 /* ------------------------------------------------------------------ */
 /* Primitives                                                          */
@@ -978,12 +973,9 @@ export const createTaskSchema = z
     source_artifact_ids: z.array(idSchema).max(10).optional(),
     client_event_id: clientEventIdSchema.optional(),
   })
-  .refine(
-    (v) => v.kind !== "routine" || Boolean((v.crons && v.crons.length > 0) || v.fire_at),
-    {
-      message: "routine tasks require at least one cron expression or fire_at",
-    },
-  );
+  .refine((v) => v.kind !== "routine" || Boolean((v.crons && v.crons.length > 0) || v.fire_at), {
+    message: "routine tasks require at least one cron expression or fire_at",
+  });
 export type CreateTaskRequest = z.infer<typeof createTaskSchema>;
 
 export const updateTaskSchema = z.object({
@@ -1069,7 +1061,8 @@ export const memoryFolderNameSchema = z
   .max(80)
   .regex(/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$/u)
   .refine(
-    (name) => !name.includes("..") && !/^(instructions|memory\.md|profile\.md|soul\.md)$/i.test(name),
+    (name) =>
+      !name.includes("..") && !/^(instructions|memory\.md|profile\.md|soul\.md)$/i.test(name),
     "文件夹名称不可用",
   );
 export const memoryFolderCreateSchema = z.object({ name: memoryFolderNameSchema }).strict();
@@ -1282,8 +1275,7 @@ const mcpEndpointUrlSchema = z
       if (url.username || url.password || url.hash) return false;
       if (url.protocol === "https:") return true;
       return (
-        url.protocol === "http:" &&
-        (url.hostname === "localhost" || url.hostname === "127.0.0.1")
+        url.protocol === "http:" && (url.hostname === "localhost" || url.hostname === "127.0.0.1")
       );
     } catch {
       return false;
@@ -1525,7 +1517,9 @@ export const machineRegisterSchema = z
   })
   .strict();
 export type MachineRegisterRequest = z.infer<typeof machineRegisterSchema>;
-export const machinePairSchema = z.object({ pairing_code: z.string().trim().min(24).max(128) }).strict();
+export const machinePairSchema = z
+  .object({ pairing_code: z.string().trim().min(24).max(128) })
+  .strict();
 export const machinePatchSchema = machineRegisterSchema.partial().extend({
   enabled: z.boolean().optional(),
   is_default: z.literal(true).optional(),

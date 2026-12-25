@@ -48,7 +48,9 @@ export const readDreamingBatch = async (db: SqliteExecutor) => {
       WHERE e.deleted_at IS NULL AND e.created_at >= ?
         AND (e.created_at > ? OR e.id NOT IN (SELECT value FROM json_each(?)))
       ORDER BY e.created_at, e.id LIMIT 200`,
-    stream.at, stream.at, JSON.stringify(stream.ids),
+    stream.at,
+    stream.at,
+    JSON.stringify(stream.ids),
   );
   const entryIds = entries.map((e) => e.id);
   const tagsByEntry = new Map<string, string[]>();
@@ -94,7 +96,13 @@ export const readDreamingBatch = async (db: SqliteExecutor) => {
       attachmentsByEntry.set(row.entry_id, list);
     }
   }
-  const runs = await db.all<{ id: string; at: number; task_id: string; title: string; summary: string }>(
+  const runs = await db.all<{
+    id: string;
+    at: number;
+    task_id: string;
+    title: string;
+    summary: string;
+  }>(
     `SELECT r.id, r.updated_at AS at, r.task_id, t.title,
             json_extract(r.conclusion_json, '$.summary') AS summary
        FROM task_runs r JOIN tasks t ON t.id = r.task_id
@@ -103,7 +111,9 @@ export const readDreamingBatch = async (db: SqliteExecutor) => {
         AND CASE WHEN json_valid(r.conclusion_json)
                  THEN trim(json_extract(r.conclusion_json, '$.summary')) <> '' ELSE 0 END
       ORDER BY r.updated_at, r.id LIMIT 20`,
-    tasks.at, tasks.at, JSON.stringify(tasks.ids),
+    tasks.at,
+    tasks.at,
+    JSON.stringify(tasks.ids),
   );
   return {
     newEntries: entries.map(({ at, happened_at, ...entry }) => ({
@@ -114,7 +124,10 @@ export const readDreamingBatch = async (db: SqliteExecutor) => {
       attachment_summaries: attachmentsByEntry.get(entry.id) ?? [],
     })),
     taskConclusions: runs.map((row) => ({
-      taskId: row.task_id, runId: row.id, title: row.title, text: truncate(row.summary, 400),
+      taskId: row.task_id,
+      runId: row.id,
+      title: row.title,
+      text: truncate(row.summary, 400),
     })),
     progress: { stream: covered(stream, entries), tasks: covered(tasks, runs) },
   };

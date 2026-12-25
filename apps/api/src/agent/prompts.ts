@@ -1,4 +1,11 @@
-import type { Bot, Channel, SessionKind, SkillItem, TaskSource, TaskStatus } from "@shiguang/shared";
+import type {
+  Bot,
+  Channel,
+  SessionKind,
+  SkillItem,
+  TaskSource,
+  TaskStatus,
+} from "@shiguang/shared";
 import { truncate } from "../lib/text";
 
 export interface SessionInfo {

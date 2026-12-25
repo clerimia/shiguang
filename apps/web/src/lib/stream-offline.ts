@@ -67,7 +67,10 @@ const withStore = async <T>(
 export const isLikelyNetworkError = (error: unknown): boolean => {
   if (typeof navigator !== "undefined" && navigator.onLine === false) return true;
   if (error instanceof TypeError) return true;
-  if (error instanceof Error && /failed to fetch|network|offline|load failed/i.test(error.message)) {
+  if (
+    error instanceof Error &&
+    /failed to fetch|network|offline|load failed/i.test(error.message)
+  ) {
     return true;
   }
   return false;
@@ -79,7 +82,8 @@ export const listOfflineCaptures = async (): Promise<OfflineStreamCapture[]> => 
     items = [...memoryStore.values()];
   } else {
     try {
-      items = (await withStore<OfflineStreamCapture[]>("readonly", (store) => store.getAll())) ?? [];
+      items =
+        (await withStore<OfflineStreamCapture[]>("readonly", (store) => store.getAll())) ?? [];
     } catch {
       items = [...memoryStore.values()];
     }

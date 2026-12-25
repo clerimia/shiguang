@@ -150,8 +150,7 @@ export function ShareMomentModal({
       )
     : undefined;
 
-  const canSystemShare =
-    typeof navigator !== "undefined" && typeof navigator.share === "function";
+  const canSystemShare = typeof navigator !== "undefined" && typeof navigator.share === "function";
 
   const dateStamp = singleEntry
     ? dayKey(singleEntry.happened_at)
@@ -238,10 +237,7 @@ export function ShareMomentModal({
         title: thread?.thread.title || singleDisplay?.title || "拾光记录",
         text: shareText,
       };
-      if (
-        typeof navigator.canShare === "function" &&
-        navigator.canShare({ files: shareFiles })
-      ) {
+      if (typeof navigator.canShare === "function" && navigator.canShare({ files: shareFiles })) {
         await navigator.share({ ...payload, files: shareFiles });
       } else {
         await navigator.share(payload);
@@ -289,10 +285,7 @@ export function ShareMomentModal({
                       {item.tags.map((t) => (
                         <span
                           key={t}
-                          className={cn(
-                            "rounded-full px-2 py-0.5 text-xs",
-                            tagToneClass(t),
-                          )}
+                          className={cn("rounded-full px-2 py-0.5 text-xs", tagToneClass(t))}
                         >
                           #{normalizeTagName(t)}
                         </span>
@@ -312,9 +305,7 @@ export function ShareMomentModal({
       <Dialog open={open && items.length > 0} onOpenChange={(next) => !next && onClose()}>
         <DialogContent className="max-h-[90dvh] max-w-[460px] gap-4 overflow-y-auto bg-modal-surface p-5">
           <DialogHeader>
-            <DialogTitle className="text-[16px]">
-              {thread ? "分享线索" : "分享记录"}
-            </DialogTitle>
+            <DialogTitle className="text-[16px]">{thread ? "分享线索" : "分享记录"}</DialogTitle>
           </DialogHeader>
 
           {/* Moment / Thread Card Preview */}
@@ -465,7 +456,9 @@ export function ShareMomentModal({
                           href={href}
                           target="_blank"
                           rel="noreferrer"
-                          download={item.att.kind !== "link" ? (item.att.filename ?? true) : undefined}
+                          download={
+                            item.att.kind !== "link" ? (item.att.filename ?? true) : undefined
+                          }
                           aria-label={`下载 ${item.label}`}
                           className="flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-secondary hover:text-heading"
                         >
@@ -498,7 +491,11 @@ export function ShareMomentModal({
               disabled={busyAction !== null}
               onClick={() => void handleCopyPng()}
             >
-              {busyAction === "copy-img" ? <Spinner className="size-3.5" /> : <ImageIcon size={14} />}
+              {busyAction === "copy-img" ? (
+                <Spinner className="size-3.5" />
+              ) : (
+                <ImageIcon size={14} />
+              )}
               复制卡片图
             </Button>
             <Button

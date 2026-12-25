@@ -1,14 +1,6 @@
 import type { ArtifactRevision } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  ChevronLeft,
-  Copy,
-  Download,
-  FileText,
-  MoreHorizontal,
-  Quote,
-  Trash2,
-} from "lucide-react";
+import { ChevronLeft, Copy, Download, FileText, MoreHorizontal, Quote, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -30,19 +22,9 @@ import { Markdown } from "../components/Markdown";
 import { useToast } from "../components/toast";
 import { ConfirmDialog, Spinner } from "../components/ui";
 import { api } from "../lib/api";
-import {
-  mergePendingHandoff,
-  readPendingHandoff,
-  writePendingHandoff,
-} from "../lib/handoff";
+import { mergePendingHandoff, readPendingHandoff, writePendingHandoff } from "../lib/handoff";
 import { DESKTOP_MEDIA_QUERY } from "../lib/shell-actions";
-import {
-  artifactTypeDotClass,
-  artifactTypeLabel,
-  cn,
-  formatBytes,
-  timeAgo,
-} from "../lib/utils";
+import { artifactTypeDotClass, artifactTypeLabel, cn, formatBytes, timeAgo } from "../lib/utils";
 
 interface ParsedTable {
   headers: string[];
@@ -128,7 +110,12 @@ const formatJsonSafe = (text: string): string => {
   }
 };
 
-const triggerDownload = (url: string, filename: string, contentText: string | null, mime: string) => {
+const triggerDownload = (
+  url: string,
+  filename: string,
+  contentText: string | null,
+  mime: string,
+) => {
   if (contentText !== null && !url) {
     const blob = new Blob([contentText], { type: mime });
     const objectUrl = URL.createObjectURL(blob);
@@ -145,14 +132,11 @@ const triggerDownload = (url: string, filename: string, contentText: string | nu
   link.click();
 };
 
-const DataRenderer = ({
-  revision,
-}: {
-  revision: ArtifactRevision;
-}) => {
+const DataRenderer = ({ revision }: { revision: ArtifactRevision }) => {
   const [view, setView] = useState<"table" | "raw">("table");
   const table = useMemo(
-    () => (revision.content_text ? parseDataTable(revision.content_text, revision.mime_type) : null),
+    () =>
+      revision.content_text ? parseDataTable(revision.content_text, revision.mime_type) : null,
     [revision.content_text, revision.mime_type],
   );
   if (!revision.content_text) {
@@ -280,7 +264,10 @@ export const ArtifactDetailPage = () => {
 
   const revision = viewingOlder ? versionQuery.data : detail.data.current_revision;
   const revisions = detail.data.revisions;
-  const downloadUrl = api.artifactDownloadUrl(artifact.id, activeVersion ?? artifact.current_version);
+  const downloadUrl = api.artifactDownloadUrl(
+    artifact.id,
+    activeVersion ?? artifact.current_version,
+  );
   const canCopy = Boolean(revision?.content_text && artifact.type !== "file");
 
   const copyContent = async () => {
@@ -456,7 +443,8 @@ export const ArtifactDetailPage = () => {
               </div>
             ) : artifact.type === "data" ? (
               <DataRenderer revision={revision} />
-            ) : revision.mime_type.startsWith("image/") && (revision.download_url || downloadUrl) ? (
+            ) : revision.mime_type.startsWith("image/") &&
+              (revision.download_url || downloadUrl) ? (
               <img
                 src={revision.download_url || downloadUrl}
                 alt={artifact.title}

@@ -1,7 +1,8 @@
 import type { StreamAttachment, StreamAttachmentInput } from "@shiguang/shared";
 import { dayKey } from "./utils";
 
-const HASHTAG_REGEX = /(?:^|[\s\u3000(（[【,，。!！?？;；:：])#([^\s#\u3000,，。!！?？;；:：()（）[\]【】]{1,40})/g;
+const HASHTAG_REGEX =
+  /(?:^|[\s\u3000(（[【,，。!！?？;；:：])#([^\s#\u3000,，。!！?？;；:：()（）[\]【】]{1,40})/g;
 
 export const normalizeTagName = (raw: string): string =>
   raw.trim().replace(/^#+/, "").trim().slice(0, 40);
@@ -113,8 +114,7 @@ export const extractDomain = (raw: string): string => {
   }
 };
 
-export const isImageFile = (file: File): boolean =>
-  /^image\/(png|jpeg|webp|gif)$/i.test(file.type);
+export const isImageFile = (file: File): boolean => /^image\/(png|jpeg|webp|gif)$/i.test(file.type);
 
 export const compressImageIfNeeded = async (file: File): Promise<File> => {
   const TWO_MB = 2 * 1024 * 1024;
@@ -146,8 +146,7 @@ export const compressImageIfNeeded = async (file: File): Promise<File> => {
       canvas.toBlob(resolve, outputType, 0.85),
     );
     if (!blob || blob.size >= file.size) return file;
-    const nextName =
-      outputType === "image/jpeg" ? file.name.replace(/\.png$/i, ".jpg") : file.name;
+    const nextName = outputType === "image/jpeg" ? file.name.replace(/\.png$/i, ".jpg") : file.name;
     return new File([blob], nextName, { type: outputType, lastModified: file.lastModified });
   } catch {
     return file;
@@ -222,7 +221,9 @@ export interface MomentDisplayParts {
 }
 
 export const formatMomentDisplay = (content: string, tags: string[]): MomentDisplayParts => {
-  const normalizedTags = new Set(tags.map((t) => normalizeTagName(t).toLowerCase()).filter(Boolean));
+  const normalizedTags = new Set(
+    tags.map((t) => normalizeTagName(t).toLowerCase()).filter(Boolean),
+  );
   let cleaned = content.replace(/\r\n/g, "\n");
 
   if (normalizedTags.size > 0) {
@@ -230,7 +231,9 @@ export const formatMomentDisplay = (content: string, tags: string[]): MomentDisp
     const strippedLines = lines.map((line) => {
       let next = line;
       while (next.trim().length > 0) {
-        const match = next.match(/^(.*?)((?:^|[\s\u3000]+)#([^\s#\u3000,，。!！?？;；:：()（）[\]【】]{1,40}))[\s\u3000]*$/);
+        const match = next.match(
+          /^(.*?)((?:^|[\s\u3000]+)#([^\s#\u3000,，。!！?？;；:：()（）[\]【】]{1,40}))[\s\u3000]*$/,
+        );
         if (!match) break;
         const tagName = normalizeTagName(match[3] ?? "").toLowerCase();
         if (!normalizedTags.has(tagName)) break;
@@ -277,7 +280,12 @@ export const formatShareText = (payload: {
     happened_at: string;
     content: string;
     tags: string[];
-    attachments: Array<{ kind: string; filename?: string | null; title?: string | null; url?: string | null }>;
+    attachments: Array<{
+      kind: string;
+      filename?: string | null;
+      title?: string | null;
+      url?: string | null;
+    }>;
   }>;
 }): string => {
   const blocks: string[] = [];

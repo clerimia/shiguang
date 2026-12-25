@@ -76,9 +76,7 @@ const mcpRpcCall = async <T>(
   return parsed.result;
 };
 
-export const listMcpTools = async (
-  server: McpServerConnection,
-): Promise<McpToolDescriptor[]> => {
+export const listMcpTools = async (server: McpServerConnection): Promise<McpToolDescriptor[]> => {
   const result = await mcpRpcCall<{ tools?: McpToolDescriptor[] }>(server, "tools/list", {});
   return Array.isArray(result.tools) ? result.tools : [];
 };

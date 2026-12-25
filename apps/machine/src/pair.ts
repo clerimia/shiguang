@@ -18,14 +18,17 @@ export class PairingError extends Error {}
 function machineUrl(value: string): URL {
   const url = URL.parse(value);
   const host = url?.hostname ?? "";
-  const loopback = host === "localhost" || host === "[::1]" || (isIPv4(host) && host.startsWith("127."));
+  const loopback =
+    host === "localhost" || host === "[::1]" || (isIPv4(host) && host.startsWith("127."));
   if (
     !url ||
     !/^wss?:\/\/[^/?#@\\\s]+\/api\/machine\/ws$/i.test(value) ||
     url.pathname !== WS_PATH ||
     (url.protocol !== "wss:" && !(url.protocol === "ws:" && loopback))
   ) {
-    throw new PairingError("Set MACHINE_WS_URL to wss://host/api/machine/ws (ws only on loopback).");
+    throw new PairingError(
+      "Set MACHINE_WS_URL to wss://host/api/machine/ws (ws only on loopback).",
+    );
   }
   return url;
 }
@@ -49,8 +52,10 @@ async function readCode(input: Input): Promise<string> {
 function credentials(value: unknown) {
   const { node_id, token } = value as Record<string, unknown>;
   if (
-    typeof node_id !== "string" || !/^[a-zA-Z0-9_.-]{1,128}$/.test(node_id) ||
-    typeof token !== "string" || !/^[\x21-\x7e]{16,1024}$/.test(token)
+    typeof node_id !== "string" ||
+    !/^[a-zA-Z0-9_.-]{1,128}$/.test(node_id) ||
+    typeof token !== "string" ||
+    !/^[\x21-\x7e]{16,1024}$/.test(token)
   ) {
     throw new PairingError("Invalid Machine credentials.");
   }
@@ -189,7 +194,9 @@ export async function pairMachine(
     }
   } catch (err) {
     if (err instanceof PairingError) throw err;
-    throw new PairingError("Cannot access or save Machine credentials. Check the file and permissions.");
+    throw new PairingError(
+      "Cannot access or save Machine credentials. Check the file and permissions.",
+    );
   }
 }
 
@@ -201,7 +208,10 @@ export async function loadMachineConfig(env: NodeJS.ProcessEnv): Promise<Machine
   try {
     const stored = await readStored(await credentialsPath(env, config.workspace));
     if (!stored) return config;
-    if (stored.ws_url !== url.href || (env.MACHINE_ID?.trim() && config.machineId !== stored.node_id)) {
+    if (
+      stored.ws_url !== url.href ||
+      (env.MACHINE_ID?.trim() && config.machineId !== stored.node_id)
+    ) {
       throw new PairingError("MACHINE_WS_URL or MACHINE_ID conflicts with the paired device.");
     }
     return { ...config, machineId: stored.node_id, token: stored.token };

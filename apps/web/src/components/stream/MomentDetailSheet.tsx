@@ -696,11 +696,7 @@ export function MomentDetailSheet({
                   创建于 {formatDateTime(entry.created_at)}
                 </span>
                 <div className="flex items-center gap-2">
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => onShare(entry)}
-                  >
+                  <Button variant="secondary" size="sm" onClick={() => onShare(entry)}>
                     <Share2 size={13} /> 分享
                   </Button>
                   <Button

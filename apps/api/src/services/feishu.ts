@@ -86,7 +86,8 @@ export const parseFeishuInboundText = (
   const eventId = payload.header.event_id?.trim() || msg.message_id?.trim() || "";
   const messageId = msg.message_id?.trim() || eventId;
   const chatId = msg.chat_id?.trim() || "";
-  const senderOpenId = sender?.sender_id?.open_id?.trim() || sender?.sender_id?.user_id?.trim() || "";
+  const senderOpenId =
+    sender?.sender_id?.open_id?.trim() || sender?.sender_id?.user_id?.trim() || "";
   if (!eventId || !chatId) return null;
   return { eventId, messageId, chatId, senderOpenId, text };
 };

@@ -186,7 +186,10 @@ export interface MachineNodeRow {
   updated_at: number;
 }
 
-export const mapMachineNode = (row: MachineNodeRow, maskedOverride?: string | null): MachineNode => ({
+export const mapMachineNode = (
+  row: MachineNodeRow,
+  maskedOverride?: string | null,
+): MachineNode => ({
   id: row.id,
   name: row.name,
   enabled: row.enabled === 1,
@@ -194,7 +197,14 @@ export const mapMachineNode = (row: MachineNodeRow, maskedOverride?: string | nu
   trust_mode: row.trust_mode === "autonomous" ? "autonomous" : "confirm_high_risk",
   status: row.status,
   has_token: Boolean(row.token_hash),
-  masked_token: maskedOverride !== undefined ? maskedOverride : row.token_enc ? "****" : row.token_hash ? maskSecret(row.token_hash) : null,
+  masked_token:
+    maskedOverride !== undefined
+      ? maskedOverride
+      : row.token_enc
+        ? "****"
+        : row.token_hash
+          ? maskSecret(row.token_hash)
+          : null,
   workspace_root: row.workspace_root,
   hostname: row.hostname,
   platform: row.platform,
@@ -209,9 +219,8 @@ export const mapMachineNode = (row: MachineNodeRow, maskedOverride?: string | nu
 export const getPrimaryMachineNodeRow = async (
   db: SqliteExecutor,
 ): Promise<MachineNodeRow | null> =>
-  (await db.get<MachineNodeRow>(
-    `SELECT * FROM machine_nodes ORDER BY created_at ASC LIMIT 1`,
-  )) ?? null;
+  (await db.get<MachineNodeRow>(`SELECT * FROM machine_nodes ORDER BY created_at ASC LIMIT 1`)) ??
+  null;
 
 export const getMachineNodeByTokenHash = async (
   db: SqliteExecutor,

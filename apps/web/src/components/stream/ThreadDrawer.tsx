@@ -91,8 +91,7 @@ export function ThreadDrawer({
               {sortedItems.map((entry, idx) => {
                 const isLast = idx === sortedItems.length - 1;
                 const images = entry.attachments.filter((att) => att.kind === "image" && att.url);
-                const legacyImage =
-                  images.length === 0 && entry.image_url ? entry.image_url : null;
+                const legacyImage = images.length === 0 && entry.image_url ? entry.image_url : null;
                 const files = entry.attachments.filter((att) => att.kind === "file");
                 const links = entry.attachments.filter((att) => att.kind === "link");
                 const audios = entry.attachments.filter((att) => att.kind === "audio" && att.url);
@@ -191,7 +190,10 @@ export function ThreadDrawer({
                                 onClick={(event) => event.stopPropagation()}
                                 className="inline-flex max-w-full items-center gap-1.5 rounded-xl bg-muted px-2.5 py-1 text-xs"
                               >
-                                <ExternalLink size={12} className="shrink-0 text-muted-foreground" />
+                                <ExternalLink
+                                  size={12}
+                                  className="shrink-0 text-muted-foreground"
+                                />
                                 <span className="truncate text-heading">{label}</span>
                               </a>
                             ) : null;
@@ -225,7 +227,10 @@ export function ThreadDrawer({
                             return (
                               <span
                                 key={tag}
-                                className={cn("rounded-full px-2 py-0.5 text-[11px]", tagToneClass(tag))}
+                                className={cn(
+                                  "rounded-full px-2 py-0.5 text-[11px]",
+                                  tagToneClass(tag),
+                                )}
                               >
                                 #{tag}
                               </span>
@@ -242,12 +247,7 @@ export function ThreadDrawer({
         </div>
 
         <div className="flex shrink-0 items-center gap-2 border-t border-border px-5 py-3.5">
-          <Button
-            variant="default"
-            size="sm"
-            className="flex-1"
-            onClick={() => onAppend(threadId)}
-          >
+          <Button variant="default" size="sm" className="flex-1" onClick={() => onAppend(threadId)}>
             <Plus size={14} /> 追记到这条线索
           </Button>
           {detail.data && (

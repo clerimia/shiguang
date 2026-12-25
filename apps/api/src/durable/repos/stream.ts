@@ -138,7 +138,8 @@ export const formatAttachmentSummary = (att: StreamAttachment): string => {
     return `[链接] ${label}${att.url ? ` (${att.url})` : ""}`;
   }
   if (att.kind === "audio") {
-    const sec = att.duration_ms !== null ? ` ${Math.max(1, Math.round(att.duration_ms / 1000))}s` : "";
+    const sec =
+      att.duration_ms !== null ? ` ${Math.max(1, Math.round(att.duration_ms / 1000))}s` : "";
     return `[语音${sec}]${att.filename ? ` ${att.filename}` : ""}`;
   }
   if (att.kind === "file") {
@@ -167,7 +168,9 @@ const parseTimestampOrNow = (iso: string | undefined, fallback: number): number 
   return Number.isNaN(parsed) ? fallback : parsed;
 };
 
-const parseCompositeCursor = (cursor: string | undefined): { at: number; id: string | null } | null => {
+const parseCompositeCursor = (
+  cursor: string | undefined,
+): { at: number; id: string | null } | null => {
   if (!cursor) return null;
   const trimmed = cursor.trim();
   if (!trimmed) return null;
@@ -273,7 +276,9 @@ const hydrateEntries = async (db: SqliteExecutor, rows: StreamRow[]): Promise<St
     tagsByEntry.set(row.entry_id, list);
   }
 
-  const threadIds = [...new Set(rows.map((r) => r.thread_id).filter((id): id is string => Boolean(id)))];
+  const threadIds = [
+    ...new Set(rows.map((r) => r.thread_id).filter((id): id is string => Boolean(id))),
+  ];
   const threadMeta = new Map<string, { title: string; count: number }>();
   if (threadIds.length > 0) {
     const tRows = await db.all<{ id: string; title: string; entry_count: number }>(
@@ -325,7 +330,11 @@ const hydrateSingleEntry = async (db: SqliteExecutor, id: string): Promise<Strea
   return mapped ?? null;
 };
 
-const ensureTagId = async (db: SqliteExecutor, rawName: string, now: number): Promise<string | null> => {
+const ensureTagId = async (
+  db: SqliteExecutor,
+  rawName: string,
+  now: number,
+): Promise<string | null> => {
   const name = normalizeTagName(rawName);
   if (!name) return null;
   const existing = await db.get<{ id: string }>(`SELECT id FROM stream_tags WHERE name = ?`, name);
@@ -602,10 +611,9 @@ export const listStreamEntries = async (
   if (query) {
     if (input.ftsVirtual && isFtsQueryUsable(query)) {
       try {
-        rows = await run(
-          `e.id IN (SELECT entry_id FROM stream_fts WHERE stream_fts MATCH ?)`,
-          [ftsPhrase(query)],
-        );
+        rows = await run(`e.id IN (SELECT entry_id FROM stream_fts WHERE stream_fts MATCH ?)`, [
+          ftsPhrase(query),
+        ]);
       } catch (error) {
         console.warn("[shiguang] stream FTS query failed, falling back to LIKE", error);
       }
@@ -711,7 +719,11 @@ export const createStreamEntry = async (
   db: SqliteExecutor,
   input: CreateStreamEntryRepoInput,
   now: number,
-): Promise<{ entry: StreamEntry; linksToEnrich: Array<{ id: string; url: string }>; deduplicated: boolean }> => {
+): Promise<{
+  entry: StreamEntry;
+  linksToEnrich: Array<{ id: string; url: string }>;
+  deduplicated: boolean;
+}> => {
   if (input.clientEventId) {
     const existing = await db.get<{ id: string }>(
       `SELECT id FROM stream_entries WHERE client_event_id = ? AND deleted_at IS NULL`,
@@ -810,7 +822,9 @@ export const updateStreamEntry = async (
 
   const nextContent = input.content !== undefined ? input.content : row.content;
   const nextHappenedAt =
-    input.happenedAt !== undefined ? parseTimestampOrNow(input.happenedAt, row.happened_at) : row.happened_at;
+    input.happenedAt !== undefined
+      ? parseTimestampOrNow(input.happenedAt, row.happened_at)
+      : row.happened_at;
   const nextPinned = input.pinned !== undefined ? (input.pinned ? 1 : 0) : row.pinned;
   let nextThreadId = row.thread_id;
   if (input.threadId !== undefined) {
@@ -857,11 +871,14 @@ export const updateStreamEntry = async (
       if (el.url && el.title) titleByUrl.set(el.url, el.title);
     }
     await db.run(`DELETE FROM stream_attachments WHERE entry_id = ?`, id);
-    const rowsToInsert = buildAttachmentRowsForCreate(nextContent, undefined, input.attachments).map(
-      (item) =>
-        item.kind === "link" && item.url && !item.title && titleByUrl.has(item.url)
-          ? { ...item, title: titleByUrl.get(item.url)! }
-          : item,
+    const rowsToInsert = buildAttachmentRowsForCreate(
+      nextContent,
+      undefined,
+      input.attachments,
+    ).map((item) =>
+      item.kind === "link" && item.url && !item.title && titleByUrl.has(item.url)
+        ? { ...item, title: titleByUrl.get(item.url)! }
+        : item,
     );
     linksToEnrich = await insertEntryAttachments(db, id, rowsToInsert, now);
   } else if (input.content !== undefined) {
@@ -905,12 +922,7 @@ export const updateStreamEntry = async (
           WHERE et.entry_id = ?`,
         id,
       );
-      await replaceEntryTags(
-        db,
-        id,
-        [...existingTags.map((t) => t.name), ...inlineTags],
-        now,
-      );
+      await replaceEntryTags(db, id, [...existingTags.map((t) => t.name), ...inlineTags], now);
     }
   }
 
@@ -981,38 +993,48 @@ export const deleteStreamEntry = async (
 /* Threads CRUD                                                        */
 /* ------------------------------------------------------------------ */
 
-const buildThreadSummary = async (
+interface ThreadSummaryRow extends ThreadRow {
+  entry_count: number;
+  latest_happened_at: number | null;
+  latest_content: string | null;
+}
+
+// Count via the thread index; fetch only the winning entry's body, even for long threads.
+const threadSummarySql = `
+  SELECT t.*, COUNT(e.happened_at) AS entry_count, MAX(e.happened_at) AS latest_happened_at,
+         (SELECT content FROM stream_entries
+           WHERE thread_id = t.id AND deleted_at IS NULL
+           ORDER BY happened_at DESC, id DESC LIMIT 1) AS latest_content
+    FROM stream_threads t
+    LEFT JOIN stream_entries e ON e.thread_id = t.id AND e.deleted_at IS NULL
+   WHERE t.deleted_at IS NULL`;
+
+const mapThreadSummary = (row: ThreadSummaryRow): StreamThreadSummary => ({
+  id: row.id,
+  title: row.title,
+  entry_count: Number(row.entry_count),
+  latest_happened_at: row.latest_happened_at ? toIso(row.latest_happened_at) : null,
+  latest_preview: truncate((row.latest_content ?? "").replace(/\s+/g, " ").trim(), 100),
+  created_at: toIso(row.created_at)!,
+  updated_at: toIso(row.updated_at)!,
+});
+
+const getThreadSummary = async (
   db: SqliteExecutor,
-  row: ThreadRow,
-): Promise<StreamThreadSummary> => {
-  const agg = await db.get<{ entry_count: number; latest_happened_at: number | null }>(
-    `SELECT COUNT(*) AS entry_count, MAX(happened_at) AS latest_happened_at
-       FROM stream_entries
-      WHERE thread_id = ? AND deleted_at IS NULL`,
-    row.id,
+  id: string,
+): Promise<StreamThreadSummary | null> => {
+  const row = await db.get<ThreadSummaryRow>(
+    `${threadSummarySql} AND t.id = ? GROUP BY t.rowid`,
+    id,
   );
-  const latestEntry = await db.get<{ content: string }>(
-    `SELECT content FROM stream_entries
-      WHERE thread_id = ? AND deleted_at IS NULL
-      ORDER BY happened_at DESC, id DESC LIMIT 1`,
-    row.id,
-  );
-  return {
-    id: row.id,
-    title: row.title,
-    entry_count: Number(agg?.entry_count ?? 0),
-    latest_happened_at: agg?.latest_happened_at ? toIso(agg.latest_happened_at) : null,
-    latest_preview: latestEntry ? truncate(latestEntry.content.replace(/\s+/g, " ").trim(), 100) : "",
-    created_at: toIso(row.created_at)!,
-    updated_at: toIso(row.updated_at)!,
-  };
+  return row ? mapThreadSummary(row) : null;
 };
 
 export const listStreamThreads = async (db: SqliteExecutor): Promise<StreamThreadSummary[]> => {
-  const rows = await db.all<ThreadRow>(
-    `SELECT * FROM stream_threads WHERE deleted_at IS NULL ORDER BY updated_at DESC, created_at DESC`,
+  const rows = await db.all<ThreadSummaryRow>(
+    `${threadSummarySql} GROUP BY t.rowid ORDER BY t.updated_at DESC, t.created_at DESC`,
   );
-  const summaries = await Promise.all(rows.map((row) => buildThreadSummary(db, row)));
+  const summaries = rows.map(mapThreadSummary);
   summaries.sort((a, b) => {
     const aMs = a.latest_happened_at ? Date.parse(a.latest_happened_at) : Date.parse(a.updated_at);
     const bMs = b.latest_happened_at ? Date.parse(b.latest_happened_at) : Date.parse(b.updated_at);
@@ -1035,19 +1057,15 @@ export const createStreamThread = async (
     now,
     now,
   );
-  const row = (await db.get<ThreadRow>(`SELECT * FROM stream_threads WHERE id = ?`, id))!;
-  return buildThreadSummary(db, row);
+  return (await getThreadSummary(db, id))!;
 };
 
 export const getStreamThreadDetail = async (
   db: SqliteExecutor,
   threadId: string,
 ): Promise<StreamThreadDetail | null> => {
-  const row = await db.get<ThreadRow>(
-    `SELECT * FROM stream_threads WHERE id = ? AND deleted_at IS NULL`,
-    threadId,
-  );
-  if (!row) return null;
+  const thread = await getThreadSummary(db, threadId);
+  if (!thread) return null;
   const entryRows = await db.all<StreamRow>(
     `SELECT * FROM stream_entries
       WHERE thread_id = ? AND deleted_at IS NULL
@@ -1055,7 +1073,7 @@ export const getStreamThreadDetail = async (
     threadId,
   );
   return {
-    thread: await buildThreadSummary(db, row),
+    thread,
     items: await hydrateEntries(db, entryRows),
   };
 };
@@ -1078,8 +1096,7 @@ export const renameStreamThread = async (
     threadId,
   );
   await rebuildThreadEntriesFts(db, threadId);
-  const updated = (await db.get<ThreadRow>(`SELECT * FROM stream_threads WHERE id = ?`, threadId))!;
-  return buildThreadSummary(db, updated);
+  return getThreadSummary(db, threadId);
 };
 
 export const deleteStreamThread = async (

@@ -1,20 +1,6 @@
-import type {
-  StreamAttachmentInput,
-  StreamTag,
-  StreamThreadSummary,
-} from "@shiguang/shared";
+import type { StreamAttachmentInput, StreamTag, StreamThreadSummary } from "@shiguang/shared";
 import { useQueryClient } from "@tanstack/react-query";
-import {
-  Check,
-  ExternalLink,
-  FileText,
-  GitBranch,
-  Link2,
-  Mic,
-  Pin,
-  Plus,
-  X,
-} from "lucide-react";
+import { Check, ExternalLink, FileText, GitBranch, Link2, Mic, Pin, Plus, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { HappenedAtPicker } from "@/components/stream/HappenedAtPicker";
 import { VoiceRecorder } from "@/components/stream/VoiceRecorder";
@@ -618,9 +604,7 @@ export function NewMomentSheet({
                     onClick={() => toggleTag(tag)}
                     className={cn(
                       "rounded-full px-2.5 py-1 text-xs transition-all",
-                      active
-                        ? "bg-primary font-medium text-primary-foreground"
-                        : tagToneClass(tag),
+                      active ? "bg-primary font-medium text-primary-foreground" : tagToneClass(tag),
                     )}
                   >
                     #{tag}

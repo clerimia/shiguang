@@ -83,7 +83,7 @@ export function MomentCard({
     <div className="relative flex gap-2.5">
       {/* Continuous vertical timeline rail */}
       <div className="relative flex w-3 shrink-0 flex-col items-center" aria-hidden="true">
-        <span className="w-[1.5px] h-4 bg-warm/30" />
+        <span className="h-4 w-[1.5px] bg-warm/30" />
         <span
           className={cn(
             "relative z-10 size-2.5 shrink-0 rounded-full ring-[3px] ring-white/60",
@@ -111,9 +111,7 @@ export function MomentCard({
                 {formatTime(entry.happened_at)}
               </span>
 
-              {entry.pinned && (
-                <Pin size={11} className="shrink-0 text-warm" aria-label="已置顶" />
-              )}
+              {entry.pinned && <Pin size={11} className="shrink-0 text-warm" aria-label="已置顶" />}
 
               {isOffline && (
                 <span className="inline-flex items-center gap-1 rounded-full bg-warning-soft px-1.5 py-0.5 text-[11px] leading-none text-warning">

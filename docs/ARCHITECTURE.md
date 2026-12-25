@@ -1,13 +1,13 @@
 # RFC-0000：拾光（ShiGuang）总体系统架构与运行时映射
 
-| 字段 | 值 |
-| :--- | :--- |
-| **RFC 编号** | `RFC-0000` |
-| **状态** | Accepted |
-| **覆盖范围** | `apps/api`、`apps/web`、`apps/machine`、`packages/shared` |
-| **前置需求** | [PRODUCT.md](PRODUCT.md)（User Stories `US-01` ~ `US-19`） |
+| 字段           | 值                                                                                                                                                                                |
+| :------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **RFC 编号**   | `RFC-0000`                                                                                                                                                                        |
+| **状态**       | Accepted                                                                                                                                                                          |
+| **覆盖范围**   | `apps/api`、`apps/web`、`apps/machine`、`packages/shared`                                                                                                                         |
+| **前置需求**   | [PRODUCT.md](PRODUCT.md)（User Stories `US-01` ~ `US-19`）                                                                                                                        |
 | **子架构 RFC** | [RFC-0001 存储域与产物](arch/STORAGE.md) · [RFC-0002 工具面与安全门禁](arch/TOOLS.md) · [RFC-0003 Machine 多设备协议](arch/MACHINE.md) · [RFC-0004 任务编排与调度](arch/TASKS.md) |
-| **更新日期** | `2026-12-25` |
+| **更新日期**   | `2026-12-25`                                                                                                                                                                      |
 
 > 本文关键词 **必须（MUST）**、**禁止（MUST NOT）**、**应该（SHOULD）**、**可选（MAY）** 遵循 RFC 2119 语义。前端视觉与交互约束见 [../DESIGN.md](../DESIGN.md)。
 
@@ -19,12 +19,12 @@
 
 ### 子架构 RFC 索引
 
-| RFC | 文档 | 关注边界 |
-| :--- | :--- | :--- |
+| RFC          | 文档                                    | 关注边界                                                                                                   |
+| :----------- | :-------------------------------------- | :--------------------------------------------------------------------------------------------------------- |
 | **RFC-0001** | [docs/arch/STORAGE.md](arch/STORAGE.md) | 五处隔离存储域（`Stream` / `Memory` / `Vault` / `Agent Workspace` / `Artifacts`）、30KB 溢写与交付生命周期 |
-| **RFC-0002** | [docs/arch/TOOLS.md](arch/TOOLS.md) | Core 常驻 + Deferred 延迟加载（`tool_search` / `tool_call`）、复合工具、压缩友好与审批/重放矩阵 |
-| **RFC-0003** | [docs/arch/MACHINE.md](arch/MACHINE.md) | `Home` 常驻主电脑与 `Companion` 协管设备分层、零唤醒 WSS、标准原语与浏览器/桌面接管 |
-| **RFC-0004** | [docs/arch/TASKS.md](arch/TASKS.md) | 多 Channel 独立根会话、主子硬剥离编排、Fire-and-Steer、三态回流与 DO 内 Timer → Inbox → Scheduler |
+| **RFC-0002** | [docs/arch/TOOLS.md](arch/TOOLS.md)     | Core 常驻 + Deferred 延迟加载（`tool_search` / `tool_call`）、复合工具、压缩友好与审批/重放矩阵            |
+| **RFC-0003** | [docs/arch/MACHINE.md](arch/MACHINE.md) | `Home` 常驻主电脑与 `Companion` 协管设备分层、零唤醒 WSS、标准原语与浏览器/桌面接管                        |
+| **RFC-0004** | [docs/arch/TASKS.md](arch/TASKS.md)     | 多 Channel 独立根会话、主子硬剥离编排、Fire-and-Steer、三态回流与 DO 内 Timer → Inbox → Scheduler          |
 
 ---
 
@@ -108,12 +108,12 @@
 
 `pi-durable` 内部存在微步原语 `Task`（`GenerationTask` / `ToolTask` / `CompactionTask`）。产品层概念到 `pi-durable` 的映射**必须**遵循下表（完整调度、三态回流与操控协议见 [RFC-0004](arch/TASKS.md)）：
 
-| 产品层概念 | `pi-durable` 映射 | 关键不变量 |
-| :--- | :--- | :--- |
-| **各 Channel 根 `Chat`** | 1 Channel ↔ 1 独立根 `Conversation`（`channel_root:<channel_id>`） | 纯轻量编排大脑（Orchestrator），各端聊天流独立不混流；硬剥离 Home 文件/`exec` 与设备工具，不塞入后台工具日志 |
-| **一次性 `Task`** | 1 个独立子 `Conversation`（单一通用 Task Worker） | 1 层扁平禁嵌套；隔离并发执行，支持中途 `steer / enqueue`、硬中止与 `done` 后原会话续聊（reopen） |
+| 产品层概念                                 | `pi-durable` 映射                                                                                                 | 关键不变量                                                                                                                   |
+| :----------------------------------------- | :---------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------- |
+| **各 Channel 根 `Chat`**                   | 1 Channel ↔ 1 独立根 `Conversation`（`channel_root:<channel_id>`）                                                | 纯轻量编排大脑（Orchestrator），各端聊天流独立不混流；硬剥离 Home 文件/`exec` 与设备工具，不塞入后台工具日志                 |
+| **一次性 `Task`**                          | 1 个独立子 `Conversation`（单一通用 Task Worker）                                                                 | 1 层扁平禁嵌套；隔离并发执行，支持中途 `steer / enqueue`、硬中止与 `done` 后原会话续聊（reopen）                             |
 | **定时 `Task`（`once` / `cron` Routine）** | `tasks + task_triggers` 经 DO 内 Timer → Inbox → Scheduler 触发；**周期触发每次创建全新子 `Conversation`（Run）** | 防止长期复用导致上下文滚雪球；跨周期仅经 `Memory` 与上一期 `Artifact` 衔接；与一次性 Task 共享同一 Worker 与统一安全审批边界 |
-| **系统节律（双简报 / 日记 / Dreaming）** | 受保护内置定时 `Task`（`is_system = true`），共用 Timer → Inbox → Scheduler | 可调时间与 `target_channel`、不可误删；Dreaming 仍运行于专用只读/记忆隔离剖面，**禁止**回写污染主对话历史 |
+| **系统节律（双简报 / 日记 / Dreaming）**   | 受保护内置定时 `Task`（`is_system = true`），共用 Timer → Inbox → Scheduler                                       | 可调时间与 `target_channel`、不可误删；Dreaming 仍运行于专用只读/记忆隔离剖面，**禁止**回写污染主对话历史                    |
 
 **Task ↔ Channel 根会话联动契约**（完整规范见 [RFC-0004](arch/TASKS.md)）：
 
@@ -159,13 +159,13 @@
 
 ## 6. 备选方案与取舍（Alternatives Considered）
 
-| 决策点 | 选定方案 | 备选方案 | 取舍依据 |
-| :--- | :--- | :--- | :--- |
-| **主数据库** | `UserHub DO` 内嵌 SQLite + R2 | 独立 D1 数据库 | D1 面向多租户跨用户查询；单人实例下 DO 内嵌 SQLite 紧贴运行时，同步直读直写、单线程串行、强一致且零跨库同步，架构最轻最稳 |
-| **会话模型** | 1 Channel ↔ 1 独立根 `Chat` + 后台子 `Conversation`（`Task`），全局共享资产与任务池 | 传统多会话列表 / 全端硬合一单聊天流 | 单端内不切碎记忆；不同 Channel 语境互不混流；重活拆入后台既保并发又保根会话轻快 |
-| **调度引擎** | DO 内逻辑三层解耦（Timer → Inbox → Scheduler） | `alarm()` 同步拉起 LLM / Cloudflare Queues | 零外部中间件即可实现幂等投递、并发上限、重叠跳过、Misfire 折叠与熔断退避（见 [RFC-0004](arch/TASKS.md)） |
-| **在线与离线记忆** | 共用同一套第 2 层文本记忆目录 | 拆出独立“工作笔记层” | 避免双份存储和归并复杂度；通过乐观锁、Diff 历史与保护目录边界解决并发与安全问题 |
-| **设备与浏览器承载** | 统一反向 WSS `Machine` 协议承载 Home / Companion / Browser | 独立云沙箱 + 独立托管 Browser 服务 | 详见 [RFC-0003](arch/MACHINE.md) §6：单人场景运维减半，兼容 NAT 后个人电脑并支持零唤醒保活 |
+| 决策点               | 选定方案                                                                            | 备选方案                                   | 取舍依据                                                                                                                  |
+| :------------------- | :---------------------------------------------------------------------------------- | :----------------------------------------- | :------------------------------------------------------------------------------------------------------------------------ |
+| **主数据库**         | `UserHub DO` 内嵌 SQLite + R2                                                       | 独立 D1 数据库                             | D1 面向多租户跨用户查询；单人实例下 DO 内嵌 SQLite 紧贴运行时，同步直读直写、单线程串行、强一致且零跨库同步，架构最轻最稳 |
+| **会话模型**         | 1 Channel ↔ 1 独立根 `Chat` + 后台子 `Conversation`（`Task`），全局共享资产与任务池 | 传统多会话列表 / 全端硬合一单聊天流        | 单端内不切碎记忆；不同 Channel 语境互不混流；重活拆入后台既保并发又保根会话轻快                                           |
+| **调度引擎**         | DO 内逻辑三层解耦（Timer → Inbox → Scheduler）                                      | `alarm()` 同步拉起 LLM / Cloudflare Queues | 零外部中间件即可实现幂等投递、并发上限、重叠跳过、Misfire 折叠与熔断退避（见 [RFC-0004](arch/TASKS.md)）                  |
+| **在线与离线记忆**   | 共用同一套第 2 层文本记忆目录                                                       | 拆出独立“工作笔记层”                       | 避免双份存储和归并复杂度；通过乐观锁、Diff 历史与保护目录边界解决并发与安全问题                                           |
+| **设备与浏览器承载** | 统一反向 WSS `Machine` 协议承载 Home / Companion / Browser                          | 独立云沙箱 + 独立托管 Browser 服务         | 详见 [RFC-0003](arch/MACHINE.md) §6：单人场景运维减半，兼容 NAT 后个人电脑并支持零唤醒保活                                |
 
 ---
 

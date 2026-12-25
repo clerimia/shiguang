@@ -9,15 +9,15 @@
 
 ## 1. 先读什么
 
-| 你在做什么               | 先读                                                 |
-| ------------------------ | ---------------------------------------------------- |
-| 理解产品范围与用户故事   | [README.md](README.md)、[docs/PRODUCT.md](docs/PRODUCT.md)（User Stories） |
-| 改架构 / 事件流 / 审批   | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（RFC-0000） |
-| 改存储域 / 产出物 / Vault | [docs/arch/STORAGE.md](docs/arch/STORAGE.md)（RFC-0001） |
-| 改工具面 / 延迟加载 / 压缩 | [docs/arch/TOOLS.md](docs/arch/TOOLS.md)（RFC-0002） |
-| 改 Machine / 多设备 / 浏览器 | [docs/arch/MACHINE.md](docs/arch/MACHINE.md)（RFC-0003） |
-| 改 Task / 定时调度 / 多 Channel | [docs/arch/TASKS.md](docs/arch/TASKS.md)（RFC-0004） |
-| 改前端 / 视觉 / 组件     | [DESIGN.md](DESIGN.md)（硬性约束，必读）             |
+| 你在做什么                      | 先读                                                                       |
+| ------------------------------- | -------------------------------------------------------------------------- |
+| 理解产品范围与用户故事          | [README.md](README.md)、[docs/PRODUCT.md](docs/PRODUCT.md)（User Stories） |
+| 改架构 / 事件流 / 审批          | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（RFC-0000）                   |
+| 改存储域 / 产出物 / Vault       | [docs/arch/STORAGE.md](docs/arch/STORAGE.md)（RFC-0001）                   |
+| 改工具面 / 延迟加载 / 压缩      | [docs/arch/TOOLS.md](docs/arch/TOOLS.md)（RFC-0002）                       |
+| 改 Machine / 多设备 / 浏览器    | [docs/arch/MACHINE.md](docs/arch/MACHINE.md)（RFC-0003）                   |
+| 改 Task / 定时调度 / 多 Channel | [docs/arch/TASKS.md](docs/arch/TASKS.md)（RFC-0004）                       |
+| 改前端 / 视觉 / 组件            | [DESIGN.md](DESIGN.md)（硬性约束，必读）                                   |
 
 `CLAUDE.md` 通过 `@AGENTS.md` 引入本文件；修改索引只改这里。
 

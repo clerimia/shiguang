@@ -52,8 +52,10 @@ for (const [, catalog] of CORE_CATALOGS) {
   }
 }
 
-const FAST_ID_PATTERN = /(?:^|[-_/.])(?:haiku|mini|nano|flash|lite|small|instant|highspeed|air)(?:$|[-_/.])/i;
-const DEEP_ID_PATTERN = /(?:^|[-_/.])(?:opus|pro|astra|fable|cyber|ultra|max)(?:$|[-_/.])|^o[134](?:-pro)?$/i;
+const FAST_ID_PATTERN =
+  /(?:^|[-_/.])(?:haiku|mini|nano|flash|lite|small|instant|highspeed|air)(?:$|[-_/.])/i;
+const DEEP_ID_PATTERN =
+  /(?:^|[-_/.])(?:opus|pro|astra|fable|cyber|ultra|max)(?:$|[-_/.])|^o[134](?:-pro)?$/i;
 
 const lookupExactOrLower = (id: string, providerHint?: string | null): Model<Api> | null => {
   if (providerHint) {
@@ -84,7 +86,10 @@ export const lookupPiModel = (id: string, providerHint?: string | null): Model<A
   if (slash > 0 && slash < trimmed.length - 1) {
     const prefix = trimmed.slice(0, slash).toLowerCase();
     const rest = trimmed.slice(slash + 1);
-    const byPrefix = lookupExactOrLower(rest, CATALOG_BY_PROVIDER.has(prefix) ? prefix : providerHint);
+    const byPrefix = lookupExactOrLower(
+      rest,
+      CATALOG_BY_PROVIDER.has(prefix) ? prefix : providerHint,
+    );
     if (byPrefix) return byPrefix;
   }
   return null;

@@ -5,7 +5,13 @@ import { useState } from "react";
 import { useToast } from "@/components/toast";
 import { ConfirmDialog, Spinner } from "@/components/ui";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -119,7 +125,9 @@ export function ThreadsListView({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
                   <span className="size-2.5 shrink-0 rounded-full bg-warm" aria-hidden="true" />
-                  <span className="truncate text-[14px] font-medium text-heading">{thread.title}</span>
+                  <span className="truncate text-[14px] font-medium text-heading">
+                    {thread.title}
+                  </span>
                 </div>
                 <div
                   className="flex shrink-0 items-center gap-1"
@@ -166,7 +174,9 @@ export function ThreadsListView({
                 </div>
               </div>
               {thread.latest_preview && (
-                <p className="mt-1 truncate text-xs text-muted-foreground">{thread.latest_preview}</p>
+                <p className="mt-1 truncate text-xs text-muted-foreground">
+                  {thread.latest_preview}
+                </p>
               )}
             </article>
           ))}
@@ -218,7 +228,12 @@ export function ThreadsListView({
             aria-label="新线索名称"
             onChange={(event) => setRenameTitle(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && renameTarget && renameTitle.trim() && !rename.isPending) {
+              if (
+                event.key === "Enter" &&
+                renameTarget &&
+                renameTitle.trim() &&
+                !rename.isPending
+              ) {
                 rename.mutate({ id: renameTarget.id, title: renameTitle.trim() });
               }
             }}

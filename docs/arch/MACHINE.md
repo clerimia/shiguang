@@ -1,13 +1,13 @@
 # RFC-0003：多设备 Machine 协议、Home/Companion 分层与浏览器/桌面接管
 
-| 字段 | 值 |
-| :--- | :--- |
-| **RFC 编号** | `RFC-0003` |
-| **状态** | Accepted |
-| **覆盖范围** | `apps/machine`、`apps/api/src/durable/machine-runtime.ts`、`apps/api/src/http/routes/machine.ts`、`packages/shared/src/machine.ts`、`apps/web/src/pages/settings/` |
-| **所属总架构** | [RFC-0000 总体架构](../ARCHITECTURE.md) |
-| **关联 RFC** | [RFC-0001 存储域与产物](STORAGE.md) · [RFC-0002 工具面与安全门禁](TOOLS.md) · [RFC-0004 任务编排与调度](TASKS.md) |
-| **更新日期** | `2026-12-24` |
+| 字段           | 值                                                                                                                                                                 |
+| :------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **RFC 编号**   | `RFC-0003`                                                                                                                                                         |
+| **状态**       | Accepted                                                                                                                                                           |
+| **覆盖范围**   | `apps/machine`、`apps/api/src/durable/machine-runtime.ts`、`apps/api/src/http/routes/machine.ts`、`packages/shared/src/machine.ts`、`apps/web/src/pages/settings/` |
+| **所属总架构** | [RFC-0000 总体架构](../ARCHITECTURE.md)                                                                                                                            |
+| **关联 RFC**   | [RFC-0001 存储域与产物](STORAGE.md) · [RFC-0002 工具面与安全门禁](TOOLS.md) · [RFC-0004 任务编排与调度](TASKS.md)                                                  |
+| **更新日期**   | `2026-12-24`                                                                                                                                                       |
 
 > 本文关键词 **必须（MUST）**、**禁止（MUST NOT）**、**应该（SHOULD）**、**可选（MAY）** 遵循 RFC 2119 语义。下列阶段是协议目标，不等于每台机器已安装全部能力；实际可用性以握手 `capabilities`、部署依赖和验收记录为准。
 
@@ -53,13 +53,13 @@
 
 Machine 是本地能力与本地状态的所有者，**不是**新的用户、会话或 Task 队列。
 
-| 维度 | `primary` · Home（Bot 专属常驻电脑） | `companion` · 我的电脑（个人协管设备） |
-| :--- | :--- | :--- |
-| **产品定位** | Bot 专属常驻持久办公桌（Agent 的一等持久资源，**不是用完即毁的临时沙箱**） | 借用主人的个人设备桥 |
-| **数量与降级** | 至多 1 台启用；允许 0 台（纯大脑模式） | 0~N 台，可独立接入 |
-| **在线特征** | 24×7 常驻（工具链、仓库、缓存、浏览器 Profile 长期保留） | 按需在线，合盖即离线 |
-| **默认信任档位** | `autonomous`（OS 账号兜底，不弹逐条审批） | `confirm_high_risk`（高危操作走 `ToolPark` 审批） |
-| **模型工具面** | 仅后台 Task Worker 在 Home 在线时直出 7 文件原语 + 增强 `exec`（见 [RFC-0002](TOOLS.md) / [RFC-0004](TASKS.md)） | 仅后台 Task Worker 经延迟工具 `device_list` / `device_invoke` 调用 |
+| 维度             | `primary` · Home（Bot 专属常驻电脑）                                                                             | `companion` · 我的电脑（个人协管设备）                             |
+| :--------------- | :--------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------- |
+| **产品定位**     | Bot 专属常驻持久办公桌（Agent 的一等持久资源，**不是用完即毁的临时沙箱**）                                       | 借用主人的个人设备桥                                               |
+| **数量与降级**   | 至多 1 台启用；允许 0 台（纯大脑模式）                                                                           | 0~N 台，可独立接入                                                 |
+| **在线特征**     | 24×7 常驻（工具链、仓库、缓存、浏览器 Profile 长期保留）                                                         | 按需在线，合盖即离线                                               |
+| **默认信任档位** | `autonomous`（OS 账号兜底，不弹逐条审批）                                                                        | `confirm_high_risk`（高危操作走 `ToolPark` 审批）                  |
+| **模型工具面**   | 仅后台 Task Worker 在 Home 在线时直出 7 文件原语 + 增强 `exec`（见 [RFC-0002](TOOLS.md) / [RFC-0004](TASKS.md)） | 仅后台 Task Worker 经延迟工具 `device_list` / `device_invoke` 调用 |
 
 - **命名与路由**：设备名**必须**不区分大小写全局唯一（重名返回 `409`）；内部路由一律使用永久 `node_id`。工具回执**必须**标明目标设备名与 `node_id`。指定设备离线或未声明所需能力时**必须** fail-closed，**禁止**静默切换到其他在线设备。
 - **三类状态严格分离**：
@@ -71,15 +71,15 @@ Machine 是本地能力与本地状态的所有者，**不是**新的用户、�
 
 沿用 Worker 登录会话，统一前缀 `/api/settings/capabilities/machines`，所有响应**必须**携带 `Cache-Control: private, no-store`。设置概览保留 `machine`（当前 Home / 默认设备或 `null`）并新增 `machines` 数组。在线状态以当前活跃 WebSocket 为准，**禁止**轻信数据库残留的 `online` 标记。
 
-| 方法与路径 | 输入 → 输出 |
-| :--- | :--- |
-| `GET /` | `{ items: MachineNode[] }`（含 `role`、`trust_mode`、`is_default`、`capabilities`、实时连接态） |
-| `POST /` | `{ name, role?, trust_mode? }` → `{ node, pairing_code, expires_at, ws_path, install_sh_path, install_ps1_path, bundle_sha256 }`（配对码 10 分钟内一次性有效；安装脚本与单文件 bundle 经只读公共路由 `/api/machine/bundle.mjs`、`/install.sh`、`/install.ps1` 下发并附 SHA-256 校验） |
-| `POST /:id/pairing` | 重发配对码（同步返回 `install_sh_path`、`install_ps1_path`、`bundle_sha256`），旧码立即失效；兑换时替换设备凭据 |
-| `PATCH /:id` | `{ name?, role?, trust_mode?, enabled?, is_default?: true }` → `MachineNode` |
-| `POST /:id/rotate-token` | 仅回显一次 `{ node, plain_token, ws_path }` |
-| `DELETE /:id` | 撤销绑定、断开连接，保留历史交付记录；不删除远端磁盘文件 |
-| `POST /api/machine/pair` | 仅持一次性凭据 `{ pairing_code }` → `{ node_id, token, ws_path }`；明文令牌**禁止**写库或写日志 |
+| 方法与路径               | 输入 → 输出                                                                                                                                                                                                                                                                           |
+| :----------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET /`                  | `{ items: MachineNode[] }`（含 `role`、`trust_mode`、`is_default`、`capabilities`、实时连接态）                                                                                                                                                                                       |
+| `POST /`                 | `{ name, role?, trust_mode? }` → `{ node, pairing_code, expires_at, ws_path, install_sh_path, install_ps1_path, bundle_sha256 }`（配对码 10 分钟内一次性有效；安装脚本与单文件 bundle 经只读公共路由 `/api/machine/bundle.mjs`、`/install.sh`、`/install.ps1` 下发并附 SHA-256 校验） |
+| `POST /:id/pairing`      | 重发配对码（同步返回 `install_sh_path`、`install_ps1_path`、`bundle_sha256`），旧码立即失效；兑换时替换设备凭据                                                                                                                                                                       |
+| `PATCH /:id`             | `{ name?, role?, trust_mode?, enabled?, is_default?: true }` → `MachineNode`                                                                                                                                                                                                          |
+| `POST /:id/rotate-token` | 仅回显一次 `{ node, plain_token, ws_path }`                                                                                                                                                                                                                                           |
+| `DELETE /:id`            | 撤销绑定、断开连接，保留历史交付记录；不删除远端磁盘文件                                                                                                                                                                                                                              |
+| `POST /api/machine/pair` | 仅持一次性凭据 `{ pairing_code }` → `{ node_id, token, ws_path }`；明文令牌**禁止**写库或写日志                                                                                                                                                                                       |
 
 **管理面不变量**：
 
@@ -97,16 +97,21 @@ Machine 是本地能力与本地状态的所有者，**不是**新的用户、�
 this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
 ```
 
-  - daemon 定期发送纯文本 `ping`，Cloudflare 边缘直接回复 `pong`：**空闲期间 0 DO 唤醒、0 GB-s 计费时长、0 SQLite 写入**。
-  - daemon 连续超时未收到 `pong` 时判定半开断线并指数退避重连。
-  - 仅 `hello` 握手、连接建立/断开与实际 RPC 调用唤醒 DO。
+- daemon 定期发送纯文本 `ping`，Cloudflare 边缘直接回复 `pong`：**空闲期间 0 DO 唤醒、0 GB-s 计费时长、0 SQLite 写入**。
+- daemon 连续超时未收到 `pong` 时判定半开断线并指数退避重连。
+- 仅 `hello` 握手、连接建立/断开与实际 RPC 调用唤醒 DO。
 
 - **帧协议与代次隔离**：帧类型收敛为 `hello`、`rpc_request`、`rpc_response`。`hello` 仅声明本机真实可用的 `capabilities`（未安装或未配置的能力**禁止**声明）。RPC 响应**必须**同时匹配 `nodeId`、`epoch`、`id` 与 `method`；超时或断线仅结束当前连接待处理请求，迟到响应一律丢弃，连接重建后**禁止**自动重试变更类请求。
 
 单次 RPC 示例：
 
 ```json
-{"type":"rpc_request","id":"rpc_a","method":"exec","params":{"command":"npm run build","cwd":"app"}}
+{
+  "type": "rpc_request",
+  "id": "rpc_a",
+  "method": "exec",
+  "params": { "command": "npm run build", "cwd": "app" }
+}
 ```
 
 ### 4.4 Daemon 标准能力原语（P1）
@@ -135,11 +140,11 @@ this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong
 
 **按需部署组合**：
 
-| 场景 | 声明的能力组合 |
-| :--- | :--- |
-| 无头 Linux VPS | `browser` + `desktop.open`（+ 可选文件/`exec`） |
-| 个人 macOS / Windows 电脑 | 仅 `browser`（本机直接操作窗口，无需 VNC） |
-| 强隔离登录态与 Shell | 单独起一个仅声明 `browser`（+ 可选 `desktop.open`）、不声明 `exec` / `write` 的独立 Machine 节点 |
+| 场景                      | 声明的能力组合                                                                                   |
+| :------------------------ | :----------------------------------------------------------------------------------------------- |
+| 无头 Linux VPS            | `browser` + `desktop.open`（+ 可选文件/`exec`）                                                  |
+| 个人 macOS / Windows 电脑 | 仅 `browser`（本机直接操作窗口，无需 VNC）                                                       |
+| 强隔离登录态与 Shell      | 单独起一个仅声明 `browser`（+ 可选 `desktop.open`）、不声明 `exec` / `write` 的独立 Machine 节点 |
 
 **安全通道与设备级控制权锁**：
 
@@ -186,11 +191,11 @@ Today 是多租户 SaaS，云电脑是随时回收的临时沙箱，因此所有
 
 原始参考（2026-12-24 查阅，均为单次环境观察，非平台协议规范）：
 
-| 原文 | 重点章节 | 拾光采用 | 不照搬 |
-| :--- | :--- | :--- | :--- |
-| [云电脑架构解剖 · 飞书](https://mfyy1v487k.feishu.link/app/app_17mkyf5n6hd) | 01 一条命令的六跳、03 按路径分流、06 容易混淆的概念 | 一次性 `exec`、输出超限落盘返回引用；文件、浏览器与桌面按通道分离 | 不复制容器公网入口或正向 HTTP（单人设备位于 NAT 后） |
-| [Today 能力架构与产物管理 · 分享原页](https://todayai.cn/share/aHR0cHM6Ly9hcnRpZmFjdHMudG9kYXlhaS5jbi9zL3N0b3JhZ2UvbzdsSll6bFc2N0JzdGIyMnpBNkVp) | [五条通路](https://artifacts.todayai.cn/s/storage/o7lJYzlW67Bstb22zA6Ei#paths)、[产物生命周期](https://artifacts.todayai.cn/s/storage/o7lJYzlW67Bstb22zA6Ei#flow)、[版本与交付](https://artifacts.todayai.cn/s/storage/o7lJYzlW67Bstb22zA6Ei#version) | 专属执行环境直出高频工具 + 个人设备走 `DeviceList / DeviceInvoke`；草稿与交付分离；按设备与版本追溯 | 不把 VPS 当临时沙箱；不复制平台工具数量、路径与配额 |
-| [我的工具清单 · Today 原页](https://todayai.cn/share/aHR0cHM6Ly9hcnRpZmFjdHMudG9kYXlhaS5jbi9zL3N0b3JhZ2UvNUV6ZDhGMkZRcGtOTFJ4WDhBVXdJ) | 04 记忆与保险箱、07 文件、09 设备与浏览器 | 常驻 + 延迟加载、复合 `memory`、增强 `read`、`note` / `status_label` 元数据 | 不照搬电话、头像生成与 4 个时间工具 |
+| 原文                                                                                                                                             | 重点章节                                                                                                                                                                                                                                              | 拾光采用                                                                                            | 不照搬                                               |
+| :----------------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------- | :--------------------------------------------------- |
+| [云电脑架构解剖 · 飞书](https://mfyy1v487k.feishu.link/app/app_17mkyf5n6hd)                                                                      | 01 一条命令的六跳、03 按路径分流、06 容易混淆的概念                                                                                                                                                                                                   | 一次性 `exec`、输出超限落盘返回引用；文件、浏览器与桌面按通道分离                                   | 不复制容器公网入口或正向 HTTP（单人设备位于 NAT 后） |
+| [Today 能力架构与产物管理 · 分享原页](https://todayai.cn/share/aHR0cHM6Ly9hcnRpZmFjdHMudG9kYXlhaS5jbi9zL3N0b3JhZ2UvbzdsSll6bFc2N0JzdGIyMnpBNkVp) | [五条通路](https://artifacts.todayai.cn/s/storage/o7lJYzlW67Bstb22zA6Ei#paths)、[产物生命周期](https://artifacts.todayai.cn/s/storage/o7lJYzlW67Bstb22zA6Ei#flow)、[版本与交付](https://artifacts.todayai.cn/s/storage/o7lJYzlW67Bstb22zA6Ei#version) | 专属执行环境直出高频工具 + 个人设备走 `DeviceList / DeviceInvoke`；草稿与交付分离；按设备与版本追溯 | 不把 VPS 当临时沙箱；不复制平台工具数量、路径与配额  |
+| [我的工具清单 · Today 原页](https://todayai.cn/share/aHR0cHM6Ly9hcnRpZmFjdHMudG9kYXlhaS5jbi9zL3N0b3JhZ2UvNUV6ZDhGMkZRcGtOTFJ4WDhBVXdJ)           | 04 记忆与保险箱、07 文件、09 设备与浏览器                                                                                                                                                                                                             | 常驻 + 延迟加载、复合 `memory`、增强 `read`、`note` / `status_label` 元数据                         | 不照搬电话、头像生成与 4 个时间工具                  |
 
 ---
 

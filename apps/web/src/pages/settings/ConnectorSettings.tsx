@@ -291,7 +291,8 @@ function McpCard({ servers }: { servers: McpServer[] }) {
   });
 
   const testServer = useMutation({
-    mutationFn: (serverId: string) => api.testCapability({ capability: "mcp", server_id: serverId }),
+    mutationFn: (serverId: string) =>
+      api.testCapability({ capability: "mcp", server_id: serverId }),
     onSuccess: (res) => {
       void client.invalidateQueries({ queryKey: settingsKeys.overview });
       toast(

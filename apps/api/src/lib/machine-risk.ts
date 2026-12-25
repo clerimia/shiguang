@@ -1,23 +1,45 @@
 import type { MachineRiskAssessment } from "@shiguang/shared";
 
 const CRITICAL_PATTERNS: ReadonlyArray<{ pattern: RegExp; reason: string }> = [
-  { pattern: /\brm\s+-[a-z]*r[a-z]*f?\b|\brm\s+-[a-z]*f[a-z]*r\b/i, reason: "包含递归删除命令 (rm -r/-rf)" },
+  {
+    pattern: /\brm\s+-[a-z]*r[a-z]*f?\b|\brm\s+-[a-z]*f[a-z]*r\b/i,
+    reason: "包含递归删除命令 (rm -r/-rf)",
+  },
   { pattern: /\bmkfs\b|\bfdisk\b|\bparted\b|\bdd\s+if=/i, reason: "包含磁盘格式化或底层写入命令" },
   { pattern: /\bshutdown\b|\breboot\b|\bpoweroff\b|\bhalt\b/i, reason: "包含关机或重启命令" },
-  { pattern: /\bsystemctl\s+(stop|disable|restart|reload|mask|enable)\b/i, reason: "修改系统服务状态" },
+  {
+    pattern: /\bsystemctl\s+(stop|disable|restart|reload|mask|enable)\b/i,
+    reason: "修改系统服务状态",
+  },
   { pattern: /\bservice\s+\S+\s+(stop|restart|reload)\b/i, reason: "修改系统服务状态" },
   { pattern: /\bkill\s+-9\b|\bpkill\b|\bkillall\b/i, reason: "强制终止进程" },
   { pattern: /\bufw\b|\biptables\b|\bnft\b|\bfirewall-cmd\b/i, reason: "修改防火墙规则" },
-  { pattern: /\bpasswd\b|\buseradd\b|\busermod\b|\buserdel\b|\bvisudo\b/i, reason: "修改系统账户或权限" },
-  { pattern: /\/etc\/|\/boot\/|\/root\/\.ssh|\/opt\/(?!shiguang-machine\/workspace)/i, reason: "访问或修改工作区外的系统路径" },
+  {
+    pattern: /\bpasswd\b|\buseradd\b|\busermod\b|\buserdel\b|\bvisudo\b/i,
+    reason: "修改系统账户或权限",
+  },
+  {
+    pattern: /\/etc\/|\/boot\/|\/root\/\.ssh|\/opt\/(?!shiguang-machine\/workspace)/i,
+    reason: "访问或修改工作区外的系统路径",
+  },
 ];
 
 const HIGH_PATTERNS: ReadonlyArray<{ pattern: RegExp; reason: string }> = [
   { pattern: /\brm\b|\bunlink\b|\bshred\b|\btruncate\b/i, reason: "删除或清空文件" },
-  { pattern: /\bapt(-get)?\s+(install|remove|purge|upgrade|dist-upgrade)\b|\byum\b|\bdnf\b|\bpip3?\s+install\b|\bnpm\s+i(nstall)?\s+-g\b|\bpnpm\s+add\s+-g\b/i, reason: "安装或卸载软件包" },
+  {
+    pattern:
+      /\bapt(-get)?\s+(install|remove|purge|upgrade|dist-upgrade)\b|\byum\b|\bdnf\b|\bpip3?\s+install\b|\bnpm\s+i(nstall)?\s+-g\b|\bpnpm\s+add\s+-g\b/i,
+    reason: "安装或卸载软件包",
+  },
   { pattern: /\bchmod\b|\bchown\b|\bchgrp\b/i, reason: "修改文件权限或归属" },
-  { pattern: /\bcurl\b.*\|\s*(sh|bash|zsh)\b|\bwget\b.*\|\s*(sh|bash|zsh)\b/i, reason: "下载并直接执行脚本" },
-  { pattern: /\bdocker\s+(rm|rmi|stop|kill|system\s+prune|compose\s+down)\b/i, reason: "修改或删除容器" },
+  {
+    pattern: /\bcurl\b.*\|\s*(sh|bash|zsh)\b|\bwget\b.*\|\s*(sh|bash|zsh)\b/i,
+    reason: "下载并直接执行脚本",
+  },
+  {
+    pattern: /\bdocker\s+(rm|rmi|stop|kill|system\s+prune|compose\s+down)\b/i,
+    reason: "修改或删除容器",
+  },
   { pattern: /\bcrontab\s+-[er]\b/i, reason: "修改定时任务" },
   { pattern: /\bgit\s+(push|reset\s+--hard|clean\s+-[a-z]*f)\b/i, reason: "破坏性或远端 Git 操作" },
   { pattern: /\bsudo\b/i, reason: "使用 sudo 提权执行" },
@@ -25,9 +47,18 @@ const HIGH_PATTERNS: ReadonlyArray<{ pattern: RegExp; reason: string }> = [
 
 const MEDIUM_PATTERNS: ReadonlyArray<{ pattern: RegExp; reason: string }> = [
   { pattern: /(?:^|[^0-9])>{1,2}\s*\S+/, reason: "输出重定向写入文件" },
-  { pattern: /\bmv\b|\bcp\b|\btee\b|\btouch\b|\bmkdir\b|\bsed\s+-i\b/i, reason: "创建或修改工作区文件" },
-  { pattern: /\bnpm\s+(install|ci|update)\b|\bpnpm\s+(install|add|remove)\b|\bpython3?\s+/i, reason: "运行脚本或管理项目依赖" },
-  { pattern: /\bcurl\s+.*(-X\s*(POST|PUT|PATCH|DELETE)|-d\s|--data)/i, reason: "发起带副作用的 HTTP 请求" },
+  {
+    pattern: /\bmv\b|\bcp\b|\btee\b|\btouch\b|\bmkdir\b|\bsed\s+-i\b/i,
+    reason: "创建或修改工作区文件",
+  },
+  {
+    pattern: /\bnpm\s+(install|ci|update)\b|\bpnpm\s+(install|add|remove)\b|\bpython3?\s+/i,
+    reason: "运行脚本或管理项目依赖",
+  },
+  {
+    pattern: /\bcurl\s+.*(-X\s*(POST|PUT|PATCH|DELETE)|-d\s|--data)/i,
+    reason: "发起带副作用的 HTTP 请求",
+  },
   { pattern: /[;|`]\s*|\$\(/, reason: "包含复合 Shell 管道或子命令" },
 ];
 

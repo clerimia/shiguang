@@ -15,7 +15,9 @@ export interface DreamingPromptEntry {
 
 export interface DreamingPromptInput {
   userDisplayName?: string | null;
-  newEntries: Array<DreamingPromptEntry | Pick<StreamEntry, "id" | "root_id" | "created_at" | "content">>;
+  newEntries: Array<
+    DreamingPromptEntry | Pick<StreamEntry, "id" | "root_id" | "created_at" | "content">
+  >;
   taskConclusions: Array<{ taskId: string; runId: string; title: string; text: string }>;
   memoryFiles: MemoryFileSummary[];
   timezone: string;

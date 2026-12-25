@@ -1,10 +1,4 @@
-import type {
-  Bot,
-  Channel,
-  OverlapPolicy,
-  TaskTrigger,
-  TriggerKind,
-} from "@shiguang/shared";
+import type { Bot, Channel, OverlapPolicy, TaskTrigger, TriggerKind } from "@shiguang/shared";
 import { newId, toIso } from "@shiguang/shared";
 import { nextRunAt } from "../../lib/cron";
 import { cronForTime } from "../schema";
@@ -61,10 +55,7 @@ export const getChannelRoot = async (
   db: SqliteExecutor,
   channel: Channel,
 ): Promise<ChannelRootRow | null> =>
-  (await db.get<ChannelRootRow>(
-    `SELECT * FROM channel_roots WHERE channel = ?`,
-    channel,
-  )) ?? null;
+  (await db.get<ChannelRootRow>(`SELECT * FROM channel_roots WHERE channel = ?`, channel)) ?? null;
 
 export const listChannelRoots = async (db: SqliteExecutor): Promise<ChannelRootRow[]> =>
   db.all<ChannelRootRow>(`SELECT * FROM channel_roots ORDER BY created_at ASC`);
@@ -245,7 +236,8 @@ export const updateTriggerRow = async (
   const existing = await getTriggerRow(db, id);
   if (!existing) return null;
   const triggerKind = patch.triggerKind ?? existing.trigger_kind;
-  const cronExpr = patch.cronExpr !== undefined ? patch.cronExpr?.trim() || null : existing.cron_expr;
+  const cronExpr =
+    patch.cronExpr !== undefined ? patch.cronExpr?.trim() || null : existing.cron_expr;
   const fireAt = patch.fireAt !== undefined ? patch.fireAt : existing.fire_at;
   const timezone = patch.timezone?.trim() || existing.timezone || "Asia/Shanghai";
   const targetChannel = patch.targetChannel ?? existing.target_channel;
@@ -353,9 +345,7 @@ export const syncTaskScheduleSummary = async (
     );
     return;
   }
-  const crons = triggers
-    .map((t) => t.cron_expr)
-    .filter((c): c is string => Boolean(c));
+  const crons = triggers.map((t) => t.cron_expr).filter((c): c is string => Boolean(c));
   const enabledTriggers = triggers.filter((t) => t.enabled === 1);
   const nextCandidates = enabledTriggers
     .map((t) => t.next_fire_at)
@@ -422,9 +412,7 @@ export const syncSystemRhythmTriggers = async (
     if (!existing) continue;
     const cronExpr = item.cronExpr ?? existing.cron_expr;
     const nextFireAt =
-      existing.enabled === 1 && cronExpr
-        ? nextRunAt(cronExpr, new Date(now), timezone)
-        : null;
+      existing.enabled === 1 && cronExpr ? nextRunAt(cronExpr, new Date(now), timezone) : null;
     await db.run(
       `UPDATE task_triggers
           SET cron_expr = ?, timezone = ?, next_fire_at = ?, updated_at = ?
