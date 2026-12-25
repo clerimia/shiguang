@@ -54,6 +54,7 @@ export const App = () => (
     <Route element={<AppLayout />}>
       <Route path="/" element={<StreamPage />} />
       <Route path="/stream" element={<StreamPage />} />
+      <Route path="/stream/threads/:threadId" element={<StreamPage />} />
       <Route path="/stream/:rootId" element={<StreamPage />} />
       <Route path="/corridor" element={<LegacyCorridorRedirect />} />
       <Route path="/corridor/:rootId" element={<LegacyCorridorRedirect />} />

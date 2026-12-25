@@ -24,14 +24,24 @@ const artifactItem = (id: string, version = 1): PendingHandoffItem => ({
   version,
 });
 
+const streamThreadItem = (id: string): PendingHandoffItem => ({
+  id,
+  kind: "stream_thread",
+  preview: `thread ${id}`,
+});
+
 describe("pending handoff", () => {
   beforeEach(() => {
     sessionStorage.clear();
   });
 
-  it("stores and reads stream and artifact items", () => {
-    writePendingHandoff([streamItem("a"), artifactItem("doc1", 2)]);
-    expect(readPendingHandoff()).toEqual([streamItem("a"), artifactItem("doc1", 2)]);
+  it("stores and reads stream, stream_thread, and artifact items", () => {
+    writePendingHandoff([streamItem("a"), streamThreadItem("th1"), artifactItem("doc1", 2)]);
+    expect(readPendingHandoff()).toEqual([
+      streamItem("a"),
+      streamThreadItem("th1"),
+      artifactItem("doc1", 2),
+    ]);
     clearPendingHandoff();
     expect(readPendingHandoff()).toEqual([]);
   });
@@ -41,6 +51,7 @@ describe("pending handoff", () => {
       [streamItem("shared"), artifactItem("doc1", 1)],
       [
         { id: "shared", kind: "stream", preview: "dup" },
+        streamThreadItem("shared"),
         artifactItem("shared", 3),
         streamItem("b"),
       ],
@@ -48,6 +59,7 @@ describe("pending handoff", () => {
     expect(merged).toEqual([
       streamItem("shared"),
       artifactItem("doc1", 1),
+      streamThreadItem("shared"),
       artifactItem("shared", 3),
       streamItem("b"),
     ]);

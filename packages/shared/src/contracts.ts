@@ -213,53 +213,216 @@ export type Bootstrap = z.infer<typeof bootstrapSchema>;
 /* Stream (拾光 — pure recording, zero AI pollution)                   */
 /* ------------------------------------------------------------------ */
 
+export const streamAttachmentKindSchema = z.enum(["image", "audio", "file", "link"]);
+export type StreamAttachmentKind = z.infer<typeof streamAttachmentKindSchema>;
+
+export const streamAttachmentSchema = z.object({
+  id: idSchema,
+  kind: streamAttachmentKindSchema,
+  url: z.string().nullable(),
+  filename: z.string().nullable(),
+  mime_type: z.string().nullable(),
+  size_bytes: z.number().int().nonnegative().nullable(),
+  duration_ms: z.number().int().nonnegative().nullable(),
+  width: z.number().int().positive().nullable(),
+  height: z.number().int().positive().nullable(),
+  title: z.string().nullable(),
+  domain: z.string().nullable(),
+});
+export type StreamAttachment = z.infer<typeof streamAttachmentSchema>;
+
+export const streamMediaAttachmentInputSchema = z.object({
+  kind: z.enum(["image", "audio", "file"]),
+  r2_key: z.string().min(1).max(512),
+  filename: z.string().trim().min(1).max(255).optional(),
+  mime_type: z.string().trim().min(1).max(128).optional(),
+  size_bytes: z.number().int().nonnegative().optional(),
+  duration_ms: z.number().int().nonnegative().optional(),
+  width: z.number().int().positive().optional(),
+  height: z.number().int().positive().optional(),
+});
+
+export const streamLinkAttachmentInputSchema = z.object({
+  kind: z.literal("link"),
+  url: z.string().url().max(2048),
+  title: z.string().trim().max(200).optional(),
+});
+
+export const streamAttachmentInputSchema = z.union([
+  streamMediaAttachmentInputSchema,
+  streamLinkAttachmentInputSchema,
+]);
+export type StreamAttachmentInput = z.infer<typeof streamAttachmentInputSchema>;
+
+export const streamMediaUploadResponseSchema = z.object({
+  kind: z.enum(["image", "audio", "file"]),
+  r2_key: z.string().min(1),
+  url: z.string().min(1),
+  filename: z.string().nullable(),
+  mime_type: z.string().min(1),
+  size_bytes: z.number().int().nonnegative(),
+  duration_ms: z.number().int().nonnegative().nullable(),
+});
+export type StreamMediaUploadResponse = z.infer<typeof streamMediaUploadResponseSchema>;
+
+export const streamTagSchema = z.object({
+  id: idSchema,
+  name: z.string().min(1).max(40),
+  color_token: z.string().nullable(),
+  count: z.number().int().nonnegative().optional(),
+  created_at: isoTimestampSchema,
+});
+export type StreamTag = z.infer<typeof streamTagSchema>;
+
+export const createStreamTagSchema = z.object({
+  name: z.string().trim().min(1).max(40),
+  color_token: z.string().trim().max(40).nullable().optional(),
+});
+export type CreateStreamTagRequest = z.infer<typeof createStreamTagSchema>;
+
+export const updateStreamTagSchema = z.object({
+  name: z.string().trim().min(1).max(40).optional(),
+  color_token: z.string().trim().max(40).nullable().optional(),
+});
+export type UpdateStreamTagRequest = z.infer<typeof updateStreamTagSchema>;
+
+export const streamThreadSummarySchema = z.object({
+  id: idSchema,
+  title: z.string().min(1).max(80),
+  entry_count: z.number().int().nonnegative(),
+  latest_happened_at: isoTimestampSchema.nullable(),
+  latest_preview: z.string(),
+  created_at: isoTimestampSchema,
+  updated_at: isoTimestampSchema,
+});
+export type StreamThreadSummary = z.infer<typeof streamThreadSummarySchema>;
+
+export const createStreamThreadSchema = z.object({
+  title: z.string().trim().min(1).max(80),
+});
+export type CreateStreamThreadRequest = z.infer<typeof createStreamThreadSchema>;
+
+export const updateStreamThreadSchema = z.object({
+  title: z.string().trim().min(1).max(80),
+});
+export type UpdateStreamThreadRequest = z.infer<typeof updateStreamThreadSchema>;
+
 export const streamEntrySchema = z.object({
   id: idSchema,
   root_id: idSchema.nullable(),
   content: z.string(),
   image_url: z.string().nullable(),
   reply_count: z.number().int().nonnegative(),
+  thread_id: idSchema.nullable(),
+  thread_title: z.string().nullable(),
+  thread_entry_count: z.number().int().nonnegative(),
+  attachments: z.array(streamAttachmentSchema),
+  tags: z.array(z.string()),
+  pinned: z.boolean(),
+  happened_at: isoTimestampSchema,
+  client_event_id: z.string().nullable().optional(),
   created_at: isoTimestampSchema,
   updated_at: isoTimestampSchema,
 });
 export type StreamEntry = z.infer<typeof streamEntrySchema>;
 
+/** Legacy reply-based thread shape retained for backward compatibility. */
 export const streamThreadSchema = z.object({
   root: streamEntrySchema,
   replies: z.array(streamEntrySchema),
 });
 export type StreamThread = z.infer<typeof streamThreadSchema>;
 
+/** Chrono Thread detail (moments ordered by happened_at ASC). */
+export const streamThreadDetailSchema = z.object({
+  thread: streamThreadSummarySchema,
+  items: z.array(streamEntrySchema),
+});
+export type StreamThreadDetail = z.infer<typeof streamThreadDetailSchema>;
+
 export const createStreamEntrySchema = z
   .object({
     content: z.string().trim().max(20_000).optional(),
     image_r2_key: z.string().min(1).max(512).optional(),
+    attachments: z.array(streamAttachmentInputSchema).max(20).optional(),
+    tags: z.array(z.string().trim().min(1).max(40)).max(20).optional(),
+    happened_at: isoTimestampSchema.optional(),
+    pinned: z.boolean().optional(),
+    thread_id: idSchema.optional(),
+    thread_title: z.string().trim().min(1).max(80).optional(),
     client_event_id: clientEventIdSchema.optional(),
   })
-  .refine((v) => Boolean(v.content?.trim() || v.image_r2_key), {
-    message: "content or image is required",
-  });
+  .refine(
+    (v) =>
+      Boolean(v.content?.trim()) ||
+      Boolean(v.image_r2_key) ||
+      Boolean(v.attachments && v.attachments.length > 0),
+    {
+      message: "content, image, or attachments is required",
+    },
+  );
 export type CreateStreamEntryRequest = z.infer<typeof createStreamEntrySchema>;
 
 export const updateStreamEntrySchema = z.object({
-  content: nonEmptyTextSchema,
+  content: z.string().max(20_000).optional(),
+  happened_at: isoTimestampSchema.optional(),
+  pinned: z.boolean().optional(),
+  thread_id: idSchema.nullable().optional(),
+  tags: z.array(z.string().trim().min(1).max(40)).max(20).optional(),
+  attachments: z.array(streamAttachmentInputSchema).max(20).optional(),
 });
 export type UpdateStreamEntryRequest = z.infer<typeof updateStreamEntrySchema>;
 
 export const streamListQuerySchema = z.object({
   q: z.string().trim().max(200).optional(),
+  tag: z.string().trim().max(40).optional(),
+  thread_id: idSchema.optional(),
+  pinned: z.preprocess(
+    (v) => (v === "true" ? true : v === "false" ? false : v === "" ? undefined : v),
+    z.boolean().optional(),
+  ),
+  kind: streamAttachmentKindSchema.optional(),
   from: isoTimestampSchema.optional(),
   to: isoTimestampSchema.optional(),
-  cursor: isoTimestampSchema.optional(),
+  cursor: z.string().optional(),
   limit: z.coerce.number().int().min(1).max(100).optional(),
 });
 export type StreamListQuery = z.infer<typeof streamListQuerySchema>;
 
 export const streamListResponseSchema = z.object({
   items: z.array(streamEntrySchema),
-  next_cursor: isoTimestampSchema.nullable(),
+  next_cursor: z.string().nullable(),
 });
 export type StreamListResponse = z.infer<typeof streamListResponseSchema>;
+
+export const streamCaptureRequestSchema = z
+  .object({
+    content: z.string().trim().max(20_000).optional(),
+    url: z.string().url().max(2048).optional(),
+    tags: z.array(z.string().trim().min(1).max(40)).max(20).optional(),
+    thread_title: z.string().trim().min(1).max(80).optional(),
+    happened_at: isoTimestampSchema.optional(),
+    pinned: z.boolean().optional(),
+    client_event_id: clientEventIdSchema.optional(),
+  })
+  .refine((v) => Boolean(v.content?.trim() || v.url), {
+    message: "content or url is required",
+  });
+export type StreamCaptureRequest = z.infer<typeof streamCaptureRequestSchema>;
+
+export const streamCaptureSettingsSchema = z.object({
+  enabled: z.boolean(),
+  token_preview: z.string().nullable(),
+  updated_at: isoTimestampSchema.nullable(),
+  endpoint_path: z.literal("/api/stream/capture"),
+});
+export type StreamCaptureSettings = z.infer<typeof streamCaptureSettingsSchema>;
+
+export const streamCaptureRotateResponseSchema = z.object({
+  token: z.string().min(16),
+  settings: streamCaptureSettingsSchema,
+});
+export type StreamCaptureRotateResponse = z.infer<typeof streamCaptureRotateResponseSchema>;
 
 /* ------------------------------------------------------------------ */
 /* Artifacts (显式原子交付产出物)                                      */
@@ -581,6 +744,7 @@ export const chatSendSchema = z
   .object({
     text: z.string().trim().max(20_000).optional(),
     handoff_stream_ids: z.array(idSchema).max(20).optional(),
+    handoff_thread_ids: z.array(idSchema).max(10).optional(),
     artifact_ids: z.array(idSchema).max(10).optional(),
     channel: channelSchema.optional(),
     client_event_id: clientEventIdSchema.optional(),
@@ -589,9 +753,10 @@ export const chatSendSchema = z
     (v) =>
       Boolean(v.text?.trim()) ||
       Boolean(v.handoff_stream_ids?.length) ||
+      Boolean(v.handoff_thread_ids?.length) ||
       Boolean(v.artifact_ids?.length),
     {
-      message: "text, handoff_stream_ids, or artifact_ids is required",
+      message: "text, handoff_stream_ids, handoff_thread_ids, or artifact_ids is required",
     },
   );
 export type ChatSendRequest = z.infer<typeof chatSendSchema>;
@@ -1584,6 +1749,9 @@ export const wsFrameSchema = z.discriminatedUnion("type", [
     type: z.literal("dreaming.completed"),
     run_id: idSchema,
     changed_files_count: z.number().int().nonnegative(),
+  }),
+  z.object({
+    type: z.literal("stream.updated"),
   }),
   z.object({ type: z.literal("ping") }),
 ]);

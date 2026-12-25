@@ -36,6 +36,7 @@ import {
   readPendingHandoff,
   subscribeChatDraft,
   subscribePendingHandoff,
+  writePendingHandoff,
   type PendingHandoffItem,
 } from "../lib/handoff";
 import { useRealtime } from "../lib/realtime";
@@ -193,28 +194,33 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
       content,
       tempId,
       streamIds,
+      threadIds,
       artifactIds,
     }: {
       content: string;
       tempId: string;
       streamIds: string[];
+      threadIds: string[];
       artifactIds: string[];
     }) => {
       const result = await api.sendChat({
         ...(content ? { text: content } : {}),
         ...(streamIds.length > 0 ? { handoff_stream_ids: streamIds } : {}),
+        ...(threadIds.length > 0 ? { handoff_thread_ids: threadIds } : {}),
         ...(artifactIds.length > 0 ? { artifact_ids: artifactIds } : {}),
         channel: "web",
         client_event_id: crypto.randomUUID(),
       });
       return { result, tempId };
     },
-    onMutate: ({ content, tempId, streamIds, artifactIds }) => {
+    onMutate: ({ content, tempId, streamIds, threadIds, artifactIds }) => {
       const display =
         content ||
         (artifactIds.length > 0
           ? `想和你聊聊这 ${artifactIds.length} 份产出物。`
-          : `想和你聊聊这 ${streamIds.length} 条记录。`);
+          : threadIds.length > 0
+            ? `想和你聊聊这 ${threadIds.length} 条线索。`
+            : `想和你聊聊这 ${streamIds.length} 条记录。`);
       setOptimistic((current) => [
         ...current,
         {
@@ -280,11 +286,25 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
   const submit = () => {
     const content = text.trim();
     const streamIds = handoffItems.filter((item) => item.kind === "stream").map((item) => item.id);
+    const threadIds = handoffItems
+      .filter((item) => item.kind === "stream_thread")
+      .map((item) => item.id);
     const artifactIds = handoffItems
       .filter((item) => item.kind === "artifact")
       .map((item) => item.id);
-    if ((!content && streamIds.length === 0 && artifactIds.length === 0) || send.isPending) return;
-    send.mutate({ content, tempId: `temp_${crypto.randomUUID()}`, streamIds, artifactIds });
+    if (
+      (!content && streamIds.length === 0 && threadIds.length === 0 && artifactIds.length === 0) ||
+      send.isPending
+    ) {
+      return;
+    }
+    send.mutate({
+      content,
+      tempId: `temp_${crypto.randomUUID()}`,
+      streamIds,
+      threadIds,
+      artifactIds,
+    });
   };
 
   const removeHandoff = () => {
@@ -293,14 +313,18 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
     requestAnimationFrame(() => inputRef.current?.focus());
   };
 
+  const removeHandoffItem = (target: PendingHandoffItem) => {
+    const next = handoffItems.filter(
+      (item) => !(item.kind === target.kind && item.id === target.id),
+    );
+    setHandoffItems(next);
+    if (next.length === 0) clearPendingHandoff();
+    else writePendingHandoff(next);
+    requestAnimationFrame(() => inputRef.current?.focus());
+  };
+
   const canSend = Boolean(text.trim() || handoffItems.length > 0) && !send.isPending;
   const showExpandPanel = Boolean(shell?.isDesktop && shell.panelCollapsed);
-  const firstQuote = handoffItems[0];
-  const quoteLabel = firstQuote
-    ? firstQuote.kind === "artifact"
-      ? `${firstQuote.preview || "产出物"}${firstQuote.version ? ` v${firstQuote.version}` : ""}`
-      : firstQuote.preview || "拾光记录"
-    : "";
 
   return (
     <div className="relative flex h-full min-h-0 flex-col">
@@ -495,20 +519,43 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
           )}
 
           {handoffItems.length > 0 && (
-            <div className="floating-island pointer-events-auto mb-2 flex items-center gap-2.5 rounded-2xl px-3.5 py-2">
-              <span className="h-5 w-0.5 shrink-0 rounded-full bg-warm" />
-              <div className="min-w-0 flex-1 truncate text-xs text-foreground/80">
-                {quoteLabel}
-                {handoffItems.length > 1 ? ` +${handoffItems.length - 1}` : ""}
-              </div>
-              <Button
-                variant="ghost"
-                size="icon-xs"
-                aria-label="移除引用"
-                onClick={removeHandoff}
-              >
-                <X size={13} />
-              </Button>
+            <div className="floating-island pointer-events-auto mb-2 flex flex-wrap items-center gap-1.5 rounded-2xl px-3 py-2">
+              <span className="h-4 w-0.5 shrink-0 rounded-full bg-warm" aria-hidden="true" />
+              {handoffItems.map((item) => {
+                const label =
+                  item.kind === "artifact"
+                    ? `${item.preview || "产出物"}${item.version ? ` v${item.version}` : ""}`
+                    : item.kind === "stream_thread"
+                      ? `线索 · ${item.preview || "未命名"}`
+                      : item.preview || "拾光记录";
+                return (
+                  <span
+                    key={`${item.kind}:${item.id}`}
+                    className="inline-flex max-w-[220px] items-center gap-1 rounded-full bg-secondary/80 px-2.5 py-1 text-xs text-heading"
+                  >
+                    <span className="truncate">{label}</span>
+                    <button
+                      type="button"
+                      aria-label={`移除引用：${label}`}
+                      onClick={() => removeHandoffItem(item)}
+                      className="flex size-4 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-black/10 hover:text-heading"
+                    >
+                      <X size={10} />
+                    </button>
+                  </span>
+                );
+              })}
+              {handoffItems.length > 1 && (
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  aria-label="移除引用"
+                  className="ml-auto h-6 px-2 text-[11px] text-muted-foreground"
+                  onClick={removeHandoff}
+                >
+                  清空
+                </Button>
+              )}
             </div>
           )}
 

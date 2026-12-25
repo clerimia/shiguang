@@ -2,9 +2,20 @@ import type { BriefingPayload, MemoryFileSummary, StreamEntry } from "@shiguang/
 import { localDateKey } from "../lib/time";
 import { truncate } from "../lib/text";
 
+export interface DreamingPromptEntry {
+  id: string;
+  root_id: string | null;
+  created_at: string;
+  happened_at?: string;
+  content: string;
+  thread_title?: string | null;
+  tags?: string[];
+  attachment_summaries?: string[];
+}
+
 export interface DreamingPromptInput {
   userDisplayName?: string | null;
-  newEntries: Pick<StreamEntry, "id" | "root_id" | "created_at" | "content">[];
+  newEntries: Array<DreamingPromptEntry | Pick<StreamEntry, "id" | "root_id" | "created_at" | "content">>;
   taskConclusions: Array<{ taskId: string; runId: string; title: string; text: string }>;
   memoryFiles: MemoryFileSummary[];
   timezone: string;
@@ -59,10 +70,21 @@ export const buildDreamingUserPrompt = (input: DreamingPromptInput): string => {
   const streamSection =
     input.newEntries.length > 0
       ? input.newEntries
-          .map(
-            (entry) =>
-              `- [${entry.created_at}] (${entry.id}${entry.root_id ? ` 回复 ${entry.root_id}` : ""}) ${truncate(entry.content, 600)}`,
-          )
+          .map((entry) => {
+            const rich = entry as DreamingPromptEntry;
+            const when = rich.happened_at || entry.created_at;
+            const meta: string[] = [entry.id];
+            if (entry.root_id) meta.push(`回复 ${entry.root_id}`);
+            if (rich.thread_title) meta.push(`线索：${rich.thread_title}`);
+            if (rich.tags && rich.tags.length > 0) {
+              meta.push(rich.tags.map((t) => `#${t}`).join(" "));
+            }
+            const attach =
+              rich.attachment_summaries && rich.attachment_summaries.length > 0
+                ? ` 附件：${rich.attachment_summaries.join("；")}`
+                : "";
+            return `- [${when}] (${meta.join(" · ")}) ${truncate(entry.content, 600)}${attach}`;
+          })
           .join("\n")
       : "（上次整理以来没有新增拾光记录）";
 

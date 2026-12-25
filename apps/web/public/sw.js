@@ -1,4 +1,61 @@
-/* global self, URL */
+/* global self, URL, indexedDB, Response */
+
+const SHARE_DB_NAME = "shiguang_share_target_v1";
+const SHARE_STORE_NAME = "incoming";
+const SHARE_RECORD_KEY = "latest";
+
+function storeSharePayload(payload) {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(SHARE_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(SHARE_STORE_NAME)) {
+        db.createObjectStore(SHARE_STORE_NAME);
+      }
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction(SHARE_STORE_NAME, "readwrite");
+      tx.objectStore(SHARE_STORE_NAME).put(payload, SHARE_RECORD_KEY);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        reject(tx.error);
+      };
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+self.addEventListener("fetch", (event) => {
+  const url = new URL(event.request.url);
+  if (
+    event.request.method === "POST" &&
+    url.origin === self.location.origin &&
+    url.pathname === "/stream/share-target"
+  ) {
+    event.respondWith(
+      (async () => {
+        try {
+          const formData = await event.request.formData();
+          const title = String(formData.get("title") || "").trim() || null;
+          const text = String(formData.get("text") || "").trim();
+          const sharedUrl = String(formData.get("url") || "").trim() || null;
+          const files = formData
+            .getAll("files")
+            .filter((item) => typeof item !== "string" && item.size > 0);
+          await storeSharePayload({ title, text, url: sharedUrl, files });
+        } catch {
+          // Ignore malformed share payloads and still land on /stream.
+        }
+        return Response.redirect("/stream?shared=1", 303);
+      })(),
+    );
+  }
+});
 
 function destination(path) {
   const url = new URL(path || "/chat", self.location.origin);

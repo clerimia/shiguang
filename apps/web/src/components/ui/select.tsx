@@ -11,10 +11,12 @@ import { Check, ChevronDown } from "lucide-react";
 import type * as React from "react";
 import { cn } from "@/lib/utils";
 
-function Select<T extends string = string>(
-  props: React.ComponentProps<typeof BaseSelect<T>>,
-) {
-  return <BaseSelect<T> {...props} />;
+function Select<T extends string = string>({
+  container,
+  ...props
+}: React.ComponentProps<typeof BaseSelect<T>>) {
+  const defaultContainer = typeof document !== "undefined" ? document.body : undefined;
+  return <BaseSelect<T> container={container ?? defaultContainer} {...props} />;
 }
 
 function SelectLabel({

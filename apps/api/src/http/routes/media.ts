@@ -4,7 +4,9 @@ import {
   ARTIFACT_KEY_PATTERN,
   assertOwnerImage,
   IMPORT_KEY_PATTERN,
+  isInlineStreamMediaKey,
   r2MediaStore,
+  STREAM_MEDIA_KEY_PATTERN,
 } from "../../services/media";
 import type { AppEnv } from "../types";
 
@@ -35,20 +37,28 @@ mediaRoutes.get("/api/media/:key{.+}", async (c) => {
   const key = c.req.param("key");
   const isImport = IMPORT_KEY_PATTERN.test(key);
   const isArtifact = ARTIFACT_KEY_PATTERN.test(key);
-  if (!isImport && !isArtifact) assertOwnerImage(key);
+  const isStreamMedia = STREAM_MEDIA_KEY_PATTERN.test(key);
+  const isStreamInline = isStreamMedia && isInlineStreamMediaKey(key);
+  const isStreamFile = isStreamMedia && !isStreamInline;
+  if (!isImport && !isArtifact && !isStreamMedia) assertOwnerImage(key);
   const object = await r2MediaStore(c.env.MEDIA).get(key);
   if (!object) throw notFound("文件不存在");
   return new Response(object.body, {
     headers: {
       "content-type": object.contentType,
       etag: object.etag,
-      ...(isImport || isArtifact
+      ...(isImport || isArtifact || isStreamFile
         ? {
             "content-disposition": "attachment",
             "x-content-type-options": "nosniff",
             "cache-control": "private, no-store",
           }
-        : {}),
+        : isStreamInline
+          ? {
+              "x-content-type-options": "nosniff",
+              "cache-control": "private, max-age=3600",
+            }
+          : {}),
     },
   });
 });

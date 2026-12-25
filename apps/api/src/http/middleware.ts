@@ -15,6 +15,7 @@ const publicRoutes = new Set([
   "GET /api/auth/config",
   "POST /api/auth/login",
   "POST /api/channels/feishu/webhook",
+  "POST /api/stream/capture",
   "GET /api/machine/ws",
   "POST /api/machine/pair",
   "GET /api/machine/bundle.mjs",

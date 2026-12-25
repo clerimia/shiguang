@@ -8,8 +8,13 @@ import { nextRunAt } from "../lib/cron";
  * `task_triggers` (replacing legacy `timers` and `tasks.crons_json`),
  * extended `tasks` & rebuilt `task_runs` with idempotent `dedupe_key` and
  * `skipped` status, and 4 protected system rhythm tasks.
+ *
+ * v5: Chrono-inspired Stream (`stream_threads`, `stream_attachments`,
+ * `stream_tags`, `stream_entry_tags`, `happened_at`, `pinned`, `thread_id`,
+ * `client_event_id`) with lossless migration from legacy `image_r2_key` and
+ * `root_id` replies.
  */
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 export const SYSTEM_RHYTHM_SPECS = [
   {
@@ -901,11 +906,213 @@ export const migrate = async (db: SqliteExecutor): Promise<void> => {
   await ensureColumn(db, "machine_nodes", "trust_mode", "TEXT NOT NULL DEFAULT 'confirm_high_risk'");
   await migrateLegacyInstructionsToSoul(db, now);
 
+  // v5 (re-entrant): Chrono-inspired Stream schema + lossless v4 -> v5 migration.
+  await migrateStreamChronoV5(db, now);
+
   await db.run(
     `INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
     SCHEMA_VERSION,
     now,
   );
+};
+
+const firstNonEmptyLine = (text: string, fallback = "线索"): string => {
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed) {
+      return trimmed.length > 40 ? trimmed.slice(0, 40) : trimmed;
+    }
+  }
+  return fallback;
+};
+
+export const migrateStreamChronoV5 = async (db: SqliteExecutor, now: number): Promise<void> => {
+  await db.exec(`CREATE TABLE IF NOT EXISTS stream_threads (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    deleted_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`);
+  await db.exec(`CREATE TABLE IF NOT EXISTS stream_attachments (
+    id TEXT PRIMARY KEY,
+    entry_id TEXT NOT NULL REFERENCES stream_entries(id),
+    kind TEXT NOT NULL CHECK (kind IN ('image','audio','file','link')),
+    r2_key TEXT,
+    filename TEXT,
+    mime_type TEXT,
+    size_bytes INTEGER,
+    duration_ms INTEGER,
+    width INTEGER,
+    height INTEGER,
+    url TEXT,
+    title TEXT,
+    domain TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+  )`);
+  await db.exec(`CREATE TABLE IF NOT EXISTS stream_tags (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    color_token TEXT,
+    created_at INTEGER NOT NULL
+  )`);
+  await db.exec(`CREATE TABLE IF NOT EXISTS stream_entry_tags (
+    entry_id TEXT NOT NULL REFERENCES stream_entries(id),
+    tag_id TEXT NOT NULL REFERENCES stream_tags(id),
+    PRIMARY KEY (entry_id, tag_id)
+  )`);
+
+  await ensureColumn(db, "stream_entries", "happened_at", "INTEGER NOT NULL DEFAULT 0");
+  await ensureColumn(db, "stream_entries", "pinned", "INTEGER NOT NULL DEFAULT 0");
+  await ensureColumn(db, "stream_entries", "thread_id", "TEXT REFERENCES stream_threads(id)");
+  await ensureColumn(db, "stream_entries", "client_event_id", "TEXT");
+
+  await db.exec(
+    `CREATE INDEX IF NOT EXISTS idx_stream_happened ON stream_entries(deleted_at, happened_at DESC, id DESC)`,
+  );
+  await db.exec(
+    `CREATE INDEX IF NOT EXISTS idx_stream_thread_happened ON stream_entries(thread_id, deleted_at, happened_at ASC)`,
+  );
+  await db.exec(
+    `CREATE INDEX IF NOT EXISTS idx_stream_pinned ON stream_entries(pinned, deleted_at, happened_at DESC)`,
+  );
+  await db.exec(
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_stream_client_event ON stream_entries(client_event_id) WHERE client_event_id IS NOT NULL`,
+  );
+  await db.exec(
+    `CREATE INDEX IF NOT EXISTS idx_stream_attach_entry ON stream_attachments(entry_id, sort_order ASC)`,
+  );
+  await db.exec(
+    `CREATE INDEX IF NOT EXISTS idx_stream_entry_tags_tag ON stream_entry_tags(tag_id, entry_id)`,
+  );
+
+  // Backfill happened_at = created_at for legacy rows.
+  await db.run(
+    `UPDATE stream_entries SET happened_at = created_at WHERE happened_at = 0 OR happened_at IS NULL`,
+  );
+
+  // Migrate legacy image_r2_key values into stream_attachments (idempotent).
+  const legacyImages = await db.all<{
+    id: string;
+    image_r2_key: string;
+    created_at: number;
+  }>(
+    `SELECT e.id, e.image_r2_key, e.created_at
+       FROM stream_entries e
+      WHERE e.image_r2_key IS NOT NULL
+        AND e.image_r2_key <> ''
+        AND NOT EXISTS (
+          SELECT 1 FROM stream_attachments a
+           WHERE a.entry_id = e.id AND a.kind = 'image' AND a.r2_key = e.image_r2_key
+        )`,
+  );
+  for (const row of legacyImages) {
+    const ext = row.image_r2_key.split(".").pop()?.toLowerCase() ?? "png";
+    const mime =
+      ext === "jpg" || ext === "jpeg"
+        ? "image/jpeg"
+        : ext === "webp"
+          ? "image/webp"
+          : ext === "gif"
+            ? "image/gif"
+            : "image/png";
+    await db.run(
+      `INSERT OR IGNORE INTO stream_attachments
+        (id, entry_id, kind, r2_key, filename, mime_type, sort_order, created_at)
+       VALUES (?, ?, 'image', ?, NULL, ?, 0, ?)`,
+      `att_mig_${row.id}`,
+      row.id,
+      row.image_r2_key,
+      mime,
+      row.created_at,
+    );
+  }
+
+  // Migrate legacy root_id replies into stream_threads (idempotent).
+  const legacyRoots = await db.all<{ root_id: string }>(
+    `SELECT DISTINCT root_id FROM stream_entries
+      WHERE root_id IS NOT NULL AND deleted_at IS NULL`,
+  );
+  let migratedAny = legacyImages.length > 0;
+  for (const item of legacyRoots) {
+    const root = await db.get<{
+      id: string;
+      content: string;
+      thread_id: string | null;
+      created_at: number;
+      updated_at: number;
+    }>(
+      `SELECT id, content, thread_id, created_at, updated_at FROM stream_entries WHERE id = ?`,
+      item.root_id,
+    );
+    if (!root) continue;
+    let threadId = root.thread_id;
+    if (!threadId) {
+      threadId = `thr_mig_${root.id}`;
+      const title = firstNonEmptyLine(root.content, "线索");
+      await db.run(
+        `INSERT OR IGNORE INTO stream_threads (id, title, deleted_at, created_at, updated_at)
+         VALUES (?, ?, NULL, ?, ?)`,
+        threadId,
+        title,
+        root.created_at,
+        Math.max(root.updated_at, now),
+      );
+      await db.run(
+        `UPDATE stream_entries SET thread_id = ? WHERE id = ?`,
+        threadId,
+        root.id,
+      );
+    }
+    await db.run(
+      `UPDATE stream_entries
+          SET thread_id = ?, root_id = NULL
+        WHERE root_id = ? AND deleted_at IS NULL`,
+      threadId,
+      root.id,
+    );
+    migratedAny = true;
+  }
+
+  // Rebuild stream_fts for migrated rows so thread titles & attachments are searchable.
+  if (migratedAny && (await tableExists(db, "stream_fts"))) {
+    const activeEntries = await db.all<{
+      id: string;
+      content: string;
+      thread_title: string | null;
+    }>(
+      `SELECT e.id, e.content, t.title AS thread_title
+         FROM stream_entries e
+         LEFT JOIN stream_threads t ON t.id = e.thread_id AND t.deleted_at IS NULL
+        WHERE e.deleted_at IS NULL`,
+    );
+    for (const entry of activeEntries) {
+      const tags = await db.all<{ name: string }>(
+        `SELECT tg.name FROM stream_entry_tags et
+           JOIN stream_tags tg ON tg.id = et.tag_id
+          WHERE et.entry_id = ?`,
+        entry.id,
+      );
+      const attachments = await db.all<{
+        filename: string | null;
+        title: string | null;
+        domain: string | null;
+      }>(
+        `SELECT filename, title, domain FROM stream_attachments WHERE entry_id = ?`,
+        entry.id,
+      );
+      const parts = [
+        entry.content,
+        entry.thread_title ?? "",
+        ...tags.map((t) => t.name),
+        ...attachments.flatMap((a) => [a.filename ?? "", a.title ?? "", a.domain ?? ""]),
+      ].filter(Boolean);
+      const ftsText = parts.join(" ");
+      await db.run(`DELETE FROM stream_fts WHERE entry_id = ?`, entry.id);
+      await db.run(`INSERT INTO stream_fts (entry_id, content) VALUES (?, ?)`, entry.id, ftsText);
+    }
+  }
 };
 
 export const isStreamFtsVirtual = async (db: SqliteExecutor): Promise<boolean> => {

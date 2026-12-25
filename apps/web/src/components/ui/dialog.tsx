@@ -11,8 +11,9 @@ import { X } from "lucide-react";
 import type * as React from "react";
 import { cn } from "@/lib/utils";
 
-function Dialog(props: React.ComponentProps<typeof BaseDialog>) {
-  return <BaseDialog {...props} />;
+function Dialog({ container, ...props }: React.ComponentProps<typeof BaseDialog>) {
+  const defaultContainer = typeof document !== "undefined" ? document.body : undefined;
+  return <BaseDialog container={container ?? defaultContainer} {...props} />;
 }
 
 function DialogTrigger(props: React.ComponentProps<typeof BaseDialogTrigger>) {

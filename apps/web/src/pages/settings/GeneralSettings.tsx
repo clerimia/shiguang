@@ -1,11 +1,13 @@
 import type { Bootstrap, NotificationPreferences, PushConfig } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useShortcut } from "@ui-sdk/react/shortcuts";
+import { ChevronDown, Copy } from "lucide-react";
 import { useState } from "react";
 import { MemoryConflict, MemoryHistory } from "@/components/MemoryDialogs";
 import { useToast } from "@/components/toast";
-import { Spinner } from "@/components/ui";
+import { ConfirmDialog, Spinner } from "@/components/ui";
 import { Button } from "@/components/ui/button";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { RadioChipGroup } from "@/components/ui/radio-group";
 import { Textarea } from "@/components/ui/textarea";
@@ -307,6 +309,167 @@ function SoulCard() {
   );
 }
 
+function StreamCaptureCard() {
+  const { toast } = useToast();
+  const client = useQueryClient();
+  const queryKey = ["settings", "stream-capture"] as const;
+  const query = useQuery({ queryKey, queryFn: api.streamCaptureSettings });
+  const [plaintextToken, setPlaintextToken] = useState<string | null>(null);
+  const [confirmDisable, setConfirmDisable] = useState(false);
+
+  const rotate = useMutation({
+    mutationFn: () => api.rotateStreamCaptureToken(),
+    onSuccess: (res) => {
+      setPlaintextToken(res.token);
+      client.setQueryData(queryKey, res.settings);
+      toast("密钥已更新，请及时复制", "success");
+    },
+    onError: (error) => toast(error instanceof Error ? error.message : "操作失败", "error"),
+  });
+
+  const disable = useMutation({
+    mutationFn: () => api.disableStreamCapture(),
+    onSuccess: (settings) => {
+      setConfirmDisable(false);
+      setPlaintextToken(null);
+      client.setQueryData(queryKey, settings);
+      toast("已停用", "success");
+    },
+    onError: (error) => toast(error instanceof Error ? error.message : "停用失败", "error"),
+  });
+
+  const origin = typeof window !== "undefined" ? window.location.origin : "https://your-host";
+  const endpoint = `${origin}${query.data?.endpoint_path ?? "/api/stream/capture"}`;
+  const curlSnippet = `# JSON 文字 / 链接
+curl -X POST "${endpoint}" \\
+  -H "Authorization: Bearer ${plaintextToken ?? "<TOKEN>"}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"content":"想法 #灵感","tags":["灵感"]}'
+
+# multipart/form-data 图片 / 语音 / PDF
+curl -X POST "${endpoint}" \\
+  -H "Authorization: Bearer ${plaintextToken ?? "<TOKEN>"}" \\
+  -F "content=票据存档" \\
+  -F "tags=出行" \\
+  -F "file=@photo.jpg"`;
+
+  const copyText = async (value: string, message: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      toast(message, "success");
+    } catch {
+      toast("复制失败", "error");
+    }
+  };
+
+  return (
+    <div id="stream-capture" tabIndex={-1}>
+      <SectionTitle title="拾光外部速记">
+        {query.data &&
+          (query.data.enabled ? (
+            <Status tone="success">已启用</Status>
+          ) : (
+            <Status>未启用</Status>
+          ))}
+      </SectionTitle>
+      <Card>
+        {query.isPending ? (
+          <LoadingRows />
+        ) : query.isError ? (
+          <Retry onRetry={() => void query.refetch()} />
+        ) : (
+          <>
+            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-[14px] text-heading">
+              <div className="min-w-0">
+                <span className="font-mono text-xs text-muted-foreground">
+                  {query.data.enabled && query.data.token_preview
+                    ? query.data.token_preview
+                    : query.data.endpoint_path}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <Button
+                  variant={query.data.enabled ? "secondary" : "brand"}
+                  size="sm"
+                  disabled={rotate.isPending}
+                  onClick={() => rotate.mutate()}
+                >
+                  {rotate.isPending ? <Spinner className="size-3.5" /> : null}
+                  {query.data.enabled ? "轮换密钥" : "生成密钥"}
+                </Button>
+                {query.data.enabled && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="text-destructive hover:bg-danger-soft hover:text-destructive"
+                    onClick={() => setConfirmDisable(true)}
+                  >
+                    停用
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {plaintextToken && (
+              <div className="flex items-center justify-between gap-2 px-4 py-3">
+                <code className="min-w-0 flex-1 truncate font-mono text-xs text-heading">
+                  {plaintextToken}
+                </code>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  onClick={() => void copyText(plaintextToken, "已复制密钥")}
+                >
+                  <Copy size={12} /> 复制
+                </Button>
+              </div>
+            )}
+
+            <div className="px-4 py-3">
+              <Collapsible>
+                <CollapsibleTrigger className="w-full justify-between text-xs text-muted-foreground hover:text-heading">
+                  <span>curl / 快捷指令</span>
+                  <ChevronDown
+                    size={14}
+                    className="transition-transform group-data-[open]:rotate-180"
+                  />
+                </CollapsibleTrigger>
+                <CollapsiblePanel className="mt-2 space-y-2">
+                  <pre className="overflow-x-auto rounded-xl bg-primary px-3 py-2.5 font-mono text-[11px] leading-5 text-primary-foreground">
+                    <code>{curlSnippet}</code>
+                  </pre>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] text-muted-foreground">
+                      iOS 快捷指令：选「表单」传 file / content / tags
+                    </span>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => void copyText(curlSnippet, "已复制命令")}
+                    >
+                      <Copy size={12} /> 复制命令
+                    </Button>
+                  </div>
+                </CollapsiblePanel>
+              </Collapsible>
+            </div>
+          </>
+        )}
+      </Card>
+
+      <ConfirmDialog
+        open={confirmDisable}
+        onClose={() => setConfirmDisable(false)}
+        title="停用拾光外部速记？"
+        description="现有密钥将立即失效。"
+        confirmLabel="停用"
+        pending={disable.isPending}
+        onConfirm={() => disable.mutate()}
+      />
+    </div>
+  );
+}
+
 export function GeneralSettings({ bootstrap }: { bootstrap: Bootstrap }) {
   const prefs = usePreferences();
   return (
@@ -317,6 +480,7 @@ export function GeneralSettings({ bootstrap }: { bootstrap: Bootstrap }) {
           <Profile bootstrap={bootstrap} />
         </Card>
       </div>
+      <StreamCaptureCard />
       <SoulCard />
       <Notifications />
       <div>

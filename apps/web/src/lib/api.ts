@@ -20,6 +20,8 @@ import type {
   CompanionDiary,
   ConnectionTestResponse,
   CreateStreamEntryRequest,
+  CreateStreamTagRequest,
+  CreateStreamThreadRequest,
   CreateTaskRequest,
   DailyBriefing,
   DiaryListResponse,
@@ -66,15 +68,24 @@ import type {
   SettingsUsage,
   SkillItem,
   SkillUpdateRequest,
+  StreamCaptureRotateResponse,
+  StreamCaptureSettings,
   StreamEntry,
+  StreamListQuery,
   StreamListResponse,
+  StreamMediaUploadResponse,
+  StreamTag,
   StreamThread,
+  StreamThreadDetail,
+  StreamThreadSummary,
   SuccessResponse,
   Task,
   TaskDetail,
   TaskListQuery,
   TaskReplyRequest,
   UpdateStreamEntryRequest,
+  UpdateStreamTagRequest,
+  UpdateStreamThreadRequest,
   UpdateTaskRequest,
 } from "@shiguang/shared";
 
@@ -150,7 +161,7 @@ const request = async <T>(path: string, options: RequestOptions = {}): Promise<T
   return data as T;
 };
 
-const qs = (params: Record<string, string | number | undefined | null>): string => {
+const qs = (params: Record<string, string | number | boolean | undefined | null>): string => {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
     if (value !== undefined && value !== null && value !== "") search.set(key, String(value));
@@ -193,15 +204,12 @@ export const api = {
     }),
 
   /* Stream (拾光) */
-  listStream: (params: {
-    q?: string;
-    from?: string;
-    to?: string;
-    cursor?: string;
-    limit?: number;
-  }) => request<StreamListResponse>(`/api/stream${qs(params)}`),
+  listStream: (params: StreamListQuery) =>
+    request<StreamListResponse>(`/api/stream${qs(params)}`),
   createStreamEntry: (input: CreateStreamEntryRequest) =>
     request<StreamEntry>("/api/stream", { method: "POST", body: input }),
+  getStreamEntry: (id: string) =>
+    request<StreamEntry>(`/api/stream/entries/${encodeURIComponent(id)}`),
   updateStreamEntry: (id: string, input: UpdateStreamEntryRequest) =>
     request<StreamEntry>(`/api/stream/${encodeURIComponent(id)}`, {
       method: "PATCH",
@@ -216,14 +224,55 @@ export const api = {
       method: "POST",
       body: input,
     }),
-  uploadStreamMedia: (file: File) => {
+  listStreamThreads: () => request<{ items: StreamThreadSummary[] }>("/api/stream/threads"),
+  createStreamThread: (input: CreateStreamThreadRequest) =>
+    request<StreamThreadSummary>("/api/stream/threads", { method: "POST", body: input }),
+  streamThreadDetail: (threadId: string) =>
+    request<StreamThreadDetail>(`/api/stream/threads/${encodeURIComponent(threadId)}`),
+  updateStreamThread: (threadId: string, input: UpdateStreamThreadRequest) =>
+    request<StreamThreadSummary>(`/api/stream/threads/${encodeURIComponent(threadId)}`, {
+      method: "PATCH",
+      body: input,
+    }),
+  deleteStreamThread: (threadId: string) =>
+    request<SuccessResponse>(`/api/stream/threads/${encodeURIComponent(threadId)}`, {
+      method: "DELETE",
+    }),
+  listStreamTags: () => request<{ items: StreamTag[] }>("/api/stream/tags"),
+  createStreamTag: (input: CreateStreamTagRequest) =>
+    request<StreamTag>("/api/stream/tags", { method: "POST", body: input }),
+  updateStreamTag: (tagId: string, input: UpdateStreamTagRequest) =>
+    request<StreamTag>(`/api/stream/tags/${encodeURIComponent(tagId)}`, {
+      method: "PATCH",
+      body: input,
+    }),
+  deleteStreamTag: (tagId: string) =>
+    request<SuccessResponse>(`/api/stream/tags/${encodeURIComponent(tagId)}`, {
+      method: "DELETE",
+    }),
+  uploadStreamMedia: (file: File, options?: { duration_ms?: number }) => {
     const form = new FormData();
     form.append("file", file);
-    return request<{ r2_key: string; url: string }>("/api/stream/media", {
+    if (options?.duration_ms !== undefined && options.duration_ms >= 0) {
+      form.append("duration_ms", String(Math.round(options.duration_ms)));
+    }
+    return request<StreamMediaUploadResponse>("/api/stream/media", {
       method: "POST",
       body: form,
     });
   },
+  streamCaptureSettings: () =>
+    request<StreamCaptureSettings>("/api/settings/stream-capture", { cache: "no-store" }),
+  rotateStreamCaptureToken: () =>
+    request<StreamCaptureRotateResponse>("/api/settings/stream-capture/rotate", {
+      method: "POST",
+      cache: "no-store",
+    }),
+  disableStreamCapture: () =>
+    request<StreamCaptureSettings>("/api/settings/stream-capture", {
+      method: "DELETE",
+      cache: "no-store",
+    }),
 
   /* Chat */
   chatHistory: (params: { cursor?: string; limit?: number } = {}) =>

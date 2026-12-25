@@ -138,6 +138,17 @@ settingsRoutes.post("/capabilities/test", async (c) => {
   return c.json(await getHub(c.env).testCapability(input));
 });
 
+/* Stream Write-Only Capture Webhook Settings */
+settingsRoutes.get("/stream-capture", async (c) => {
+  return c.json(await getHub(c.env).getStreamCaptureSettings());
+});
+settingsRoutes.post("/stream-capture/rotate", async (c) => {
+  return c.json(await getHub(c.env).rotateStreamCaptureToken());
+});
+settingsRoutes.delete("/stream-capture", async (c) => {
+  return c.json(await getHub(c.env).disableStreamCaptureToken());
+});
+
 /* SOUL.md (personality & preferences) — /instructions kept as backward-compat alias */
 const handleGetSoul = async (c: Context<AppEnv>) => {
   const file = await getHub(c.env).getSoulFile();

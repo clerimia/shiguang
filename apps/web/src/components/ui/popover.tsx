@@ -9,8 +9,9 @@ import {
 import type * as React from "react";
 import { cn } from "@/lib/utils";
 
-function Popover(props: React.ComponentProps<typeof BasePopover>) {
-  return <BasePopover {...props} />;
+function Popover({ container, ...props }: React.ComponentProps<typeof BasePopover>) {
+  const defaultContainer = typeof document !== "undefined" ? document.body : undefined;
+  return <BasePopover container={container ?? defaultContainer} {...props} />;
 }
 
 function PopoverTrigger(props: React.ComponentProps<typeof BasePopoverTrigger>) {

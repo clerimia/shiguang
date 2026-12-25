@@ -731,3 +731,22 @@
     }
   }
 }
+
+.stream-print-root {
+  display: none;
+}
+
+@media print {
+  body > *:not(.stream-print-root) {
+    display: none !important;
+  }
+  body {
+    background: white !important;
+  }
+  .stream-print-root {
+    display: block !important;
+    padding: 24px;
+    color: var(--heading);
+    background: white;
+  }
+}

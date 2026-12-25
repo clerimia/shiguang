@@ -12,8 +12,13 @@ import { X } from "lucide-react";
 import type * as React from "react";
 import { cn } from "@/lib/utils";
 
-function Drawer({ side = "right", ...props }: React.ComponentProps<typeof BaseDrawer>) {
-  return <BaseDrawer side={side} {...props} />;
+function Drawer({
+  side = "right",
+  container,
+  ...props
+}: React.ComponentProps<typeof BaseDrawer>) {
+  const defaultContainer = typeof document !== "undefined" ? document.body : undefined;
+  return <BaseDrawer side={side} container={container ?? defaultContainer} {...props} />;
 }
 
 function DrawerTrigger(props: React.ComponentProps<typeof BaseDrawerTrigger>) {

@@ -6,13 +6,17 @@ import type {
   ModelProvider,
   SearchCapability,
   SearchCapabilityUpdate,
+  StreamCaptureRotateResponse,
+  StreamCaptureSettings,
   ThinkingLevel,
 } from "@shiguang/shared";
+import { toIso } from "@shiguang/shared";
 import { extractModelCapabilities, lookupPiModel } from "../agent/model-catalog";
 import { resolveModelRef } from "../agent/pi-providers";
 import type { SqliteExecutor } from "../durable/sqlite";
 import { compareAndSetConfig, getConfigRow } from "../durable/repos/settings";
 import type { Env } from "../env";
+import { constantTimeEqual } from "../lib/crypto";
 import { ApiError, badRequest, conflict } from "../lib/errors";
 import { decryptSecret, encryptSecret, maskSecret } from "../lib/secrets";
 
@@ -50,6 +54,89 @@ export interface StoredFeishuConfig {
 const MODEL_KEY = "model_config";
 const SEARCH_KEY = "search_config";
 const FEISHU_KEY = "feishu_config";
+const STREAM_CAPTURE_KEY = "stream_capture_config";
+
+export interface StoredStreamCaptureConfig {
+  token_enc?: string;
+  token_preview?: string;
+  updated_at?: number;
+}
+
+const STREAM_CAPTURE_ENDPOINT = "/api/stream/capture" as const;
+
+const formatCaptureTokenPreview = (token: string): string =>
+  token.length > 11 ? `sg_cap_****${token.slice(-4)}` : "****";
+
+export async function getStreamCaptureSettings(
+  db: SqliteExecutor,
+): Promise<StreamCaptureSettings> {
+  const { stored } = await readJsonConfig<StoredStreamCaptureConfig>(db, STREAM_CAPTURE_KEY);
+  const enabled = Boolean(stored.token_enc);
+  return {
+    enabled,
+    token_preview: enabled ? (stored.token_preview ?? "sg_cap_****") : null,
+    updated_at: stored.updated_at ? toIso(stored.updated_at) : null,
+    endpoint_path: STREAM_CAPTURE_ENDPOINT,
+  };
+}
+
+export async function rotateStreamCaptureToken(
+  db: SqliteExecutor,
+  env: Env,
+  now = Date.now(),
+): Promise<StreamCaptureRotateResponse> {
+  const { raw } = await readJsonConfig<StoredStreamCaptureConfig>(db, STREAM_CAPTURE_KEY);
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const token = `sg_cap_${hex}`;
+  const tokenEnc = await encryptSecret(token, env.SESSION_SECRET ?? "");
+  const preview = formatCaptureTokenPreview(token);
+  const next: StoredStreamCaptureConfig = {
+    token_enc: tokenEnc,
+    token_preview: preview,
+    updated_at: now,
+  };
+  await saveJsonConfig(db, STREAM_CAPTURE_KEY, raw, next, true, now);
+  return {
+    token,
+    settings: {
+      enabled: true,
+      token_preview: preview,
+      updated_at: toIso(now),
+      endpoint_path: STREAM_CAPTURE_ENDPOINT,
+    },
+  };
+}
+
+export async function disableStreamCaptureToken(
+  db: SqliteExecutor,
+  now = Date.now(),
+): Promise<StreamCaptureSettings> {
+  const { raw } = await readJsonConfig<StoredStreamCaptureConfig>(db, STREAM_CAPTURE_KEY);
+  await saveJsonConfig(db, STREAM_CAPTURE_KEY, raw, { updated_at: now }, false, now);
+  return {
+    enabled: false,
+    token_preview: null,
+    updated_at: toIso(now),
+    endpoint_path: STREAM_CAPTURE_ENDPOINT,
+  };
+}
+
+export async function verifyStreamCaptureToken(
+  db: SqliteExecutor,
+  env: Env,
+  candidate: string | undefined,
+): Promise<boolean> {
+  if (!candidate || !candidate.trim()) return false;
+  const { stored } = await readJsonConfig<StoredStreamCaptureConfig>(db, STREAM_CAPTURE_KEY);
+  if (!stored.token_enc) return false;
+  try {
+    const expected = await decryptSecret(stored.token_enc, env.SESSION_SECRET ?? "");
+    return constantTimeEqual(candidate.trim(), expected);
+  } catch {
+    return false;
+  }
+}
 
 async function readJsonConfig<T>(db: SqliteExecutor, key: string) {
   const row = await getConfigRow(db, key);

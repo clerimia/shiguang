@@ -150,8 +150,14 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
 
     const delRes = await api(cookie, `/api/stream/${entry.id}`, { method: "DELETE" });
     expect(delRes.status).toBe(200);
-    const afterDel = await (await api(cookie, "/api/stream")).json<{ items: unknown[] }>();
-    expect(afterDel.items).toHaveLength(0);
+    // In the Chrono Thread model, replies are promoted to independent Moments in the same Thread.
+    const afterDel = await (await api(cookie, "/api/stream")).json<{ items: Array<{ id: string }> }>();
+    expect(afterDel.items.map((i) => i.id)).not.toContain(entry.id);
+    for (const remaining of afterDel.items) {
+      expect((await api(cookie, `/api/stream/${remaining.id}`, { method: "DELETE" })).status).toBe(200);
+    }
+    const afterDelAll = await (await api(cookie, "/api/stream")).json<{ items: unknown[] }>();
+    expect(afterDelAll.items).toHaveLength(0);
   });
 
   it("publishes Artifacts (v1 -> v2), downloads versions, and keeps them after task deletion", async () => {

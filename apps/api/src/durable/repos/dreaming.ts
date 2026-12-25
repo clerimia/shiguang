@@ -33,13 +33,67 @@ const covered = (cursor: Cursor, rows: { id: string; at: number }[]): Cursor => 
 
 export const readDreamingBatch = async (db: SqliteExecutor) => {
   const { stream, tasks } = await progressFor(db);
-  const entries = await db.all<{ id: string; at: number; content: string; root_id: string | null }>(
-    `SELECT id, created_at AS at, content, root_id FROM stream_entries
-     WHERE deleted_at IS NULL AND created_at >= ?
-       AND (created_at > ? OR id NOT IN (SELECT value FROM json_each(?)))
-     ORDER BY created_at, id LIMIT 200`,
+  const entries = await db.all<{
+    id: string;
+    at: number;
+    happened_at: number | null;
+    content: string;
+    root_id: string | null;
+    thread_title: string | null;
+  }>(
+    `SELECT e.id, e.created_at AS at, e.happened_at, e.content, e.root_id,
+            t.title AS thread_title
+       FROM stream_entries e
+       LEFT JOIN stream_threads t ON t.id = e.thread_id AND t.deleted_at IS NULL
+      WHERE e.deleted_at IS NULL AND e.created_at >= ?
+        AND (e.created_at > ? OR e.id NOT IN (SELECT value FROM json_each(?)))
+      ORDER BY e.created_at, e.id LIMIT 200`,
     stream.at, stream.at, JSON.stringify(stream.ids),
   );
+  const entryIds = entries.map((e) => e.id);
+  const tagsByEntry = new Map<string, string[]>();
+  const attachmentsByEntry = new Map<string, string[]>();
+  if (entryIds.length > 0) {
+    const entryIdsJson = JSON.stringify(entryIds);
+    const tagRows = await db.all<{ entry_id: string; name: string }>(
+      `SELECT et.entry_id, tg.name
+         FROM stream_entry_tags et
+         JOIN stream_tags tg ON tg.id = et.tag_id
+        WHERE et.entry_id IN (SELECT value FROM json_each(?))`,
+      entryIdsJson,
+    );
+    for (const row of tagRows) {
+      const list = tagsByEntry.get(row.entry_id) ?? [];
+      list.push(row.name);
+      tagsByEntry.set(row.entry_id, list);
+    }
+    const attachRows = await db.all<{
+      entry_id: string;
+      kind: string;
+      filename: string | null;
+      title: string | null;
+      domain: string | null;
+      duration_ms: number | null;
+    }>(
+      `SELECT entry_id, kind, filename, title, domain, duration_ms
+         FROM stream_attachments
+        WHERE entry_id IN (SELECT value FROM json_each(?))`,
+      entryIdsJson,
+    );
+    for (const row of attachRows) {
+      const label =
+        row.kind === "link"
+          ? `[链接] ${row.title || row.domain || ""}`.trim()
+          : row.kind === "audio"
+            ? `[语音${row.duration_ms !== null ? ` ${Math.max(1, Math.round(row.duration_ms / 1000))}s` : ""}]`
+            : row.kind === "file"
+              ? `[文件] ${row.filename || ""}`.trim()
+              : `[图片]`;
+      const list = attachmentsByEntry.get(row.entry_id) ?? [];
+      list.push(label);
+      attachmentsByEntry.set(row.entry_id, list);
+    }
+  }
   const runs = await db.all<{ id: string; at: number; task_id: string; title: string; summary: string }>(
     `SELECT r.id, r.updated_at AS at, r.task_id, t.title,
             json_extract(r.conclusion_json, '$.summary') AS summary
@@ -52,7 +106,13 @@ export const readDreamingBatch = async (db: SqliteExecutor) => {
     tasks.at, tasks.at, JSON.stringify(tasks.ids),
   );
   return {
-    newEntries: entries.map(({ at, ...entry }) => ({ ...entry, created_at: toIso(at)! })),
+    newEntries: entries.map(({ at, happened_at, ...entry }) => ({
+      ...entry,
+      created_at: toIso(at)!,
+      happened_at: toIso(happened_at || at)!,
+      tags: tagsByEntry.get(entry.id) ?? [],
+      attachment_summaries: attachmentsByEntry.get(entry.id) ?? [],
+    })),
     taskConclusions: runs.map((row) => ({
       taskId: row.task_id, runId: row.id, title: row.title, text: truncate(row.summary, 400),
     })),

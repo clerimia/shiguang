@@ -502,8 +502,22 @@ export const generateDailyBriefing = async (
       focus_areas: input.focusAreas,
       preference: input.preference,
       recent_stream: input.recentEntries.slice(0, 20).map((a) => ({
+        happened_at: a.happened_at,
         created_at: a.created_at,
         content: truncate(a.content, 400),
+        ...(a.tags.length > 0 ? { tags: a.tags } : {}),
+        ...(a.thread_title ? { thread_title: a.thread_title } : {}),
+        ...(a.attachments.length > 0
+          ? {
+              attachments: a.attachments.map((att) => ({
+                kind: att.kind,
+                ...(att.title ? { title: att.title } : {}),
+                ...(att.filename ? { filename: att.filename } : {}),
+                ...(att.domain ? { domain: att.domain } : {}),
+                ...(att.duration_ms !== null ? { duration_ms: att.duration_ms } : {}),
+              })),
+            }
+          : {}),
       })),
       tasks: input.tasks.slice(0, 15).map((t) => ({
         title: t.title,
@@ -538,8 +552,22 @@ export const generateCompanionDiary = async (
       date: input.date,
       bot_name: input.botName,
       stream: input.recentEntries.slice(0, 25).map((a) => ({
+        happened_at: a.happened_at,
         created_at: a.created_at,
         content: truncate(a.content, 500),
+        ...(a.tags.length > 0 ? { tags: a.tags } : {}),
+        ...(a.thread_title ? { thread_title: a.thread_title } : {}),
+        ...(a.attachments.length > 0
+          ? {
+              attachments: a.attachments.map((att) => ({
+                kind: att.kind,
+                ...(att.title ? { title: att.title } : {}),
+                ...(att.filename ? { filename: att.filename } : {}),
+                ...(att.domain ? { domain: att.domain } : {}),
+                ...(att.duration_ms !== null ? { duration_ms: att.duration_ms } : {}),
+              })),
+            }
+          : {}),
       })),
       user_messages: input.chatUserMessages.slice(-20).map((m) => ({
         created_at: m.created_at,

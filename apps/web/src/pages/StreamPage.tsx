@@ -1,241 +1,177 @@
-import type { StreamEntry, StreamListResponse } from "@shiguang/shared";
-import {
-  useInfiniteQuery,
-  useMutation,
-  useQuery,
-  useQueryClient,
-  type InfiniteData,
-} from "@tanstack/react-query";
+import type {
+  StreamAttachmentKind,
+  StreamEntry,
+  StreamTag,
+  StreamThreadDetail,
+  StreamThreadSummary,
+} from "@shiguang/shared";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CalendarDays,
-  Check,
-  ChevronRight,
-  ImagePlus,
-  Loader2,
-  MessageSquare,
-  MoreHorizontal,
-  Pencil,
+  Plus,
   Search,
-  Send,
+  SlidersHorizontal,
   Sparkles,
-  Trash2,
+  Tag,
   X,
 } from "lucide-react";
-import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
-import { Button } from "@/components/ui/button";
-import { Calendar } from "@/components/ui/calendar";
 import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { Textarea } from "@/components/ui/textarea";
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+} from "react";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   StreamSelection,
-  StreamSelectionCheck,
   StreamSelectionClear,
   StreamSelectionSelectAll,
   StreamSelectionToolbar,
-} from "../components/StreamSelection";
-import { useToast } from "../components/toast";
-import { ConfirmDialog, Spinner } from "../components/ui";
-import { api, mediaUrl } from "../lib/api";
+} from "@/components/StreamSelection";
+import { DateJumpRail } from "@/components/stream/DateJumpRail";
+import { MomentCard } from "@/components/stream/MomentCard";
+import { MomentDetailSheet } from "@/components/stream/MomentDetailSheet";
+import { NewMomentSheet } from "@/components/stream/NewMomentSheet";
+import { ShareMomentModal } from "@/components/stream/ShareMomentModal";
+import { TagManageDialog } from "@/components/stream/TagManageDialog";
+import { ThreadDrawer } from "@/components/stream/ThreadDrawer";
+import { ThreadsListView } from "@/components/stream/ThreadsListView";
+import { useToast } from "@/components/toast";
+import { ConfirmDialog, Spinner } from "@/components/ui";
+import { Button } from "@/components/ui/button";
+import { Calendar } from "@/components/ui/calendar";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { api } from "@/lib/api";
 import {
   mergePendingHandoff,
   readPendingHandoff,
   writePendingHandoff,
   type PendingHandoffItem,
-} from "../lib/handoff";
-import { DESKTOP_MEDIA_QUERY } from "../lib/shell-actions";
-import { cn, dayKey, dayLabel, firstLine, formatDate, formatTime, groupByDay } from "../lib/utils";
+} from "@/lib/handoff";
+import { consumeSharedPayload } from "@/lib/share-target";
+import { DESKTOP_MEDIA_QUERY } from "@/lib/shell-actions";
+import {
+  dayHeaderWithDate,
+  entryPreviewText,
+  groupByHappenedDay,
+  normalizeTagName,
+} from "@/lib/stream-helpers";
+import {
+  flushOfflineCaptures,
+  listOfflineCaptures,
+  removeOfflineCapture,
+  subscribeOfflineCaptures,
+  type OfflineStreamCapture,
+} from "@/lib/stream-offline";
+import { cn, dayKey, firstLine } from "@/lib/utils";
 
-const DRAFT_STORAGE_KEY = "shiguang:stream-draft";
+type ActivePill =
+  | { kind: "all" }
+  | { kind: "pinned" }
+  | { kind: "threads" }
+  | { kind: "tag"; name: string };
 
-interface UploadedImage {
-  key: string;
-  url: string;
-}
+const KIND_OPTIONS: Array<{ value: StreamAttachmentKind | "all"; label: string }> = [
+  { value: "all", label: "全部" },
+  { value: "image", label: "图片" },
+  { value: "audio", label: "语音" },
+  { value: "file", label: "文件" },
+  { value: "link", label: "链接" },
+];
 
-const EntryBody = ({ entry }: { entry: StreamEntry }) => {
-  const imageSrc = mediaUrl(entry.image_url);
-  return (
-    <>
-      {entry.content && (
-        <p className="text-[14px] leading-[22px] whitespace-pre-wrap text-foreground">
-          {entry.content}
-        </p>
-      )}
-      {imageSrc && (
-        <a
-          href={imageSrc}
-          target="_blank"
-          rel="noreferrer"
-          className="mt-2 block overflow-hidden rounded-xl border border-glass-border"
-        >
-          <img
-            src={imageSrc}
-            alt="拾光图片"
-            loading="lazy"
-            className="max-h-72 w-full object-cover"
-          />
-        </a>
-      )}
-    </>
-  );
+const KIND_LABEL: Record<StreamAttachmentKind, string> = {
+  image: "图片",
+  audio: "语音",
+  file: "文件",
+  link: "链接",
 };
 
-const ThreadDrawer = ({
-  rootId,
-  onClose,
-  onHandoff,
-}: {
-  rootId: string;
-  onClose: () => void;
-  onHandoff: (entry: StreamEntry) => void;
-}) => {
-  const [replyText, setReplyText] = useState("");
-  const queryClient = useQueryClient();
-  const { toast } = useToast();
-  const thread = useQuery({
-    queryKey: ["stream-thread", rootId],
-    queryFn: () => api.streamThread(rootId),
-    refetchInterval: 10_000,
-  });
+const isTypingTarget = (target: EventTarget | null): boolean => {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (target.isContentEditable) return true;
+  return Boolean(target.closest('[contenteditable="true"]'));
+};
 
-  useEffect(() => {
-    setReplyText("");
-  }, [rootId]);
-
-  const reply = useMutation({
-    mutationFn: () =>
-      api.replyStreamEntry(rootId, {
-        content: replyText.trim(),
-        client_event_id: crypto.randomUUID(),
-      }),
-    onSuccess: async () => {
-      setReplyText("");
-      await queryClient.invalidateQueries({ queryKey: ["stream-thread", rootId] });
-      void queryClient.invalidateQueries({ queryKey: ["stream"] });
-    },
-    onError: (error) => toast(error instanceof Error ? error.message : "回复失败", "error"),
-  });
-
-  return (
-    <Sheet open side="right" onOpenChange={(next) => !next && onClose()}>
-      <SheetContent showCloseButton={false} className="gap-0 p-0">
-        <SheetHeader className="flex-row items-center justify-between px-6 py-4">
-          <SheetTitle>线索</SheetTitle>
-          <Button variant="ghost" size="icon-sm" aria-label="关闭" onClick={onClose}>
-            <X size={16} />
-          </Button>
-        </SheetHeader>
-
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-3">
-          {thread.isPending && (
-            <div className="flex justify-center py-14">
-              <Spinner className="text-muted-foreground/50" />
-            </div>
-          )}
-          {thread.isError && (
-            <p className="py-10 text-center text-sm text-destructive">这条线索已删除</p>
-          )}
-          {thread.data && (
-            <div className="space-y-4">
-              <div className="pb-2">
-                <div className="mb-1.5 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground tabular-nums">
-                  <span>{formatDate(thread.data.root.created_at)}</span>
-                  <span>{formatTime(thread.data.root.created_at)}</span>
-                </div>
-                <EntryBody entry={thread.data.root} />
-              </div>
-
-              {thread.data.replies.map((item) => (
-                <div key={item.id} className="ml-3 border-l-2 border-border-strong pl-3">
-                  <div className="mb-1 text-[11px] text-muted-foreground tabular-nums">
-                    {formatDate(item.created_at)} {formatTime(item.created_at)}
-                  </div>
-                  <EntryBody entry={item} />
-                </div>
-              ))}
-
-              <Button
-                variant="secondary"
-                size="sm"
-                className="w-full"
-                onClick={() => onHandoff(thread.data.root)}
-              >
-                <Sparkles size={13} /> 和拾光聊聊这条记录
-              </Button>
-            </div>
-          )}
-        </div>
-
-        <div className="shrink-0 px-6 py-4">
-          <Textarea
-            value={replyText}
-            rows={2}
-            autoResize
-            submitShortcut="mod+enter"
-            onSubmit={() => {
-              if (replyText.trim() && !reply.isPending) reply.mutate();
-            }}
-            placeholder="延续这条线索"
-            className="max-h-32 min-h-12"
-            onChange={(event) => setReplyText(event.target.value)}
-          />
-          <div className="mt-2 flex justify-end">
-            <Button
-              size="sm"
-              disabled={!replyText.trim() || reply.isPending}
-              onClick={() => reply.mutate()}
-            >
-              {reply.isPending ? <Spinner /> : <Send size={13} />} 追加
-            </Button>
-          </div>
-        </div>
-      </SheetContent>
-    </Sheet>
-  );
+const offlineToEntry = (item: OfflineStreamCapture, threads: StreamThreadSummary[]): StreamEntry => {
+  const matchedThread = item.thread_id
+    ? threads.find((thread) => thread.id === item.thread_id)
+    : undefined;
+  return {
+    id: `offline_${item.client_event_id}`,
+    root_id: null,
+    content: item.content,
+    image_url: null,
+    reply_count: 0,
+    thread_id: item.thread_id ?? null,
+    thread_title: matchedThread?.title ?? item.thread_title ?? null,
+    thread_entry_count: matchedThread?.entry_count ?? 0,
+    attachments: item.links.map((link, idx) => ({
+      id: `offline_link_${item.client_event_id}_${idx}`,
+      kind: "link" as const,
+      url: link.url,
+      filename: null,
+      mime_type: null,
+      size_bytes: null,
+      duration_ms: null,
+      width: null,
+      height: null,
+      title: link.title ?? null,
+      domain: (() => {
+        try {
+          return new URL(link.url).hostname.replace(/^www\./, "");
+        } catch {
+          return link.url;
+        }
+      })(),
+    })),
+    tags: item.tags,
+    pinned: item.pinned,
+    happened_at: item.happened_at,
+    client_event_id: item.client_event_id,
+    created_at: item.created_at,
+    updated_at: item.created_at,
+  };
 };
 
 export const StreamPage = () => {
-  const { rootId } = useParams();
+  const { threadId: routeThreadId, rootId: routeRootId } = useParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { toast } = useToast();
-  const [text, setText] = useState(() => localStorage.getItem(DRAFT_STORAGE_KEY) ?? "");
-  const [image, setImage] = useState<UploadedImage | null>(null);
-  const [uploading, setUploading] = useState(false);
-  const [search, setSearch] = useState("");
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [calendarOpen, setCalendarOpen] = useState(false);
-  const [selectedDate, setSelectedDate] = useState<string | null>(null);
-  const [seenDates, setSeenDates] = useState<Set<string>>(() => new Set());
-  const deferredSearch = useDeferredValue(search.trim());
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [editText, setEditText] = useState("");
-  const [deleteTarget, setDeleteTarget] = useState<StreamEntry | null>(null);
-  const fileRef = useRef<HTMLInputElement>(null);
-  const inputRef = useRef<HTMLTextAreaElement>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const stickRef = useRef(true);
-  const initialScrollRef = useRef(false);
 
-  useEffect(() => {
-    if (!searchOpen) return;
-    requestAnimationFrame(() => searchInputRef.current?.focus());
-  }, [searchOpen]);
+  const [pill, setPill] = useState<ActivePill>({ kind: "all" });
+  const [search, setSearch] = useState("");
+  const deferredSearch = useDeferredValue(search.trim());
+  const [selectedDate, setSelectedDate] = useState<string | null>(null);
+  const [kindFilter, setKindFilter] = useState<StreamAttachmentKind | "all">("all");
+  const [calendarOpen, setCalendarOpen] = useState(false);
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [tagManageOpen, setTagManageOpen] = useState(false);
+  const [seenDates, setSeenDates] = useState<Set<string>>(() => new Set());
 
-  useEffect(() => {
-    if (text) localStorage.setItem(DRAFT_STORAGE_KEY, text);
-    else localStorage.removeItem(DRAFT_STORAGE_KEY);
-  }, [text]);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [newSheetOpen, setNewSheetOpen] = useState(false);
+  const [newSheetThreadId, setNewSheetThreadId] = useState<string | undefined>(undefined);
+  const [newSheetFiles, setNewSheetFiles] = useState<File[] | undefined>(undefined);
+  const [newSheetContent, setNewSheetContent] = useState<string | undefined>(undefined);
+  const [newSheetLinks, setNewSheetLinks] = useState<Array<{ url: string; title?: string }> | undefined>(undefined);
+  const [detailEntry, setDetailEntry] = useState<StreamEntry | null>(null);
+  const [shareTarget, setShareTarget] = useState<{
+    entry?: StreamEntry | null;
+    thread?: StreamThreadDetail | null;
+  } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<StreamEntry | null>(null);
+  const [draggingOver, setDraggingOver] = useState(false);
+
+  const [offlineItems, setOfflineItems] = useState<OfflineStreamCapture[]>([]);
+  const [legacyThreadId, setLegacyThreadId] = useState<string | null>(null);
 
   const dateRange = useMemo(() => {
     if (!selectedDate) return null;
@@ -247,16 +183,38 @@ export const StreamPage = () => {
     };
   }, [selectedDate]);
 
+  const tagsQuery = useQuery({
+    queryKey: ["stream-tags"],
+    queryFn: () => api.listStreamTags(),
+  });
+  const threadsQuery = useQuery({
+    queryKey: ["stream-threads"],
+    queryFn: () => api.listStreamThreads(),
+  });
+
+  const tags = useMemo<StreamTag[]>(() => tagsQuery.data?.items ?? [], [tagsQuery.data]);
+  const threads = useMemo<StreamThreadSummary[]>(
+    () => threadsQuery.data?.items ?? [],
+    [threadsQuery.data],
+  );
+
+  const activeTag = pill.kind === "tag" ? pill.name : undefined;
+  const pinnedOnly = pill.kind === "pinned" ? true : undefined;
+
   const feedQueryKey = useMemo(
-    () => ["stream", deferredSearch, selectedDate] as const,
-    [deferredSearch, selectedDate],
+    () => ["stream", deferredSearch, selectedDate, kindFilter, activeTag ?? "", Boolean(pinnedOnly)] as const,
+    [deferredSearch, selectedDate, kindFilter, activeTag, pinnedOnly],
   );
 
   const feed = useInfiniteQuery({
     queryKey: feedQueryKey,
+    enabled: pill.kind !== "threads",
     queryFn: ({ pageParam }) =>
       api.listStream({
         ...(deferredSearch ? { q: deferredSearch } : {}),
+        ...(activeTag ? { tag: activeTag } : {}),
+        ...(pinnedOnly ? { pinned: true } : {}),
+        ...(kindFilter !== "all" ? { kind: kindFilter } : {}),
         ...(dateRange ?? {}),
         ...(pageParam ? { cursor: pageParam } : {}),
         limit: 30,
@@ -265,17 +223,184 @@ export const StreamPage = () => {
     getNextPageParam: (last) => last.next_cursor ?? undefined,
   });
 
-  const entries = useMemo(() => feed.data?.pages.flatMap((page) => page.items) ?? [], [feed.data]);
-  const ordered = useMemo(() => [...entries].reverse(), [entries]);
-  const orderedIds = useMemo(() => ordered.map((entry) => entry.id), [ordered]);
-  const groups = useMemo(() => groupByDay(ordered), [ordered]);
-  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
-  const lastId = ordered.at(-1)?.id;
+  const serverEntries = useMemo(
+    () => feed.data?.pages.flatMap((page) => page.items) ?? [],
+    [feed.data],
+  );
+
+  // Sync offline captures from IndexedDB and flush on mount / online event
+  const reloadOffline = useCallback(async () => {
+    const items = await listOfflineCaptures();
+    setOfflineItems(items);
+  }, []);
+
+  const triggerFlush = useCallback(async () => {
+    const result = await flushOfflineCaptures((input) => api.createStreamEntry(input));
+    await reloadOffline();
+    if (result.flushed > 0) {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["stream"] }),
+        queryClient.invalidateQueries({ queryKey: ["stream-threads"] }),
+        queryClient.invalidateQueries({ queryKey: ["stream-tags"] }),
+        queryClient.invalidateQueries({ queryKey: ["stream-thread"] }),
+      ]);
+      toast(`已同步 ${result.flushed} 条离线记录`, "success");
+    }
+  }, [queryClient, reloadOffline, toast]);
 
   useEffect(() => {
-    const nextDates = entries.map((entry) => dayKey(entry.created_at));
+    void reloadOffline();
+    void triggerFlush();
+    const unsub = subscribeOfflineCaptures(() => {
+      void reloadOffline();
+    });
+    const onOnline = () => {
+      void triggerFlush();
+    };
+    window.addEventListener("online", onOnline);
+    return () => {
+      unsub();
+      window.removeEventListener("online", onOnline);
+    };
+  }, [reloadOffline, triggerFlush]);
+
+  // Android PWA Share Target handoff (/stream?shared=1)
+  useEffect(() => {
+    if (searchParams.get("shared") !== "1") return;
+    let cancelled = false;
+    void consumeSharedPayload().then((payload) => {
+      if (cancelled) return;
+      const next = new URLSearchParams(searchParams);
+      next.delete("shared");
+      setSearchParams(next, { replace: true });
+      if (!payload) return;
+      setNewSheetThreadId(undefined);
+      setNewSheetContent(payload.text || undefined);
+      setNewSheetLinks(payload.url ? [{ url: payload.url }] : undefined);
+      setNewSheetFiles(payload.files.length > 0 ? payload.files : undefined);
+      setNewSheetOpen(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [searchParams, setSearchParams]);
+
+  // Legacy /stream/:rootId compatibility
+  useEffect(() => {
+    if (!routeRootId) {
+      setLegacyThreadId(null);
+      return;
+    }
+    let cancelled = false;
+    const existing = serverEntries.find((entry) => entry.id === routeRootId);
+    if (existing) {
+      if (existing.thread_id) setLegacyThreadId(existing.thread_id);
+      else setDetailEntry(existing);
+      return;
+    }
+    void api
+      .getStreamEntry(routeRootId)
+      .then((entry) => {
+        if (cancelled) return;
+        if (entry.thread_id) setLegacyThreadId(entry.thread_id);
+        else setDetailEntry(entry);
+      })
+      .catch(() => {
+        if (!cancelled) setLegacyThreadId(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [routeRootId, serverEntries]);
+
+  // Keyboard shortcut: N opens New Moment sheet
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.key.toLowerCase() !== "n") return;
+      if (isTypingTarget(event.target)) return;
+      if (newSheetOpen || detailEntry !== null || tagManageOpen || deleteTarget !== null) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      event.preventDefault();
+      setNewSheetThreadId(undefined);
+      setNewSheetFiles(undefined);
+      setNewSheetOpen(true);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [newSheetOpen, detailEntry, tagManageOpen, deleteTarget]);
+
+  // Paste image opens New Moment sheet with file attached
+  useEffect(() => {
+    const onPaste = (event: ClipboardEvent) => {
+      if (isTypingTarget(event.target) || newSheetOpen) return;
+      const files = Array.from(event.clipboardData?.files ?? []).filter((file) =>
+        file.type.startsWith("image/"),
+      );
+      if (files.length === 0) return;
+      event.preventDefault();
+      setNewSheetThreadId(undefined);
+      setNewSheetFiles(files);
+      setNewSheetOpen(true);
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [newSheetOpen]);
+
+  // Merge offline pending items matching active filters
+  const visibleOfflineEntries = useMemo(() => {
+    const serverClientIds = new Set(
+      serverEntries.map((entry) => entry.client_event_id).filter(Boolean),
+    );
+    return offlineItems
+      .filter((item) => !serverClientIds.has(item.client_event_id))
+      .filter((item) => {
+        if (pill.kind === "pinned" && !item.pinned) return false;
+        if (pill.kind === "tag" && !item.tags.map(normalizeTagName).includes(pill.name)) {
+          return false;
+        }
+        if (kindFilter === "image" || kindFilter === "audio" || kindFilter === "file") return false;
+        if (kindFilter === "link" && item.links.length === 0) return false;
+        if (selectedDate && dayKey(item.happened_at) !== selectedDate) return false;
+        if (deferredSearch) {
+          const q = deferredSearch.toLowerCase();
+          const hit =
+            item.content.toLowerCase().includes(q) ||
+            item.tags.some((t) => t.toLowerCase().includes(q)) ||
+            item.links.some(
+              (l) => l.url.toLowerCase().includes(q) || (l.title?.toLowerCase().includes(q) ?? false),
+            );
+          if (!hit) return false;
+        }
+        return true;
+      })
+      .map((item) => ({ item, entry: offlineToEntry(item, threads) }));
+  }, [offlineItems, serverEntries, pill, kindFilter, selectedDate, deferredSearch, threads]);
+
+  const offlineMap = useMemo(() => {
+    const map = new Map<string, OfflineStreamCapture>();
+    for (const pair of visibleOfflineEntries) {
+      map.set(pair.entry.id, pair.item);
+    }
+    return map;
+  }, [visibleOfflineEntries]);
+
+  const orderedEntries = useMemo(() => {
+    const combined = [
+      ...visibleOfflineEntries.map((pair) => pair.entry),
+      ...serverEntries,
+    ];
+    return combined.sort((a, b) => Date.parse(b.happened_at) - Date.parse(a.happened_at));
+  }, [visibleOfflineEntries, serverEntries]);
+
+  const selectableIds = useMemo(() => serverEntries.map((entry) => entry.id), [serverEntries]);
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const groups = useMemo(() => groupByHappenedDay(orderedEntries), [orderedEntries]);
+
+  useEffect(() => {
+    const nextDates = orderedEntries.map((entry) => dayKey(entry.happened_at));
     setSeenDates((current) => {
-      if (!deferredSearch && !selectedDate) {
+      if (!deferredSearch && !selectedDate && pill.kind === "all" && kindFilter === "all") {
         if (nextDates.length === current.size && nextDates.every((date) => current.has(date))) {
           return current;
         }
@@ -286,95 +411,19 @@ export const StreamPage = () => {
       for (const date of nextDates) next.add(date);
       return next;
     });
-  }, [entries, deferredSearch, selectedDate]);
-
-  const handleScroll = () => {
-    const el = scrollRef.current;
-    if (!el) return;
-    stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 180;
-  };
-
-  useLayoutEffect(() => {
-    const el = scrollRef.current;
-    if (!el || !lastId) return;
-    if (!initialScrollRef.current) {
-      initialScrollRef.current = true;
-      stickRef.current = true;
-      el.scrollTo({ top: el.scrollHeight, behavior: "instant" });
-      return;
-    }
-    if (!stickRef.current) return;
-    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-  }, [lastId]);
+  }, [orderedEntries, deferredSearch, selectedDate, pill.kind, kindFilter]);
 
   useEffect(() => {
     setSelectedIds([]);
-  }, [deferredSearch, selectedDate]);
+  }, [deferredSearch, selectedDate, kindFilter, pill]);
 
   useEffect(() => {
-    const available = new Set(entries.map((entry) => entry.id));
+    const available = new Set(selectableIds);
     setSelectedIds((current) => {
       const next = current.filter((id) => available.has(id));
       return next.length === current.length ? current : next;
     });
-  }, [entries]);
-
-  const capture = useMutation({
-    mutationFn: (vars: { content: string; image: UploadedImage | null; tempId: string }) =>
-      api.createStreamEntry({
-        ...(vars.content ? { content: vars.content } : {}),
-        ...(vars.image ? { image_r2_key: vars.image.key } : {}),
-        client_event_id: crypto.randomUUID(),
-      }),
-    onMutate: async (vars) => {
-      await queryClient.cancelQueries({ queryKey: ["stream"] });
-      const previous = queryClient.getQueryData<InfiniteData<StreamListResponse>>(feedQueryKey);
-      const now = new Date().toISOString();
-      const optimisticEntry: StreamEntry = {
-        id: vars.tempId,
-        root_id: null,
-        content: vars.content,
-        image_url: vars.image?.url ?? null,
-        reply_count: 0,
-        created_at: now,
-        updated_at: now,
-      };
-      if (!deferredSearch && !selectedDate) {
-        queryClient.setQueryData<InfiniteData<StreamListResponse>>(feedQueryKey, (old) => {
-          if (!old || old.pages.length === 0) {
-            return {
-              pages: [{ items: [optimisticEntry], next_cursor: null }],
-              pageParams: [undefined],
-            };
-          }
-          const [first, ...rest] = old.pages;
-          return {
-            ...old,
-            pages: [{ ...first!, items: [optimisticEntry, ...first!.items] }, ...rest],
-          };
-        });
-      }
-      setText("");
-      setImage(null);
-      localStorage.removeItem(DRAFT_STORAGE_KEY);
-      stickRef.current = true;
-      return { previous, vars };
-    },
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["stream"] });
-    },
-    onError: (error, _vars, context) => {
-      if (context?.previous) {
-        queryClient.setQueryData(feedQueryKey, context.previous);
-      }
-      if (context?.vars) {
-        setText(context.vars.content);
-        setImage(context.vars.image);
-        if (context.vars.content) localStorage.setItem(DRAFT_STORAGE_KEY, context.vars.content);
-      }
-      toast(error instanceof Error ? error.message : "记录失败", "error");
-    },
-  });
+  }, [selectableIds]);
 
   const queueHandoff = (items: PendingHandoffItem[]) => {
     writePendingHandoff(mergePendingHandoff(readPendingHandoff(), items));
@@ -384,16 +433,17 @@ export const StreamPage = () => {
     }
   };
 
-  const update = useMutation({
-    mutationFn: ({ id, content }: { id: string; content: string }) =>
-      api.updateStreamEntry(id, { content }),
-    onSuccess: async (_data, variables) => {
-      setEditingId(null);
-      await queryClient.invalidateQueries({ queryKey: ["stream"] });
-      void queryClient.invalidateQueries({ queryKey: ["stream-thread", variables.id] });
-      toast("已更新", "success");
+  const togglePin = useMutation({
+    mutationFn: (entry: StreamEntry) =>
+      api.updateStreamEntry(entry.id, { pinned: !entry.pinned }),
+    onSuccess: async (updated) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["stream"] }),
+        queryClient.invalidateQueries({ queryKey: ["stream-thread"] }),
+      ]);
+      toast(updated.pinned ? "已置顶" : "已取消置顶", "success");
     },
-    onError: (error) => toast(error instanceof Error ? error.message : "更新失败", "error"),
+    onError: (error) => toast(error instanceof Error ? error.message : "操作失败", "error"),
   });
 
   const remove = useMutation({
@@ -401,493 +451,566 @@ export const StreamPage = () => {
     onSuccess: async (_data, id) => {
       setDeleteTarget(null);
       setSelectedIds((current) => current.filter((item) => item !== id));
-      if (rootId === id) navigate("/stream");
-      await queryClient.invalidateQueries({ queryKey: ["stream"] });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["stream"] }),
+        queryClient.invalidateQueries({ queryKey: ["stream-threads"] }),
+        queryClient.invalidateQueries({ queryKey: ["stream-tags"] }),
+        queryClient.invalidateQueries({ queryKey: ["stream-thread"] }),
+      ]);
       toast("已删除", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "删除失败", "error"),
   });
 
-  const upload = async (file: File | undefined) => {
-    if (!file) return;
-    setUploading(true);
-    try {
-      const result = await api.uploadStreamMedia(file);
-      setImage({ key: result.r2_key, url: result.url });
-    } catch (error) {
-      toast(error instanceof Error ? error.message : "图片上传失败", "error");
-    } finally {
-      setUploading(false);
-      if (fileRef.current) fileRef.current.value = "";
-    }
+  const openNewMoment = (threadId?: string, files?: File[]) => {
+    setNewSheetThreadId(threadId);
+    setNewSheetFiles(files);
+    setNewSheetContent(undefined);
+    setNewSheetLinks(undefined);
+    setNewSheetOpen(true);
   };
 
-  const submitCapture = () => {
-    const content = text.trim();
-    if ((!content && !image) || capture.isPending || uploading) return;
-    capture.mutate({ content, image, tempId: `temp_${crypto.randomUUID()}` });
+  const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    setDraggingOver(true);
   };
 
-  const canCapture = Boolean(text.trim() || image) && !capture.isPending && !uploading;
+  const handleDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+    setDraggingOver(false);
+  };
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    setDraggingOver(false);
+    const files = Array.from(event.dataTransfer.files ?? []);
+    if (files.length === 0) return;
+    event.preventDefault();
+    openNewMoment(undefined, files);
+  };
+
+  const activeThreadId = routeThreadId ?? legacyThreadId ?? null;
+  const hasFilters = Boolean(selectedDate || kindFilter !== "all");
 
   return (
     <StreamSelection
       value={selectedIds}
-      items={orderedIds}
+      items={selectableIds}
       onValueChange={(next) => setSelectedIds(next)}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
       className="relative flex h-full min-h-0 flex-col"
     >
-      <header className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-col gap-2 px-3 pt-2 pb-3 sm:px-4">
-        <div className="single-col flex items-center justify-end gap-2">
-          {selectedDate && (
-            <span className="pointer-events-auto inline-flex h-8 items-center gap-1 rounded-full border border-glass-border bg-white/85 px-2.5 text-[12px] text-heading shadow-soft backdrop-blur-md">
-              <span className="tabular-nums">{dayLabel(selectedDate)}</span>
-              <button
-                type="button"
-                aria-label="清除日期筛选"
-                onClick={() => setSelectedDate(null)}
-                className="flex size-4 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-secondary hover:text-heading"
-              >
-                <X size={11} />
-              </button>
-            </span>
-          )}
+      {draggingOver && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-3 z-30 flex items-center justify-center rounded-3xl border-2 border-dashed border-brand bg-brand-soft/60 text-sm font-medium text-info backdrop-blur-sm"
+        >
+          松开以添加附件
+        </div>
+      )}
 
-          <button
-            type="button"
-            aria-label="搜索拾光"
-            aria-expanded={searchOpen}
-            onClick={() => setSearchOpen((prev) => !prev)}
-            className={cn(
-              "pointer-events-auto flex size-9 items-center justify-center rounded-full border border-glass-border bg-white/80 text-foreground shadow-soft backdrop-blur-md transition-colors hover:bg-white",
-              (searchOpen || Boolean(deferredSearch)) && "bg-white text-brand",
-            )}
-          >
-            <Search size={15} />
-          </button>
-
-          <Popover open={calendarOpen} onOpenChange={setCalendarOpen}>
-            <PopoverTrigger
-              render={
-                <button
-                  type="button"
-                  aria-label="按日期筛选"
-                  className={cn(
-                    "pointer-events-auto flex size-9 items-center justify-center rounded-full border border-glass-border bg-white/80 text-foreground shadow-soft backdrop-blur-md transition-colors hover:bg-white",
-                    (calendarOpen || Boolean(selectedDate)) && "bg-white text-brand",
-                  )}
-                >
-                  <CalendarDays size={15} />
-                </button>
-              }
-            />
-            <PopoverContent align="end" sideOffset={8} className="w-[268px] p-3">
-              <Calendar
-                mode="single"
-                deselectable
-                value={selectedDate}
-                markedDates={seenDates}
-                onValueChange={(next) => {
-                  setSelectedDate(typeof next === "string" ? next : null);
-                  setCalendarOpen(false);
+      {/* Two-row clean Chrono header */}
+      <header className="relative z-20 shrink-0 px-3 pt-2.5 pb-2 sm:px-4">
+        <div className="single-col space-y-2.5">
+          {/* Row 1: glass search pill + calendar + filter */}
+          <div className="flex items-center gap-2">
+            <div className="glass-panel-strong flex h-10 min-w-0 flex-1 items-center gap-2 rounded-full px-3.5">
+              <Search size={15} className="shrink-0 text-muted-foreground" aria-hidden="true" />
+              <input
+                value={search}
+                placeholder="搜索拾光…"
+                aria-label="搜索拾光"
+                className="min-w-0 flex-1 bg-transparent text-[13px] text-heading outline-none placeholder:text-muted-foreground/75"
+                onChange={(event) => setSearch(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") setSearch("");
                 }}
               />
-              <div className="mt-1 flex items-center justify-between border-t border-border pt-2">
-                <Button
+              {feed.isFetching && pill.kind !== "threads" && (
+                <Spinner className="size-3.5 shrink-0 text-muted-foreground/60" />
+              )}
+              {search && (
+                <button
                   type="button"
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => {
-                    setSelectedDate(dayKey(new Date().toISOString()));
+                  aria-label="清除搜索"
+                  onClick={() => setSearch("")}
+                  className="flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-secondary hover:text-heading"
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+
+            <Popover open={calendarOpen} onOpenChange={setCalendarOpen}>
+              <PopoverTrigger
+                render={
+                  <button
+                    type="button"
+                    aria-label="按日期筛选"
+                    className={cn(
+                      "glass-panel-strong flex size-10 shrink-0 items-center justify-center rounded-full text-heading transition-colors hover:bg-white",
+                      (calendarOpen || Boolean(selectedDate)) && "text-brand",
+                    )}
+                  >
+                    <CalendarDays size={16} />
+                  </button>
+                }
+              />
+              <PopoverContent align="end" sideOffset={8} className="w-[268px] p-3">
+                <Calendar
+                  mode="single"
+                  deselectable
+                  value={selectedDate}
+                  markedDates={seenDates}
+                  onValueChange={(next) => {
+                    setSelectedDate(typeof next === "string" ? next : null);
+                    if (pill.kind === "threads") setPill({ kind: "all" });
                     setCalendarOpen(false);
                   }}
-                >
-                  今天
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  disabled={!selectedDate}
-                  onClick={() => {
-                    setSelectedDate(null);
-                    setCalendarOpen(false);
-                  }}
-                >
-                  清除
-                </Button>
-              </div>
-            </PopoverContent>
-          </Popover>
-        </div>
-
-        {searchOpen && (
-          <div className="pointer-events-auto mx-auto flex h-10 w-full max-w-[420px] animate-fade items-center gap-2 rounded-full border border-glass-border bg-white/90 px-3.5 shadow-float backdrop-blur-xl">
-            <Search size={14} className="shrink-0 text-muted-foreground" />
-            <input
-              ref={searchInputRef}
-              value={search}
-              placeholder="搜索拾光…"
-              className="min-w-0 flex-1 bg-transparent text-[13px] text-foreground outline-none placeholder:text-muted-foreground"
-              onChange={(event) => setSearch(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Escape") setSearchOpen(false);
-              }}
-            />
-            {feed.isFetching && <Spinner className="shrink-0 text-muted-foreground/60" />}
-            {search && (
-              <button
-                type="button"
-                aria-label="清除搜索"
-                onClick={() => setSearch("")}
-                className="flex size-6 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
-              >
-                <X size={12} />
-              </button>
-            )}
-            <button
-              type="button"
-              aria-label="关闭搜索"
-              onClick={() => setSearchOpen(false)}
-              className="flex size-6 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
-            >
-              <X size={13} />
-            </button>
-          </div>
-        )}
-      </header>
-
-      <div
-        ref={scrollRef}
-        onScroll={handleScroll}
-        className={cn(
-          "scroll-pad-island min-h-0 flex-1 overflow-y-auto px-3 sm:px-4",
-          searchOpen ? "pt-26" : "pt-14",
-        )}
-      >
-        <div className="single-col">
-          {feed.isPending && (
-            <div className="flex justify-center py-16">
-              <Spinner className="text-muted-foreground/50" />
-            </div>
-          )}
-
-          {!feed.isPending && entries.length === 0 && (
-            <p className="py-20 text-center text-sm text-muted-foreground">
-              {deferredSearch || selectedDate ? "没有匹配记录" : "暂无记录"}
-            </p>
-          )}
-
-          {feed.hasNextPage && (
-            <div className="flex justify-center py-2">
-              <Button
-                variant="ghost"
-                size="xs"
-                className="text-muted-foreground"
-                disabled={feed.isFetchingNextPage}
-                onClick={() => void feed.fetchNextPage()}
-              >
-                {feed.isFetchingNextPage ? <Spinner /> : null} 加载更早的记录
-              </Button>
-            </div>
-          )}
-
-          <div className="space-y-4">
-            {groups.map((group) => (
-              <section key={group.key}>
-                <div className="px-1 pb-2">
-                  <span className="text-[12px] font-medium text-muted-foreground">
-                    {group.label}
-                  </span>
+                />
+                <div className="mt-1 flex items-center justify-between border-t border-border pt-2">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => {
+                      setSelectedDate(dayKey(new Date().toISOString()));
+                      if (pill.kind === "threads") setPill({ kind: "all" });
+                      setCalendarOpen(false);
+                    }}
+                  >
+                    今天
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    disabled={!selectedDate}
+                    onClick={() => {
+                      setSelectedDate(null);
+                      setCalendarOpen(false);
+                    }}
+                  >
+                    清除
+                  </Button>
                 </div>
+              </PopoverContent>
+            </Popover>
 
-                <div className="space-y-2.5">
-                  {group.items.map((entry) => {
-                    const isEditing = editingId === entry.id;
-                    const isSelected = selectedSet.has(entry.id);
-                    const isOptimistic = entry.id.startsWith("temp_");
+            <Popover open={filterOpen} onOpenChange={setFilterOpen}>
+              <PopoverTrigger
+                render={
+                  <button
+                    type="button"
+                    aria-label="筛选"
+                    className={cn(
+                      "glass-panel-strong flex size-10 shrink-0 items-center justify-center rounded-full text-heading transition-colors hover:bg-white",
+                      (filterOpen || kindFilter !== "all") && "text-brand",
+                    )}
+                  >
+                    <SlidersHorizontal size={16} />
+                  </button>
+                }
+              />
+              <PopoverContent align="end" sideOffset={8} className="w-[228px] space-y-3 p-3">
+                <div className="flex flex-wrap gap-1.5">
+                  {KIND_OPTIONS.map((option) => {
+                    const active = kindFilter === option.value;
                     return (
-                      <article
-                        key={entry.id}
+                      <button
+                        key={option.value}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => {
+                          setKindFilter(option.value);
+                          if (pill.kind === "threads") setPill({ kind: "all" });
+                          setFilterOpen(false);
+                        }}
                         className={cn(
-                          "today-card group rounded-[20px] px-4 py-3.5 transition-colors hover:bg-white/95",
-                          isSelected && "border-brand/50 bg-white",
-                          isOptimistic && "opacity-75",
+                          "rounded-full px-2.5 py-1 text-xs transition-colors",
+                          active
+                            ? "bg-primary font-medium text-primary-foreground"
+                            : "bg-muted text-heading hover:bg-secondary",
                         )}
                       >
-                        <div className="mb-1.5 flex min-h-6 items-center justify-between gap-2">
-                          <span className="text-[11px] leading-4 text-muted-foreground tabular-nums">
-                            {formatTime(entry.created_at)}
-                          </span>
-
-                          {!isOptimistic && (
-                            <div className="flex items-center gap-1.5">
-                              {!isEditing && (
-                                <div className="reveal flex items-center gap-0.5 text-muted-foreground">
-                                  <Button
-                                    variant="ghost"
-                                    size="icon-xs"
-                                    title="回应"
-                                    aria-label="回应"
-                                    className="size-6 rounded-full text-muted-foreground hover:text-heading"
-                                    onClick={() =>
-                                      navigate(`/stream/${encodeURIComponent(entry.id)}`)
-                                    }
-                                  >
-                                    <MessageSquare size={13} />
-                                  </Button>
-                                  <Button
-                                    variant="ghost"
-                                    size="xs"
-                                    aria-label="和拾光聊聊"
-                                    className="h-6 gap-1 rounded-full px-2 text-[11px] text-muted-foreground hover:text-heading"
-                                    onClick={() =>
-                                      queueHandoff([
-                                        {
-                                          id: entry.id,
-                                          kind: "stream",
-                                          preview: firstLine(
-                                            entry.content.trim() || "图片记录",
-                                            90,
-                                          ),
-                                        },
-                                      ])
-                                    }
-                                  >
-                                    <Sparkles size={11} /> 聊聊
-                                  </Button>
-                                  <DropdownMenu>
-                                    <DropdownMenuTrigger
-                                      render={
-                                        <Button
-                                          variant="ghost"
-                                          size="icon-xs"
-                                          aria-label="更多操作"
-                                          className="size-6 rounded-full text-muted-foreground hover:text-heading"
-                                        >
-                                          <MoreHorizontal size={14} />
-                                        </Button>
-                                      }
-                                    />
-                                    <DropdownMenuContent align="end">
-                                      <DropdownMenuItem
-                                        value="edit"
-                                        onSelect={() => {
-                                          setEditingId(entry.id);
-                                          setEditText(entry.content);
-                                        }}
-                                      >
-                                        <Pencil /> 编辑
-                                      </DropdownMenuItem>
-                                      <DropdownMenuItem
-                                        value="delete"
-                                        variant="destructive"
-                                        onSelect={() => setDeleteTarget(entry)}
-                                      >
-                                        <Trash2 /> 删除
-                                      </DropdownMenuItem>
-                                    </DropdownMenuContent>
-                                  </DropdownMenu>
-                                </div>
-                              )}
-
-                              <StreamSelectionCheck
-                                value={entry.id}
-                                aria-label={isSelected ? "取消选择这条记录" : "选择这条记录"}
-                                className={cn(
-                                  "select-check relative flex size-[18px] shrink-0 items-center justify-center rounded-full border transition-colors after:absolute after:-inset-2 after:content-['']",
-                                  isSelected
-                                    ? "border-brand bg-brand text-brand-foreground"
-                                    : "border-foreground/25 text-transparent hover:border-foreground/50",
-                                )}
-                              >
-                                <Check size={10} aria-hidden="true" />
-                              </StreamSelectionCheck>
-                            </div>
-                          )}
-                        </div>
-
-                        {isEditing ? (
-                          <div>
-                            <Textarea
-                              value={editText}
-                              rows={3}
-                              autoFocus
-                              submitShortcut="mod+enter"
-                              onSubmit={() => {
-                                if (editText.trim() && !update.isPending) {
-                                  update.mutate({ id: entry.id, content: editText.trim() });
-                                }
-                              }}
-                              className="min-h-24 resize-y bg-white"
-                              onChange={(event) => setEditText(event.target.value)}
-                              onKeyDown={(event) => {
-                                if (event.key === "Escape") setEditingId(null);
-                              }}
-                            />
-                            <div className="mt-2 flex justify-end gap-2">
-                              <Button variant="ghost" size="sm" onClick={() => setEditingId(null)}>
-                                取消
-                              </Button>
-                              <Button
-                                variant="brand"
-                                size="sm"
-                                disabled={!editText.trim() || update.isPending}
-                                onClick={() =>
-                                  update.mutate({ id: entry.id, content: editText.trim() })
-                                }
-                              >
-                                保存
-                              </Button>
-                            </div>
-                          </div>
-                        ) : (
-                          <EntryBody entry={entry} />
-                        )}
-
-                        {entry.reply_count > 0 && !isEditing && (
-                          <button
-                            type="button"
-                            onClick={() => navigate(`/stream/${encodeURIComponent(entry.id)}`)}
-                            className="mt-2.5 inline-flex items-center gap-1 text-[11px] text-muted-foreground transition-colors hover:text-heading"
-                          >
-                            <MessageSquare size={11} />
-                            <span className="tabular-nums">{entry.reply_count} 条回复</span>
-                            <ChevronRight size={11} />
-                          </button>
-                        )}
-                      </article>
+                        {option.label}
+                      </button>
                     );
                   })}
                 </div>
-              </section>
-            ))}
+                <div className="border-t border-border pt-2">
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    className="w-full justify-start"
+                    onClick={() => {
+                      setFilterOpen(false);
+                      setTagManageOpen(true);
+                    }}
+                  >
+                    <Tag size={13} /> 管理标签
+                  </Button>
+                </div>
+              </PopoverContent>
+            </Popover>
           </div>
-        </div>
-      </div>
 
-      <div className="floating-composer-wrap px-3 sm:px-4">
-        <div className="single-col space-y-2">
-          <StreamSelectionToolbar className="pointer-events-auto flex justify-center">
-            <div className="floating-island flex animate-rise items-center gap-2 rounded-full py-1.5 pr-1.5 pl-3.5">
-              <span
-                role="status"
-                aria-live="polite"
-                className="text-xs font-medium text-heading tabular-nums"
-              >
-                已选 {selectedIds.length} 条
-              </span>
-              <StreamSelectionSelectAll className="inline-flex h-7 items-center rounded-full px-2 text-xs text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground">
-                全选
-              </StreamSelectionSelectAll>
-              <StreamSelectionClear className="inline-flex h-7 items-center rounded-full px-2 text-xs text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground">
-                清空
-              </StreamSelectionClear>
-              <Button
-                variant="brand"
-                size="sm"
-                onClick={() =>
-                  queueHandoff(
-                    entries
-                      .filter((entry) => selectedSet.has(entry.id))
-                      .map((entry) => ({
-                        id: entry.id,
-                        kind: "stream" as const,
-                        preview: firstLine(entry.content.trim() || "图片记录", 90),
-                      })),
-                  )
-                }
-              >
-                <Sparkles size={12} /> 和拾光聊聊
-              </Button>
-            </div>
-          </StreamSelectionToolbar>
-
-          <div className="floating-island pointer-events-auto rounded-[26px] p-1.5">
-            {image && (
-              <div className="relative mt-1 mb-2 inline-block">
-                <img
-                  src={image.url}
-                  alt="待记录的图片"
-                  className="max-h-32 rounded-xl border border-glass-border object-cover"
-                />
-                <Button
+          {/* Row 2: single scrollable horizontal pill strip */}
+          <nav
+            aria-label="拾光分类"
+            className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-0.5"
+          >
+            <button
+              type="button"
+              aria-pressed={pill.kind === "all"}
+              onClick={() => setPill({ kind: "all" })}
+              className={cn(
+                "h-8 shrink-0 rounded-full px-3.5 text-xs whitespace-nowrap transition-colors",
+                pill.kind === "all"
+                  ? "bg-primary font-medium text-primary-foreground"
+                  : "border border-glass-border bg-white/60 text-muted-foreground hover:bg-white/90 hover:text-heading",
+              )}
+            >
+              全部
+            </button>
+            <button
+              type="button"
+              aria-pressed={pill.kind === "pinned"}
+              onClick={() => setPill({ kind: "pinned" })}
+              className={cn(
+                "h-8 shrink-0 rounded-full px-3.5 text-xs whitespace-nowrap transition-colors",
+                pill.kind === "pinned"
+                  ? "bg-primary font-medium text-primary-foreground"
+                  : "border border-glass-border bg-white/60 text-muted-foreground hover:bg-white/90 hover:text-heading",
+              )}
+            >
+              置顶
+            </button>
+            <button
+              type="button"
+              aria-pressed={pill.kind === "threads"}
+              onClick={() => setPill({ kind: "threads" })}
+              className={cn(
+                "h-8 shrink-0 rounded-full px-3.5 text-xs whitespace-nowrap transition-colors",
+                pill.kind === "threads"
+                  ? "bg-primary font-medium text-primary-foreground"
+                  : "border border-glass-border bg-white/60 text-muted-foreground hover:bg-white/90 hover:text-heading",
+              )}
+            >
+              线索
+            </button>
+            {tags.map((tag) => {
+              const active = pill.kind === "tag" && pill.name === tag.name;
+              return (
+                <button
+                  key={tag.id}
                   type="button"
-                  variant="secondary"
-                  size="icon-xs"
-                  aria-label="移除图片"
-                  className="absolute -top-2 -right-2 rounded-full"
-                  onClick={() => setImage(null)}
+                  aria-pressed={active}
+                  onClick={() => setPill({ kind: "tag", name: tag.name })}
+                  className={cn(
+                    "h-8 shrink-0 rounded-full px-3.5 text-xs whitespace-nowrap transition-colors",
+                    active
+                      ? "bg-primary font-medium text-primary-foreground"
+                      : "border border-glass-border bg-white/60 text-muted-foreground hover:bg-white/90 hover:text-heading",
+                  )}
                 >
-                  <X size={12} />
-                </Button>
-              </div>
-            )}
-            <div className="flex items-end gap-2">
-              <input
-                ref={fileRef}
-                type="file"
-                accept="image/png,image/jpeg,image/webp,image/gif"
-                className="hidden"
-                onChange={(event) => void upload(event.target.files?.[0])}
-              />
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label="添加图片"
-                disabled={uploading}
-                onClick={() => fileRef.current?.click()}
-                className="mb-0.5 shrink-0 rounded-full"
-              >
-                {uploading ? <Loader2 size={15} className="animate-spin" /> : <ImagePlus size={15} />}
-              </Button>
-              <Textarea
-                ref={inputRef}
-                value={text}
-                rows={1}
-                autoResize
-                submitShortcut="mod+enter"
-                onSubmit={submitCapture}
-                placeholder="此刻在想什么？"
-                className="max-h-36 min-h-8 flex-1 resize-none border-0 bg-transparent px-0 py-1.5 text-[14px] leading-5 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
-                onChange={(event) => setText(event.target.value)}
-              />
-              <Button
-                type="button"
-                size="sm"
-                disabled={!canCapture}
-                onClick={submitCapture}
-                className="mb-0.5 shrink-0 gap-1"
-              >
-                {capture.isPending ? <Spinner /> : <Check size={13} />} 记下
-              </Button>
+                  #{tag.name}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Active date / attachment kind chips */}
+          {hasFilters && pill.kind !== "threads" && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {selectedDate && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedDate(null)}
+                  className="glass-panel-strong inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-xs text-heading"
+                >
+                  <span>{dayHeaderWithDate(selectedDate)}</span>
+                  <X size={11} className="text-muted-foreground" />
+                </button>
+              )}
+              {kindFilter !== "all" && (
+                <button
+                  type="button"
+                  onClick={() => setKindFilter("all")}
+                  className="glass-panel-strong inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-xs text-heading"
+                >
+                  <span>{KIND_LABEL[kindFilter]}</span>
+                  <X size={11} className="text-muted-foreground" />
+                </button>
+              )}
             </div>
-          </div>
+          )}
+        </div>
+      </header>
+
+      {/* Main scrollable timeline or threads list */}
+      <div
+        ref={scrollRef}
+        className="scroll-pad-island min-h-0 flex-1 overflow-y-auto px-3 pt-1 sm:px-4"
+      >
+        <div className={cn("single-col", groups.length >= 3 && pill.kind !== "threads" && "lg:pr-12")}>
+          {pill.kind === "threads" ? (
+            <ThreadsListView
+              threads={threads}
+              query={deferredSearch}
+              loading={threadsQuery.isPending}
+              onOpenThread={(id) => navigate(`/stream/threads/${encodeURIComponent(id)}`)}
+            />
+          ) : (
+            <>
+              {feed.isPending && orderedEntries.length === 0 && (
+                <div className="flex justify-center py-16">
+                  <Spinner className="text-muted-foreground/50" />
+                </div>
+              )}
+
+              {!feed.isPending && orderedEntries.length === 0 && (
+                <p className="py-20 text-center text-sm text-muted-foreground">
+                  {deferredSearch || selectedDate || kindFilter !== "all" || pill.kind !== "all"
+                    ? "没有匹配记录"
+                    : "暂无记录"}
+                </p>
+              )}
+
+              <div>
+                {groups.map((group, groupIdx) => {
+                  const isLastGroup = groupIdx === groups.length - 1;
+                  return (
+                    <section key={group.key} data-stream-day={group.key}>
+                      <div className="relative flex items-center gap-2.5 px-1 pt-2 pb-1.5">
+                        {groupIdx > 0 && (
+                          <span
+                            aria-hidden="true"
+                            className="absolute inset-y-0 left-[5.25px] w-[1.5px] bg-warm/30"
+                          />
+                        )}
+                        <span
+                          className={cn(
+                            "shrink-0 text-xs font-medium text-muted-foreground",
+                            groupIdx > 0 && "pl-4",
+                          )}
+                        >
+                          {group.label}
+                        </span>
+                        <span className="h-px flex-1 bg-border-strong/60" aria-hidden="true" />
+                      </div>
+                      <div>
+                        {group.items.map((entry, idx) => {
+                          const offlineItem = offlineMap.get(entry.id);
+                          const isLastInFeed = isLastGroup && idx === group.items.length - 1;
+                          return (
+                            <MomentCard
+                              key={entry.id}
+                              entry={entry}
+                              isLastInFeed={isLastInFeed}
+                              isSelected={selectedSet.has(entry.id)}
+                              isOffline={Boolean(offlineItem)}
+                              offlineError={offlineItem?.error}
+                              onOpenDetail={(target) => setDetailEntry(target)}
+                              onOpenThread={(id) =>
+                                navigate(`/stream/threads/${encodeURIComponent(id)}`)
+                              }
+                              onTagClick={(name) => setPill({ kind: "tag", name })}
+                              onHandoff={(target) =>
+                                queueHandoff([
+                                  {
+                                    id: target.id,
+                                    kind: "stream",
+                                    preview: firstLine(entryPreviewText(target), 90),
+                                  },
+                                ])
+                              }
+                              onShare={(target) => setShareTarget({ entry: target })}
+                              onTogglePin={(target) => togglePin.mutate(target)}
+                              onRequestSelect={(id) =>
+                                setSelectedIds((current) =>
+                                  current.includes(id) ? current : [...current, id],
+                                )
+                              }
+                              onDelete={(target) => setDeleteTarget(target)}
+                              onRetryOffline={offlineItem ? () => void triggerFlush() : undefined}
+                              onDiscardOffline={
+                                offlineItem
+                                  ? () => void removeOfflineCapture(offlineItem.client_event_id)
+                                  : undefined
+                              }
+                            />
+                          );
+                        })}
+                      </div>
+                    </section>
+                  );
+                })}
+              </div>
+
+              {feed.hasNextPage && (
+                <div className="flex justify-center py-4">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={feed.isFetchingNextPage}
+                    onClick={() => void feed.fetchNextPage()}
+                  >
+                    {feed.isFetchingNextPage ? <Spinner className="size-3.5" /> : null}
+                    加载更早记录
+                  </Button>
+                </div>
+              )}
+            </>
+          )}
         </div>
       </div>
 
-      {rootId && (
+      {pill.kind !== "threads" && (
+        <DateJumpRail dayKeys={groups.map((g) => g.key)} scrollRef={scrollRef} />
+      )}
+
+      {/* Multi-select batch handoff bar */}
+      <StreamSelectionToolbar className="pointer-events-none absolute inset-x-3 bottom-[calc(var(--composer-bottom)+0.25rem)] z-20 flex justify-center sm:inset-x-4">
+        <div className="floating-island pointer-events-auto flex animate-rise items-center gap-2 rounded-full py-1.5 pr-1.5 pl-4">
+          <span
+            role="status"
+            aria-live="polite"
+            className="text-xs font-medium text-heading tabular-nums"
+          >
+            已选 {selectedIds.length} 条
+          </span>
+          <StreamSelectionSelectAll className="inline-flex h-7 items-center rounded-full px-2 text-xs text-muted-foreground transition-colors hover:bg-secondary hover:text-heading">
+            全选
+          </StreamSelectionSelectAll>
+          <StreamSelectionClear className="inline-flex h-7 items-center rounded-full px-2 text-xs text-muted-foreground transition-colors hover:bg-secondary hover:text-heading">
+            清空
+          </StreamSelectionClear>
+          <Button
+            variant="default"
+            size="sm"
+            onClick={() =>
+              queueHandoff(
+                serverEntries
+                  .filter((entry) => selectedSet.has(entry.id))
+                  .map((entry) => ({
+                    id: entry.id,
+                    kind: "stream" as const,
+                    preview: firstLine(entryPreviewText(entry), 90),
+                  })),
+              )
+            }
+          >
+            <Sparkles size={12} /> 和拾光聊聊
+          </Button>
+        </div>
+      </StreamSelectionToolbar>
+
+      {/* Single clean bottom-right ＋ FAB */}
+      {selectedIds.length === 0 && (
+        <div className="pointer-events-none absolute right-4 bottom-[calc(var(--composer-bottom)+0.25rem)] z-20">
+          <button
+            type="button"
+            aria-label="记下一刻"
+            title="记下一刻 (N)"
+            onClick={() => openNewMoment()}
+            className="pointer-events-auto flex size-12 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-float transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+          >
+            <Plus size={20} />
+          </button>
+        </div>
+      )}
+
+      <NewMomentSheet
+        open={newSheetOpen}
+        onClose={() => {
+          setNewSheetOpen(false);
+          setNewSheetThreadId(undefined);
+          setNewSheetFiles(undefined);
+          setNewSheetContent(undefined);
+          setNewSheetLinks(undefined);
+        }}
+        availableTags={tags}
+        threads={threads}
+        defaultThreadId={newSheetThreadId}
+        initialFiles={newSheetFiles}
+        initialContent={newSheetContent}
+        initialLinks={newSheetLinks}
+        onQueuedOffline={() => void reloadOffline()}
+      />
+
+      <MomentDetailSheet
+        entry={detailEntry}
+        availableTags={tags}
+        threads={threads}
+        onClose={() => {
+          setDetailEntry(null);
+          if (routeRootId && !legacyThreadId) navigate("/stream", { replace: true });
+        }}
+        onHandoff={(entry) =>
+          queueHandoff([
+            {
+              id: entry.id,
+              kind: "stream",
+              preview: firstLine(entryPreviewText(entry), 90),
+            },
+          ])
+        }
+        onShare={(entry) => setShareTarget({ entry })}
+        onOpenThread={(id) => navigate(`/stream/threads/${encodeURIComponent(id)}`)}
+        onDeleted={(id) => {
+          setSelectedIds((current) => current.filter((item) => item !== id));
+        }}
+      />
+
+      {activeThreadId && (
         <ThreadDrawer
-          rootId={rootId}
-          onClose={() => navigate("/stream")}
-          onHandoff={(entry) =>
+          threadId={activeThreadId}
+          onClose={() => {
+            setLegacyThreadId(null);
+            navigate("/stream");
+          }}
+          onAppend={(id) => openNewMoment(id)}
+          onHandoffThread={(id, title) =>
             queueHandoff([
               {
-                id: entry.id,
-                kind: "stream",
-                preview: firstLine(entry.content.trim() || "图片记录", 90),
+                id,
+                kind: "stream_thread",
+                preview: firstLine(title, 90),
               },
             ])
           }
+          onShareThread={(detail) => setShareTarget({ thread: detail })}
+          onOpenMoment={(entry) => setDetailEntry(entry)}
         />
       )}
+
+      <ShareMomentModal
+        open={shareTarget !== null}
+        entry={shareTarget?.entry ?? null}
+        thread={shareTarget?.thread ?? null}
+        onClose={() => setShareTarget(null)}
+      />
+
+      <TagManageDialog
+        open={tagManageOpen}
+        tags={tags}
+        onClose={() => setTagManageOpen(false)}
+        onTagDeleted={(name) => {
+          if (pill.kind === "tag" && pill.name === name) setPill({ kind: "all" });
+        }}
+        onTagRenamed={(from, to) => {
+          if (pill.kind === "tag" && pill.name === from) setPill({ kind: "tag", name: to });
+        }}
+      />
 
       <ConfirmDialog
         open={deleteTarget !== null}
         onClose={() => setDeleteTarget(null)}
         title="删除这条记录？"
-        description="记录与全部回复会从拾光移除，已带入对话的内容不受影响。"
+        description="已带入对话的内容不受影响。"
         confirmLabel="确认删除"
         pending={remove.isPending}
         onConfirm={() => {

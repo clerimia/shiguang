@@ -110,6 +110,13 @@ export const RealtimeProvider = ({ children }: { children: ReactNode }) => {
         void queryClient.invalidateQueries({ queryKey: ["settings", "overview"] });
         return;
       }
+      if (frame.type === "stream.updated") {
+        void queryClient.invalidateQueries({ queryKey: ["stream"] });
+        void queryClient.invalidateQueries({ queryKey: ["stream-threads"] });
+        void queryClient.invalidateQueries({ queryKey: ["stream-tags"] });
+        void queryClient.invalidateQueries({ queryKey: ["stream-thread"] });
+        return;
+      }
       if (frame.type === "dreaming.completed") {
         void queryClient.invalidateQueries({ queryKey: ["memories"] });
         void queryClient.invalidateQueries({ queryKey: ["memory"] });

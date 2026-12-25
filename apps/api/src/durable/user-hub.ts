@@ -99,10 +99,17 @@ import {
   type SettingsOverview,
   type SettingsUsage,
   type SkillItem,
+  type StreamAttachmentInput,
+  type StreamCaptureRequest,
+  type StreamCaptureRotateResponse,
+  type StreamCaptureSettings,
   type StreamEntry,
   type StreamListQuery,
   type StreamListResponse,
+  type StreamTag,
   type StreamThread,
+  type StreamThreadDetail,
+  type StreamThreadSummary,
   type Task,
   type TaskDetail,
   type TaskEffort,
@@ -153,13 +160,17 @@ import {
   type FeishuWebhookEnvelope,
 } from "../services/feishu";
 import { callMcpTool, listMcpTools, testMcpServer } from "../services/mcp";
-import { IMAGE_KEY_PATTERN, IMPORT_KEY_PATTERN } from "../services/media";
+import { IMPORT_KEY_PATTERN, isValidStreamMediaKey } from "../services/media";
 import { sendWebPush, vapidConfig } from "../services/push";
 import {
+  disableStreamCaptureToken,
+  getStreamCaptureSettings,
   readDailyTokenBudget,
   resolveFeishuConfig,
   resolveRuntimeModel,
   resolveSearchConfig,
+  rotateStreamCaptureToken,
+  verifyStreamCaptureToken,
 } from "../services/runtime-config";
 import { fetchPageText, searchWeb, tavilySearch } from "../services/web";
 import { publishArtifact } from "./artifact-publication";
@@ -277,11 +288,22 @@ import {
 import {
   createStreamEntry as createStreamRow,
   createStreamReply as createStreamReplyRow,
+  createStreamTag as createStreamTagRow,
+  createStreamThread as createStreamThreadRow,
   deleteStreamEntry as deleteStreamRow,
+  deleteStreamTag as deleteStreamTagRow,
+  deleteStreamThread as deleteStreamThreadRow,
+  formatAttachmentSummary,
   getStreamHandoffBundle,
   getStreamThread,
+  getStreamThreadDetail as getStreamThreadDetailRow,
   listStreamEntries as listStreamRows,
+  listStreamTags as listStreamTagRows,
+  listStreamThreads as listStreamThreadRows,
+  renameStreamThread as renameStreamThreadRow,
+  updateStreamAttachmentPreview,
   updateStreamEntry as updateStreamRow,
+  updateStreamTag as updateStreamTagRow,
   type StreamHandoffBundleItem,
 } from "./repos/stream";
 import {
@@ -368,16 +390,43 @@ const channelRootMeta = (channel: Channel) =>
 const formatStreamHandoff = (bundles: StreamHandoffBundleItem[]): string =>
   bundles
     .map((bundle, index) => {
-      const replies = bundle.replies
-        .map((reply) => `  - ${reply.created_at} ${reply.content}`)
-        .join("\n");
+      const formatEntryLine = (entry: StreamEntry) => {
+        const tagPart = entry.tags.length > 0 ? ` [${entry.tags.map((t) => `#${t}`).join(" ")}]` : "";
+        const attachPart =
+          entry.attachments.length > 0
+            ? ` ${entry.attachments.map(formatAttachmentSummary).join(" ")}`
+            : "";
+        return `  - ${entry.happened_at}${tagPart} ${entry.content}${attachPart}`.trimEnd();
+      };
+      const replies = bundle.replies.map(formatEntryLine).join("\n");
       const neighbors = bundle.neighbors
-        .map((neighbor) => `  - ${neighbor.created_at} ${neighbor.content}`)
+        .map((neighbor) => {
+          const tagPart =
+            neighbor.tags.length > 0 ? ` [${neighbor.tags.map((t) => `#${t}`).join(" ")}]` : "";
+          const attachPart =
+            neighbor.attachment_summaries.length > 0
+              ? ` ${neighbor.attachment_summaries.join(" ")}`
+              : "";
+          return `  - ${neighbor.happened_at}${tagPart} ${neighbor.content}${attachPart}`.trimEnd();
+        })
         .join("\n");
+      const heading = bundle.thread_title
+        ? `【拾光线索 ${index + 1} · ${bundle.thread_title} · ${bundle.root.happened_at}】`
+        : `【拾光记录 ${index + 1} · ${bundle.root.happened_at}】`;
+      const rootTags =
+        bundle.root.tags.length > 0
+          ? `  标签：${bundle.root.tags.map((t) => `#${t}`).join(" ")}`
+          : "";
+      const rootAttach =
+        bundle.root.attachments.length > 0
+          ? `  附件：${bundle.root.attachments.map(formatAttachmentSummary).join("；")}`
+          : "";
       return [
-        `【拾光线索 ${index + 1} · ${bundle.root.created_at}】`,
+        heading,
         bundle.root.content,
-        replies ? `  线程追记：\n${replies}` : "",
+        rootTags,
+        rootAttach,
+        replies ? `  线索后续：\n${replies}` : "",
         neighbors ? `  前后邻近片段：\n${neighbors}` : "",
       ]
         .filter(Boolean)
@@ -946,10 +995,28 @@ export class UserHub extends DurableObject<Env> {
   /* Stream (拾光 — pure SQLite write, zero AI trigger)                */
   /* ---------------------------------------------------------------- */
 
+  private validateStreamAttachments(
+    imageR2Key?: string,
+    attachments?: StreamAttachmentInput[],
+  ): void {
+    if (imageR2Key && !isValidStreamMediaKey(imageR2Key)) {
+      throw badRequest("图片引用不合法");
+    }
+    for (const att of attachments ?? []) {
+      if (att.kind !== "link" && !isValidStreamMediaKey(att.r2_key)) {
+        throw badRequest("附件引用不合法");
+      }
+    }
+  }
+
   async listStream(query: StreamListQuery): Promise<StreamListResponse> {
     await this.ready;
     return listStreamRows(this.db, {
       ...(query.q ? { q: query.q } : {}),
+      ...(query.tag ? { tag: query.tag } : {}),
+      ...(query.thread_id ? { thread_id: query.thread_id } : {}),
+      ...(query.pinned !== undefined ? { pinned: query.pinned } : {}),
+      ...(query.kind ? { kind: query.kind } : {}),
       ...(query.from ? { from: query.from } : {}),
       ...(query.to ? { to: query.to } : {}),
       ...(query.cursor ? { cursor: query.cursor } : {}),
@@ -958,18 +1025,73 @@ export class UserHub extends DurableObject<Env> {
     });
   }
 
-  async createStream(input: CreateStreamEntryRequest): Promise<StreamEntry> {
+  async createStreamWithLinks(input: CreateStreamEntryRequest): Promise<{
+    entry: StreamEntry;
+    linksToEnrich: Array<{ id: string; url: string }>;
+    deduplicated: boolean;
+  }> {
     await this.ready;
-    if (input.image_r2_key && !IMAGE_KEY_PATTERN.test(input.image_r2_key)) {
-      throw badRequest("图片引用不合法");
-    }
+    this.validateStreamAttachments(input.image_r2_key, input.attachments);
     const content = input.content?.trim() ?? "";
-    if (!content && !input.image_r2_key) throw badRequest("内容或图片不能为空");
-    return createStreamRow(
+    if (!content && !input.image_r2_key && !(input.attachments && input.attachments.length > 0)) {
+      throw badRequest("内容或附件不能为空");
+    }
+    const created = await createStreamRow(
       this.db,
-      { content, ...(input.image_r2_key ? { imageR2Key: input.image_r2_key } : {}) },
+      {
+        content,
+        ...(input.image_r2_key ? { imageR2Key: input.image_r2_key } : {}),
+        ...(input.attachments ? { attachments: input.attachments } : {}),
+        ...(input.tags ? { tags: input.tags } : {}),
+        ...(input.happened_at ? { happenedAt: input.happened_at } : {}),
+        ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+        ...(input.thread_id ? { threadId: input.thread_id } : {}),
+        ...(input.thread_title ? { threadTitle: input.thread_title } : {}),
+        ...(input.client_event_id ? { clientEventId: input.client_event_id } : {}),
+      },
       this.now(),
     );
+    if (!created.deduplicated) {
+      await this.broadcast({ type: "stream.updated" });
+    }
+    return created;
+  }
+
+  async createStream(input: CreateStreamEntryRequest): Promise<StreamEntry> {
+    const { entry } = await this.createStreamWithLinks(input);
+    return entry;
+  }
+
+  async captureStream(input: StreamCaptureRequest): Promise<{
+    id: string;
+    created: boolean;
+    linksToEnrich: Array<{ id: string; url: string }>;
+  }> {
+    await this.ready;
+    const attachments: StreamAttachmentInput[] = input.url
+      ? [{ kind: "link", url: input.url }]
+      : [];
+    const created = await createStreamRow(
+      this.db,
+      {
+        content: input.content?.trim() ?? "",
+        ...(attachments.length > 0 ? { attachments } : {}),
+        ...(input.tags ? { tags: input.tags } : {}),
+        ...(input.thread_title ? { threadTitle: input.thread_title } : {}),
+        ...(input.happened_at ? { happenedAt: input.happened_at } : {}),
+        ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+        ...(input.client_event_id ? { clientEventId: input.client_event_id } : {}),
+      },
+      this.now(),
+    );
+    if (!created.deduplicated) {
+      await this.broadcast({ type: "stream.updated" });
+    }
+    return {
+      id: created.entry.id,
+      created: !created.deduplicated,
+      linksToEnrich: created.linksToEnrich,
+    };
   }
 
   async getStreamThread(rootId: string): Promise<StreamThread | null> {
@@ -979,31 +1101,159 @@ export class UserHub extends DurableObject<Env> {
 
   async createStreamReply(rootId: string, input: CreateStreamEntryRequest): Promise<StreamEntry> {
     await this.ready;
-    if (input.image_r2_key && !IMAGE_KEY_PATTERN.test(input.image_r2_key)) {
-      throw badRequest("图片引用不合法");
-    }
+    this.validateStreamAttachments(input.image_r2_key, input.attachments);
     const content = input.content?.trim() ?? "";
-    if (!content && !input.image_r2_key) throw badRequest("内容或图片不能为空");
-    const reply = await createStreamReplyRow(
+    if (!content && !input.image_r2_key && !(input.attachments && input.attachments.length > 0)) {
+      throw badRequest("内容或附件不能为空");
+    }
+    const created = await createStreamReplyRow(
       this.db,
       rootId,
-      { content, ...(input.image_r2_key ? { imageR2Key: input.image_r2_key } : {}) },
+      {
+        content,
+        ...(input.image_r2_key ? { imageR2Key: input.image_r2_key } : {}),
+        ...(input.attachments ? { attachments: input.attachments } : {}),
+        ...(input.tags ? { tags: input.tags } : {}),
+        ...(input.happened_at ? { happenedAt: input.happened_at } : {}),
+        ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+        ...(input.client_event_id ? { clientEventId: input.client_event_id } : {}),
+      },
       this.now(),
     );
-    if (!reply) throw notFound("记录不存在");
-    return reply;
+    if (!created) throw notFound("记录不存在");
+    await this.broadcast({ type: "stream.updated" });
+    return created.entry;
+  }
+
+  async updateStreamWithLinks(
+    id: string,
+    input: UpdateStreamEntryRequest,
+  ): Promise<{ entry: StreamEntry; linksToEnrich: Array<{ id: string; url: string }> }> {
+    await this.ready;
+    this.validateStreamAttachments(undefined, input.attachments);
+    const result = await updateStreamRow(
+      this.db,
+      id,
+      {
+        ...(input.content !== undefined ? { content: input.content.trim() } : {}),
+        ...(input.happened_at !== undefined ? { happenedAt: input.happened_at } : {}),
+        ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+        ...(input.thread_id !== undefined ? { threadId: input.thread_id } : {}),
+        ...(input.tags !== undefined ? { tags: input.tags } : {}),
+        ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
+      },
+      this.now(),
+    );
+    if (!result) throw notFound("记录不存在或已删除");
+    await this.broadcast({ type: "stream.updated" });
+    return result;
   }
 
   async updateStream(id: string, input: UpdateStreamEntryRequest): Promise<StreamEntry> {
-    await this.ready;
-    const entry = await updateStreamRow(this.db, id, input.content.trim(), this.now());
-    if (!entry) throw notFound("记录不存在或已删除");
+    const { entry } = await this.updateStreamWithLinks(id, input);
     return entry;
   }
 
   async deleteStream(id: string): Promise<boolean> {
     await this.ready;
-    return deleteStreamRow(this.db, id, this.now());
+    const ok = await deleteStreamRow(this.db, id, this.now());
+    if (ok) await this.broadcast({ type: "stream.updated" });
+    return ok;
+  }
+
+  async applyStreamLinkPreview(
+    attachmentId: string,
+    preview: { title: string | null; domain: string | null },
+  ): Promise<boolean> {
+    await this.ready;
+    const res = await updateStreamAttachmentPreview(this.db, attachmentId, preview);
+    if (res.updated) {
+      await this.broadcast({ type: "stream.updated" });
+    }
+    return res.updated;
+  }
+
+  /* Stream Threads */
+  async listStreamThreads(): Promise<StreamThreadSummary[]> {
+    await this.ready;
+    return listStreamThreadRows(this.db);
+  }
+
+  async createStreamThread(title: string): Promise<StreamThreadSummary> {
+    await this.ready;
+    const thread = await createStreamThreadRow(this.db, title, this.now());
+    await this.broadcast({ type: "stream.updated" });
+    return thread;
+  }
+
+  async getStreamThreadDetail(threadId: string): Promise<StreamThreadDetail | null> {
+    await this.ready;
+    return getStreamThreadDetailRow(this.db, threadId);
+  }
+
+  async renameStreamThread(threadId: string, title: string): Promise<StreamThreadSummary | null> {
+    await this.ready;
+    const thread = await renameStreamThreadRow(this.db, threadId, title, this.now());
+    if (thread) await this.broadcast({ type: "stream.updated" });
+    return thread;
+  }
+
+  async deleteStreamThread(threadId: string): Promise<boolean> {
+    await this.ready;
+    const ok = await deleteStreamThreadRow(this.db, threadId, this.now());
+    if (ok) await this.broadcast({ type: "stream.updated" });
+    return ok;
+  }
+
+  /* Stream Tags */
+  async listStreamTags(): Promise<StreamTag[]> {
+    await this.ready;
+    return listStreamTagRows(this.db);
+  }
+
+  async createStreamTag(input: { name: string; color_token?: string | null }): Promise<StreamTag> {
+    await this.ready;
+    const tag = await createStreamTagRow(this.db, input, this.now());
+    await this.broadcast({ type: "stream.updated" });
+    return tag;
+  }
+
+  async updateStreamTag(
+    tagId: string,
+    input: { name?: string; color_token?: string | null },
+  ): Promise<StreamTag | null> {
+    await this.ready;
+    const tag = await updateStreamTagRow(this.db, tagId, input);
+    if (tag) await this.broadcast({ type: "stream.updated" });
+    return tag;
+  }
+
+  async deleteStreamTag(tagId: string): Promise<boolean> {
+    await this.ready;
+    const ok = await deleteStreamTagRow(this.db, tagId);
+    if (ok) await this.broadcast({ type: "stream.updated" });
+    return ok;
+  }
+
+  /* Stream Write-Only Capture Webhook Settings */
+  async getStreamCaptureSettings(): Promise<StreamCaptureSettings> {
+    await this.ready;
+    return getStreamCaptureSettings(this.db);
+  }
+
+  async rotateStreamCaptureToken(): Promise<StreamCaptureRotateResponse> {
+    await this.ready;
+    return rotateStreamCaptureToken(this.db, this.env, this.now());
+  }
+
+  async disableStreamCaptureToken(): Promise<StreamCaptureSettings> {
+    await this.ready;
+    return disableStreamCaptureToken(this.db, this.now());
+  }
+
+  async verifyStreamCaptureToken(candidate: string | undefined): Promise<boolean> {
+    await this.ready;
+    return verifyStreamCaptureToken(this.db, this.env, candidate);
   }
 
   /* ---------------------------------------------------------------- */
@@ -1186,16 +1436,19 @@ export class UserHub extends DurableObject<Env> {
     await this.ready;
     const text = input.text?.trim() ?? "";
     const streamIds = input.handoff_stream_ids ?? [];
+    const threadIds = input.handoff_thread_ids ?? [];
     const artifactIds = input.artifact_ids ?? [];
     const channel: Channel = input.channel ?? "web";
-    if (!text && streamIds.length === 0 && artifactIds.length === 0) {
+    if (!text && streamIds.length === 0 && threadIds.length === 0 && artifactIds.length === 0) {
       throw new ApiError(400, "EMPTY_MESSAGE", "消息不能为空");
     }
 
     const now = this.now();
     const requestId = `chat:${channel}:${input.client_event_id ?? newId("client")}`;
     const streamBundles =
-      streamIds.length > 0 ? await getStreamHandoffBundle(this.db, streamIds) : [];
+      streamIds.length > 0 || threadIds.length > 0
+        ? await getStreamHandoffBundle(this.db, streamIds, threadIds)
+        : [];
     const artifactDetails = (
       await Promise.all(artifactIds.map((id) => getArtifactDetail(this.db, id)))
     ).filter((d): d is ArtifactDetail => Boolean(d));
@@ -1204,9 +1457,11 @@ export class UserHub extends DurableObject<Env> {
     const userMessageId = newId("msg");
     const display =
       text ||
-      (streamIds.length > 0
-        ? `想和你聊聊这 ${streamIds.length} 条拾光记录。`
-        : `请结合这 ${artifactIds.length} 份产出物继续。`);
+      (threadIds.length > 0
+        ? `想和你聊聊这 ${threadIds.length} 条拾光线索。`
+        : streamIds.length > 0
+          ? `想和你聊聊这 ${streamIds.length} 条拾光记录。`
+          : `请结合这 ${artifactIds.length} 份产出物继续。`);
 
     const contextBlocks: string[] = [display];
     if (streamBundles.length > 0) {
@@ -1220,9 +1475,10 @@ export class UserHub extends DurableObject<Env> {
       );
     }
     const modelContent = contextBlocks.join("\n\n");
-    const triggerType = streamIds.length > 0 ? "stream_handoff" : "user_message";
+    const hasStreamRef = streamIds.length > 0 || threadIds.length > 0;
+    const triggerType = hasStreamRef ? "stream_handoff" : "user_message";
     const triggerSource =
-      channel === "feishu" ? "feishu_dm" : streamIds.length > 0 ? "handoff" : "chat";
+      channel === "feishu" ? "feishu_dm" : hasStreamRef ? "handoff" : "chat";
 
     const inputData: ShiguangUserInputData = {
       message_id: userMessageId,

@@ -528,10 +528,25 @@ const CHANNEL_ROOT_MAX_ARTIFACT_TEXT = 3000;
 const formatStreamEntries = (entries: StreamEntry[]): string => {
   if (entries.length === 0) return "没有找到相关记录。";
   return entries
-    .map(
-      (entry) =>
-        `- ${entry.created_at}${entry.reply_count ? `（${entry.reply_count} 条回复）` : ""}\n  ${truncate(entry.content, 400)}`,
-    )
+    .map((entry) => {
+      const metaParts: string[] = [];
+      if (entry.thread_title) metaParts.push(`线索：${entry.thread_title}`);
+      if (entry.tags.length > 0) metaParts.push(entry.tags.map((t) => `#${t}`).join(" "));
+      if (entry.reply_count > 0) metaParts.push(`${entry.reply_count} 条后续`);
+      const attachParts = entry.attachments.map((a) => {
+        if (a.kind === "link") return `[链接] ${a.title || a.domain || a.url || ""}`.trim();
+        if (a.kind === "audio") {
+          const sec = a.duration_ms !== null ? ` ${Math.max(1, Math.round(a.duration_ms / 1000))}s` : "";
+          return `[语音${sec}]`;
+        }
+        if (a.kind === "file") return `[文件] ${a.filename || a.mime_type || ""}`.trim();
+        return `[图片]`;
+      });
+      const header = `- ${entry.happened_at}${metaParts.length > 0 ? `（${metaParts.join(" · ")}）` : ""}`;
+      const body = truncate(entry.content, 400);
+      const attachLine = attachParts.length > 0 ? `\n  附件：${attachParts.join("；")}` : "";
+      return `${header}\n  ${body}${attachLine}`;
+    })
     .join("\n");
 };
 
