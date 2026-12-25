@@ -1,0 +1,203 @@
+import { Hono, type Context } from "hono";
+import {
+  botUpdateSchema,
+  capabilityTestSchema,
+  feishuConfigUpdateSchema,
+  machineNodeUpdateSchema,
+  machineRegisterSchema,
+  machinePatchSchema,
+  mcpServerCreateSchema,
+  mcpServerUpdateSchema,
+  modelConfigUpdateSchema,
+  modelDiscoverRequestSchema,
+  modelDiscoverResponseSchema,
+  modelProbeResponseSchema,
+  notificationPreferencesSchema,
+  ownerPreferencesUpdateSchema,
+  searchCapabilityUpdateSchema,
+  settingsOverviewSchema,
+  settingsUsageSchema,
+  skillUpdateSchema,
+} from "@shiguang/shared";
+import { z } from "zod";
+import { getHub } from "../../durable/user-hub";
+import { notFound } from "../../lib/errors";
+import { SOUL_PATH } from "../../durable/repos/memory";
+import type { AppEnv } from "../types";
+import { readJson } from "../validate";
+
+export const settingsRoutes = new Hono<AppEnv>().basePath("/api/settings");
+
+const generalUpdateSchema = z
+  .object({
+    owner_display_name: ownerPreferencesUpdateSchema.shape.display_name,
+    font_scale: ownerPreferencesUpdateSchema.shape.font_scale,
+    bot_name: botUpdateSchema.shape.name,
+    avatar_url: botUpdateSchema.shape.avatar_url,
+    focus_areas: botUpdateSchema.shape.focus_areas,
+    quiet_mode: botUpdateSchema.shape.quiet_mode,
+    briefing_time: botUpdateSchema.shape.briefing_time,
+    evening_briefing_time: botUpdateSchema.shape.evening_briefing_time,
+    timezone: botUpdateSchema.shape.timezone,
+    notifications: notificationPreferencesSchema.optional(),
+  })
+  .strict();
+
+const instructionsSaveSchema = z.object({
+  content_md: z.string().max(100_000),
+  expected_version: z.number().int().nonnegative(),
+});
+
+settingsRoutes.get("/overview", async (c) => {
+  return c.json(settingsOverviewSchema.parse(await getHub(c.env).getSettingsOverview()));
+});
+
+/* Group 2: Model & Usage */
+settingsRoutes.get("/model", async (c) => c.json(await getHub(c.env).getModelConfig()));
+settingsRoutes.put("/model", async (c) => {
+  const input = await readJson(c, modelConfigUpdateSchema);
+  return c.json(await getHub(c.env).saveModelConfig(input));
+});
+settingsRoutes.post("/model/test", async (c) => {
+  const raw = await c.req.text();
+  const input = raw.trim() ? modelConfigUpdateSchema.parse(JSON.parse(raw)) : {};
+  return c.json(await getHub(c.env).testModel(input));
+});
+settingsRoutes.post("/model/discover", async (c) => {
+  const raw = await c.req.text();
+  const input = raw.trim() ? modelDiscoverRequestSchema.parse(JSON.parse(raw)) : {};
+  return c.json(modelDiscoverResponseSchema.parse(await getHub(c.env).discoverModels(input)));
+});
+settingsRoutes.post("/model/probe", async (c) => {
+  return c.json(modelProbeResponseSchema.parse(await getHub(c.env).probeModel()));
+});
+settingsRoutes.get("/usage", async (c) => {
+  return c.json(settingsUsageSchema.parse(await getHub(c.env).settingsUsage()));
+});
+
+/* Group 3: Capabilities & Connectors */
+settingsRoutes.get("/capabilities", async (c) => c.json(await getHub(c.env).getCapabilitiesConfig()));
+settingsRoutes.put("/capabilities/search", async (c) => {
+  const input = await readJson(c, searchCapabilityUpdateSchema);
+  return c.json(await getHub(c.env).saveSearchCapability(input));
+});
+settingsRoutes.put("/capabilities/feishu", async (c) => {
+  const input = await readJson(c, feishuConfigUpdateSchema);
+  return c.json(await getHub(c.env).saveFeishuConfig(input));
+});
+settingsRoutes.get("/capabilities/mcp", async (c) => c.json({ items: await getHub(c.env).listMcpServers() }));
+settingsRoutes.post("/capabilities/mcp", async (c) => {
+  const input = await readJson(c, mcpServerCreateSchema);
+  return c.json(await getHub(c.env).createMcpServer(input), 201);
+});
+settingsRoutes.patch("/capabilities/mcp/:id", async (c) => {
+  const input = await readJson(c, mcpServerUpdateSchema);
+  const updated = await getHub(c.env).updateMcpServer(c.req.param("id"), input);
+  if (!updated) throw notFound("MCP 服务不存在");
+  return c.json(updated);
+});
+settingsRoutes.delete("/capabilities/mcp/:id", async (c) => {
+  const ok = await getHub(c.env).deleteMcpServer(c.req.param("id"));
+  return c.json({ ok });
+});
+settingsRoutes.get("/capabilities/skills", async (c) => c.json({ items: await getHub(c.env).listSkillItems() }));
+settingsRoutes.patch("/capabilities/skills/:id", async (c) => {
+  const input = await readJson(c, skillUpdateSchema);
+  const updated = await getHub(c.env).updateSkillEnabled(c.req.param("id"), input.enabled);
+  if (!updated) throw notFound("Skill 不存在");
+  return c.json(updated);
+});
+settingsRoutes.get("/capabilities/machines", async (c) => c.json({ items: await getHub(c.env).listMachineNodes() }));
+settingsRoutes.post("/capabilities/machines", async (c) => {
+  const input = await readJson(c, machineRegisterSchema);
+  return c.json(await getHub(c.env).registerMachine(input), 201);
+});
+settingsRoutes.post("/capabilities/machines/:id/pairing", async (c) =>
+  c.json(await getHub(c.env).pairExistingMachine(c.req.param("id"))),
+);
+settingsRoutes.patch("/capabilities/machines/:id", async (c) => {
+  const input = await readJson(c, machinePatchSchema);
+  return c.json(await getHub(c.env).patchMachineNode(c.req.param("id"), input));
+});
+settingsRoutes.delete("/capabilities/machines/:id", async (c) =>
+  c.json(await getHub(c.env).removeMachineNode(c.req.param("id"))),
+);
+settingsRoutes.post("/capabilities/machines/:id/rotate-token", async (c) =>
+  c.json(await getHub(c.env).rotateMachineTokenForNode(c.req.param("id"))),
+);
+settingsRoutes.get("/capabilities/machine", async (c) => c.json({ machine: await getHub(c.env).getMachineNode() }));
+settingsRoutes.patch("/capabilities/machine", async (c) => {
+  const input = await readJson(c, machineNodeUpdateSchema);
+  return c.json({ machine: await getHub(c.env).updateMachineNode(input) });
+});
+settingsRoutes.post("/capabilities/machine/rotate-token", async (c) => {
+  return c.json(await getHub(c.env).rotateMachineToken());
+});
+settingsRoutes.post("/capabilities/test", async (c) => {
+  const input = await readJson(c, capabilityTestSchema);
+  return c.json(await getHub(c.env).testCapability(input));
+});
+
+/* SOUL.md (personality & preferences) — /instructions kept as backward-compat alias */
+const handleGetSoul = async (c: Context<AppEnv>) => {
+  const file = await getHub(c.env).getSoulFile();
+  return c.json(file);
+};
+const handlePutSoul = async (c: Context<AppEnv>) => {
+  const body = await readJson(c, instructionsSaveSchema);
+  await getHub(c.env).getSoulFile();
+  const result = await getHub(c.env).saveMemory({
+    path: SOUL_PATH,
+    content_md: body.content_md,
+    expected_version: body.expected_version,
+  });
+  if (!result.ok) {
+    return c.json(
+      { error: { code: "VERSION_CONFLICT", message: "SOUL.md 已被更新" }, file: result.conflict },
+      409,
+    );
+  }
+  return c.json({ file: result.file });
+};
+settingsRoutes.get("/soul", handleGetSoul);
+settingsRoutes.put("/soul", handlePutSoul);
+settingsRoutes.get("/instructions", handleGetSoul);
+settingsRoutes.put("/instructions", handlePutSoul);
+
+/* Group 4: General */
+settingsRoutes.get("/general", async (c) => c.json(await getHub(c.env).getGeneralSettings()));
+settingsRoutes.put("/general", async (c) => {
+  const body = await readJson(c, generalUpdateSchema);
+  const hub = getHub(c.env);
+  if (body.owner_display_name !== undefined || body.font_scale !== undefined) {
+    await hub.saveOwnerPreferences({
+      ...(body.owner_display_name !== undefined ? { display_name: body.owner_display_name } : {}),
+      ...(body.font_scale !== undefined ? { font_scale: body.font_scale } : {}),
+    });
+  }
+  if (
+    body.bot_name !== undefined ||
+    body.avatar_url !== undefined ||
+    body.focus_areas !== undefined ||
+    body.quiet_mode !== undefined ||
+    body.briefing_time !== undefined ||
+    body.evening_briefing_time !== undefined ||
+    body.timezone !== undefined
+  ) {
+    await hub.saveBot({
+      ...(body.bot_name !== undefined ? { name: body.bot_name } : {}),
+      ...(body.avatar_url !== undefined ? { avatar_url: body.avatar_url } : {}),
+      ...(body.focus_areas !== undefined ? { focus_areas: body.focus_areas } : {}),
+      ...(body.quiet_mode !== undefined ? { quiet_mode: body.quiet_mode } : {}),
+      ...(body.briefing_time !== undefined ? { briefing_time: body.briefing_time } : {}),
+      ...(body.evening_briefing_time !== undefined
+        ? { evening_briefing_time: body.evening_briefing_time }
+        : {}),
+      ...(body.timezone !== undefined ? { timezone: body.timezone } : {}),
+    });
+  }
+  if (body.notifications !== undefined) {
+    await hub.updateNotificationPreferences(body.notifications);
+  }
+  return c.json(await hub.getGeneralSettings());
+});

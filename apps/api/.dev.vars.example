@@ -1,0 +1,33 @@
+# Copy to .dev.vars and fill in. Never commit .dev.vars.
+AUTH_MODE=passcode
+APP_PASSCODE=shiguang
+SESSION_SECRET=replace-with-32-random-bytes
+BOT_NAME=拾光
+TIMEZONE=Asia/Shanghai
+
+# Leave empty to run the deterministic mock model locally.
+ANTHROPIC_API_KEY=
+# Optional OpenAI-compatible gateway (e.g. DeepSeek, Kimi, GLM).
+LLM_PROVIDER=mock
+LLM_API_KEY=
+LLM_MODEL=
+LLM_BASE_URL=
+DAILY_TOKEN_BUDGET=
+
+# Optional web search (Tavily). Can also be configured encrypted in Settings.
+TAVILY_API_KEY=
+
+# Optional Feishu personal DM channel. Can also be configured encrypted in Settings.
+FEISHU_APP_ID=
+FEISHU_APP_SECRET=
+FEISHU_VERIFICATION_TOKEN=
+FEISHU_ENCRYPT_KEY=
+FEISHU_ALLOWED_OPEN_ID=
+
+# Optional initial personal VPS Machine token (can also be rotated in Settings).
+MACHINE_TOKEN=
+
+# Optional Web Push (VAPID). P-256 uncompressed public key and private scalar (base64url).
+VAPID_PUBLIC_KEY=
+VAPID_PRIVATE_KEY=
+VAPID_SUBJECT=

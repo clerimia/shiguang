@@ -1,0 +1,28 @@
+[Unit]
+Description=ShiGuang Personal VPS Machine Daemon
+Documentation=https://github.com/shiguang
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/shiguang-machine
+EnvironmentFile=-/opt/shiguang-machine/.env
+ExecStart=/usr/local/bin/node /opt/shiguang-machine/dist/bin.js
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+
+# Containment: only write inside /opt/shiguang-machine (workspace + state)
+ReadWritePaths=/opt/shiguang-machine
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=shiguang-machine
+
+[Install]
+WantedBy=multi-user.target

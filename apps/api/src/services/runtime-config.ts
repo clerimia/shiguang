@@ -1,0 +1,395 @@
+import type {
+  FeishuConfig,
+  FeishuConfigUpdate,
+  ModelConfig,
+  ModelConfigUpdate,
+  ModelProvider,
+  SearchCapability,
+  SearchCapabilityUpdate,
+  ThinkingLevel,
+} from "@shiguang/shared";
+import { extractModelCapabilities, lookupPiModel } from "../agent/model-catalog";
+import { resolveModelRef } from "../agent/pi-providers";
+import type { SqliteExecutor } from "../durable/sqlite";
+import { compareAndSetConfig, getConfigRow } from "../durable/repos/settings";
+import type { Env } from "../env";
+import { ApiError, badRequest, conflict } from "../lib/errors";
+import { decryptSecret, encryptSecret, maskSecret } from "../lib/secrets";
+
+export interface StoredTierModels {
+  fast?: string;
+  balanced?: string;
+  deep?: string;
+}
+
+export interface StoredModelConfig {
+  provider?: ModelProvider | null;
+  base_url?: string;
+  model?: string;
+  thinking_level?: ThinkingLevel | null;
+  tier_models?: StoredTierModels;
+  api_key_enc?: string;
+  key_origin?: string;
+  daily_token_budget?: number | null;
+}
+
+export interface StoredSearchConfig {
+  api_key_enc?: string;
+  enabled?: boolean;
+}
+
+export interface StoredFeishuConfig {
+  enabled?: boolean;
+  app_id?: string;
+  app_secret_enc?: string;
+  verification_token_enc?: string;
+  encrypt_key_enc?: string;
+  allowed_open_id?: string;
+}
+
+const MODEL_KEY = "model_config";
+const SEARCH_KEY = "search_config";
+const FEISHU_KEY = "feishu_config";
+
+async function readJsonConfig<T>(db: SqliteExecutor, key: string) {
+  const row = await getConfigRow(db, key);
+  const raw = row?.value_json ?? null;
+  let stored: T;
+  try {
+    stored = JSON.parse(raw ?? "{}") as T;
+  } catch {
+    stored = {} as T;
+  }
+  return { raw, stored };
+}
+
+async function saveJsonConfig(
+  db: SqliteExecutor,
+  key: string,
+  expectedRaw: string | null,
+  value: unknown,
+  encrypted: boolean,
+  now: number,
+) {
+  const ok = await compareAndSetConfig(db, key, expectedRaw, JSON.stringify(value), encrypted, now);
+  if (!ok) throw conflict("配置已更新，请刷新后重试");
+}
+
+async function updateEncryptedSecret(
+  env: Env,
+  previous: string | undefined,
+  input: string | undefined,
+): Promise<string | undefined> {
+  if (input === undefined) return previous;
+  return input ? encryptSecret(input, env.SESSION_SECRET ?? "") : undefined;
+}
+
+async function readSecret(env: Env, encrypted?: string, fallback?: string) {
+  const value = encrypted
+    ? await decryptSecret(encrypted, env.SESSION_SECRET ?? "")
+    : fallback?.trim();
+  return {
+    value: value || undefined,
+    source: (encrypted ? "ui" : value ? "env" : "none") as "ui" | "env" | "none",
+    configured: Boolean(value),
+    masked: value ? maskSecret(value) : null,
+  };
+}
+
+async function readConnectorSecret(env: Env, encrypted?: string, fallback?: string) {
+  try {
+    return { ...(await readSecret(env, encrypted, fallback)), error: undefined as undefined };
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.code !== "SECRET_DECRYPT_FAILED") throw error;
+    return {
+      value: undefined,
+      source: "ui" as const,
+      configured: false,
+      masked: null,
+      error: "SECRET_DECRYPT_FAILED" as const,
+    };
+  }
+}
+
+export const OPENAI_OFFICIAL_URL = "https://api.openai.com/v1";
+export const ANTHROPIC_OFFICIAL_URL = "https://api.anthropic.com";
+
+function envProvider(env: Env): ModelProvider {
+  const provider = env.LLM_PROVIDER?.trim().toLowerCase();
+  if (provider === "mock") return "mock";
+  if (provider === "openai_compatible") return provider;
+  if (provider === "openai" || (env.LLM_BASE_URL && env.LLM_API_KEY)) return "openai";
+  if (provider === "anthropic" || env.ANTHROPIC_API_KEY) return "anthropic";
+  return "mock";
+}
+
+export function defaultDailyBudget(env: Env): number | null {
+  const value = Number(env.DAILY_TOKEN_BUDGET);
+  return env.DAILY_TOKEN_BUDGET?.trim() && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function normalizeEndpoint(value: string): string {
+  if (!value) return "";
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw badRequest("模型服务地址无效");
+  }
+  if (
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    !["https:", "http:"].includes(url.protocol)
+  ) {
+    throw badRequest("模型服务地址无效");
+  }
+  return url.toString().replace(/\/+$/, "");
+}
+
+function mergeTierModels(
+  previous: StoredTierModels | undefined,
+  patch: ModelConfigUpdate["tier_models"],
+): StoredTierModels | undefined {
+  if (patch === undefined) return previous;
+  const merged: StoredTierModels = { ...previous };
+  for (const tier of ["fast", "balanced", "deep"] as const) {
+    const val = patch[tier];
+    if (val === undefined) continue;
+    const trimmed = val.trim();
+    if (trimmed) merged[tier] = trimmed;
+    else delete merged[tier];
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+export async function resolveRuntimeModel(
+  db: SqliteExecutor,
+  env: Env,
+  input: ModelConfigUpdate = {},
+  persist = false,
+  now = Date.now(),
+) {
+  const { raw, stored } = await readJsonConfig<StoredModelConfig>(db, MODEL_KEY);
+  const { api_key, tier_models, thinking_level, ...fields } = input;
+  const next: StoredModelConfig = {
+    ...stored,
+    ...fields,
+    api_key_enc: await updateEncryptedSecret(env, stored.api_key_enc, api_key),
+    ...(tier_models !== undefined
+      ? { tier_models: mergeTierModels(stored.tier_models, tier_models) }
+      : {}),
+  };
+  if (thinking_level !== undefined) {
+    if (thinking_level === null) delete next.thinking_level;
+    else next.thinking_level = thinking_level;
+  }
+  const fallbackProvider = envProvider(env);
+  if (
+    api_key === "" &&
+    input.provider === undefined &&
+    input.base_url === undefined &&
+    ((stored.provider && stored.provider !== fallbackProvider) || stored.base_url)
+  ) {
+    delete next.provider;
+    delete next.base_url;
+    if (input.model === undefined) delete next.model;
+    if (tier_models === undefined) delete next.tier_models;
+  }
+  const provider: ModelProvider = next.provider ?? fallbackProvider;
+  if (
+    input.provider &&
+    input.provider !== "mock" &&
+    input.base_url === undefined &&
+    stored.provider &&
+    stored.provider !== "mock" &&
+    (stored.provider === "anthropic") !== (provider === "anthropic")
+  ) {
+    delete next.base_url;
+    if (input.model === undefined) delete next.model;
+    if (tier_models === undefined) delete next.tier_models;
+  }
+  const anthropic = provider === "anthropic";
+  const mock = provider === "mock";
+  const defaultUrl = anthropic
+    ? ANTHROPIC_OFFICIAL_URL
+    : provider === "openai"
+      ? OPENAI_OFFICIAL_URL
+      : "";
+  const sameFamily =
+    !mock && anthropic === (fallbackProvider === "anthropic") && fallbackProvider !== "mock";
+  const fallbackUrl = normalizeEndpoint((sameFamily && env.LLM_BASE_URL?.trim()) || defaultUrl);
+  const baseUrl = mock ? "" : normalizeEndpoint(next.base_url || fallbackUrl);
+  const fallbackKey = anthropic ? env.ANTHROPIC_API_KEY : env.LLM_API_KEY;
+  const secret = await readSecret(env, next.api_key_enc, mock ? undefined : fallbackKey);
+  if (api_key !== undefined) {
+    next.key_origin = api_key && baseUrl ? new URL(baseUrl).origin : undefined;
+  }
+  if (!mock && secret.value) {
+    if (!baseUrl) throw badRequest("请填写兼容服务地址");
+    const origin = next.api_key_enc ? next.key_origin : fallbackUrl && new URL(fallbackUrl).origin;
+    if (origin !== new URL(baseUrl).origin) throw badRequest("更换服务地址时请重新录入密钥");
+  }
+  const active = !mock && Boolean(secret.value && baseUrl);
+  const tm = next.tier_models;
+  const modelEnv = {
+    LLM_PROVIDER: active ? provider : "mock",
+    LLM_BASE_URL: baseUrl,
+    ANTHROPIC_API_KEY: active && anthropic ? secret.value : undefined,
+    LLM_API_KEY: active && !anthropic ? secret.value : undefined,
+    AGENT_MODEL: !next.model && !tm?.deep && (anthropic || sameFamily) ? env.AGENT_MODEL : undefined,
+    LLM_MODEL: next.model || (sameFamily ? env.LLM_MODEL : undefined),
+    LLM_MODEL_FAST: tm?.fast || next.model || (sameFamily ? env.LLM_MODEL_FAST : undefined),
+    LLM_MODEL_BALANCED: tm?.balanced || next.model || (sameFamily ? env.LLM_MODEL_BALANCED : undefined),
+    LLM_MODEL_DEEP: tm?.deep || next.model || (sameFamily ? env.LLM_MODEL_DEEP : undefined),
+    LLM_THINKING_LEVEL: next.thinking_level ?? undefined,
+  };
+  const balancedModelId =
+    mock || active
+      ? resolveModelRef(modelEnv, "balanced").modelId
+      : tm?.balanced || next.model || env.LLM_MODEL || "";
+  const catalogMatch =
+    !mock && balancedModelId
+      ? lookupPiModel(balancedModelId, provider === "openai_compatible" ? undefined : provider)
+      : null;
+  const view: ModelConfig = {
+    configured: secret.configured,
+    source: secret.source,
+    masked_key: secret.masked,
+    provider,
+    base_url: baseUrl,
+    model: balancedModelId,
+    thinking_level: next.thinking_level ?? null,
+    tier_models: {
+      fast: tm?.fast ?? "",
+      balanced: tm?.balanced ?? "",
+      deep: tm?.deep ?? "",
+    },
+    active_capabilities: catalogMatch ? extractModelCapabilities(catalogMatch) : null,
+    daily_token_budget: next.daily_token_budget ?? defaultDailyBudget(env),
+  };
+  if (persist) await saveJsonConfig(db, MODEL_KEY, raw, next, Boolean(next.api_key_enc), now);
+  return {
+    view,
+    modelEnv,
+    provider,
+    baseUrl,
+    apiKey: secret.value,
+    isOfficialEndpoint:
+      (provider === "anthropic" && baseUrl === ANTHROPIC_OFFICIAL_URL) ||
+      (provider === "openai" && baseUrl === OPENAI_OFFICIAL_URL),
+  };
+}
+
+export async function readDailyTokenBudget(db: SqliteExecutor, env: Env): Promise<number | null> {
+  const { stored } = await readJsonConfig<StoredModelConfig>(db, MODEL_KEY);
+  return stored.daily_token_budget ?? defaultDailyBudget(env);
+}
+
+export async function resolveSearchConfig(
+  db: SqliteExecutor,
+  env: Env,
+  input: SearchCapabilityUpdate = {},
+  persist = false,
+  now = Date.now(),
+): Promise<{ view: SearchCapability; apiKey: string | undefined }> {
+  const { raw, stored } = await readJsonConfig<StoredSearchConfig>(db, SEARCH_KEY);
+  const next: StoredSearchConfig = {
+    ...stored,
+    ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+    api_key_enc: await updateEncryptedSecret(env, stored.api_key_enc, input.api_key),
+  };
+  const secret = await readConnectorSecret(env, next.api_key_enc, env.TAVILY_API_KEY);
+  const view: SearchCapability = {
+    configured: secret.configured,
+    source: secret.source,
+    masked_key: secret.masked,
+    enabled: next.enabled ?? secret.configured,
+    ...(secret.error ? { error: secret.error } : {}),
+  };
+  if (persist) await saveJsonConfig(db, SEARCH_KEY, raw, next, Boolean(next.api_key_enc), now);
+  return { view, apiKey: secret.value };
+}
+
+export interface ResolvedFeishuSecrets {
+  enabled: boolean;
+  appId: string;
+  appSecret: string | undefined;
+  verificationToken: string | undefined;
+  encryptKey: string | undefined;
+  allowedOpenId: string;
+}
+
+export async function resolveFeishuConfig(
+  db: SqliteExecutor,
+  env: Env,
+  input: FeishuConfigUpdate = {},
+  persist = false,
+  now = Date.now(),
+): Promise<{ view: FeishuConfig; secrets: ResolvedFeishuSecrets }> {
+  const { raw, stored } = await readJsonConfig<StoredFeishuConfig>(db, FEISHU_KEY);
+  const next: StoredFeishuConfig = {
+    ...stored,
+    ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+    ...(input.app_id !== undefined ? { app_id: input.app_id } : {}),
+    ...(input.allowed_open_id !== undefined ? { allowed_open_id: input.allowed_open_id } : {}),
+    app_secret_enc: await updateEncryptedSecret(env, stored.app_secret_enc, input.app_secret),
+    verification_token_enc: await updateEncryptedSecret(
+      env,
+      stored.verification_token_enc,
+      input.verification_token,
+    ),
+    encrypt_key_enc: await updateEncryptedSecret(env, stored.encrypt_key_enc, input.encrypt_key),
+  };
+  const appId = next.app_id?.trim() || env.FEISHU_APP_ID?.trim() || "";
+  const allowedOpenId = next.allowed_open_id?.trim() || env.FEISHU_ALLOWED_OPEN_ID?.trim() || "";
+  const appSecret = await readConnectorSecret(env, next.app_secret_enc, env.FEISHU_APP_SECRET);
+  const verificationToken = await readConnectorSecret(
+    env,
+    next.verification_token_enc,
+    env.FEISHU_VERIFICATION_TOKEN,
+  );
+  const encryptKey = await readConnectorSecret(env, next.encrypt_key_enc, env.FEISHU_ENCRYPT_KEY);
+  const error = appSecret.error ?? verificationToken.error ?? encryptKey.error;
+  const configured = Boolean(appId && appSecret.value);
+  const source: "ui" | "env" | "none" =
+    next.app_id || next.app_secret_enc || next.verification_token_enc
+      ? "ui"
+      : configured
+        ? "env"
+        : "none";
+  const view: FeishuConfig = {
+    configured,
+    source,
+    enabled: next.enabled ?? configured,
+    app_id: appId,
+    masked_app_secret: appSecret.masked,
+    masked_verification_token: verificationToken.masked,
+    masked_encrypt_key: encryptKey.masked,
+    allowed_open_id: allowedOpenId,
+    webhook_path: "/api/channels/feishu/webhook",
+    ...(error ? { error } : {}),
+  };
+  if (persist) {
+    await saveJsonConfig(
+      db,
+      FEISHU_KEY,
+      raw,
+      next,
+      Boolean(next.app_secret_enc || next.verification_token_enc || next.encrypt_key_enc),
+      now,
+    );
+  }
+  return {
+    view,
+    secrets: {
+      enabled: view.enabled,
+      appId,
+      appSecret: appSecret.value,
+      verificationToken: verificationToken.value,
+      encryptKey: encryptKey.value,
+      allowedOpenId,
+    },
+  };
+}

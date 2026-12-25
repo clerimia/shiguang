@@ -1,0 +1,36 @@
+import type { UserHub } from "./durable/user-hub";
+
+export interface Env {
+  USER_HUB: DurableObjectNamespace<UserHub>;
+  MEDIA: R2Bucket;
+  ASSETS: Fetcher;
+
+  /* vars */
+  AUTH_MODE?: "passcode" | "mock";
+  BOT_NAME?: string;
+  AGENT_MODEL?: string;
+  TIMEZONE?: string;
+  VAPID_PUBLIC_KEY?: string;
+  VAPID_SUBJECT?: string;
+
+  /* secrets (all sensitive runtime configs can also be saved encrypted in UserHub DO) */
+  APP_PASSCODE?: string;
+  SESSION_SECRET?: string;
+  ANTHROPIC_API_KEY?: string;
+  LLM_API_KEY?: string;
+  LLM_PROVIDER?: string;
+  LLM_MODEL?: string;
+  LLM_MODEL_FAST?: string;
+  LLM_MODEL_BALANCED?: string;
+  LLM_MODEL_DEEP?: string;
+  LLM_BASE_URL?: string;
+  DAILY_TOKEN_BUDGET?: string;
+  TAVILY_API_KEY?: string;
+  FEISHU_APP_ID?: string;
+  FEISHU_APP_SECRET?: string;
+  FEISHU_VERIFICATION_TOKEN?: string;
+  FEISHU_ENCRYPT_KEY?: string;
+  FEISHU_ALLOWED_OPEN_ID?: string;
+  MACHINE_TOKEN?: string;
+  VAPID_PRIVATE_KEY?: string;
+}
