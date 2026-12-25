@@ -69,17 +69,17 @@ apps/
     src/http/               Hono 路由、鉴权中间件、参数校验
     src/durable/            UserHub DO、ModelGuard、SQLite schema、repos
     src/agent/              pi-durable 扩展与工具、LLM Provider、执行剖面、prompts、dreaming、双简报/日记
-    src/services/           加密运行时配置、连通测试、搜索/网页读取、记忆导入解析、Web Push (VAPID)
+    src/services/           加密运行时配置、连通测试、搜索/网页读取、SSRF 安全链接预览、记忆导入解析、Web Push (VAPID)
     src/lib/                cron、HKDF/AES-GCM 密钥封装、会话、时间与文本工具
     test/                   Miniflare 集成测试
   machine/                  @shiguang/machine 个人 Linux VPS 执行守护进程
   web/                      React 19 PWA
-    public/                 manifest.webmanifest、sw.js（离线 Web Push）
+    public/                 manifest.webmanifest、sw.js（离线 Web Push / PWA Share Target）
     src/pages/              主对话 / 简报 / 拾光 / 产出物 / 助手主页（动态·定时·日记） / 记忆 / 设置 / 登录
-    src/components/         布局、Outbox 卡片、3 步引导、记忆导入弹窗、组合 UI
+    src/components/         布局、Outbox 卡片、3 步引导、记忆导入弹窗、stream/、组合 UI
       ui/                   @ui-sdk/react + cva 封装基础组件
     src/primitives/         @ui-sdk/core 自定义行为原语
-    src/lib/                API client、实时连接、双层通知、handoff、工具函数
+    src/lib/                API client、实时连接、双层通知、离线捕获队列、handoff、工具函数
     src/test/               前端单测
 packages/
   shared/                   Zod 契约、通知分类器、领域类型与工具
@@ -129,7 +129,7 @@ CLAUDE.md                   指向本索引
 
 ### Issue tracker
 
-GitHub Issues（仓库为 private）。规格与工单都在仓库的 Issues 里，标签见下一节。用 `gh issue list` / `gh issue create` 读写。
+GitHub Issues（仓库为 public）。规格与工单都在仓库的 Issues 里，标签见下一节。用 `gh issue list` / `gh issue create` 读写。
 
 ### Triage labels
 

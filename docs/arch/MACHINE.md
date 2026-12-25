@@ -74,9 +74,9 @@ Machine 是本地能力与本地状态的所有者，**不是**新的用户、�
 | 方法与路径 | 输入 → 输出 |
 | :--- | :--- |
 | `GET /` | `{ items: MachineNode[] }`（含 `role`、`trust_mode`、`is_default`、`capabilities`、实时连接态） |
-| `POST /` | `{ name, role?, trust_mode? }` → `{ node, pairing_code, expires_at, ws_path }`（配对码 10 分钟内一次性有效） |
-| `POST /:id/pairing` | 重发配对码，旧码立即失效；兑换时替换设备凭据 |
-| `PATCH /:id` | `{ name?, role?, trust_mode?, enabled?, is_default?: true }` → `{ machine }` |
+| `POST /` | `{ name, role?, trust_mode? }` → `{ node, pairing_code, expires_at, ws_path, install_sh_path, install_ps1_path, bundle_sha256 }`（配对码 10 分钟内一次性有效；安装脚本与单文件 bundle 经只读公共路由 `/api/machine/bundle.mjs`、`/install.sh`、`/install.ps1` 下发并附 SHA-256 校验） |
+| `POST /:id/pairing` | 重发配对码（同步返回 `install_sh_path`、`install_ps1_path`、`bundle_sha256`），旧码立即失效；兑换时替换设备凭据 |
+| `PATCH /:id` | `{ name?, role?, trust_mode?, enabled?, is_default?: true }` → `MachineNode` |
 | `POST /:id/rotate-token` | 仅回显一次 `{ node, plain_token, ws_path }` |
 | `DELETE /:id` | 撤销绑定、断开连接，保留历史交付记录；不删除远端磁盘文件 |
 | `POST /api/machine/pair` | 仅持一次性凭据 `{ pairing_code }` → `{ node_id, token, ws_path }`；明文令牌**禁止**写库或写日志 |

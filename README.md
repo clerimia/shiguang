@@ -11,7 +11,7 @@
 | 概念 | 作用 |
 | :--- | :--- |
 | **Bot（常驻智能体）** | 跨端统一的个人助手本体，逻辑常驻、空闲休眠。 |
-| **Stream（拾光）** | 零打扰的个人原始输入流；纯记录，不触发 AI。 |
+| **Stream（拾光）** | 零打扰的个人时间轴；支持文字、多图、语音、文件、链接、标签与命名线索，纯落库不触发 AI。 |
 | **Chat（对话）** | 每个传输通道（**Channel**，如 Web/PWA 与飞书个人私聊）各自对应 1 条独立连续根主线，共享同一 Bot 的记忆、产出物与任务池。 |
 | **Task（任务）** | 统一的异步与定时工作单元，涵盖一次性后台任务、单次预约、周期 **Routine** 与内置系统节律；支持中途纠偏与结论回流。 |
 | **Memory（记忆）** | 三层类文件系统：不可变原始轨迹 → 主题目录文本记忆（可读可改）→ 轻量常驻索引 + `Dreaming`。 |
@@ -29,7 +29,7 @@
 ```text
 ① 终端与通道层
    Web/PWA: 拾光 Stream      Web/PWA: 主交互界面          飞书个人私聊 (Channel)
-         │ HTTPS 录入              │ HTTPS / WSS                 │ Webhook / 回复
+         │ HTTPS / PWA / 只写 Webhook │ HTTPS / WSS               │ Webhook / 回复
          ▼                         ▼                             ▼
 ② 边缘接入网关层（Cloudflare Worker + Hono · 唯一公网入口）
    鉴权 · 飞书验签 · 参数校验 · DO 路由转发 · R2 读写代理 · SPA ASSETS
@@ -42,7 +42,7 @@
          ▼                         ▼
 ④ 对象存储与能力执行层
    Cloudflare R2             MCP 工具 & Skills          个人 Linux VPS (Machine)
-   (图片/导入原件/Artifacts)  (pi-durable 标准复用)       (凭据留存大脑侧，受控执行)
+   (拾光附件/导入原件/Artifacts) (pi-durable 标准复用)     (凭据留存大脑侧，受控执行)
 ```
 
 更多细节与取舍见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
@@ -52,7 +52,7 @@
 ## 技术栈
 
 - **Monorepo**：pnpm workspaces，TypeScript strict（`noUncheckedIndexedAccess`）
-- **前端**：React 19、Vite、Tailwind CSS 4、`@ui-sdk/react`、`@ui-sdk/core`、CVA、React Router 7、TanStack Query 5、react-markdown、lucide-react、Service Worker（离线 Web Push）
+- **前端**：React 19、Vite、Tailwind CSS 4、`@ui-sdk/react`、`@ui-sdk/core`、CVA、React Router 7、TanStack Query 5、react-markdown、lucide-react、Service Worker（离线 Web Push / PWA Share Target）
 - **边缘服务**：Hono、Cloudflare Workers、Durable Objects（SQLite）、R2、`@earendil-works/pi-durable`、`@earendil-works/pi-ai`、`croner`、`fflate`、`saxes`、`unpdf`
 - **契约与测试**：Zod 共享契约（`@shiguang/shared`）、Vitest、`@cloudflare/vitest-plugin`、ESLint（flat config）、Prettier
 
@@ -69,7 +69,7 @@ cp apps/api/.dev.vars.example apps/api/.dev.vars   # PowerShell 用 Copy-Item
 pnpm dev
 ```
 
-打开 <http://localhost:5173>，输入 `APP_PASSCODE` 登录。零模型密钥时自动运行确定性 **Mock LLM**；登录后可在「设置 → 模型与用量」页内加密配置真实模型并热生效。
+打开 <http://localhost:5173>，输入 `APP_PASSCODE` 登录。零模型密钥时自动运行确定性 **Mock LLM**；登录后可在「设置 → 模型」页内加密配置真实模型并热生效。
 
 > 本地数据位于仓库根目录 `.wrangler/`（已 gitignore），删除即可重置。
 
@@ -106,7 +106,7 @@ pnpm dev
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | 否 | 离线 Web Push 密钥；未配时自动降级为仅前台通知 |
 | `TIMEZONE` | 否 | 定时任务、双简报与 Dreaming 时区，默认 `Asia/Shanghai` |
 
-飞书个人私聊、MCP/Skills 与 VPS Machine（`apps/machine`）均可在「设置 → 能力与连接器」页内配置。
+飞书个人私聊、MCP/Skills 与 VPS Machine（`apps/machine`）均可在「设置 → 能力」页内配置；人格文件 `SOUL.md` 与「拾光外部速记」Webhook 位于「设置 → 通用」。
 
 ---
 

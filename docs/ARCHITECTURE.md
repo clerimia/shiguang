@@ -7,7 +7,7 @@
 | **覆盖范围** | `apps/api`、`apps/web`、`apps/machine`、`packages/shared` |
 | **前置需求** | [PRODUCT.md](PRODUCT.md)（User Stories `US-01` ~ `US-19`） |
 | **子架构 RFC** | [RFC-0001 存储域与产物](arch/STORAGE.md) · [RFC-0002 工具面与安全门禁](arch/TOOLS.md) · [RFC-0003 Machine 多设备协议](arch/MACHINE.md) · [RFC-0004 任务编排与调度](arch/TASKS.md) |
-| **更新日期** | `2026-12-24` |
+| **更新日期** | `2026-12-25` |
 
 > 本文关键词 **必须（MUST）**、**禁止（MUST NOT）**、**应该（SHOULD）**、**可选（MAY）** 遵循 RFC 2119 语义。前端视觉与交互约束见 [../DESIGN.md](../DESIGN.md)。
 
@@ -58,7 +58,7 @@
 
 ### 4.1 四层物理拓扑
 
-所有外部请求（包括 Stream 录入、主界面交互、飞书 Webhook、R2 图片/Artifact 访问、Machine 反向连接）**必须**先经无状态 Worker 网关；Durable Object **禁止**暴露公网直连地址：
+所有外部请求（包括 Stream 录入与只写 Capture Webhook、主界面交互、飞书 Webhook、R2 图片/附件/Artifact 访问、Machine 反向连接）**必须**先经无状态 Worker 网关；Durable Object **禁止**暴露公网直连地址：
 
 ```text
 ① 终端与通道层
@@ -68,7 +68,7 @@
          │ HTTPS 录入            │ HTTPS / WSS                  │ Webhook / 回复
          ▼                       ▼                              ▼
 ② 边缘接入网关层（无状态 · Cloudflare Worker + Hono · 唯一公网入口）
-  • 会话认证 (Cookie/Bearer) · 飞书 Webhook 验签 · 参数校验 · SPA ASSETS
+  • 会话认证 (Cookie/Bearer) · 只写 Stream Capture Webhook 令牌校验 · 飞书 Webhook 验签 · 参数校验 · SPA ASSETS
   • R2 文件/二进制 Artifact 流式读写代理 · DO Stub RPC 与 WebSocket 转发
          │ 只写不推理            │ DO Stub / WS 转发            │ (经 Worker 代理读写)
          ▼                       ▼                              │
@@ -171,7 +171,7 @@
 
 ## 7. 架构级验收不变量（Acceptance Invariants）
 
-- **Stream 静默性**：向 Stream 写入文字或图片时，不创建模型调用、不触发 `GenerationTask`、不向 `outbox` 写入 AI 消息。
+- **Stream 静默性**：向 Stream 写入文字、多图、语音、文件、链接、标签、线索、执行异步 SSRF 安全链接预览或调用只写 Capture Webhook 时，不创建模型调用、不触发 `GenerationTask`、不向 `outbox` 写入 AI 消息。
 - **单实例强一致**：全部业务状态仅依赖 `UserHub DO` SQLite 与 R2，无 D1 绑定即可完整部署与运行集成测试。
 - **跨端隔离与路由一致性**：各 Channel 根对话互不混流，全局资产与任务库一致可见；断线重连后客户端经 Outbox 恢复完整视图且消息血缘字段齐全；任务按 `origin_channel` / `target_channel` 准确回流。
 - **挂起可恢复**：审批挂起与 DO 休眠后，收到审批信号能准确恢复原 `ToolTask`，超时未批自动失效不执行副作用。

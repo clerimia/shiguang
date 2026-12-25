@@ -144,7 +144,7 @@
 - **早间简报**、**晚间简报**、**陪伴日记**、**夜间 Dreaming** 均作为 `is_system = true` 的受保护内置定时任务注册到 `tasks + task_triggers`：
   - 用户可在设置页调整其触发时间、偏好与 `target_channel`，**禁止**通过普通删除接口移除；
   - 全部经由同一套 **Timer → Inbox → Scheduler** 引擎调度、限流、熔断保护与审计追踪，消除 `UserHub.alarm()` 内多套零散硬编码分支。
-  - Dreaming 运行时仍遵循 [RFC-0001](STORAGE.md) 与 [RFC-0002](TOOLS.md) 的专用隔离剖面（从主对话/近期轨迹受控读取，禁挂载 Machine / Vault / 外部 MCP，禁改 `instructions/`）。
+  - Dreaming 运行时仍遵循 [RFC-0001](STORAGE.md) 与 [RFC-0002](TOOLS.md) 的专用隔离剖面（从主对话/近期轨迹受控读取，禁挂载 Machine / Vault / 外部 MCP，禁改 `SOUL.md`）。
 
 #### Scheduler 消费策略不变量
 

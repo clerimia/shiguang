@@ -30,7 +30,7 @@ pnpm dev
 ### API（`apps/api`）
 
 - 路由只做认证后的参数校验与调用：`readJson` / `readQuery` → `getHub(c.env).<method>` → `c.json`。
-- 同步写入（回廊、记忆、任务创建）直接读写 DO SQLite；需要模型思考的动作进入 Event Inbox，返回 `202`。
+- 同步写入（拾光（Stream）、记忆、任务创建）直接读写 DO SQLite；需要模型思考的动作进入 Event Inbox，返回 `202`。
 - 业务错误抛 `ApiError(status, code, message)`；错误响应统一由 `errorResponse` 序列化。
 - SQL 放在 `src/durable/repos/`，不要散落在路由或 Agent 代码里。
 - 修改 schema 时，只能在 `src/durable/schema.ts` 的迁移列表**追加**新版本；不要改写已发布的迁移。
@@ -39,9 +39,9 @@ pnpm dev
 
 ### Agent（`apps/api/src/agent`）
 
-- 系统提示只描述稳定行为，不写入用户私密数据；用户上下文从记忆与回廊动态注入。
+- 系统提示只描述稳定行为，不写入用户私密数据；用户上下文从记忆与拾光（Stream）动态注入。
 - 新增工具时同时定义 JSON Schema、执行分支、返回语义；终态工具必须告知 runner 停止后续步骤。
-- 不修改回廊历史；写入记忆要精炼，并在 Outbox 中带 `updated_memory_paths`，便于 UI 显示来源。
+- 不修改拾光（Stream）历史；写入记忆要精炼，并在 Outbox 中带 `updated_memory_paths`，便于 UI 显示来源。
 - Mock LLM 必须保持确定性，任何新流程都要能在无密钥环境下跑通。
 
 ### 前端（`apps/web`）
@@ -73,7 +73,7 @@ pnpm build
 
 - 从 `main` 切出短分支：`feat/chat-approvals`、`fix/memory-conflict`、`docs/architecture`。
 - 提交信息使用 Conventional Commits：
-  - `feat(web): add corridor multi-select handoff`
+  - `feat(web): add stream multi-select handoff`
   - `fix(api): return 409 on stale memory version`
   - `docs: record optional workflows decision`
 - 一个提交解决一件事；数据库迁移与对应代码放在同一个提交/PR。
