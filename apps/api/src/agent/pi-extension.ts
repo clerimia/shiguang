@@ -645,7 +645,7 @@ const formatTriggerLines = (
             ? "- 用户通过飞书私聊发来一条消息。"
             : "- 用户发来一条主对话消息。";
       case "stream_handoff":
-        return `- 用户从拾光引用了 ${item.source_stream_ids.length} 条记录，完整时序与邻近切片见对话上下文。`;
+        return `- 用户从拾光引用了 ${item.source_stream_ids.length} 条记录，仅以本次附带的内容作为引用。`;
       case "follow_up_timer":
         return `- 到期跟进预约：${item.display}。请先核查用户是否已完成，若无价值就不要给用户发消息。`;
       case "routine_schedule":

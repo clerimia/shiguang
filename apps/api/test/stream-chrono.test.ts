@@ -1,6 +1,8 @@
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { env, reset, runInDurableObject } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   streamCaptureRotateResponseSchema,
   streamCaptureSettingsSchema,
@@ -10,7 +12,8 @@ import {
   streamThreadDetailSchema,
   streamThreadSummarySchema,
 } from "@shiguang/shared";
-import { getStreamHandoffBundle } from "../src/durable/repos/stream";
+import { UserInputEntry } from "../src/agent/pi-extension";
+import { getChannelRoot } from "../src/durable/repos/triggers";
 import { migrateStreamChronoV5 } from "../src/durable/schema";
 import type { Env } from "../src/env";
 import { app } from "../src/http/app";
@@ -55,6 +58,28 @@ const api = async (
         : {}),
     },
     bindings,
+  );
+};
+
+// Check what was admitted to pi-durable, not just the public display text or HTTP status.
+const readHandoffInput = async () => {
+  const stub = bindings.USER_HUB.get(bindings.USER_HUB.idFromName("owner"));
+  return vi.waitFor(
+    async () => {
+      const input = await runInDurableObject(stub, async (hub, state) => {
+        const root = await getChannelRoot(new DurableObjectSqliteDatabase(state.storage), "web");
+        const conv = await hub["harness"].conversation(
+          root!.conversation_id as ConversationId,
+          BACKGROUND_CONTEXT,
+        );
+        const page = await conv!.entries({ order: "ascending" }, 20, undefined, BACKGROUND_CONTEXT);
+        const entry = page.items.find(UserInputEntry.is);
+        return entry && { model: JSON.stringify(entry.model), ids: entry.data.source_stream_ids };
+      });
+      if (!input?.model) throw new Error("Waiting for the user turn");
+      return input;
+    },
+    { timeout: 3000 },
   );
 };
 
@@ -633,7 +658,99 @@ describe("Stream Chrono backend", () => {
     expect(res.title).toBeNull();
   });
 
-  it("expands handoff_thread_ids in getStreamHandoffBundle and accepts them in /api/chat", async () => {
+  it.each([
+    { scope: "one", selected: ["B"], wholeThread: false, expected: ["B"] },
+    { scope: "multiple", selected: ["C", "A", "A"], wholeThread: false, expected: ["A", "C"] },
+    { scope: "thread", selected: [], wholeThread: true, expected: ["A", "B", "C"] },
+    { scope: "overlap", selected: ["B", "Y"], wholeThread: true, expected: ["A", "B", "Y", "C"] },
+  ])(
+    "only attaches explicitly selected Moments to the model input: $scope",
+    async ({ selected, wholeThread, expected }) => {
+      const cookie = await login();
+      const stub = bindings.USER_HUB.get(bindings.USER_HUB.idFromName("owner"));
+      await runInDurableObject(stub, async (hub, state) => {
+        await hub.bootstrap();
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        await db.run(`INSERT INTO stream_threads(id, title, created_at, updated_at)
+        VALUES ('repair', '修车线索', 1, 1), ('private', '其他线索', 1, 1)`);
+        await db.run(`INSERT INTO stream_entries(id, thread_id, content, happened_at, created_at, updated_at, deleted_at) VALUES
+        ('A', 'repair', 'moment-A', 1000, 5, 5, NULL),
+        ('B', 'repair', 'moment-B', 2000, 2, 2, NULL),
+        ('C', 'repair', 'moment-C', 4000, 3, 3, NULL),
+        ('X', 'private', 'moment-X', 3000, 4, 4, NULL),
+        ('Y', NULL, 'moment-Y', 2000, 1, 1, NULL),
+        ('D', 'repair', 'moment-D', 3000, 6, 6, 7)`);
+      });
+      const res = await api(cookie, "/api/chat/send", {
+        method: "POST",
+        body: { handoff_stream_ids: selected, handoff_thread_ids: wholeThread ? ["repair"] : [] },
+      });
+      expect(res.status).toBe(202);
+
+      const input = await readHandoffInput();
+      expect(input.model.match(/moment-[A-Z]/g)).toEqual(expected.map((id) => `moment-${id}`));
+      expect(input.ids).toEqual(expected);
+      expect(input.model).not.toContain("其他线索");
+      expect(input.model.includes("修车线索")).toBe(wholeThread);
+    },
+  );
+
+  it("rejects a missing Moment or empty Thread rather than sending a partial reference", async () => {
+    const cookie = await login();
+    const thread = streamThreadSummarySchema.parse(
+      await (
+        await api(cookie, "/api/stream/threads", {
+          method: "POST",
+          body: { title: "空线索" },
+        })
+      ).json(),
+    );
+    const moment = streamEntrySchema.parse(
+      await (
+        await api(cookie, "/api/stream", {
+          method: "POST",
+          body: { content: "只留在草稿里" },
+        })
+      ).json(),
+    );
+    for (const scope of [
+      { handoff_stream_ids: [moment.id, "missing"] },
+      { handoff_thread_ids: [thread.id] },
+    ]) {
+      const response = await api(cookie, "/api/chat/send", {
+        method: "POST",
+        body: { text: "测试", ...scope },
+      });
+      expect(response.status).toBe(400);
+    }
+    const history = await (
+      await api(cookie, "/api/chat/history")
+    ).json<{ user_messages: unknown[] }>();
+    expect(history.user_messages).toEqual([]);
+  });
+
+  it("acknowledges a retry after deletion but rejects a new send of the deleted Moment", async () => {
+    const cookie = await login();
+    const moment = streamEntrySchema.parse(
+      await (
+        await api(cookie, "/api/stream", { method: "POST", body: { content: "原记录" } })
+      ).json(),
+    );
+    const send = (client_event_id: string) =>
+      api(cookie, "/api/chat/send", {
+        method: "POST",
+        body: { handoff_stream_ids: [moment.id], client_event_id },
+      });
+    const accepted = await send("chat-retry-01");
+    expect(accepted.status).toBe(202);
+    expect((await api(cookie, `/api/stream/${moment.id}`, { method: "DELETE" })).status).toBe(200);
+    const retry = await send("chat-retry-01");
+    expect(retry.status).toBe(202);
+    expect(await retry.json()).toEqual(await accepted.json());
+    expect((await send("chat-retry-02")).status).toBe(400);
+  });
+
+  it("includes ordered thread content, tags and attachment summaries in the model input", async () => {
     const cookie = await login();
     const thr = streamThreadSummarySchema.parse(
       await (
@@ -657,23 +774,18 @@ describe("Stream Chrono backend", () => {
       },
     });
 
-    const { USER_HUB } = bindings;
-    await runInDurableObject(USER_HUB.get(USER_HUB.idFromName("owner")), async (hub, state) => {
-      await hub.bootstrap();
-      const db = new DurableObjectSqliteDatabase(state.storage);
-      const bundles = await getStreamHandoffBundle(db, [], [thr.id]);
-      expect(bundles).toHaveLength(1);
-      expect(bundles[0]?.thread_title).toBe("设计线索");
-      expect(bundles[0]?.root.content).toBe("想法 A #设计");
-      expect(bundles[0]?.root.tags).toContain("设计");
-      expect(bundles[0]?.replies).toHaveLength(1);
-      expect(bundles[0]?.replies[0]?.attachments[0]?.title).toBe("Spec Doc");
-    });
-
     const chatRes = await api(cookie, "/api/chat/send", {
       method: "POST",
       body: { handoff_thread_ids: [thr.id] },
     });
     expect(chatRes.status).toBe(202);
+    const { model } = await readHandoffInput();
+    expect(model).toContain("设计线索");
+    expect(model).toContain("想法 A #设计");
+    expect(model).toContain("标签：#设计");
+    expect(model).toContain("想法 B");
+    expect(model.indexOf("想法 A")).toBeLessThan(model.indexOf("想法 B"));
+    expect(model).toContain("Spec Doc");
+    expect(model).toContain("https://example.com/spec");
   });
 });

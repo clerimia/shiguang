@@ -19,12 +19,14 @@
 
 ### 子架构 RFC 索引
 
-| RFC          | 文档                                    | 关注边界                                                                                                   |
-| :----------- | :-------------------------------------- | :--------------------------------------------------------------------------------------------------------- |
-| **RFC-0001** | [docs/arch/STORAGE.md](arch/STORAGE.md) | 五处隔离存储域（`Stream` / `Memory` / `Vault` / `Agent Workspace` / `Artifacts`）、30KB 溢写与交付生命周期 |
-| **RFC-0002** | [docs/arch/TOOLS.md](arch/TOOLS.md)     | Core 常驻 + Deferred 延迟加载（`tool_search` / `tool_call`）、复合工具、压缩友好与审批/重放矩阵            |
-| **RFC-0003** | [docs/arch/MACHINE.md](arch/MACHINE.md) | `Home` 常驻主电脑与 `Companion` 协管设备分层、零唤醒 WSS、标准原语与浏览器/桌面接管                        |
-| **RFC-0004** | [docs/arch/TASKS.md](arch/TASKS.md)     | 多 Channel 独立根会话、主子硬剥离编排、Fire-and-Steer、三态回流与 DO 内 Timer → Inbox → Scheduler          |
+| RFC          | 文档                                    | 关注边界                                                                                                          |
+| :----------- | :-------------------------------------- | :---------------------------------------------------------------------------------------------------------------- |
+| **RFC-0001** | [docs/arch/STORAGE.md](arch/STORAGE.md) | 五处隔离存储域（`Moment Stream` / `Memory` / `Vault` / `Agent Workspace` / `Artifacts`）、30KB 溢写与交付生命周期 |
+| **RFC-0002** | [docs/arch/TOOLS.md](arch/TOOLS.md)     | Core 常驻 + Deferred 延迟加载（`tool_search` / `tool_call`）、复合工具、压缩友好与审批/重放矩阵                   |
+| **RFC-0003** | [docs/arch/MACHINE.md](arch/MACHINE.md) | `Home` 常驻主电脑与 `Companion` 协管设备分层、零唤醒 WSS、标准原语与浏览器/桌面接管                               |
+| **RFC-0004** | [docs/arch/TASKS.md](arch/TASKS.md)     | 多 Channel 独立根会话、主子硬剥离编排、Fire-and-Steer、三态回流与 DO 内 Timer → Inbox → Scheduler                 |
+
+设计草案：[RFC-0005 · Moment Stream](arch/MOMENT-STREAM.md)（一刻、线索、引用与旧追记兼容）。草案不替代已接受的存储与运行时约束。
 
 ---
 
@@ -58,23 +60,23 @@
 
 ### 4.1 四层物理拓扑
 
-所有外部请求（包括 Stream 录入与只写 Capture Webhook、主界面交互、飞书 Webhook、R2 图片/附件/Artifact 访问、Machine 反向连接）**必须**先经无状态 Worker 网关；Durable Object **禁止**暴露公网直连地址：
+所有外部请求（包括 Moment 录入与只写 Capture Webhook、主界面交互、飞书 Webhook、R2 图片/附件/Artifact 访问、Machine 反向连接）**必须**先经无状态 Worker 网关；Durable Object **禁止**暴露公网直连地址：
 
 ```text
 ① 终端与通道层
-  Web/PWA: 拾光 Stream     Web/PWA: 主交互界面          飞书个人私聊 (Channel)
+  Web/PWA: Moment Stream   Web/PWA: 主交互界面          飞书个人私聊 (Channel)
   (纯记录, 不触发 AI)      (Chat/Task/Briefing/         (Webhook 事件 / 私聊回复)
                             Artifacts/Memory/Settings)
          │ HTTPS 录入            │ HTTPS / WSS                  │ Webhook / 回复
          ▼                       ▼                              ▼
 ② 边缘接入网关层（无状态 · Cloudflare Worker + Hono · 唯一公网入口）
-  • 会话认证 (Cookie/Bearer) · 只写 Stream Capture Webhook 令牌校验 · 飞书 Webhook 验签 · 参数校验 · SPA ASSETS
+  • 会话认证 (Cookie/Bearer) · 只写 Capture Webhook 令牌校验 · 飞书 Webhook 验签 · 参数校验 · SPA ASSETS
   • R2 文件/二进制 Artifact 流式读写代理 · DO Stub RPC 与 WebSocket 转发
          │ 只写不推理            │ DO Stub / WS 转发            │ (经 Worker 代理读写)
          ▼                       ▼                              │
 ③ 常驻大脑层（有状态单实例 · UserHub DO + @earendil-works/pi-durable）
   ┌─────────────────────┐  ┌─────────────────────────────────────────┐
-  │ Stream 轻入库通道   │  │ pi-durable 持久运行时 (Bot 核心大脑)    │
+  │ Moment 轻入库通道   │  │ pi-durable 持久运行时 (Bot 核心大脑)    │
   │ 仅 INSERT 即返回，  │  │ • 多 Channel 独立根 Chat (Web/飞书各一根)│
   │ 绝不唤醒 AI 推理    │  │ • Timer→Inbox→Scheduler 统一调度引擎    │
   └──────────┬──────────┘  │ • 异步/定时 Task Worker (独立子会话)    │
@@ -85,7 +87,7 @@
              ▼                                  ▼
   ┌──────────────────────────────────────────────────────────────────┐
   │ DO 内嵌 SQLite (本地同步强一致 · 无需独立中央库 D1)               │
-  │ Stream 轨迹 · 三层 Memory · Vault 加密行 · Chat/Task/Run         │
+  │ Moment 轨迹 · 三层 Memory · Vault 加密行 · Chat/Task/Run         │
   │ Artifacts 元数据 · Outbox · Approvals · Briefings/Diaries · pi_* │
   └──────────────────────────────────────────────────────────────────┘
              │                                  │
@@ -125,7 +127,7 @@
 
 ### 4.4 跨通道接入（Channel）
 
-- 采用 **1 Channel ↔ 1 独立根 Session** 架构：Web/PWA（`web`）与飞书个人私聊（`feishu`）各自维护独立的连续根 `Conversation` 与 Outbox 聊天流，不互相混流；`Stream`、`Memory`、`Vault`、`Artifacts`、`Capabilities` 与全部 `Task / Schedule` 归属同一 Bot 全局共享。
+- 采用 **1 Channel ↔ 1 独立根 Session** 架构：Web/PWA（`web`）与飞书个人私聊（`feishu`）各自维护独立的连续根 `Conversation` 与 Outbox 聊天流，不互相混流；`Moment Stream`、`Memory`、`Vault`、`Artifacts`、`Capabilities` 与全部 `Task / Schedule` 归属同一 Bot 全局共享。
 - Worker 网关负责飞书 Webhook 验签、事件去重与入站格式归一化，再转发至 `UserHub DO` 对应 Channel 根 Session。
 - 主动派发的后台 `Task` 默认记录 `origin_channel` 并回流原端（若用户在另一端发起 steering 可更新/抄送当前端）；定时任务与系统节律通过显式可配置的 `target_channel` 决定推送去向。
 - 各端 Outbox 写入后，Web 端经在线 WebSocket 与离线 Web Push（VAPID）送达，飞书端经飞书开放平台接口回传私聊回复。
@@ -171,7 +173,7 @@
 
 ## 7. 架构级验收不变量（Acceptance Invariants）
 
-- **Stream 静默性**：向 Stream 写入文字、多图、语音、文件、链接、标签、线索、执行异步 SSRF 安全链接预览或调用只写 Capture Webhook 时，不创建模型调用、不触发 `GenerationTask`、不向 `outbox` 写入 AI 消息。
+- **Moment Stream 静默性**：向时间流写入文字、多图、语音、文件、链接、标签、线索、执行异步 SSRF 安全链接预览或调用只写 Capture Webhook 时，不创建模型调用、不触发 `GenerationTask`、不向 `outbox` 写入 AI 消息。
 - **单实例强一致**：全部业务状态仅依赖 `UserHub DO` SQLite 与 R2，无 D1 绑定即可完整部署与运行集成测试。
 - **跨端隔离与路由一致性**：各 Channel 根对话互不混流，全局资产与任务库一致可见；断线重连后客户端经 Outbox 恢复完整视图且消息血缘字段齐全；任务按 `origin_channel` / `target_channel` 准确回流。
 - **挂起可恢复**：审批挂起与 DO 休眠后，收到审批信号能准确恢复原 `ToolTask`，超时未批自动失效不执行副作用。

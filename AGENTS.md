@@ -2,22 +2,23 @@
 
 拾光（ShiGuang）的 **agent 索引**。先读这一页，再按链接进入具体文档；这里不重复细节。
 
-- 产品：**纯单人自部署**、常驻、零打扰的个人智能体（Bot）。围绕 7 个核心概念收敛：**`Bot` / `Stream（拾光）` / `Chat`（含 `Channel`）/ `Task`（统一一次性与定时 Routine）/ `Memory`（三层类文件系统）/ `Capabilities`（MCP、Skills、个人 VPS `Machine`）/ `Artifacts`（显式原子交付产出物）**，并保留早晚双简报与陪伴日记的日常节律。
+- 产品：**纯单人自部署**、常驻、零打扰的个人智能体（Bot）。围绕 7 个核心概念收敛：**`Bot` / `Moment Stream（拾光）` / `Chat`（含 `Channel`）/ `Task`（统一一次性与定时 Routine）/ `Memory`（三层类文件系统）/ `Capabilities`（MCP、Skills、个人 VPS `Machine`）/ `Artifacts`（显式原子交付产出物）**，并保留早晚双简报与陪伴日记的日常节律。
 - 技术：pnpm monorepo；React 19 + Vite + Tailwind 4 + `@ui-sdk/react` / `@ui-sdk/core` + Service Worker；Cloudflare Worker（Hono 无状态网关）→ `UserHub` Durable Object（SQLite，**免 D1**）+ `@earendil-works/pi-durable` 持久运行时 + R2；Zod 共享契约。
 
 ---
 
 ## 1. 先读什么
 
-| 你在做什么                      | 先读                                                                       |
-| ------------------------------- | -------------------------------------------------------------------------- |
-| 理解产品范围与用户故事          | [README.md](README.md)、[docs/PRODUCT.md](docs/PRODUCT.md)（User Stories） |
-| 改架构 / 事件流 / 审批          | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（RFC-0000）                   |
-| 改存储域 / 产出物 / Vault       | [docs/arch/STORAGE.md](docs/arch/STORAGE.md)（RFC-0001）                   |
-| 改工具面 / 延迟加载 / 压缩      | [docs/arch/TOOLS.md](docs/arch/TOOLS.md)（RFC-0002）                       |
-| 改 Machine / 多设备 / 浏览器    | [docs/arch/MACHINE.md](docs/arch/MACHINE.md)（RFC-0003）                   |
-| 改 Task / 定时调度 / 多 Channel | [docs/arch/TASKS.md](docs/arch/TASKS.md)（RFC-0004）                       |
-| 改前端 / 视觉 / 组件            | [DESIGN.md](DESIGN.md)（硬性约束，必读）                                   |
+| 你在做什么                      | 先读                                                                                                      |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| 理解产品范围与用户故事          | [README.md](README.md)、[docs/PRODUCT.md](docs/PRODUCT.md)（User Stories）                                |
+| 改架构 / 事件流 / 审批          | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（RFC-0000）                                                  |
+| 改存储域 / 产出物 / Vault       | [docs/arch/STORAGE.md](docs/arch/STORAGE.md)（RFC-0001）                                                  |
+| 改工具面 / 延迟加载 / 压缩      | [docs/arch/TOOLS.md](docs/arch/TOOLS.md)（RFC-0002）                                                      |
+| 改 Machine / 多设备 / 浏览器    | [docs/arch/MACHINE.md](docs/arch/MACHINE.md)（RFC-0003）                                                  |
+| 改 Task / 定时调度 / 多 Channel | [docs/arch/TASKS.md](docs/arch/TASKS.md)（RFC-0004）                                                      |
+| 改一刻、线索、离线补传或引用    | [术语](GLOSSARY.md)、[Epic 2](docs/PRODUCT.md#moment-stream)、[RFC-0005 草案](docs/arch/MOMENT-STREAM.md) |
+| 改前端 / 视觉 / 组件            | [DESIGN.md](DESIGN.md)（硬性约束，必读）                                                                  |
 
 `CLAUDE.md` 通过 `@AGENTS.md` 引入本文件；修改索引只改这里。
 
@@ -90,6 +91,7 @@ docs/
     STORAGE.md              RFC-0001：五处存储域、Vault、Agent 工作区与 Artifacts 生命周期
     TOOLS.md                RFC-0002：工具分层、延迟加载、压缩友好与审批/重放矩阵
     MACHINE.md              RFC-0003：Home 与 Companion 设备分层、零唤醒 WSS 与浏览器接管
+    MOMENT-STREAM.md        RFC-0005 草案：一刻、时间流、线索与旧追记兼容
     TASKS.md                RFC-0004：多 Channel 根会话、异步任务编排与 Timer→Inbox→Scheduler 引擎
 DESIGN.md                   设计体系与硬性约束
 AGENTS.md                   本索引
@@ -108,7 +110,7 @@ CLAUDE.md                   指向本索引
 - **单人边界**：本项目仅服务单人自部署场景，不引入多成员/协管视角或邮件发信链路。
 - **高风险操作走通用审批挂起**：不要绕过 `approvals` 与 `ToolPark` / Signal 挂起确认机制（服务于受限 MCP 工具及 `confirm_high_risk` 协管电脑上的高危操作；Bot 专属 `autonomous` 电脑默认自动执行）。
 - **显式原子交付**：VPS 上的临时脚本属于草稿工作区，只有显式发布才进入 `Artifacts`。
-- **拾光（Stream）零污染**：记录纯落库不触发 AI；「和拾光聊聊」只带入引用，不直接发送，不标记“已移交”。
+- **拾光（Moment Stream）零污染**：一条记录称 Moment，纯落库不触发 AI；「和拾光聊聊」只带入引用，不直接发送，不标记“已移交”。
 - `.dev.vars`、`.wrangler/`、`dist/` 不提交；不要提交任何密钥。
 
 ---

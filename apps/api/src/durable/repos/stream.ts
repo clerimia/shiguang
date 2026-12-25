@@ -1301,99 +1301,53 @@ export const getStreamThread = async (
 /* Read-only Bot Handoff Bundle                                        */
 /* ------------------------------------------------------------------ */
 
-export interface NeighborSlice {
+export interface HandoffMoment {
   id: string;
-  root_id: string | null;
-  content: string;
   happened_at: string;
-  created_at: string;
+  content: string;
   tags: string[];
   attachment_summaries: string[];
-}
-
-export interface StreamHandoffBundleItem {
   thread_title: string | null;
-  root: StreamEntry;
-  replies: StreamEntry[];
-  neighbors: NeighborSlice[];
 }
 
-export const getStreamHandoffBundle = async (
+// Select a set of rows, not a root/replies view. Membership alone never expands a Moment.
+export const getStreamHandoffMoments = async (
   db: SqliteExecutor,
   entryIds: string[],
-  threadIds: string[] = [],
-): Promise<StreamHandoffBundleItem[]> => {
-  const bundles: StreamHandoffBundleItem[] = [];
-  const coveredThreads = new Set<string>();
-  const coveredEntries = new Set<string>();
-
-  const pushNeighbors = async (
-    startMs: number,
-    endMs: number,
-    excluded: Set<string>,
-  ): Promise<NeighborSlice[]> => {
-    const rows = (
-      await db.all<StreamRow>(
-        `SELECT * FROM stream_entries
-          WHERE deleted_at IS NULL AND happened_at BETWEEN ? AND ?
-          ORDER BY happened_at ASC LIMIT 80`,
-        startMs,
-        endMs,
+  threadIds: string[],
+): Promise<HandoffMoment[] | null> => {
+  if (!entryIds.length && !threadIds.length) return [];
+  const rows = await db.all<StreamRow>(
+    `SELECT e.* FROM stream_entries e
+      WHERE e.deleted_at IS NULL AND (
+        e.id IN (SELECT value FROM json_each(?))
+        OR e.thread_id IN (
+          SELECT id FROM stream_threads
+          WHERE deleted_at IS NULL AND id IN (SELECT value FROM json_each(?))
+        )
       )
-    )
-      .filter((row) => !excluded.has(row.id))
-      .slice(0, 24);
-    const hydrated = await hydrateEntries(db, rows);
-    return hydrated.map((item) => ({
-      id: item.id,
-      root_id: item.root_id,
-      content: truncate(item.content, 240),
-      happened_at: item.happened_at,
-      created_at: item.created_at,
-      tags: item.tags,
-      attachment_summaries: item.attachments.map(formatAttachmentSummary),
-    }));
-  };
-
-  for (const threadId of threadIds) {
-    if (coveredThreads.has(threadId)) continue;
-    const detail = await getStreamThreadDetail(db, threadId);
-    if (!detail || detail.items.length === 0) continue;
-    coveredThreads.add(threadId);
-    const first = detail.items[0]!;
-    const rest = detail.items.slice(1);
-    const last = detail.items.at(-1)!;
-    const excluded = new Set(detail.items.map((item) => item.id));
-    for (const id of excluded) coveredEntries.add(id);
-    bundles.push({
-      thread_title: detail.thread.title,
-      root: first,
-      replies: rest,
-      neighbors: await pushNeighbors(
-        Date.parse(first.happened_at) - 2 * 60 * 60 * 1000,
-        Date.parse(last.happened_at) + 2 * 60 * 60 * 1000,
-        excluded,
-      ),
-    });
+      ORDER BY e.happened_at ASC, e.id ASC`,
+    JSON.stringify(entryIds),
+    JSON.stringify(threadIds),
+  );
+  const moments = await hydrateEntries(db, rows);
+  const foundEntries = new Set(moments.map((m) => m.id));
+  const foundThreads = new Set(moments.map((m) => m.thread_id));
+  // A missing selection must not silently turn into a partial or empty handoff.
+  if (
+    entryIds.some((id) => !foundEntries.has(id)) ||
+    threadIds.some((id) => !foundThreads.has(id))
+  ) {
+    return null;
   }
-
-  for (const entryId of entryIds) {
-    if (coveredEntries.has(entryId)) continue;
-    const thread = await getStreamThread(db, entryId);
-    if (!thread) continue;
-    if (thread.root.thread_id) coveredThreads.add(thread.root.thread_id);
-    const excluded = new Set([thread.root.id, ...thread.replies.map((reply) => reply.id)]);
-    for (const id of excluded) coveredEntries.add(id);
-    const allTimes = [thread.root, ...thread.replies].map((e) => Date.parse(e.happened_at));
-    const start = Math.min(...allTimes) - 2 * 60 * 60 * 1000;
-    const end = Math.max(...allTimes) + 2 * 60 * 60 * 1000;
-    bundles.push({
-      thread_title: thread.root.thread_title,
-      root: thread.root,
-      replies: thread.replies,
-      neighbors: await pushNeighbors(start, end, excluded),
-    });
-  }
-
-  return bundles;
+  const selectedThreads = new Set(threadIds);
+  return moments.map((moment) => ({
+    id: moment.id,
+    happened_at: moment.happened_at,
+    content: moment.content,
+    tags: moment.tags,
+    attachment_summaries: moment.attachments.map(formatAttachmentSummary),
+    thread_title:
+      moment.thread_id && selectedThreads.has(moment.thread_id) ? moment.thread_title : null,
+  }));
 };

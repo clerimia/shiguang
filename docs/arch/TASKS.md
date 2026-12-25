@@ -17,7 +17,7 @@
 
 本 RFC 定义拾光的**多 Channel 独立根会话模型、异步后台任务编排（Orchestrator ↔ Background Task Worker）以及 DO 内逻辑三层解耦的统一调度引擎（Timer → Inbox → Scheduler）**：
 
-1. **一端一根会话，资产全局共享**：每个传输通道（`web`、`feishu` 及未来接入的 IM）拥有各自独立的连续根 Session（Orchestrator）与聊天记录流；`Stream`、`Memory`、`Vault`、`Artifacts`、`Capabilities` 与全部 `Task / Schedule` 归属同一个单人 Bot 全局共享。
+1. **一端一根会话，资产全局共享**：每个传输通道（`web`、`feishu` 及未来接入的 IM）拥有各自独立的连续根 Session（Orchestrator）与聊天记录流；`Moment Stream`、`Memory`、`Vault`、`Artifacts`、`Capabilities` 与全部 `Task / Schedule` 归属同一个单人 Bot 全局共享。
 2. **主子能力硬剥离**：各 Channel 根 Session 保持为纯轻量编排大脑（不挂载 Home 文件/`exec` 与 Companion 设备/浏览器），通过后台任务 5 件套与定时 5 件套调度并发执行；所有重执行、文件操作、设备与浏览器调用统一下沉至**单一通用后台 Task Worker**（严格 1 层扁平，禁止嵌套派发）。
 3. **Routine 即 Task，统一安全边界**：一次性任务、单次预约、周期 Routine 与系统日常节律（早晚简报、陪伴日记、夜间 Dreaming）统一收敛到 `tasks + task_triggers + task_runs` 模型；废除 Routine 特殊只读阉割，安全边界统一由设备/能力信任档位与 `ToolPark` 审批兜底。
 4. **DO 内逻辑三层解耦**：在 `UserHub DO` 内以 `task_triggers` + DO `alarm()` 作 **Timer** 幂等投递，以 `task_runs(queued)` + `pi-durable InboxDoc` 作两级 **Inbox**，由 `UserHub` **Scheduler** 统一消费并承担并发、重叠（Overlap）、错过（Misfire）与熔断门控。
@@ -62,7 +62,7 @@
 | 维度                    | 隔离 / 共享策略     | 规范与不变量                                                                                                                                                       |
 | :---------------------- | :------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Chat 根会话与聊天流** | **按 Channel 独立** | 每个 Channel（`web`、`feishu` 及未来扩展的 IM）映射 1 个独立根 `Conversation`（如 `channel_root:<channel_id>`）与独立 Outbox 通道（`chat:<channel_id>`），互不混流 |
-| **Bot 资产与状态池**    | **全局共享**        | `Stream`（拾光）、三层 `Memory`（含 Dreaming）、`Vault`、`Artifacts`、`Capabilities`（Home / Companion / MCP / Skills）归属同一 Bot，全端共享                      |
+| **Bot 资产与状态池**    | **全局共享**        | `Moment Stream`（拾光）、三层 `Memory`（含 Dreaming）、`Vault`、`Artifacts`、`Capabilities`（Home / Companion / MCP / Skills）归属同一 Bot，全端共享               |
 | **Task 与 Schedule 库** | **全局共享**        | 全部一次性任务、定时触发器与历史 Run 统一存库，在任一 Channel 的 `task_list` / `schedule_list` 以及 Web `/tasks` 页面均可查看与操控                                |
 
 **跨端路由不变量**：

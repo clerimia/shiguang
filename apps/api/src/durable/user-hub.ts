@@ -293,8 +293,7 @@ import {
   deleteStreamEntry as deleteStreamRow,
   deleteStreamTag as deleteStreamTagRow,
   deleteStreamThread as deleteStreamThreadRow,
-  formatAttachmentSummary,
-  getStreamHandoffBundle,
+  getStreamHandoffMoments,
   getStreamThread,
   getStreamThreadDetail as getStreamThreadDetailRow,
   listStreamEntries as listStreamRows,
@@ -304,7 +303,7 @@ import {
   updateStreamAttachmentPreview,
   updateStreamEntry as updateStreamRow,
   updateStreamTag as updateStreamTagRow,
-  type StreamHandoffBundleItem,
+  type HandoffMoment,
 } from "./repos/stream";
 import {
   cancelActiveTaskRuns,
@@ -387,48 +386,17 @@ const channelRootMeta = (channel: Channel) =>
         outboxChannel: "chat:web" as const,
       };
 
-const formatStreamHandoff = (bundles: StreamHandoffBundleItem[]): string =>
-  bundles
-    .map((bundle, index) => {
-      const formatEntryLine = (entry: StreamEntry) => {
-        const tagPart =
-          entry.tags.length > 0 ? ` [${entry.tags.map((t) => `#${t}`).join(" ")}]` : "";
-        const attachPart =
-          entry.attachments.length > 0
-            ? ` ${entry.attachments.map(formatAttachmentSummary).join(" ")}`
-            : "";
-        return `  - ${entry.happened_at}${tagPart} ${entry.content}${attachPart}`.trimEnd();
-      };
-      const replies = bundle.replies.map(formatEntryLine).join("\n");
-      const neighbors = bundle.neighbors
-        .map((neighbor) => {
-          const tagPart =
-            neighbor.tags.length > 0 ? ` [${neighbor.tags.map((t) => `#${t}`).join(" ")}]` : "";
-          const attachPart =
-            neighbor.attachment_summaries.length > 0
-              ? ` ${neighbor.attachment_summaries.join(" ")}`
-              : "";
-          return `  - ${neighbor.happened_at}${tagPart} ${neighbor.content}${attachPart}`.trimEnd();
-        })
-        .join("\n");
-      const heading = bundle.thread_title
-        ? `【拾光线索 ${index + 1} · ${bundle.thread_title} · ${bundle.root.happened_at}】`
-        : `【拾光记录 ${index + 1} · ${bundle.root.happened_at}】`;
-      const rootTags =
-        bundle.root.tags.length > 0
-          ? `  标签：${bundle.root.tags.map((t) => `#${t}`).join(" ")}`
-          : "";
-      const rootAttach =
-        bundle.root.attachments.length > 0
-          ? `  附件：${bundle.root.attachments.map(formatAttachmentSummary).join("；")}`
-          : "";
+const formatStreamHandoff = (moments: HandoffMoment[]): string =>
+  moments
+    .map((moment, index) => {
+      const thread = moment.thread_title ? ` · 线索：${moment.thread_title}` : "";
       return [
-        heading,
-        bundle.root.content,
-        rootTags,
-        rootAttach,
-        replies ? `  线索后续：\n${replies}` : "",
-        neighbors ? `  前后邻近片段：\n${neighbors}` : "",
+        `【拾光记录 ${index + 1} · ${moment.happened_at}${thread}】`,
+        moment.content,
+        moment.tags.length ? `  标签：${moment.tags.map((tag) => `#${tag}`).join(" ")}` : "",
+        moment.attachment_summaries.length
+          ? `  附件：${moment.attachment_summaries.join("；")}`
+          : "",
       ]
         .filter(Boolean)
         .join("\n");
@@ -1440,20 +1408,33 @@ export class UserHub extends DurableObject<Env> {
   async sendChat(input: ChatSendRequest): Promise<AcceptedResponse> {
     await this.ready;
     const text = input.text?.trim() ?? "";
-    const streamIds = input.handoff_stream_ids ?? [];
-    const threadIds = input.handoff_thread_ids ?? [];
+    const selectedIds = [...new Set(input.handoff_stream_ids)];
+    const threadIds = [...new Set(input.handoff_thread_ids)];
     const artifactIds = input.artifact_ids ?? [];
     const channel: Channel = input.channel ?? "web";
-    if (!text && streamIds.length === 0 && threadIds.length === 0 && artifactIds.length === 0) {
+    if (!text && selectedIds.length === 0 && threadIds.length === 0 && artifactIds.length === 0) {
       throw new ApiError(400, "EMPTY_MESSAGE", "消息不能为空");
     }
 
     const now = this.now();
     const requestId = `chat:${channel}:${input.client_event_id ?? newId("client")}`;
-    const streamBundles =
-      streamIds.length > 0 || threadIds.length > 0
-        ? await getStreamHandoffBundle(this.db, streamIds, threadIds)
-        : [];
+    const moments = await getStreamHandoffMoments(this.db, selectedIds, threadIds);
+    if (!moments) {
+      // A retry may arrive after the referenced Moment was deleted. Acknowledge the
+      // original submission without opening a new conversation or sending again.
+      const root = input.client_event_id && (await getChannelRoot(this.db, channel));
+      if (root) {
+        const existing = await this.harness.commit(
+          (tx) => tx.submissionByRequest(root.conversation_id as ConversationId, requestId),
+          BACKGROUND_CONTEXT,
+        );
+        if (existing) {
+          return { accepted: true, event_id: `sub_${existing.id}`, session_id: root.task_id };
+        }
+      }
+      throw badRequest("引用的记录或线索已失效或为空，请移除后重试");
+    }
+    const streamIds = moments.map((moment) => moment.id);
     const artifactDetails = (
       await Promise.all(artifactIds.map((id) => getArtifactDetail(this.db, id)))
     ).filter((d): d is ArtifactDetail => Boolean(d));
@@ -1462,16 +1443,16 @@ export class UserHub extends DurableObject<Env> {
     const userMessageId = newId("msg");
     const display =
       text ||
-      (threadIds.length > 0
+      (threadIds.length > 0 && selectedIds.length === 0
         ? `想和你聊聊这 ${threadIds.length} 条拾光线索。`
         : streamIds.length > 0
           ? `想和你聊聊这 ${streamIds.length} 条拾光记录。`
           : `请结合这 ${artifactIds.length} 份产出物继续。`);
 
     const contextBlocks: string[] = [display];
-    if (streamBundles.length > 0) {
+    if (moments.length > 0) {
       contextBlocks.push(
-        `以下是用户本次引用的拾光（Stream）线程与前后邻近片段（只读事实源）：\n\n${formatStreamHandoff(streamBundles)}`,
+        `以下是用户本次选中的拾光记录（按发生时间排序，只读事实源）：\n\n${formatStreamHandoff(moments)}`,
       );
     }
     if (artifactDetails.length > 0) {
@@ -1480,7 +1461,7 @@ export class UserHub extends DurableObject<Env> {
       );
     }
     const modelContent = contextBlocks.join("\n\n");
-    const hasStreamRef = streamIds.length > 0 || threadIds.length > 0;
+    const hasStreamRef = moments.length > 0;
     const triggerType = hasStreamRef ? "stream_handoff" : "user_message";
     const triggerSource = channel === "feishu" ? "feishu_dm" : hasStreamRef ? "handoff" : "chat";
 
