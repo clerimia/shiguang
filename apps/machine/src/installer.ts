@@ -200,6 +200,66 @@ is_under_home_or_root() {
   [[ "$target" == /home || "$target" == /home/* || "$target" == /root || "$target" == /root/* ]]
 }
 
+reject_existing_service() {
+  local message="$1"
+  echo "Error: $message" >&2
+  exit 1
+}
+
+check_existing_service() {
+  local unit_file="$1"
+  [[ -e "$unit_file" || -L "$unit_file" ]] || return 0
+  [[ -f "$unit_file" && ! -L "$unit_file" ]] ||
+    reject_existing_service 'Existing shiguang-machine.service has unknown ownership; refusing to overwrite it.'
+
+  local unit_text
+  unit_text="$(cat -- "$unit_file" 2>/dev/null)" ||
+    reject_existing_service 'Existing shiguang-machine.service has unknown ownership; refusing to overwrite it.'
+
+  if grep -Eq '^[[:space:]]*ExecStart=[^[:space:]]*/shiguang-machine[[:space:]]+run[[:space:]]+--state-dir([[:space:]]|=)' <<< "$unit_text"; then
+    reject_existing_service 'Existing shiguang-machine.service belongs to the Go client; refusing to overwrite it.'
+  fi
+
+  # Accept only complete, unambiguous directives in their original sections.
+  # Units generated before the installer marker have the same description.
+  local line section="" marker="" description="" environment="" start=""
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^[[:space:]]*'[' ]]; then
+      section="$line"
+    elif [[ "$line" =~ ^[[:space:]]*(X-ShiGuang-Installer|Description|EnvironmentFile|ExecStart)[[:space:]]*= ]]; then
+      case "\${BASH_REMATCH[1]}" in
+        X-ShiGuang-Installer) marker+="$section$line" ;;
+        Description) description+="$section$line" ;;
+        EnvironmentFile) environment+="$section$line" ;;
+        ExecStart) start+="$section$line" ;;
+      esac
+    fi
+  done <<< "$unit_text"
+  if [[ -n "$marker" && "$marker" != '[Unit]X-ShiGuang-Installer=legacy-node' ]] ||
+     [[ -z "$marker" && "$description" != '[Unit]Description=ShiGuang Personal Machine Daemon' ]]; then
+    reject_existing_service 'Existing shiguang-machine.service has unknown ownership; refusing to overwrite it.'
+  fi
+  if [[ "$environment" != "[Service]EnvironmentFile=-$env_file" || "$start" != "[Service]ExecStart=$q_node $q_bundle" ]]; then
+    reject_existing_service 'Existing shiguang-machine.service belongs to another installation; refusing to overwrite it.'
+  fi
+}
+
+install_service_unit() {
+  local unit_file="$1"
+  tmp_unit="$(mktemp "$unit_file.XXXXXX")"
+  cat > "$tmp_unit"
+  chmod 644 "$tmp_unit"
+  # Pairing can take time. Check again and never redirect into an existing path.
+  if [[ -e "$unit_file" || -L "$unit_file" ]]; then
+    check_existing_service "$unit_file"
+    mv -fT -- "$tmp_unit" "$unit_file"
+  else
+    ln -T -- "$tmp_unit" "$unit_file"
+    rm -f -- "$tmp_unit"
+  fi
+  tmp_unit=""
+}
+
 main() {
   local pairing_code="\${MACHINE_PAIRING_CODE:-}"
   local install_dir=""
@@ -341,6 +401,18 @@ main() {
   local env_file="$install_dir/.env"
   local creds_file="$install_dir/.env.machine-credentials.json"
   local log_dir="$install_dir/logs"
+  local q_node q_bundle
+  q_node="$(systemd_quote "$node_bin")"
+  q_bundle="$(systemd_quote "$bundle_path")"
+  if [[ "$os_name" == Linux && "$no_service" -ne 1 ]]; then
+    local service_unit=""
+    if [[ "$uid" -eq 0 ]]; then
+      service_unit="/etc/systemd/system/shiguang-machine.service"
+    else
+      service_unit="\${HOME:?HOME must be set}/.config/systemd/user/shiguang-machine.service"
+    fi
+    check_existing_service "$service_unit"
+  fi
   if [[ "$os_name" == Linux && -e "$creds_file" && "$replace_pair" -ne 1 ]]; then
     echo 'Existing credentials retained. Use the device menu to re-pair explicitly.' >&2
     exit 1
@@ -349,10 +421,12 @@ main() {
   # 4. Download & verify bundle integrity (SHA-256)
   local tmp_bundle=""
   local tmp_env=""
+  local tmp_unit=""
   cleanup() {
     if (( $? != 0 )); then progress failed; fi
     if [[ -n "\${tmp_bundle:-}" && -f "\${tmp_bundle:-}" ]]; then rm -f -- "$tmp_bundle"; fi
     if [[ -n "\${tmp_env:-}" && -f "\${tmp_env:-}" ]]; then rm -f -- "$tmp_env"; fi
+    if [[ -n "\${tmp_unit:-}" && -f "\${tmp_unit:-}" ]]; then rm -f -- "$tmp_unit"; fi
     unset pairing_code 2>/dev/null || true
   }
   trap cleanup EXIT
@@ -425,10 +499,8 @@ main() {
 
   # 7. Install & start background daemon service
   if [[ "$os_name" == "Linux" && -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
-    local q_dir q_node q_bundle
+    local q_dir
     q_dir="$(systemd_quote "$install_dir")"
-    q_node="$(systemd_quote "$node_bin")"
-    q_bundle="$(systemd_quote "$bundle_path")"
 
     local protect_home=""
     if ! is_under_home_or_root "$install_dir" && ! is_under_home_or_root "$workspace"; then
@@ -436,10 +508,10 @@ main() {
     fi
 
     if [[ "$uid" -eq 0 ]]; then
-      local unit_file="/etc/systemd/system/shiguang-machine.service"
-      cat > "$unit_file" <<EOF
+      install_service_unit "$service_unit" <<EOF
 [Unit]
 Description=ShiGuang Personal Machine Daemon
+X-ShiGuang-Installer=legacy-node
 After=network-online.target
 Wants=network-online.target
 
@@ -463,19 +535,17 @@ SyslogIdentifier=shiguang-machine
 [Install]
 WantedBy=multi-user.target
 EOF
-      chmod 644 "$unit_file"
       systemctl daemon-reload
       systemctl enable shiguang-machine >/dev/null
       systemctl restart shiguang-machine
       echo "[shiguang-machine] systemd system service started (shiguang-machine.service)."
       exit 0
     elif systemctl --user show-environment >/dev/null 2>&1; then
-      local user_unit_dir="\${HOME}/.config/systemd/user"
-      local user_unit_file="$user_unit_dir/shiguang-machine.service"
-      mkdir -p "$user_unit_dir"
-      cat > "$user_unit_file" <<EOF
+      mkdir -p "\${HOME}/.config/systemd/user"
+      install_service_unit "$service_unit" <<EOF
 [Unit]
 Description=ShiGuang Personal Machine Daemon
+X-ShiGuang-Installer=legacy-node
 After=network-online.target
 Wants=network-online.target
 
@@ -494,7 +564,6 @@ SyslogIdentifier=shiguang-machine
 [Install]
 WantedBy=default.target
 EOF
-      chmod 644 "$user_unit_file"
       systemctl --user daemon-reload
       systemctl --user enable shiguang-machine >/dev/null
       systemctl --user restart shiguang-machine

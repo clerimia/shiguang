@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/jpeg"
 	"net/http"
@@ -12,7 +13,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -24,6 +27,7 @@ func TestVisualCapabilitiesAndHome(t *testing.T) {
 		want   []string
 	}{
 		{&visualDevice{}, nil},
+		{&visualDevice{held: true}, []string{"view.release"}},
 		{&visualDevice{xvfb: "x", dbus: "d"}, nil},
 		{&visualDevice{chrome: "c"}, []string{"browser", "browser.view", "view.release"}},
 		{&visualDevice{xvfb: "x", dbus: "d", app: "a"}, []string{"desktop.open", "view.release"}},
@@ -58,6 +62,217 @@ func TestVisualCapabilitiesAndHome(t *testing.T) {
 	if privateVisualDir(filepath.Join(one, "profile")) == nil {
 		t.Fatal("accepted profile symlink")
 	}
+}
+
+func TestVisualHomeFailureCleanup(t *testing.T) {
+	dir := t.TempDir()
+	// Force the private directory check to fail after MkdirTemp succeeds,
+	// including when the test process is running as root.
+	func() {
+		old := syscall.Umask(0177)
+		defer syscall.Umask(old)
+		if _, err := visualHome(dir, true); !errors.Is(err, errPrivate) {
+			t.Fatal("expected a non-private temporary home", err)
+		}
+	}()
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatal("failed session home was retained", entries, err)
+	}
+	home := filepath.Join(dir, "browser")
+	if err := os.Mkdir(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(home, "tmp")
+	if err := os.WriteFile(file, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := visualHome(dir, false); err == nil {
+		t.Fatal("accepted a regular file as a private directory")
+	}
+	if b, err := os.ReadFile(file); err != nil || string(b) != "keep" {
+		t.Fatal("failed setup removed persistent data", err)
+	}
+}
+
+func TestVisualReleaseWithoutModules(t *testing.T) {
+	dir := workspace(t).Name()
+	marker := filepath.Join(dir, "control.lock")
+	if err := os.Mkdir(marker, 0700); err != nil {
+		t.Fatal(err)
+	}
+	d := loadVisualDevice(dir, false, false)
+	if !slices.Equal(d.capabilities(), []string{"view.release"}) || !d.busy() {
+		t.Fatal("lost the existing takeover when the modules were disabled")
+	}
+	if _, err := d.rpc(t.Context(), credentials{}, request{Method: "browser"}); err != visualDenied {
+		t.Fatal("unexpected browser capability", err)
+	}
+	got, err := d.rpc(t.Context(), credentials{}, request{Method: "view.release", Params: []byte("{}")})
+	if err != nil || got["released"] != true || d.busy() || len(d.capabilities()) != 0 {
+		t.Fatal("could not release the existing takeover", got, err)
+	}
+	if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("takeover survived release", err)
+	}
+}
+
+func TestVisualCloseReapsDeviceResources(t *testing.T) {
+	d := &visualDevice{dir: t.TempDir()}
+	if err := d.hold(); err != nil {
+		t.Fatal(err)
+	}
+	pages := [2]*browserPage{fixturePage(t), fixturePage(t)}
+	desktop := fixtureDesktop(t)
+	d.pages, d.desktop = pages, desktop
+	done := make(chan struct{})
+	d.view = &visualStream{done: done, cancel: func() { close(done) }}
+	d.close()
+	if d.view != nil || d.pages != [2]*browserPage{} || d.desktop != nil {
+		t.Fatal("closed device still references a surface")
+	}
+	for _, ch := range []chan struct{}{done, pages[0].pipe.done, pages[1].pipe.done, desktop.done} {
+		select {
+		case <-ch:
+		default:
+			t.Fatal("shutdown returned before a resource stopped")
+		}
+	}
+	d.close()
+	if _, err := os.Stat(filepath.Join(d.dir, "control.lock")); err != nil || !d.busy() {
+		t.Fatal("shutdown must not release control", err)
+	}
+}
+
+func TestVisualConcurrentCapabilities(t *testing.T) {
+	d := &visualDevice{dir: t.TempDir(), chrome: "mock"}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 100 {
+			if !slices.Contains(d.capabilities(), "view.release") {
+				t.Error("missing release capability")
+				return
+			}
+		}
+	}()
+	defer func() { <-done }()
+	for range 20 {
+		for _, req := range []request{
+			{Method: "browser", Params: []byte(`{"action":"handoff"}`)},
+			{Method: "view.release", Params: []byte("{}")},
+		} {
+			if _, err := d.rpc(t.Context(), credentials{}, req); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func TestVisualRPCWaitsWithinDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		budget time.Duration
+	}{
+		{"view.release", 10 * time.Second},
+		{"browser", 15 * time.Second},
+		{"browser.view", 15 * time.Second},
+		{"desktop.open", 15 * time.Second},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := &visualDevice{held: true}
+				d.mu.Lock()
+				start := time.Now()
+				_, err := d.rpc(t.Context(), credentials{}, request{Method: tc.method, Params: []byte("{}")})
+				d.mu.Unlock()
+				if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != tc.budget || !d.held {
+					t.Fatalf("waited %v, expected %v, got %v", time.Since(start), tc.budget, err)
+				}
+			})
+		})
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		d := &visualDevice{chrome: "mock"}
+		d.mu.Lock()
+		go func() {
+			time.Sleep(time.Second)
+			d.mu.Unlock()
+		}()
+		start := time.Now()
+		got, err := d.rpc(t.Context(), credentials{}, request{Method: "browser", Params: []byte(`{"action":"list"}`)})
+		if err != nil || got["text"] != "agent" || time.Since(start) != time.Second {
+			t.Fatal("did not wait for a short-lived operation", got, err)
+		}
+	})
+}
+
+func TestVisualCanceledReleaseKeepsControl(t *testing.T) {
+	d := &visualDevice{dir: t.TempDir()}
+	if err := d.hold(); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		d.mu.Lock()
+		result := make(chan error, 1)
+		go func() {
+			_, err := d.rpc(ctx, credentials{}, request{Method: "view.release", Params: []byte("{}")})
+			result <- err
+		}()
+		synctest.Wait()
+		cancel()
+		if err := <-result; !errors.Is(err, context.Canceled) {
+			t.Fatal("queued request ignored cancellation", err)
+		}
+		d.mu.Unlock()
+		synctest.Wait()
+		if !d.busy() {
+			t.Fatal("canceled request released control")
+		}
+	})
+	if _, err := os.Stat(filepath.Join(d.dir, "control.lock")); err != nil {
+		t.Fatal("canceled request removed the takeover marker", err)
+	}
+}
+
+func TestVisualReleaseTimeoutKeepsControlUntilInputStops(t *testing.T) {
+	d := &visualDevice{dir: t.TempDir()}
+	if err := d.hold(); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		stream, stop := context.WithCancel(t.Context())
+		defer stop()
+		done := make(chan struct{})
+		d.view = &visualStream{cancel: stop, done: done}
+		m := machineSession{device: d}
+		release := func(ctx context.Context) object {
+			return m.handle(ctx, request{Method: "view.release", Params: []byte("{}")}, []string{"view.release"})
+		}
+
+		// Waiting for the device and draining input share the caller's shorter deadline.
+		d.mu.Lock()
+		go func() {
+			time.Sleep(time.Second)
+			d.mu.Unlock()
+		}()
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		result := release(ctx)
+		rpcErr, ok := result["error"].(rpcError)
+		if !ok || rpcErr.Code != "TIMEOUT" || time.Since(start) != 3*time.Second || stream.Err() == nil {
+			t.Fatal("release did not stop input within the original deadline", result, time.Since(start))
+		}
+		if _, err := os.Stat(filepath.Join(d.dir, "control.lock")); err != nil || !d.held || d.view == nil {
+			t.Fatal("timed-out release lost control while input was draining", err)
+		}
+		close(done)
+		if !d.busy() || release(t.Context())["ok"] != true || d.busy() || d.view != nil {
+			t.Fatal("explicit retry must release control after input stops")
+		}
+	})
 }
 
 func TestVisualStrictInput(t *testing.T) {

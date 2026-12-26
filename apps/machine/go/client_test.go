@@ -44,7 +44,7 @@ func TestHeartbeatStopsHalfOpenConnection(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	session(ctx, credentials{Origin: srv.URL, WSPath: "/api/machine/ws", Token: sampleToken}, workspace(t), 25*time.Millisecond)
+	session(ctx, credentials{Origin: srv.URL, WSPath: "/api/machine/ws", Token: sampleToken}, workspace(t), &visualDevice{}, 25*time.Millisecond)
 	select {
 	case n := <-count:
 		if n < 2 || ctx.Err() != nil {

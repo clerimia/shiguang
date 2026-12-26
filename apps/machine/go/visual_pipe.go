@@ -43,6 +43,9 @@ func visualHome(dir string, temporary bool) (string, error) {
 	}
 	for _, sub := range []string{".", "run", "tmp"} {
 		if err := privateVisualDir(filepath.Join(home, sub)); err != nil {
+			if temporary {
+				_ = os.RemoveAll(home)
+			}
 			return "", err
 		}
 	}

@@ -16,8 +16,12 @@ type fixture struct {
 }
 
 func protocol(t *testing.T) fixture {
+	return protocolFixture(t, "protocol.json")
+}
+
+func protocolFixture(t *testing.T, name string) fixture {
 	t.Helper()
-	b, err := os.ReadFile("testdata/protocol.json")
+	b, err := os.ReadFile("testdata/" + name)
 	if err != nil {
 		t.Fatal(err)
 	}

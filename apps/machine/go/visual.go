@@ -31,8 +31,6 @@ var (
 	visualUnavailable = rpcError{"EXEC_FAILED", "visual session unavailable"}
 	visualDenied      = rpcError{"PERMISSION_DENIED", "visual capability disabled"}
 	visualLocked      = rpcError{"PERMISSION_DENIED", "user controls this device; explicit view.release required"}
-	localVisual       visualDevice
-	visualInit        sync.Once
 )
 
 type visualSurface interface {
@@ -40,9 +38,24 @@ type visualSurface interface {
 	input(context.Context, viewInput) error
 }
 
+// A single slot lets a queued RPC abandon its wait on cancellation. No
+// background waiter can acquire the device after its request has expired.
+type visualLock struct {
+	once sync.Once
+	slot chan struct{}
+}
+
+func (l *visualLock) semaphore() chan struct{} {
+	l.once.Do(func() { l.slot = make(chan struct{}, 1) })
+	return l.slot
+}
+
+func (l *visualLock) Lock()   { l.semaphore() <- struct{}{} }
+func (l *visualLock) Unlock() { <-l.slot }
+
 type visualDevice struct {
 	// Serialize the device lock with all automation, not just the viewed page.
-	mu                           sync.Mutex
+	mu                           visualLock
 	dir, chrome, xvfb, dbus, app string
 	pages                        [2]*browserPage
 	desktop                      *virtualDesktop
@@ -50,41 +63,51 @@ type visualDevice struct {
 	held                         bool
 }
 
-func visualCapabilities() []string {
-	visualInit.Do(func() {
-		dir := os.Getenv("SHIGUANG_VISUAL_DIR")
-		if os.Geteuid() == 0 || !filepath.IsAbs(dir) || (os.Getenv("SHIGUANG_BROWSER") != "1" && os.Getenv("SHIGUANG_DESKTOP") != "1") {
-			return
-		}
-		if actual, err := realDir(dir); err != nil || actual != dir {
-			return
-		}
-		root, err := openState(dir)
-		if err != nil {
-			return
-		}
-		defer root.Close()
-		probe, err := os.CreateTemp(dir, ".probe-")
-		if err != nil {
-			return
-		}
-		probe.Close()
-		if os.Remove(probe.Name()) != nil {
-			return
-		}
-		localVisual.dir = dir
-		_, err = root.Lstat("control.lock")
-		localVisual.held = !errors.Is(err, os.ErrNotExist)
-		if os.Getenv("SHIGUANG_BROWSER") == "1" {
-			localVisual.chrome = visualProgram("chromium", "chromium-browser", "google-chrome")
-		}
-		if os.Getenv("SHIGUANG_DESKTOP") == "1" {
-			localVisual.xvfb = visualProgram("Xvfb")
-			localVisual.dbus = visualProgram("dbus-run-session")
-			localVisual.app = visualProgram("xfce4-session")
-		}
-	})
-	return localVisual.capabilities()
+func newVisualDevice() *visualDevice {
+	if os.Geteuid() == 0 {
+		return &visualDevice{}
+	}
+	return loadVisualDevice(os.Getenv("SHIGUANG_VISUAL_DIR"), os.Getenv("SHIGUANG_BROWSER") == "1", os.Getenv("SHIGUANG_DESKTOP") == "1")
+}
+
+func loadVisualDevice(dir string, browser, desktop bool) *visualDevice {
+	d := &visualDevice{}
+	if !filepath.IsAbs(dir) {
+		return d
+	}
+	if actual, err := realDir(dir); err != nil || actual != dir {
+		return d
+	}
+	root, err := openState(dir)
+	if err != nil {
+		return d
+	}
+	defer root.Close()
+	// A previous handoff still needs an explicit release if the optional
+	// modules have since been disabled or uninstalled.
+	d.dir = dir
+	_, err = root.Lstat("control.lock")
+	d.held = !errors.Is(err, os.ErrNotExist)
+	if !browser && !desktop {
+		return d
+	}
+	probe, err := os.CreateTemp(dir, ".probe-")
+	if err != nil {
+		return d
+	}
+	probe.Close()
+	if os.Remove(probe.Name()) != nil {
+		return d
+	}
+	if browser {
+		d.chrome = visualProgram("chromium", "chromium-browser", "google-chrome")
+	}
+	if desktop {
+		d.xvfb = visualProgram("Xvfb")
+		d.dbus = visualProgram("dbus-run-session")
+		d.app = visualProgram("xfce4-session")
+	}
+	return d
 }
 
 func visualProgram(names ...string) string {
@@ -97,6 +120,12 @@ func visualProgram(names ...string) string {
 }
 
 func (d *visualDevice) capabilities() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.capabilitiesLocked()
+}
+
+func (d *visualDevice) capabilitiesLocked() []string {
 	var result []string
 	if d.chrome != "" {
 		result = append(result, "browser", "browser.view")
@@ -104,22 +133,19 @@ func (d *visualDevice) capabilities() []string {
 	if d.xvfb != "" && d.dbus != "" && d.app != "" {
 		result = append(result, "desktop.open")
 	}
-	if len(result) > 0 {
+	if d.held || len(result) > 0 {
 		result = append(result, "view.release")
 	}
 	return result
 }
 
-func visualBusy() bool {
-	visualCapabilities()
-	return localVisual.busy()
-}
-
 func (d *visualDevice) busy() bool {
-	if !d.mu.TryLock() {
+	select {
+	case d.mu.semaphore() <- struct{}{}:
+		defer d.mu.Unlock()
+	default:
 		return true
 	}
-	defer d.mu.Unlock()
 	if d.held {
 		return true
 	}
@@ -134,18 +160,45 @@ func (d *visualDevice) busy() bool {
 	}
 }
 
-func closeVisual() {
-	localVisual.mu.Lock()
-	defer localVisual.mu.Unlock()
-	localVisual.stopView()
+func (d *visualDevice) close() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.stopView()
+	for i, page := range d.pages {
+		if page != nil {
+			page.pipe.close()
+			d.pages[i] = nil
+		}
+	}
+	if d.desktop != nil {
+		desktop := d.desktop
+		desktop.stop()
+		<-desktop.done
+		d.desktop = nil
+	}
+}
+
+func (d *visualDevice) disconnect() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.stopView()
 }
 
 func (d *visualDevice) stopView() {
+	_ = d.stopViewContext(context.Background())
+}
+
+func (d *visualDevice) stopViewContext(ctx context.Context) error {
 	if d.view != nil {
 		d.view.cancel()
-		<-d.view.done
-		d.view = nil
+		select {
+		case <-d.view.done:
+			d.view = nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
+	return ctx.Err()
 }
 
 // Keep takeover across socket epochs and service restarts. No view identifier,
@@ -161,28 +214,33 @@ func (d *visualDevice) hold() error {
 	return nil
 }
 
-func visualRPC(ctx context.Context, c credentials, req request) (object, error) {
-	visualCapabilities()
-	return localVisual.rpc(ctx, c, req)
-}
-
 func (d *visualDevice) rpc(ctx context.Context, c credentials, req request) (object, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	timeout := 15 * time.Second
+	if req.Method == "view.release" {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	select {
+	case d.mu.semaphore() <- struct{}{}:
+		defer d.mu.Unlock()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if !slices.Contains(d.capabilities(), req.Method) {
+	if !slices.Contains(d.capabilitiesLocked(), req.Method) {
 		return nil, visualDenied
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
 	switch req.Method {
 	case "view.release":
 		if !visualFields(req.Params, &struct{}{}) {
 			return nil, badRequest
 		}
-		d.stopView()
+		if err := d.stopViewContext(ctx); err != nil {
+			return nil, err
+		}
 		if err := os.Remove(filepath.Join(d.dir, "control.lock")); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, visualUnavailable
 		}
@@ -287,7 +345,9 @@ type visualStream struct {
 }
 
 func (d *visualDevice) openView(ctx context.Context, c credentials, id string, control bool, target visualSurface) (object, error) {
-	d.stopView()
+	if err := d.stopViewContext(ctx); err != nil {
+		return nil, err
+	}
 	first, err := target.capture(ctx)
 	if err != nil || !validFrame(first) {
 		return nil, visualUnavailable
@@ -301,7 +361,7 @@ func (d *visualDevice) openView(ctx context.Context, c credentials, id string, c
 		conn.CloseNow()
 		return nil, visualUnavailable
 	}
-	// Independent of the short-lived RPC. closeVisual owns the epoch boundary.
+	// Independent of the short-lived RPC. A disconnect stops only this stream.
 	streamCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	stream := &visualStream{target: target, cancel: cancel, done: make(chan struct{})}
 	d.view = stream

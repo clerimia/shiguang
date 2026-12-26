@@ -86,7 +86,9 @@ func (d *visualDevice) browser(ctx context.Context, raw []byte) (object, error) 
 		p := d.pages[b.SpaceID-1]
 		if p != nil {
 			if d.view != nil && d.view.target == p {
-				d.stopView()
+				if err := d.stopViewContext(ctx); err != nil {
+					return nil, err
+				}
 			}
 			p.pipe.close()
 			d.pages[b.SpaceID-1] = nil

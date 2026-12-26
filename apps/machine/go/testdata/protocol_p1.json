@@ -1,0 +1,93 @@
+{
+  "hello": {
+    "type": "hello",
+    "protocolVersion": 2,
+    "hostname": "sample-host",
+    "platform": "linux",
+    "nodeVersion": "dev",
+    "workspace": "/workspace",
+    "autoUpdate": true,
+    "capabilities": [
+      "list",
+      "read",
+      "write",
+      "exec",
+      "stat",
+      "read_artifact_bytes",
+      "browser",
+      "browser.view",
+      "desktop.open",
+      "view.release",
+      "maintenance"
+    ]
+  },
+  "requests": [
+    {
+      "type": "rpc_request",
+      "id": "browser",
+      "method": "browser",
+      "params": { "action": "handoff" }
+    },
+    {
+      "type": "rpc_request",
+      "id": "browser-view",
+      "method": "browser.view",
+      "params": { "viewId": "view_browser", "spaceId": 1, "mode": "observe" }
+    },
+    {
+      "type": "rpc_request",
+      "id": "desktop-open",
+      "method": "desktop.open",
+      "params": { "viewId": "view_desktop", "spaceId": 1, "mode": "control" }
+    },
+    {
+      "type": "rpc_request",
+      "id": "view-release",
+      "method": "view.release",
+      "params": {}
+    },
+    {
+      "type": "rpc_request",
+      "id": "maintenance",
+      "method": "maintenance",
+      "params": { "action": "disable_updates" }
+    }
+  ],
+  "responses": [
+    {
+      "type": "rpc_response",
+      "id": "browser",
+      "method": "browser",
+      "ok": true,
+      "result": { "text": "user" }
+    },
+    {
+      "type": "rpc_response",
+      "id": "browser-view",
+      "method": "browser.view",
+      "ok": true,
+      "result": { "opened": true }
+    },
+    {
+      "type": "rpc_response",
+      "id": "desktop-open",
+      "method": "desktop.open",
+      "ok": true,
+      "result": { "opened": true }
+    },
+    {
+      "type": "rpc_response",
+      "id": "view-release",
+      "method": "view.release",
+      "ok": true,
+      "result": { "released": true }
+    },
+    {
+      "type": "rpc_response",
+      "id": "maintenance",
+      "method": "maintenance",
+      "ok": true,
+      "result": { "accepted": true }
+    }
+  ]
+}

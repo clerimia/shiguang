@@ -34,7 +34,7 @@ jobs:
           cache-dependency-path: apps/machine/go/go.sum
       - name: Compile pinned clients
         run: |
-          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           go mod verify
           go test -race ./...
           mkdir "$RUNNER_TEMP/release"

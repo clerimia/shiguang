@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -7,9 +8,32 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { buildInstallSh as buildGeneratedInstallSh } from "../../api/src/generated/machine-bundle.js";
 import { buildInstallPs1, buildInstallSh } from "../src/installer.js";
 
 const execFileAsync = promisify(execFile);
+// System32/bash.exe is a WSL launcher. Prefer the shell shipped with Git on Windows.
+const bash =
+  (process.platform === "win32" &&
+    [
+      process.env.ProgramFiles,
+      process.env.ProgramW6432,
+      process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Programs"),
+    ]
+      .map((root) => root && path.join(root, "Git", "bin", "bash.exe"))
+      .find((exe) => exe && existsSync(exe))) ||
+  "bash";
+
+function runBash(script: string, syntaxOnly = false) {
+  const result = execFileAsync(bash, [syntaxOnly ? "-n" : "-s"], {
+    windowsHide: true,
+    // Let MSYS represent dangling links even without Windows symlink privileges.
+    env: process.platform === "win32" ? { ...process.env, MSYS: "winsymlinks:sys" } : process.env,
+  });
+  result.child.stdin!.end(script + "\n");
+  return result;
+}
+
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const machineRoot = path.resolve(testDir, "..");
 const generatedPath = path.resolve(machineRoot, "../api/src/generated/machine-bundle.ts");
@@ -378,44 +402,157 @@ describe("Installer script generators", () => {
     expect(sh).toContain("systemd");
     expect(sh).toContain("LaunchAgents");
 
-    // Check bash syntax via stdin (works identically on Linux, macOS, Git Bash, and WSL bash).
-    const { spawn } = await import("node:child_process");
-    const bashResult = await new Promise<{ exitCode: number; stderr: string; notFound?: boolean }>(
-      (resolve, reject) => {
-        const child = spawn("bash", ["-n"], {
-          stdio: ["pipe", "ignore", "pipe"],
-          windowsHide: true,
-        });
-        let stderr = "";
-        child.stderr.on("data", (chunk: Buffer) => {
-          stderr += chunk.toString("utf8");
-        });
-        child.on("error", (err: NodeJS.ErrnoException) => {
-          if (err.code === "ENOENT") resolve({ exitCode: 0, stderr: "", notFound: true });
-          else reject(err);
-        });
-        child.on("close", (code) => {
-          resolve({ exitCode: code ?? 1, stderr });
-        });
-        child.stdin.write(sh);
-        child.stdin.end();
-      },
-    );
-    if (!bashResult.notFound) {
-      expect(bashResult.exitCode, bashResult.stderr).toBe(0);
-      // Parsing alone misses a bracket expression that rejects every public hostname.
-      const validation = sh.slice(sh.indexOf("reject_ctrl()"), sh.indexOf("systemd_quote()"));
-      await execFileAsync("bash", [
-        "-c",
-        `${validation}\nset -e
+    await runBash(sh, true);
+    // Parsing alone misses a bracket expression that rejects every public hostname.
+    const validation = sh.slice(sh.indexOf("reject_ctrl()"), sh.indexOf("systemd_quote()"));
+    await runBash(`${validation}\nset -e
 validate_ws_url 'wss://example.org/api/machine/ws'
 validate_ws_url 'wss://demo.example.org:8443/api/machine/ws'
 validate_ws_url 'wss://[::1]:8787/api/machine/ws'
-if (validate_ws_url 'ws://example.org/api/machine/ws'); then exit 1; fi`,
-      ]);
-    }
+if (validate_ws_url 'ws://example.org/api/machine/ws'); then exit 1; fi`);
   });
 
+  it("skips systemd ownership preflight under --no-service", async () => {
+    const sh = buildInstallSh({
+      origin: validOrigin,
+      sha256: validSha,
+      version: "0.1.0",
+    });
+    const helperStart = sh.indexOf("reject_existing_service()");
+    const helperEnd = sh.indexOf("main()", helperStart);
+    const guardStart = sh.indexOf('if [[ "$os_name" == Linux', helperEnd);
+    const guardEnd = sh.indexOf('if [[ "$os_name" == Linux && -e "$creds_file"', guardStart);
+    expect(helperStart).toBeGreaterThanOrEqual(0);
+    expect(helperEnd).toBeGreaterThan(helperStart);
+    expect(guardStart).toBeGreaterThan(helperEnd);
+    expect(guardEnd).toBeGreaterThan(guardStart);
+
+    const helper = sh.slice(helperStart, helperEnd);
+    const guard = sh.slice(guardStart, guardEnd);
+    const goUnit =
+      "[Service]\nExecStart=/usr/local/bin/shiguang-machine run --state-dir /var/lib/shiguang-machine/state --workspace /var/lib/shiguang-machine/workspace\n";
+    const runGuard = (noService: 0 | 1) =>
+      runBash(
+        [
+          helper,
+          "set -euo pipefail",
+          "check_guard() {",
+          "  local os_name=Linux",
+          `  local no_service=${noService}`,
+          "  local uid=1000",
+          '  local env_file="/tmp/shiguang-installer.env"',
+          "  local q_node='\"/usr/bin/node\"'",
+          "  local q_bundle='\"/tmp/shiguang-machine-daemon.mjs\"'",
+          '  local HOME="$dir"',
+          guard,
+          "}",
+          'dir="$(mktemp -d)"',
+          'mkdir -p "$dir/.config/systemd/user"',
+          "trap 'rm -rf -- \"$dir\"' EXIT",
+          "cat > \"$dir/.config/systemd/user/shiguang-machine.service\" <<'UNIT'\n" +
+            goUnit +
+            "UNIT",
+          "check_guard",
+        ].join("\n"),
+      );
+
+    await expect(runGuard(1)).resolves.toBeDefined();
+    const refused = await runGuard(0).catch((err: unknown) => err);
+    expect(refused).toBeInstanceOf(Error);
+    expect(refused).toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("belongs to the Go client"),
+    });
+  });
+  it("refuses Go or unknown systemd ownership before pairing", async () => {
+    const sh = buildInstallSh({
+      origin: validOrigin,
+      sha256: validSha,
+      version: "0.1.0",
+    });
+    const helperStart = sh.indexOf("reject_existing_service()");
+    const helperEnd = sh.indexOf("main()", helperStart);
+    expect(helperStart).toBeGreaterThanOrEqual(0);
+    expect(helperEnd).toBeGreaterThan(helperStart);
+    const helper = sh.slice(helperStart, helperEnd);
+    const preflight = sh.indexOf('check_existing_service "$service_unit"', helperEnd);
+    expect(preflight).toBeGreaterThan(helperEnd);
+    expect(preflight).toBeLessThan(sh.indexOf("progress downloading"));
+    expect(preflight).toBeLessThan(sh.indexOf('"$bundle_path" pair --replace'));
+
+    const envFile = "/opt/legacy/.env";
+    const node = '"/usr/bin/node"';
+    const bundle = '"/opt/legacy/machine-daemon.mjs"';
+    // Create the fixture in the same shell that opens it. No Windows-to-WSL cwd translation.
+    const runCheck = (unit: string | null, action = "check_existing_service unit.service") =>
+      runBash(
+        [
+          helper,
+          "set -euo pipefail",
+          `env_file='${envFile}'`,
+          `q_node='${node}'`,
+          `q_bundle='${bundle}'`,
+          'dir="$(mktemp -d)"',
+          'cd "$dir"',
+          `trap 'rm -f -- unit.service unit.service.*; cd /; rmdir -- "$dir"' EXIT`,
+          unit === null
+            ? "ln -s missing unit.service; [[ -L unit.service && ! -e unit.service ]]"
+            : `cat > unit.service <<'UNIT'\n${unit}\nUNIT\n[[ -s unit.service ]]`,
+          action,
+        ].join("\n"),
+      );
+
+    const goUnit =
+      "[Service]\nExecStart=/usr/local/bin/shiguang-machine run --state-dir /var/lib/shiguang-machine/state --workspace /var/lib/shiguang-machine/workspace\n";
+    const marker = "X-ShiGuang-Installer=legacy-node";
+    const description = "Description=ShiGuang Personal Machine Daemon";
+    const legacy = `[Unit]\n${description}\n${marker}\n[Service]\nEnvironmentFile=-${envFile}\nExecStart=${node} ${bundle}\n`;
+    const refused = async (unit: string | null, message: string, action?: string) => {
+      const error = await runCheck(unit, action).catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(Error);
+      expect(error).toMatchObject({ code: 1, stderr: expect.stringContaining(message) });
+    };
+
+    await refused(goUnit, "belongs to the Go client");
+    await refused("[Service]\nExecStart=/usr/local/bin/other-client\n", "unknown ownership");
+    await refused(null, "unknown ownership");
+    await refused(legacy.replace(marker, marker + "-other"), "unknown ownership");
+    await refused(
+      legacy.replace(marker, "").replace(description, "#" + description),
+      "unknown ownership",
+    );
+    await refused(legacy.replace(envFile, envFile + ".other"), "another installation");
+    await refused(legacy.replace("[Service]", "[Install]"), "another installation");
+    await refused(legacy.replace(node, '"/usr/local/bin/node"'), "another installation");
+    await refused(legacy.replace("ExecStart=", "#ExecStart="), "another installation");
+    await refused(legacy.trimEnd() + " --other", "another installation");
+    await refused(legacy + "ExecStart=/other\n", "another installation");
+    await expect(runCheck(legacy)).resolves.toBeDefined();
+    await expect(runCheck(legacy.replace(marker, ""))).resolves.toBeDefined();
+
+    const install = 'install_service_unit unit.service <<< "replacement"';
+    await refused(goUnit, "belongs to the Go client", install);
+    await refused(null, "unknown ownership", install);
+    await expect(
+      runCheck(
+        legacy,
+        `mv unit.service unit.service.original
+install_service_unit unit.service < unit.service.original
+check_existing_service unit.service
+${install}
+[[ ! -L unit.service && "$(cat unit.service)" == replacement ]]`,
+      ),
+    ).resolves.toBeDefined();
+  });
+
+  it("keeps generated install.sh behavior in sync with installer.ts", () => {
+    const options = {
+      origin: validOrigin,
+      sha256: validSha,
+      version: "0.1.0",
+    };
+    expect(buildGeneratedInstallSh(options)).toBe(buildInstallSh(options));
+  });
   it("generates hardened install.ps1 that parses cleanly in PowerShell", async () => {
     const ps1 = buildInstallPs1({
       origin: validOrigin,

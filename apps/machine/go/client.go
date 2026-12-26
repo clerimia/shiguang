@@ -63,10 +63,12 @@ func run(ctx context.Context, stateDir, workspace string, doctor bool) error {
 		fmt.Printf("version=%s node=%s origin=%s workspace=%s (local checks only)\n", version, c.NodeID, c.Origin, path)
 		return nil
 	}
+	device := newVisualDevice()
+	defer device.close()
 	delay := time.Second
 	for ctx.Err() == nil {
 		start := time.Now()
-		reason := session(ctx, c, root, pingInterval)
+		reason := session(ctx, c, root, device, pingInterval)
 		if ctx.Err() != nil {
 			break
 		}
@@ -93,7 +95,7 @@ func send(ctx context.Context, conn *websocket.Conn, data []byte) error {
 
 // A session owns exactly one epoch. No request, result or queue is reused
 // across sockets. Wait for cancellation and child cleanup before redialing.
-func session(parent context.Context, c credentials, root *os.Root, interval time.Duration) string {
+func session(parent context.Context, c credentials, root *os.Root, device *visualDevice, interval time.Duration) string {
 	dialCtx, endDial := context.WithTimeout(parent, 15*time.Second)
 	conn, resp, err := websocket.Dial(dialCtx, "ws"+strings.TrimPrefix(c.Origin, "http")+c.WSPath, &websocket.DialOptions{
 		HTTPClient: directClient, HTTPHeader: http.Header{"Authorization": {"Bearer " + c.Token}},
@@ -107,11 +109,11 @@ func session(parent context.Context, c credentials, root *os.Root, interval time
 	}
 	ctx, cancel := context.WithCancel(parent)
 	var workers sync.WaitGroup
-	defer func() { cancel(); conn.CloseNow(); workers.Wait(); closeVisual() }()
+	defer func() { cancel(); conn.CloseNow(); workers.Wait(); device.disconnect() }()
 	conn.SetReadLimit(16 << 20)
 	features := append([]string{}, capabilities...)
-	features = append(features, visualCapabilities()...)
-	machine := &machineSession{root: root, credentials: c, maintenance: maintenanceAvailable()}
+	features = append(features, device.capabilities()...)
+	machine := &machineSession{root: root, credentials: c, maintenance: maintenanceAvailable(), device: device}
 	introduction := object{"type": "hello", "protocolVersion": 2, "hostname": hostname(), "platform": "linux", "nodeVersion": version, "workspace": root.Name()}
 	if machine.maintenance {
 		features = append(features, "maintenance")

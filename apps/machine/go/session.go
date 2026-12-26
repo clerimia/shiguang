@@ -15,6 +15,7 @@ import (
 type machineSession struct {
 	root        *os.Root
 	credentials credentials
+	device      *visualDevice
 	maintenance bool
 	work        sync.RWMutex
 }
@@ -22,6 +23,14 @@ type machineSession struct {
 var busy = errors.New("machine busy")
 
 func (m *machineSession) maintain(action string) error {
+	return m.request(action, false)
+}
+
+func (m *machineSession) maintainAutomatic() error {
+	return m.request("update", true)
+}
+
+func (m *machineSession) request(action string, automatic bool) error {
 	if !m.maintenance {
 		return badRequest
 	}
@@ -29,7 +38,12 @@ func (m *machineSession) maintain(action string) error {
 		return busy
 	}
 	defer m.work.Unlock()
-	if maintenancePending() || visualBusy() {
+	// A disable RPC may have completed after the network probe. Recheck
+	// under the same write lock that covers publishing the update marker.
+	if automatic && !updatesEnabled() {
+		return nil
+	}
+	if maintenancePending() || m.device.busy() {
 		return busy
 	}
 	switch action {
@@ -50,8 +64,7 @@ func (m *machineSession) watchUpdates(ctx context.Context) {
 		case <-timer.C:
 			next := 6 * time.Hour
 			if updatesEnabled() && !maintenancePending() && checkUpdate(ctx, m.credentials.Origin) && ctx.Err() == nil {
-				// A user may have disabled updates during the network check.
-				if updatesEnabled() && m.maintain("update") != nil {
+				if m.maintainAutomatic() != nil {
 					next = 5 * time.Minute
 				}
 			}
@@ -94,7 +107,11 @@ func (m *machineSession) handle(ctx context.Context, req request, features []str
 	}
 	switch req.Method {
 	case "browser", "browser.view", "desktop.open", "view.release":
-		value, err := visualRPC(ctx, m.credentials, req)
+		value, err := m.device.rpc(ctx, m.credentials, req)
+		if errors.Is(err, context.DeadlineExceeded) {
+			result["error"] = rpcError{"TIMEOUT", "visual request timed out"}
+			return result
+		}
 		if err != nil {
 			result["error"] = classify(err)
 			return result
