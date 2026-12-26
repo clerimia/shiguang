@@ -1,6 +1,6 @@
-import type { CreateStreamEntryRequest } from "@shiguang/shared";
+import type { CreateMomentRequest } from "@shiguang/shared";
 
-export interface OfflineStreamCapture {
+export interface PendingMoment {
   client_event_id: string;
   happened_at: string;
   created_at: string;
@@ -13,11 +13,10 @@ export interface OfflineStreamCapture {
   error?: string;
 }
 
-const DB_NAME = "shiguang_stream_offline_v1";
-const DB_VERSION = 1;
+const DB_NAME = "shiguang_pending_moments";
 const STORE_NAME = "pending_captures";
 
-const memoryStore = new Map<string, OfflineStreamCapture>();
+const memoryStore = new Map<string, PendingMoment>();
 const listeners = new Set<() => void>();
 
 const notify = (): void => {
@@ -36,7 +35,7 @@ const hasIndexedDb = (): boolean =>
 
 const openDb = (): Promise<IDBDatabase> =>
   new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    const req = indexedDB.open(DB_NAME);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
@@ -76,14 +75,13 @@ export const isLikelyNetworkError = (error: unknown): boolean => {
   return false;
 };
 
-export const listOfflineCaptures = async (): Promise<OfflineStreamCapture[]> => {
-  let items: OfflineStreamCapture[];
+export const listOfflineCaptures = async (): Promise<PendingMoment[]> => {
+  let items: PendingMoment[];
   if (!hasIndexedDb()) {
     items = [...memoryStore.values()];
   } else {
     try {
-      items =
-        (await withStore<OfflineStreamCapture[]>("readonly", (store) => store.getAll())) ?? [];
+      items = (await withStore<PendingMoment[]>("readonly", (store) => store.getAll())) ?? [];
     } catch {
       items = [...memoryStore.values()];
     }
@@ -91,9 +89,7 @@ export const listOfflineCaptures = async (): Promise<OfflineStreamCapture[]> => 
   return items.sort((a, b) => Date.parse(b.happened_at) - Date.parse(a.happened_at));
 };
 
-export const enqueueOfflineCapture = async (
-  item: OfflineStreamCapture,
-): Promise<OfflineStreamCapture> => {
+export const enqueueOfflineCapture = async (item: PendingMoment): Promise<PendingMoment> => {
   memoryStore.set(item.client_event_id, item);
   if (hasIndexedDb()) {
     try {
@@ -130,7 +126,7 @@ export const clearOfflineCapturesForTest = async (): Promise<void> => {
   notify();
 };
 
-export const toCreateStreamRequest = (item: OfflineStreamCapture): CreateStreamEntryRequest => {
+export const toCreateMomentRequest = (item: PendingMoment): CreateMomentRequest => {
   const attachments = item.links.map((link) => ({
     kind: "link" as const,
     url: link.url,
@@ -151,7 +147,7 @@ export const toCreateStreamRequest = (item: OfflineStreamCapture): CreateStreamE
 let flushPromise: Promise<{ flushed: number; failed: number }> | null = null;
 
 export const flushOfflineCaptures = async (
-  send: (input: CreateStreamEntryRequest) => Promise<unknown>,
+  send: (input: CreateMomentRequest) => Promise<unknown>,
 ): Promise<{ flushed: number; failed: number }> => {
   if (typeof navigator !== "undefined" && navigator.onLine === false) {
     return { flushed: 0, failed: 0 };
@@ -167,7 +163,7 @@ export const flushOfflineCaptures = async (
     // Flush oldest-first so ordering remains natural on replay.
     for (const item of [...items].reverse()) {
       try {
-        await send(toCreateStreamRequest(item));
+        await send(toCreateMomentRequest(item));
         await removeOfflineCapture(item.client_event_id);
         flushed += 1;
       } catch (error) {

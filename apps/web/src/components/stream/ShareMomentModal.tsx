@@ -1,4 +1,4 @@
-import type { StreamAttachment, StreamEntry, StreamThreadDetail } from "@shiguang/shared";
+import type { MomentAttachment, Moment, ThreadDetail } from "@shiguang/shared";
 import {
   Check,
   Copy,
@@ -29,11 +29,11 @@ import { cn, dayKey, formatDate, formatTime } from "@/lib/utils";
 
 interface ShareAttachmentItem {
   id: string;
-  att: StreamAttachment;
+  att: MomentAttachment;
   label: string;
 }
 
-const attachmentIcon = (kind: StreamAttachment["kind"]) => {
+const attachmentIcon = (kind: MomentAttachment["kind"]) => {
   switch (kind) {
     case "image":
       return <ImageIcon size={13} className="shrink-0 text-info" aria-hidden="true" />;
@@ -54,8 +54,8 @@ export function ShareMomentModal({
   onClose,
 }: {
   open: boolean;
-  entry?: StreamEntry | null;
-  thread?: StreamThreadDetail | null;
+  entry?: Moment | null;
+  thread?: ThreadDetail | null;
   onClose: () => void;
 }) {
   const { toast } = useToast();
@@ -63,7 +63,7 @@ export function ShareMomentModal({
   const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
   const [printing, setPrinting] = useState(false);
 
-  const items = useMemo<StreamEntry[]>(() => {
+  const items = useMemo<Moment[]>(() => {
     if (thread) {
       return [...thread.items].sort(
         (a, b) => Date.parse(a.happened_at) - Date.parse(b.happened_at),
@@ -84,25 +84,6 @@ export function ShareMomentModal({
             att.title ||
             att.domain ||
             (att.kind === "image" ? "图片" : att.kind === "audio" ? "语音" : "附件"),
-        });
-      }
-      if (item.attachments.every((a) => a.kind !== "image") && item.image_url) {
-        out.push({
-          id: `legacy_${item.id}`,
-          att: {
-            id: `legacy_${item.id}`,
-            kind: "image",
-            url: item.image_url,
-            filename: "image.png",
-            mime_type: "image/png",
-            size_bytes: null,
-            duration_ms: null,
-            width: null,
-            height: null,
-            title: null,
-            domain: null,
-          },
-          label: "图片",
         });
       }
     }
@@ -144,10 +125,7 @@ export function ShareMomentModal({
     ? formatMomentDisplay(singleEntry.content, singleEntry.tags)
     : null;
   const primaryImage = singleEntry
-    ? mediaUrl(
-        singleEntry.attachments.find((att) => att.kind === "image" && att.url)?.url ??
-          singleEntry.image_url,
-      )
+    ? mediaUrl(singleEntry.attachments.find((att) => att.kind === "image" && att.url)?.url)
     : undefined;
 
   const canSystemShare = typeof navigator !== "undefined" && typeof navigator.share === "function";

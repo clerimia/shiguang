@@ -47,7 +47,7 @@ import type {
   RunOutcome,
   SessionKind,
   SkillItem,
-  StreamEntry,
+  Moment,
   Task,
   TaskDetail,
   TaskEffort,
@@ -91,7 +91,7 @@ export interface ShiguangUserInputData {
   trigger_type: TriggerType;
   trigger_source: string;
   origin_message_id: string | null;
-  source_stream_ids: string[];
+  source_moment_ids: string[];
   source_artifact_ids: string[];
   created_at: number;
   [key: string]: JsonValue;
@@ -135,7 +135,7 @@ export interface ShiguangSessionMeta extends JsonObject {
   triggerType: TriggerType;
   triggerSource: string;
   originMessageId: string | null;
-  sourceStreamIds: string[];
+  sourceMomentIds: string[];
   sourceArtifactIds: string[];
   dreamingProgress: DreamingProgress | null;
   routineTaskId: string | null;
@@ -171,7 +171,7 @@ export const ShiguangSessionMetaDoc = defineDoc<ShiguangSessionMeta>({
     triggerType: "user_message",
     triggerSource: "chat",
     originMessageId: null,
-    sourceStreamIds: [],
+    sourceMomentIds: [],
     sourceArtifactIds: [],
     dreamingProgress: null,
     routineTaskId: null,
@@ -260,7 +260,7 @@ export interface ShiguangHost {
     machineOnline: boolean;
   }>;
 
-  searchStream(query: string, limit: number): Promise<StreamEntry[]>;
+  searchMoments(query: string, limit: number): Promise<Moment[]>;
   listMemoryFiles(): Promise<MemoryFileSummary[]>;
   readMemoryFile(
     path: string,
@@ -541,14 +541,13 @@ const VALID_EFFORTS: readonly TaskEffort[] = ["low", "medium", "high"];
 const VALID_CHANNELS: readonly Channel[] = ["web", "feishu"];
 const CHANNEL_ROOT_MAX_ARTIFACT_TEXT = 3000;
 
-const formatStreamEntries = (entries: StreamEntry[]): string => {
+const formatMoments = (entries: Moment[]): string => {
   if (entries.length === 0) return "没有找到相关记录。";
   return entries
     .map((entry) => {
       const metaParts: string[] = [];
       if (entry.thread_title) metaParts.push(`线索：${entry.thread_title}`);
       if (entry.tags.length > 0) metaParts.push(entry.tags.map((t) => `#${t}`).join(" "));
-      if (entry.reply_count > 0) metaParts.push(`${entry.reply_count} 条后续`);
       const attachParts = entry.attachments.map((a) => {
         if (a.kind === "link") return `[链接] ${a.title || a.domain || a.url || ""}`.trim();
         if (a.kind === "audio") {
@@ -644,8 +643,8 @@ const formatTriggerLines = (
           : item.channel === "feishu"
             ? "- 用户通过飞书私聊发来一条消息。"
             : "- 用户发来一条主对话消息。";
-      case "stream_handoff":
-        return `- 用户从拾光引用了 ${item.source_stream_ids.length} 条记录，仅以本次附带的内容作为引用。`;
+      case "moment_handoff":
+        return `- 用户从拾光引用了 ${item.source_moment_ids.length} 条记录，仅以本次附带的内容作为引用。`;
       case "follow_up_timer":
         return `- 到期跟进预约：${item.display}。请先核查用户是否已完成，若无价值就不要给用户发消息。`;
       case "routine_schedule":
@@ -724,12 +723,12 @@ const resolveLineageFromInputs = (
   meta: ShiguangSessionMeta,
   inputs: ShiguangUserInputData[],
   isFinal: boolean,
-): { lineage: MessageLineage; sourceStreamIds: string[]; batchedCount: number } => {
+): { lineage: MessageLineage; sourceMomentIds: string[]; batchedCount: number } => {
   const last = inputs.at(-1);
-  const sourceStreamIds =
+  const sourceMomentIds =
     inputs.length > 0
-      ? [...new Set(inputs.flatMap((item) => item.source_stream_ids ?? []))]
-      : [...(meta.sourceStreamIds ?? [])];
+      ? [...new Set(inputs.flatMap((item) => item.source_moment_ids ?? []))]
+      : [...(meta.sourceMomentIds ?? [])];
   const sourceChannel: Channel = last?.channel ?? meta.sourceChannel ?? "web";
   return {
     lineage: {
@@ -740,7 +739,7 @@ const resolveLineageFromInputs = (
       source_channel: sourceChannel,
       is_final: isFinal,
     },
-    sourceStreamIds,
+    sourceMomentIds,
     batchedCount: Math.max(1, inputs.length),
   };
 };
@@ -750,9 +749,9 @@ const resolveLineageFromInputs = (
 /* ------------------------------------------------------------------ */
 
 export const createShiguangExtension = (host: ShiguangHost): Extension => {
-  const streamSearch = defineTool({
-    name: "stream_search",
-    description: "在用户的拾光（Stream）中做全文检索，返回命中的根记录及回复摘要。只读。",
+  const momentSearch = defineTool({
+    name: "moment_search",
+    description: "在拾光时间流中检索一刻及其标签、线索和附件摘要。只读。",
     replay: "safe",
     parameters: obj({
       query: str({ description: "检索关键词" }),
@@ -761,8 +760,8 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
     execute: async (args) => {
       const query = args.query.trim();
       if (!query) return textResult("query 不能为空。");
-      const entries = await host.searchStream(query, args.limit ?? 8);
-      return textResult(formatStreamEntries(entries));
+      const entries = await host.searchMoments(query, args.limit ?? 8);
+      return textResult(formatMoments(entries));
     },
   });
 
@@ -1765,17 +1764,17 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       const inputs = host.readRunInputs
         ? await host.readRunInputs(api.conversationId, live?.run?.first, undefined)
         : [];
-      const sourceStreamIds =
+      const sourceMomentIds =
         inputs.length > 0
-          ? [...new Set(inputs.flatMap((item) => item.source_stream_ids ?? []))]
-          : [...(meta.sourceStreamIds ?? [])];
+          ? [...new Set(inputs.flatMap((item) => item.source_moment_ids ?? []))]
+          : [...(meta.sourceMomentIds ?? [])];
       await mutateRunBuffer(api, context, (buf) => {
         buf.parts = [
           ...buf.parts,
           copyJson({
             type: "text",
             text: markdown,
-            ...(sourceStreamIds.length > 0 ? { source_stream_ids: sourceStreamIds } : {}),
+            ...(sourceMomentIds.length > 0 ? { source_moment_ids: sourceMomentIds } : {}),
           }),
         ];
       });
@@ -2183,7 +2182,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       );
       const {
         lineage,
-        sourceStreamIds,
+        sourceMomentIds,
         batchedCount: inputCount,
       } = resolveLineageFromInputs(meta, inputs, true);
       const batchedCount = Math.max(inputCount, inputs.length + callbacks.length);
@@ -2279,7 +2278,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
           copyJson({
             type: "text",
             text: userFacing,
-            ...(sourceStreamIds.length > 0 ? { source_stream_ids: sourceStreamIds } : {}),
+            ...(sourceMomentIds.length > 0 ? { source_moment_ids: sourceMomentIds } : {}),
           }) as MessagePart,
         );
       }
@@ -2385,7 +2384,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
   return defineExtension({
     name: "shiguang",
     tools: [
-      streamSearch,
+      momentSearch,
       memoryList,
       memoryRead,
       memoryWrite,
@@ -2421,7 +2420,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
 };
 
 export const ALL_SHIGUANG_TOOL_NAMES = [
-  "stream_search",
+  "moment_search",
   "memory_list",
   "memory_read",
   "memory_write",

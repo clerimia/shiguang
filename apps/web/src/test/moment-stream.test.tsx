@@ -1,9 +1,9 @@
 import type {
   Bootstrap,
-  StreamCaptureSettings,
-  StreamEntry,
-  StreamTag,
-  StreamThreadSummary,
+  MomentCaptureSettings,
+  Moment,
+  Tag,
+  ThreadSummary,
 } from "@shiguang/shared";
 import { notifyManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
@@ -25,18 +25,16 @@ import {
   flushOfflineCaptures,
   listOfflineCaptures,
 } from "../lib/stream-offline";
-import { StreamPage } from "../pages/StreamPage";
+import { captureMoment } from "../lib/moment-capture";
+import { MomentStreamPage } from "../pages/MomentStreamPage";
 import { GeneralSettings } from "../pages/settings/GeneralSettings";
 
-const makeEntry = (overrides: Partial<StreamEntry> = {}): StreamEntry => ({
+const makeEntry = (overrides: Partial<Moment> = {}): Moment => ({
   id: overrides.id ?? "ent_1",
-  root_id: null,
   content: overrides.content ?? "鸭川傍晚的夕阳 #出行",
-  image_url: null,
-  reply_count: 0,
   thread_id: overrides.thread_id ?? null,
   thread_title: overrides.thread_title ?? null,
-  thread_entry_count: overrides.thread_entry_count ?? 0,
+  thread_moment_count: overrides.thread_moment_count ?? 0,
   attachments: overrides.attachments ?? [],
   tags: overrides.tags ?? ["出行"],
   pinned: overrides.pinned ?? false,
@@ -109,7 +107,8 @@ describe("stream helpers & offline queue", () => {
             {
               id: "f1",
               kind: "file",
-              url: "/api/media/stream%2Fowner%2Fflight.pdf",
+              r2_key: "moments/owner/flight.pdf",
+              url: "/api/media/moments%2Fowner%2Fflight.pdf",
               filename: "flight.pdf",
               mime_type: "application/pdf",
               size_bytes: 1024,
@@ -127,6 +126,82 @@ describe("stream helpers & offline queue", () => {
     expect(text).toContain("[文件] flight.pdf");
     expect(text).toContain("记录于拾光");
     expect(text).not.toContain("/share/");
+  });
+
+  it("replays the exact same request once after a lost acknowledgement", async () => {
+    const first = vi.fn().mockRejectedValue(new TypeError("Failed to fetch"));
+    const result = await captureMoment(
+      {
+        content: "  骑行  ",
+        tags: ["运动"],
+        links: [{ url: "https://example.com", title: "路线" }],
+        happened_at: "2026-09-03T09:00:00.000Z",
+        pinned: true,
+        thread_id: "thr_1",
+        thread_title: "不用新建",
+        uploads: [],
+      },
+      first,
+    );
+    expect(result).toBe("queued");
+    const send = vi.fn().mockResolvedValue({});
+    await Promise.all([flushOfflineCaptures(send), flushOfflineCaptures(send)]);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0]).toEqual(first.mock.calls[0]);
+    expect(send.mock.calls[0]?.[0]).toEqual({
+      content: "骑行",
+      tags: ["运动"],
+      attachments: [{ kind: "link", url: "https://example.com", title: "路线" }],
+      happened_at: "2026-09-03T09:00:00.000Z",
+      pinned: true,
+      thread_id: "thr_1",
+      client_event_id: expect.any(String),
+    });
+    expect(await listOfflineCaptures()).toEqual([]);
+  });
+
+  it("keeps the upload key and audio duration, and never queues a partial media capture", async () => {
+    const send = vi.fn().mockRejectedValue(new TypeError("Failed to fetch"));
+    await expect(
+      captureMoment(
+        {
+          content: "",
+          tags: [],
+          pinned: false,
+          happened_at: "2026-09-03T09:00:00.000Z",
+          links: [{ url: "https://example.com" }],
+          uploads: [
+            {
+              id: "local",
+              kind: "audio",
+              r2_key: "moments/owner/voice.webm",
+              url: "/preview",
+              filename: "voice.webm",
+              mime_type: "audio/webm",
+              size_bytes: 1024,
+              duration_ms: 1250,
+              title: null,
+              domain: null,
+              width: null,
+              height: null,
+            },
+          ],
+        },
+        send,
+      ),
+    ).rejects.toThrow("Failed to fetch");
+    expect(send.mock.calls[0]?.[0].attachments).toEqual([
+      {
+        kind: "audio",
+        r2_key: "moments/owner/voice.webm",
+        filename: "voice.webm",
+        mime_type: "audio/webm",
+        size_bytes: 1024,
+        duration_ms: 1250,
+      },
+      { kind: "link", url: "https://example.com" },
+    ]);
+    expect(await listOfflineCaptures()).toEqual([]);
   });
 
   it("enqueues offline captures and flushes in chronological order with client_event_id", async () => {
@@ -159,7 +234,7 @@ describe("stream helpers & offline queue", () => {
   });
 });
 
-describe("StreamPage Chrono UI", () => {
+describe("MomentStreamPage", () => {
   let container: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
   let queryClient: QueryClient;
@@ -184,8 +259,40 @@ describe("StreamPage Chrono UI", () => {
     vi.restoreAllMocks();
   });
 
+  it("opens a referenced Moment by ID without loading its thread or its timeline page", async () => {
+    const moment = makeEntry({
+      id: "outside",
+      content: "不在首屏的一刻",
+      thread_id: "th_japan",
+      thread_title: "日本旅行",
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (String(input) === "/api/moments/outside") return jsonResponse(moment);
+      return jsonResponse({ items: [], next_cursor: null });
+    });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ToastProvider>
+            <MemoryRouter initialEntries={["/stream/moments/outside"]}>
+              <Routes>
+                <Route path="/stream/moments/:momentId" element={<MomentStreamPage />} />
+              </Routes>
+            </MemoryRouter>
+          </ToastProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await waitFor(() =>
+      [...document.querySelectorAll("textarea")].some((el) => el.value === moment.content),
+    );
+    expect(
+      fetchSpy.mock.calls.some(([url]) => String(url) === "/api/moments/threads/th_japan"),
+    ).toBe(false);
+  });
+
   it("renders single FAB, timeline rail, tags, thread drawer in ascending order, and lossless handoff", async () => {
-    const tags: StreamTag[] = [
+    const tags: Tag[] = [
       {
         id: "tag_1",
         name: "出行",
@@ -194,18 +301,18 @@ describe("StreamPage Chrono UI", () => {
         created_at: "2026-12-01T00:00:00.000Z",
       },
     ];
-    const threads: StreamThreadSummary[] = [
+    const threads: ThreadSummary[] = [
       {
         id: "th_japan",
         title: "日本旅行",
-        entry_count: 2,
+        moment_count: 2,
         latest_happened_at: "2026-12-25T10:00:00.000Z",
         latest_preview: "订好机场快线",
         created_at: "2026-12-10T00:00:00.000Z",
         updated_at: "2026-12-25T10:00:00.000Z",
       },
     ];
-    const feedItems: StreamEntry[] = [
+    const feedItems: Moment[] = [
       makeEntry({
         id: "m_new",
         content: "机场快线票据\n订好机场快线 #出行",
@@ -213,12 +320,13 @@ describe("StreamPage Chrono UI", () => {
         pinned: true,
         thread_id: "th_japan",
         thread_title: "日本旅行",
-        thread_entry_count: 2,
+        thread_moment_count: 2,
         attachments: [
           {
             id: "att_file",
             kind: "file",
-            url: "/api/media/stream%2Fowner%2Fticket.pdf",
+            r2_key: "moments/owner/ticket.pdf",
+            url: "/api/media/moments%2Fowner%2Fticket.pdf",
             filename: "HARUKA.pdf",
             mime_type: "application/pdf",
             size_bytes: 2048,
@@ -242,21 +350,21 @@ describe("StreamPage Chrono UI", () => {
         happened_at: "2026-12-18T08:00:00.000Z",
         thread_id: "th_japan",
         thread_title: "日本旅行",
-        thread_entry_count: 2,
+        thread_moment_count: 2,
       }),
     ];
 
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url.startsWith("/api/stream/tags")) return jsonResponse({ items: tags });
-      if (url === "/api/stream/threads/th_japan") {
+      if (url.startsWith("/api/moments/tags")) return jsonResponse({ items: tags });
+      if (url === "/api/moments/threads/th_japan") {
         return jsonResponse({ thread: threads[0], items: [feedItems[0], feedItems[2]] });
       }
-      if (url.startsWith("/api/stream/threads")) return jsonResponse({ items: threads });
-      if (url === "/api/stream" && init?.method === "POST") {
+      if (url.startsWith("/api/moments/threads")) return jsonResponse({ items: threads });
+      if (url === "/api/moments" && init?.method === "POST") {
         return jsonResponse(makeEntry({ id: "m_created", content: "新增记录" }), 201);
       }
-      if (url.startsWith("/api/stream"))
+      if (url.startsWith("/api/moments"))
         return jsonResponse({ items: feedItems, next_cursor: null });
       return jsonResponse({});
     });
@@ -267,8 +375,8 @@ describe("StreamPage Chrono UI", () => {
           <ToastProvider>
             <MemoryRouter initialEntries={["/stream"]}>
               <Routes>
-                <Route path="/stream" element={<StreamPage />} />
-                <Route path="/stream/threads/:threadId" element={<StreamPage />} />
+                <Route path="/stream" element={<MomentStreamPage />} />
+                <Route path="/stream/threads/:threadId" element={<MomentStreamPage />} />
                 <Route path="/chat" element={<div>CHAT</div>} />
               </Routes>
             </MemoryRouter>
@@ -365,7 +473,7 @@ describe("StreamPage Chrono UI", () => {
       saveBtn.click();
     });
     await waitFor(() =>
-      fetchSpy.mock.calls.some(([u, i]) => u === "/api/stream" && i?.method === "POST"),
+      fetchSpy.mock.calls.some(([u, i]) => u === "/api/moments" && i?.method === "POST"),
     );
 
     // Click thread chip to open chronological Thread Drawer
@@ -388,14 +496,12 @@ describe("StreamPage Chrono UI", () => {
     await act(async () => {
       handoffBtn.click();
     });
-    expect(readPendingHandoff()).toEqual([
-      { id: "th_japan", kind: "stream_thread", preview: "日本旅行" },
-    ]);
+    expect(readPendingHandoff()).toEqual([{ id: "th_japan", kind: "thread", preview: "日本旅行" }]);
     expect(fetchSpy.mock.calls.some(([u]) => String(u).includes("/api/chat/send"))).toBe(false);
   });
 });
 
-describe("GeneralSettings Stream Capture Webhook card", () => {
+describe("GeneralSettings Moment Capture Webhook card", () => {
   let container: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
   let queryClient: QueryClient;
@@ -419,33 +525,33 @@ describe("GeneralSettings Stream Capture Webhook card", () => {
   });
 
   it("supports generating, rotating, and disabling capture token", async () => {
-    let settings: StreamCaptureSettings = {
+    let settings: MomentCaptureSettings = {
       enabled: false,
       token_preview: null,
       updated_at: null,
-      endpoint_path: "/api/stream/capture",
+      endpoint_path: "/api/moments/capture",
     };
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url === "/api/settings/stream-capture" && (!init?.method || init.method === "GET")) {
+      if (url === "/api/settings/moment-capture" && (!init?.method || init.method === "GET")) {
         return jsonResponse(settings);
       }
-      if (url === "/api/settings/stream-capture/rotate" && init?.method === "POST") {
+      if (url === "/api/settings/moment-capture/rotate" && init?.method === "POST") {
         settings = {
           enabled: true,
           token_preview: "sg_cap_••••1234",
           updated_at: "2026-12-25T10:00:00.000Z",
-          endpoint_path: "/api/stream/capture",
+          endpoint_path: "/api/moments/capture",
         };
         return jsonResponse({ token: "sg_cap_secret_plaintext_token_1234", settings });
       }
-      if (url === "/api/settings/stream-capture" && init?.method === "DELETE") {
+      if (url === "/api/settings/moment-capture" && init?.method === "DELETE") {
         settings = {
           enabled: false,
           token_preview: null,
           updated_at: null,
-          endpoint_path: "/api/stream/capture",
+          endpoint_path: "/api/moments/capture",
         };
         return jsonResponse(settings);
       }

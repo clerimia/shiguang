@@ -19,14 +19,13 @@
 
 ### 子架构 RFC 索引
 
-| RFC          | 文档                                    | 关注边界                                                                                                          |
-| :----------- | :-------------------------------------- | :---------------------------------------------------------------------------------------------------------------- |
-| **RFC-0001** | [docs/arch/STORAGE.md](arch/STORAGE.md) | 五处隔离存储域（`Moment Stream` / `Memory` / `Vault` / `Agent Workspace` / `Artifacts`）、30KB 溢写与交付生命周期 |
-| **RFC-0002** | [docs/arch/TOOLS.md](arch/TOOLS.md)     | Core 常驻 + Deferred 延迟加载（`tool_search` / `tool_call`）、复合工具、压缩友好与审批/重放矩阵                   |
-| **RFC-0003** | [docs/arch/MACHINE.md](arch/MACHINE.md) | `Home` 常驻主电脑与 `Companion` 协管设备分层、零唤醒 WSS、标准原语与浏览器/桌面接管                               |
-| **RFC-0004** | [docs/arch/TASKS.md](arch/TASKS.md)     | 多 Channel 独立根会话、主子硬剥离编排、Fire-and-Steer、三态回流与 DO 内 Timer → Inbox → Scheduler                 |
-
-设计草案：[RFC-0005 · Moment Stream](arch/MOMENT-STREAM.md)（一刻、线索、引用与旧追记兼容）。草案不替代已接受的存储与运行时约束。
+| RFC          | 文档                                                | 关注边界                                                                                                          |
+| :----------- | :-------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------- |
+| **RFC-0001** | [docs/arch/STORAGE.md](arch/STORAGE.md)             | 五处隔离存储域（`Moment Stream` / `Memory` / `Vault` / `Agent Workspace` / `Artifacts`）、30KB 溢写与交付生命周期 |
+| **RFC-0002** | [docs/arch/TOOLS.md](arch/TOOLS.md)                 | Core 常驻 + Deferred 延迟加载（`tool_search` / `tool_call`）、复合工具、压缩友好与审批/重放矩阵                   |
+| **RFC-0003** | [docs/arch/MACHINE.md](arch/MACHINE.md)             | `Home` 常驻主电脑与 `Companion` 协管设备分层、零唤醒 WSS、标准原语与浏览器/桌面接管                               |
+| **RFC-0004** | [docs/arch/TASKS.md](arch/TASKS.md)                 | 多 Channel 独立根会话、主子硬剥离编排、Fire-and-Steer、三态回流与 DO 内 Timer → Inbox → Scheduler                 |
+| **RFC-0005** | [docs/arch/MOMENT-STREAM.md](arch/MOMENT-STREAM.md) | 一刻、命名线索、离线捕获与 Chat 精确引用                                                                          |
 
 ---
 
@@ -140,12 +139,13 @@
 
 ### 4.6 核心子系统规范委托
 
-为避免文档重复与漂移，以下四类核心机制的完整规范由对应子 RFC 定义：
+为避免文档重复与漂移，以下五类核心机制的完整规范由对应子 RFC 定义：
 
 1. **五处存储域、三层 `Memory`、`Vault`、`Agent Workspace` 与 `Artifacts` 不可变版本交付**：见 [RFC-0001（STORAGE.md）](arch/STORAGE.md)。
 2. **Core + Deferred 工具分层、主子硬剥离、复合 `memory`、增强读取、压缩友好契约与审批/重放矩阵**：见 [RFC-0002（TOOLS.md）](arch/TOOLS.md)。
 3. **Home / Companion 设备分层、管理面 API、零唤醒反向 WSS、标准能力原语与浏览器/桌面接管**：见 [RFC-0003（MACHINE.md）](arch/MACHINE.md)。
 4. **多 Channel 独立根会话、Orchestrator ↔ Task Worker 编排、Fire-and-Steer、三态回流与 Timer → Inbox → Scheduler 引擎**：见 [RFC-0004（TASKS.md）](arch/TASKS.md)。
+5. **Moment Stream 的捕获、归属、时间轴与 Chat 引用**：见 [RFC-0005（MOMENT-STREAM.md）](arch/MOMENT-STREAM.md)。
 
 ---
 

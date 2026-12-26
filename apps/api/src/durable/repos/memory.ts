@@ -11,7 +11,7 @@ import type {
 import { ftsPhrase, isFtsQueryUsable, newId, toIso } from "@shiguang/shared";
 import { badRequest, notFound } from "../../lib/errors";
 import { markdownTitle, truncate } from "../../lib/text";
-import { DEFAULT_SOUL_MD, migrateLegacyInstructionsToSoul } from "../schema";
+import { DEFAULT_SOUL_MD } from "../schema";
 import type { SqliteExecutor, SqliteValue } from "../sqlite";
 
 export interface MemoryRow {
@@ -41,14 +41,9 @@ interface ReferenceRow {
 export const PROFILE_PATH = "PROFILE.md";
 export const MEMORY_INDEX_PATH = "MEMORY.md";
 export const SOUL_PATH = "SOUL.md";
-/** @deprecated Legacy path migrated to SOUL.md. */
-export const INSTRUCTIONS_PATH = "instructions/instructions.md";
 
 export const isProtectedMemory = (path: string) =>
-  path === PROFILE_PATH ||
-  path === MEMORY_INDEX_PATH ||
-  path === SOUL_PATH ||
-  path === INSTRUCTIONS_PATH;
+  path === PROFILE_PATH || path === MEMORY_INDEX_PATH || path === SOUL_PATH;
 
 const SOURCE_PREFIX = "<!-- shiguang source:";
 
@@ -144,13 +139,12 @@ export const hasPersonalMemory = async (db: SqliteExecutor) =>
   Boolean(
     await db.get(
       `SELECT 1 FROM memory_files
-        WHERE updated_by != 'system' OR path NOT IN (?, ?, ?, ?) OR (path = ? AND trim(content_md) != '')
+        WHERE updated_by != 'system' OR path NOT IN (?, ?, ?) OR (path = ? AND trim(content_md) != '')
         UNION ALL SELECT 1 FROM memory_folders
         UNION ALL SELECT 1 FROM memory_revisions LIMIT 1`,
       PROFILE_PATH,
       MEMORY_INDEX_PATH,
       SOUL_PATH,
-      INSTRUCTIONS_PATH,
       PROFILE_PATH,
     ),
   );
@@ -263,9 +257,6 @@ export const getMemoryRow = async (db: SqliteExecutor, path: string): Promise<Me
 export const ensureSoulFile = async (db: SqliteExecutor, now: number): Promise<MemoryFile> => {
   const existing = await getMemoryFile(db, SOUL_PATH);
   if (existing) return existing;
-  await migrateLegacyInstructionsToSoul(db, now);
-  const migrated = await getMemoryFile(db, SOUL_PATH);
-  if (migrated) return migrated;
   await db.run(
     `INSERT OR IGNORE INTO memory_files (path, folder, title, content_md, version, updated_by, updated_at)
      VALUES (?, '', 'SOUL', ?, 1, 'system', ?)`,

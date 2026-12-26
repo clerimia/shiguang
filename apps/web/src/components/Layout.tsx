@@ -10,7 +10,7 @@ import { RealtimeProvider } from "../lib/realtime";
 import { DESKTOP_MEDIA_QUERY, ShellActionsContext, type ShellActions } from "../lib/shell-actions";
 import { cn } from "../lib/utils";
 import { ChatPane } from "../pages/ChatPage";
-import { StreamPage } from "../pages/StreamPage";
+import { MomentStreamPage } from "../pages/MomentStreamPage";
 import { CompanionDialog } from "./CompanionDialog";
 import { LogoMark, Spinner } from "./ui";
 
@@ -173,7 +173,7 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
         </div>
       }
     >
-      {isDesktop && isChatRoute ? <StreamPage /> : <Outlet />}
+      {isDesktop && isChatRoute ? <MomentStreamPage /> : <Outlet />}
     </Suspense>
   );
 

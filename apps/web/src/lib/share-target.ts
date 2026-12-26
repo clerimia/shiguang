@@ -5,8 +5,7 @@ export interface SharedTargetPayload {
   files: File[];
 }
 
-const DB_NAME = "shiguang_share_target_v1";
-const DB_VERSION = 1;
+const DB_NAME = "shiguang_share_target";
 const STORE_NAME = "incoming";
 const RECORD_KEY = "latest";
 
@@ -15,7 +14,7 @@ const hasIndexedDb = (): boolean =>
 
 const openDb = (): Promise<IDBDatabase> =>
   new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    const req = indexedDB.open(DB_NAME);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {

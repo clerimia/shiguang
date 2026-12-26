@@ -19,9 +19,9 @@ import type {
   ChatSendRequest,
   CompanionDiary,
   ConnectionTestResponse,
-  CreateStreamEntryRequest,
-  CreateStreamTagRequest,
-  CreateStreamThreadRequest,
+  CreateMomentRequest,
+  CreateTagRequest,
+  CreateThreadRequest,
   CreateTaskRequest,
   DailyBriefing,
   DiaryListResponse,
@@ -68,24 +68,23 @@ import type {
   SettingsUsage,
   SkillItem,
   SkillUpdateRequest,
-  StreamCaptureRotateResponse,
-  StreamCaptureSettings,
-  StreamEntry,
-  StreamListQuery,
-  StreamListResponse,
-  StreamMediaUploadResponse,
-  StreamTag,
-  StreamThread,
-  StreamThreadDetail,
-  StreamThreadSummary,
+  MomentCaptureRotateResponse,
+  MomentCaptureSettings,
+  Moment,
+  MomentListQuery,
+  MomentListResponse,
+  MomentMediaUploadResponse,
+  Tag,
+  ThreadDetail,
+  ThreadSummary,
   SuccessResponse,
   Task,
   TaskDetail,
   TaskListQuery,
   TaskReplyRequest,
-  UpdateStreamEntryRequest,
-  UpdateStreamTagRequest,
-  UpdateStreamThreadRequest,
+  UpdateMomentRequest,
+  UpdateTagRequest,
+  UpdateThreadRequest,
   UpdateTaskRequest,
 } from "@shiguang/shared";
 
@@ -202,72 +201,65 @@ export const api = {
       body: { endpoint },
     }),
 
-  /* Stream (拾光) */
-  listStream: (params: StreamListQuery) => request<StreamListResponse>(`/api/stream${qs(params)}`),
-  createStreamEntry: (input: CreateStreamEntryRequest) =>
-    request<StreamEntry>("/api/stream", { method: "POST", body: input }),
-  getStreamEntry: (id: string) =>
-    request<StreamEntry>(`/api/stream/entries/${encodeURIComponent(id)}`),
-  updateStreamEntry: (id: string, input: UpdateStreamEntryRequest) =>
-    request<StreamEntry>(`/api/stream/${encodeURIComponent(id)}`, {
+  /* Moment Stream (拾光) */
+  listMoments: (params: MomentListQuery) =>
+    request<MomentListResponse>(`/api/moments${qs(params)}`),
+  createMoment: (input: CreateMomentRequest) =>
+    request<Moment>("/api/moments", { method: "POST", body: input }),
+  getMoment: (id: string) => request<Moment>(`/api/moments/${encodeURIComponent(id)}`),
+  updateMoment: (id: string, input: UpdateMomentRequest) =>
+    request<Moment>(`/api/moments/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: input,
     }),
-  deleteStreamEntry: (id: string) =>
-    request<SuccessResponse>(`/api/stream/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  streamThread: (rootId: string) =>
-    request<StreamThread>(`/api/stream/${encodeURIComponent(rootId)}`),
-  replyStreamEntry: (rootId: string, input: CreateStreamEntryRequest) =>
-    request<StreamEntry>(`/api/stream/${encodeURIComponent(rootId)}/replies`, {
-      method: "POST",
-      body: input,
-    }),
-  listStreamThreads: () => request<{ items: StreamThreadSummary[] }>("/api/stream/threads"),
-  createStreamThread: (input: CreateStreamThreadRequest) =>
-    request<StreamThreadSummary>("/api/stream/threads", { method: "POST", body: input }),
-  streamThreadDetail: (threadId: string) =>
-    request<StreamThreadDetail>(`/api/stream/threads/${encodeURIComponent(threadId)}`),
-  updateStreamThread: (threadId: string, input: UpdateStreamThreadRequest) =>
-    request<StreamThreadSummary>(`/api/stream/threads/${encodeURIComponent(threadId)}`, {
+  deleteMoment: (id: string) =>
+    request<SuccessResponse>(`/api/moments/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  listThreads: () => request<{ items: ThreadSummary[] }>("/api/moments/threads"),
+  createThread: (input: CreateThreadRequest) =>
+    request<ThreadSummary>("/api/moments/threads", { method: "POST", body: input }),
+  threadDetail: (threadId: string) =>
+    request<ThreadDetail>(`/api/moments/threads/${encodeURIComponent(threadId)}`),
+  updateThread: (threadId: string, input: UpdateThreadRequest) =>
+    request<ThreadSummary>(`/api/moments/threads/${encodeURIComponent(threadId)}`, {
       method: "PATCH",
       body: input,
     }),
-  deleteStreamThread: (threadId: string) =>
-    request<SuccessResponse>(`/api/stream/threads/${encodeURIComponent(threadId)}`, {
+  deleteThread: (threadId: string) =>
+    request<SuccessResponse>(`/api/moments/threads/${encodeURIComponent(threadId)}`, {
       method: "DELETE",
     }),
-  listStreamTags: () => request<{ items: StreamTag[] }>("/api/stream/tags"),
-  createStreamTag: (input: CreateStreamTagRequest) =>
-    request<StreamTag>("/api/stream/tags", { method: "POST", body: input }),
-  updateStreamTag: (tagId: string, input: UpdateStreamTagRequest) =>
-    request<StreamTag>(`/api/stream/tags/${encodeURIComponent(tagId)}`, {
+  listTags: () => request<{ items: Tag[] }>("/api/moments/tags"),
+  createTag: (input: CreateTagRequest) =>
+    request<Tag>("/api/moments/tags", { method: "POST", body: input }),
+  updateTag: (tagId: string, input: UpdateTagRequest) =>
+    request<Tag>(`/api/moments/tags/${encodeURIComponent(tagId)}`, {
       method: "PATCH",
       body: input,
     }),
-  deleteStreamTag: (tagId: string) =>
-    request<SuccessResponse>(`/api/stream/tags/${encodeURIComponent(tagId)}`, {
+  deleteTag: (tagId: string) =>
+    request<SuccessResponse>(`/api/moments/tags/${encodeURIComponent(tagId)}`, {
       method: "DELETE",
     }),
-  uploadStreamMedia: (file: File, options?: { duration_ms?: number }) => {
+  uploadMomentMedia: (file: File, options?: { duration_ms?: number }) => {
     const form = new FormData();
     form.append("file", file);
     if (options?.duration_ms !== undefined && options.duration_ms >= 0) {
       form.append("duration_ms", String(Math.round(options.duration_ms)));
     }
-    return request<StreamMediaUploadResponse>("/api/stream/media", {
+    return request<MomentMediaUploadResponse>("/api/moments/media", {
       method: "POST",
       body: form,
     });
   },
-  streamCaptureSettings: () =>
-    request<StreamCaptureSettings>("/api/settings/stream-capture", { cache: "no-store" }),
-  rotateStreamCaptureToken: () =>
-    request<StreamCaptureRotateResponse>("/api/settings/stream-capture/rotate", {
+  momentCaptureSettings: () =>
+    request<MomentCaptureSettings>("/api/settings/moment-capture", { cache: "no-store" }),
+  rotateMomentCaptureToken: () =>
+    request<MomentCaptureRotateResponse>("/api/settings/moment-capture/rotate", {
       method: "POST",
       cache: "no-store",
     }),
-  disableStreamCapture: () =>
-    request<StreamCaptureSettings>("/api/settings/stream-capture", {
+  disableMomentCapture: () =>
+    request<MomentCaptureSettings>("/api/settings/moment-capture", {
       method: "DELETE",
       cache: "no-store",
     }),

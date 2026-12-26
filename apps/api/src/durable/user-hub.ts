@@ -51,7 +51,7 @@ import {
   type CompanionDiary,
   type ConnectionTestResponse,
   type CostTier,
-  type CreateStreamEntryRequest,
+  type CreateMomentRequest,
   type CreateTaskRequest,
   type DailyBriefing,
   type DiaryListResponse,
@@ -99,17 +99,15 @@ import {
   type SettingsOverview,
   type SettingsUsage,
   type SkillItem,
-  type StreamAttachmentInput,
-  type StreamCaptureRequest,
-  type StreamCaptureRotateResponse,
-  type StreamCaptureSettings,
-  type StreamEntry,
-  type StreamListQuery,
-  type StreamListResponse,
-  type StreamTag,
-  type StreamThread,
-  type StreamThreadDetail,
-  type StreamThreadSummary,
+  type MomentAttachmentInput,
+  type MomentCaptureRotateResponse,
+  type MomentCaptureSettings,
+  type Moment,
+  type MomentListQuery,
+  type MomentListResponse,
+  type Tag,
+  type ThreadDetail,
+  type ThreadSummary,
   type Task,
   type TaskDetail,
   type TaskEffort,
@@ -121,7 +119,7 @@ import {
   type TaskStep,
   type TaskUpdateStrategy,
   type TriggerKind,
-  type UpdateStreamEntryRequest,
+  type UpdateMomentRequest,
   type UpdateTaskRequest,
   type UserMessage,
   type WsFrame,
@@ -160,17 +158,17 @@ import {
   type FeishuWebhookEnvelope,
 } from "../services/feishu";
 import { callMcpTool, listMcpTools, testMcpServer } from "../services/mcp";
-import { IMPORT_KEY_PATTERN, isValidStreamMediaKey } from "../services/media";
+import { IMPORT_KEY_PATTERN, isValidMomentMediaKey } from "../services/media";
 import { sendWebPush, vapidConfig } from "../services/push";
 import {
-  disableStreamCaptureToken,
-  getStreamCaptureSettings,
+  disableMomentCaptureToken,
+  getMomentCaptureSettings,
   readDailyTokenBudget,
   resolveFeishuConfig,
   resolveRuntimeModel,
   resolveSearchConfig,
-  rotateStreamCaptureToken,
-  verifyStreamCaptureToken,
+  rotateMomentCaptureToken,
+  verifyMomentCaptureToken,
 } from "../services/runtime-config";
 import { fetchPageText, searchWeb, tavilySearch } from "../services/web";
 import { publishArtifact } from "./artifact-publication";
@@ -199,7 +197,6 @@ import {
 } from "./repos/artifacts";
 import {
   createMcpServerRow,
-  DEFAULT_MACHINE_NODE_ID,
   deleteMcpServerRow,
   getMachineNodeByTokenHash,
   getMcpServerRow,
@@ -285,26 +282,15 @@ import {
   updateBotProfile,
   updateOwnerPreferences,
 } from "./repos/settings";
+import * as momentWrites from "./repos/moments";
 import {
-  createStreamEntry as createStreamRow,
-  createStreamReply as createStreamReplyRow,
-  createStreamTag as createStreamTagRow,
-  createStreamThread as createStreamThreadRow,
-  deleteStreamEntry as deleteStreamRow,
-  deleteStreamTag as deleteStreamTagRow,
-  deleteStreamThread as deleteStreamThreadRow,
-  getStreamHandoffMoments,
-  getStreamThread,
-  getStreamThreadDetail as getStreamThreadDetailRow,
-  listStreamEntries as listStreamRows,
-  listStreamTags as listStreamTagRows,
-  listStreamThreads as listStreamThreadRows,
-  renameStreamThread as renameStreamThreadRow,
-  updateStreamAttachmentPreview,
-  updateStreamEntry as updateStreamRow,
-  updateStreamTag as updateStreamTagRow,
+  getMoment,
+  listMoments,
+  resolveMomentHandoff,
   type HandoffMoment,
-} from "./repos/stream";
+} from "./repos/moment-reads";
+import * as threads from "./repos/threads";
+import * as tags from "./repos/tags";
 import {
   cancelActiveTaskRuns,
   countActiveTasks,
@@ -356,7 +342,7 @@ import {
   upsertChannelRoot,
 } from "./repos/triggers";
 import { readUsage } from "./repos/usage";
-import { isMemoryFtsVirtual, isStreamFtsVirtual, migrate, seedDatabase } from "./schema";
+import { isMemoryFtsVirtual, isMomentFtsVirtual, initializeSchema, seedDatabase } from "./schema";
 import type { SqliteExecutor } from "./sqlite";
 import { TaskScheduler } from "./task-scheduler";
 
@@ -386,7 +372,7 @@ const channelRootMeta = (channel: Channel) =>
         outboxChannel: "chat:web" as const,
       };
 
-const formatStreamHandoff = (moments: HandoffMoment[]): string =>
+const formatMomentHandoff = (moments: HandoffMoment[]): string =>
   moments
     .map((moment, index) => {
       const thread = moment.thread_title ? ` · 线索：${moment.thread_title}` : "";
@@ -476,7 +462,7 @@ export class UserHub extends DurableObject<Env> {
   private scheduler!: TaskScheduler;
   private models!: ReturnType<typeof createRuntimeModels>;
   private extension!: Extension;
-  private streamFtsVirtual = false;
+  private momentFtsVirtual = false;
   private memoryFtsVirtual = false;
   private alarmQueue: Promise<void> = Promise.resolve();
   private clockOffsetMs = 0;
@@ -506,25 +492,11 @@ export class UserHub extends DurableObject<Env> {
 
       this.db = new DurableObjectSqliteDatabase(this.ctx.storage);
       const now = this.now();
-      await migrate(this.db);
+      await initializeSchema(this.db);
       await seedDatabase(this.db, now);
       await bootstrapMachines(this.db, this.env.MACHINE_TOKEN, now);
-      this.streamFtsVirtual = await isStreamFtsVirtual(this.db);
+      this.momentFtsVirtual = await isMomentFtsVirtual(this.db);
       this.memoryFtsVirtual = await isMemoryFtsVirtual(this.db);
-
-      // Optional bootstrap of initial VPS Machine node from env.MACHINE_TOKEN
-      if (this.env.MACHINE_TOKEN?.trim() && !(await getPrimaryMachineNodeRow(this.db))) {
-        const plain = this.env.MACHINE_TOKEN.trim();
-        const tokenHash = await sha256Hex(plain);
-        const tokenEnc = this.env.SESSION_SECRET
-          ? await encryptSecret(plain, this.env.SESSION_SECRET)
-          : null;
-        await upsertPrimaryMachineNode(
-          this.db,
-          { id: DEFAULT_MACHINE_NODE_ID, name: "My VPS", enabled: true, tokenHash, tokenEnc },
-          now,
-        );
-      }
 
       const piStorage = await SqliteStorage.open(this.db, { prefix: "pi_" });
       await this.syncDailyBudget();
@@ -965,268 +937,153 @@ export class UserHub extends DurableObject<Env> {
   }
 
   /* ---------------------------------------------------------------- */
-  /* Stream (拾光 — pure SQLite write, zero AI trigger)                */
+  /* Moment Stream (拾光 — pure SQLite write, zero AI trigger)                */
   /* ---------------------------------------------------------------- */
 
-  private validateStreamAttachments(
-    imageR2Key?: string,
-    attachments?: StreamAttachmentInput[],
-  ): void {
-    if (imageR2Key && !isValidStreamMediaKey(imageR2Key)) {
-      throw badRequest("图片引用不合法");
-    }
+  private validateMomentAttachments(attachments?: MomentAttachmentInput[]): void {
     for (const att of attachments ?? []) {
-      if (att.kind !== "link" && !isValidStreamMediaKey(att.r2_key)) {
+      if (att.kind !== "link" && !isValidMomentMediaKey(att.r2_key))
         throw badRequest("附件引用不合法");
-      }
     }
   }
 
-  async listStream(query: StreamListQuery): Promise<StreamListResponse> {
+  async listMoments(query: MomentListQuery): Promise<MomentListResponse> {
     await this.ready;
-    return listStreamRows(this.db, {
-      ...(query.q ? { q: query.q } : {}),
-      ...(query.tag ? { tag: query.tag } : {}),
-      ...(query.thread_id ? { thread_id: query.thread_id } : {}),
-      ...(query.pinned !== undefined ? { pinned: query.pinned } : {}),
-      ...(query.kind ? { kind: query.kind } : {}),
-      ...(query.from ? { from: query.from } : {}),
-      ...(query.to ? { to: query.to } : {}),
-      ...(query.cursor ? { cursor: query.cursor } : {}),
-      ...(query.limit ? { limit: query.limit } : {}),
-      ftsVirtual: this.streamFtsVirtual,
-    });
+    return listMoments(this.db, { ...query, ftsVirtual: this.momentFtsVirtual });
   }
 
-  async createStreamWithLinks(input: CreateStreamEntryRequest): Promise<{
-    entry: StreamEntry;
-    linksToEnrich: Array<{ id: string; url: string }>;
-    deduplicated: boolean;
-  }> {
+  async getMoment(id: string): Promise<Moment | null> {
     await this.ready;
-    this.validateStreamAttachments(input.image_r2_key, input.attachments);
-    const content = input.content?.trim() ?? "";
-    if (!content && !input.image_r2_key && !(input.attachments && input.attachments.length > 0)) {
+    return getMoment(this.db, id);
+  }
+
+  async createMoment(input: CreateMomentRequest) {
+    await this.ready;
+    this.validateMomentAttachments(input.attachments);
+    if (!input.content?.trim() && !input.attachments?.length)
       throw badRequest("内容或附件不能为空");
-    }
-    const created = await createStreamRow(
-      this.db,
-      {
-        content,
-        ...(input.image_r2_key ? { imageR2Key: input.image_r2_key } : {}),
-        ...(input.attachments ? { attachments: input.attachments } : {}),
-        ...(input.tags ? { tags: input.tags } : {}),
-        ...(input.happened_at ? { happenedAt: input.happened_at } : {}),
-        ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
-        ...(input.thread_id ? { threadId: input.thread_id } : {}),
-        ...(input.thread_title ? { threadTitle: input.thread_title } : {}),
-        ...(input.client_event_id ? { clientEventId: input.client_event_id } : {}),
-      },
-      this.now(),
+    const created = await this.db.transaction((tx) =>
+      momentWrites.createMoment(tx, input, this.now()),
     );
-    if (!created.deduplicated) {
-      await this.broadcast({ type: "stream.updated" });
-    }
+    if (!created.deduplicated) await this.broadcast({ type: "moments.updated" });
     return created;
   }
 
-  async createStream(input: CreateStreamEntryRequest): Promise<StreamEntry> {
-    const { entry } = await this.createStreamWithLinks(input);
-    return entry;
-  }
-
-  async captureStream(input: StreamCaptureRequest): Promise<{
-    id: string;
-    created: boolean;
-    linksToEnrich: Array<{ id: string; url: string }>;
-  }> {
+  async updateMoment(id: string, input: UpdateMomentRequest) {
     await this.ready;
-    const attachments: StreamAttachmentInput[] = input.url
-      ? [{ kind: "link", url: input.url }]
-      : [];
-    const created = await createStreamRow(
-      this.db,
-      {
-        content: input.content?.trim() ?? "",
-        ...(attachments.length > 0 ? { attachments } : {}),
-        ...(input.tags ? { tags: input.tags } : {}),
-        ...(input.thread_title ? { threadTitle: input.thread_title } : {}),
-        ...(input.happened_at ? { happenedAt: input.happened_at } : {}),
-        ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
-        ...(input.client_event_id ? { clientEventId: input.client_event_id } : {}),
-      },
-      this.now(),
-    );
-    if (!created.deduplicated) {
-      await this.broadcast({ type: "stream.updated" });
-    }
-    return {
-      id: created.entry.id,
-      created: !created.deduplicated,
-      linksToEnrich: created.linksToEnrich,
-    };
-  }
-
-  async getStreamThread(rootId: string): Promise<StreamThread | null> {
-    await this.ready;
-    return getStreamThread(this.db, rootId);
-  }
-
-  async createStreamReply(rootId: string, input: CreateStreamEntryRequest): Promise<StreamEntry> {
-    await this.ready;
-    this.validateStreamAttachments(input.image_r2_key, input.attachments);
-    const content = input.content?.trim() ?? "";
-    if (!content && !input.image_r2_key && !(input.attachments && input.attachments.length > 0)) {
-      throw badRequest("内容或附件不能为空");
-    }
-    const created = await createStreamReplyRow(
-      this.db,
-      rootId,
-      {
-        content,
-        ...(input.image_r2_key ? { imageR2Key: input.image_r2_key } : {}),
-        ...(input.attachments ? { attachments: input.attachments } : {}),
-        ...(input.tags ? { tags: input.tags } : {}),
-        ...(input.happened_at ? { happenedAt: input.happened_at } : {}),
-        ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
-        ...(input.client_event_id ? { clientEventId: input.client_event_id } : {}),
-      },
-      this.now(),
-    );
-    if (!created) throw notFound("记录不存在");
-    await this.broadcast({ type: "stream.updated" });
-    return created.entry;
-  }
-
-  async updateStreamWithLinks(
-    id: string,
-    input: UpdateStreamEntryRequest,
-  ): Promise<{ entry: StreamEntry; linksToEnrich: Array<{ id: string; url: string }> }> {
-    await this.ready;
-    this.validateStreamAttachments(undefined, input.attachments);
-    const result = await updateStreamRow(
-      this.db,
-      id,
-      {
-        ...(input.content !== undefined ? { content: input.content.trim() } : {}),
-        ...(input.happened_at !== undefined ? { happenedAt: input.happened_at } : {}),
-        ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
-        ...(input.thread_id !== undefined ? { threadId: input.thread_id } : {}),
-        ...(input.tags !== undefined ? { tags: input.tags } : {}),
-        ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
-      },
-      this.now(),
+    this.validateMomentAttachments(input.attachments);
+    const result = await this.db.transaction((tx) =>
+      momentWrites.updateMoment(tx, id, input, this.now()),
     );
     if (!result) throw notFound("记录不存在或已删除");
-    await this.broadcast({ type: "stream.updated" });
+    await this.broadcast({ type: "moments.updated" });
     return result;
   }
 
-  async updateStream(id: string, input: UpdateStreamEntryRequest): Promise<StreamEntry> {
-    const { entry } = await this.updateStreamWithLinks(id, input);
-    return entry;
-  }
-
-  async deleteStream(id: string): Promise<boolean> {
+  async deleteMoment(id: string): Promise<boolean> {
     await this.ready;
-    const ok = await deleteStreamRow(this.db, id, this.now());
-    if (ok) await this.broadcast({ type: "stream.updated" });
+    const ok = await this.db.transaction((tx) => momentWrites.deleteMoment(tx, id, this.now()));
+    if (ok) await this.broadcast({ type: "moments.updated" });
     return ok;
   }
 
-  async applyStreamLinkPreview(
+  async applyMomentLinkPreview(
     attachmentId: string,
     preview: { title: string | null; domain: string | null },
   ): Promise<boolean> {
     await this.ready;
-    const res = await updateStreamAttachmentPreview(this.db, attachmentId, preview);
+    const res = await this.db.transaction((tx) =>
+      momentWrites.updateMomentAttachmentPreview(tx, attachmentId, preview),
+    );
     if (res.updated) {
-      await this.broadcast({ type: "stream.updated" });
+      await this.broadcast({ type: "moments.updated" });
     }
     return res.updated;
   }
 
-  /* Stream Threads */
-  async listStreamThreads(): Promise<StreamThreadSummary[]> {
+  /* Threads */
+  async listThreads(): Promise<ThreadSummary[]> {
     await this.ready;
-    return listStreamThreadRows(this.db);
+    return threads.listThreads(this.db);
   }
 
-  async createStreamThread(title: string): Promise<StreamThreadSummary> {
+  async createThread(title: string): Promise<ThreadSummary> {
     await this.ready;
-    const thread = await createStreamThreadRow(this.db, title, this.now());
-    await this.broadcast({ type: "stream.updated" });
+    const thread = await this.db.transaction((tx) => threads.createThread(tx, title, this.now()));
+    await this.broadcast({ type: "moments.updated" });
     return thread;
   }
 
-  async getStreamThreadDetail(threadId: string): Promise<StreamThreadDetail | null> {
+  async getThreadDetail(threadId: string): Promise<ThreadDetail | null> {
     await this.ready;
-    return getStreamThreadDetailRow(this.db, threadId);
+    return threads.getThreadDetail(this.db, threadId);
   }
 
-  async renameStreamThread(threadId: string, title: string): Promise<StreamThreadSummary | null> {
+  async renameThread(threadId: string, title: string): Promise<ThreadSummary | null> {
     await this.ready;
-    const thread = await renameStreamThreadRow(this.db, threadId, title, this.now());
-    if (thread) await this.broadcast({ type: "stream.updated" });
+    const thread = await this.db.transaction((tx) =>
+      threads.renameThread(tx, threadId, title, this.now()),
+    );
+    if (thread) await this.broadcast({ type: "moments.updated" });
     return thread;
   }
 
-  async deleteStreamThread(threadId: string): Promise<boolean> {
+  async deleteThread(threadId: string): Promise<boolean> {
     await this.ready;
-    const ok = await deleteStreamThreadRow(this.db, threadId, this.now());
-    if (ok) await this.broadcast({ type: "stream.updated" });
+    const ok = await this.db.transaction((tx) => threads.deleteThread(tx, threadId, this.now()));
+    if (ok) await this.broadcast({ type: "moments.updated" });
     return ok;
   }
 
-  /* Stream Tags */
-  async listStreamTags(): Promise<StreamTag[]> {
+  /* Tags */
+  async listTags(): Promise<Tag[]> {
     await this.ready;
-    return listStreamTagRows(this.db);
+    return tags.listTags(this.db);
   }
 
-  async createStreamTag(input: { name: string; color_token?: string | null }): Promise<StreamTag> {
+  async createTag(input: { name: string; color_token?: string | null }): Promise<Tag> {
     await this.ready;
-    const tag = await createStreamTagRow(this.db, input, this.now());
-    await this.broadcast({ type: "stream.updated" });
+    const tag = await this.db.transaction((tx) => tags.createTag(tx, input, this.now()));
+    await this.broadcast({ type: "moments.updated" });
     return tag;
   }
 
-  async updateStreamTag(
+  async updateTag(
     tagId: string,
     input: { name?: string; color_token?: string | null },
-  ): Promise<StreamTag | null> {
+  ): Promise<Tag | null> {
     await this.ready;
-    const tag = await updateStreamTagRow(this.db, tagId, input);
-    if (tag) await this.broadcast({ type: "stream.updated" });
+    const tag = await this.db.transaction((tx) => tags.updateTag(tx, tagId, input));
+    if (tag) await this.broadcast({ type: "moments.updated" });
     return tag;
   }
 
-  async deleteStreamTag(tagId: string): Promise<boolean> {
+  async deleteTag(tagId: string): Promise<boolean> {
     await this.ready;
-    const ok = await deleteStreamTagRow(this.db, tagId);
-    if (ok) await this.broadcast({ type: "stream.updated" });
+    const ok = await this.db.transaction((tx) => tags.deleteTag(tx, tagId));
+    if (ok) await this.broadcast({ type: "moments.updated" });
     return ok;
   }
 
-  /* Stream Write-Only Capture Webhook Settings */
-  async getStreamCaptureSettings(): Promise<StreamCaptureSettings> {
+  /* Moment Write-Only Capture Webhook Settings */
+  async getMomentCaptureSettings(): Promise<MomentCaptureSettings> {
     await this.ready;
-    return getStreamCaptureSettings(this.db);
+    return getMomentCaptureSettings(this.db);
   }
 
-  async rotateStreamCaptureToken(): Promise<StreamCaptureRotateResponse> {
+  async rotateMomentCaptureToken(): Promise<MomentCaptureRotateResponse> {
     await this.ready;
-    return rotateStreamCaptureToken(this.db, this.env, this.now());
+    return rotateMomentCaptureToken(this.db, this.env, this.now());
   }
 
-  async disableStreamCaptureToken(): Promise<StreamCaptureSettings> {
+  async disableMomentCaptureToken(): Promise<MomentCaptureSettings> {
     await this.ready;
-    return disableStreamCaptureToken(this.db, this.now());
+    return disableMomentCaptureToken(this.db, this.now());
   }
 
-  async verifyStreamCaptureToken(candidate: string | undefined): Promise<boolean> {
+  async verifyMomentCaptureToken(candidate: string | undefined): Promise<boolean> {
     await this.ready;
-    return verifyStreamCaptureToken(this.db, this.env, candidate);
+    return verifyMomentCaptureToken(this.db, this.env, candidate);
   }
 
   /* ---------------------------------------------------------------- */
@@ -1296,7 +1153,7 @@ export class UserHub extends DurableObject<Env> {
       session_id: sessionId,
       channel: data.channel === "feishu" ? "feishu" : "web",
       content: data.display,
-      ...(data.source_stream_ids?.length ? { referenced_stream_ids: data.source_stream_ids } : {}),
+      ...(data.source_moment_ids?.length ? { referenced_moment_ids: data.source_moment_ids } : {}),
       ...(data.source_artifact_ids?.length
         ? { referenced_artifact_ids: data.source_artifact_ids }
         : {}),
@@ -1408,7 +1265,7 @@ export class UserHub extends DurableObject<Env> {
   async sendChat(input: ChatSendRequest): Promise<AcceptedResponse> {
     await this.ready;
     const text = input.text?.trim() ?? "";
-    const selectedIds = [...new Set(input.handoff_stream_ids)];
+    const selectedIds = [...new Set(input.handoff_moment_ids)];
     const threadIds = [...new Set(input.handoff_thread_ids)];
     const artifactIds = input.artifact_ids ?? [];
     const channel: Channel = input.channel ?? "web";
@@ -1418,7 +1275,7 @@ export class UserHub extends DurableObject<Env> {
 
     const now = this.now();
     const requestId = `chat:${channel}:${input.client_event_id ?? newId("client")}`;
-    const moments = await getStreamHandoffMoments(this.db, selectedIds, threadIds);
+    const moments = await resolveMomentHandoff(this.db, selectedIds, threadIds);
     if (!moments) {
       // A retry may arrive after the referenced Moment was deleted. Acknowledge the
       // original submission without opening a new conversation or sending again.
@@ -1434,7 +1291,7 @@ export class UserHub extends DurableObject<Env> {
       }
       throw badRequest("引用的记录或线索已失效或为空，请移除后重试");
     }
-    const streamIds = moments.map((moment) => moment.id);
+    const momentIds = moments.map((moment) => moment.id);
     const artifactDetails = (
       await Promise.all(artifactIds.map((id) => getArtifactDetail(this.db, id)))
     ).filter((d): d is ArtifactDetail => Boolean(d));
@@ -1445,14 +1302,14 @@ export class UserHub extends DurableObject<Env> {
       text ||
       (threadIds.length > 0 && selectedIds.length === 0
         ? `想和你聊聊这 ${threadIds.length} 条拾光线索。`
-        : streamIds.length > 0
-          ? `想和你聊聊这 ${streamIds.length} 条拾光记录。`
+        : momentIds.length > 0
+          ? `想和你聊聊这 ${momentIds.length} 条拾光记录。`
           : `请结合这 ${artifactIds.length} 份产出物继续。`);
 
     const contextBlocks: string[] = [display];
     if (moments.length > 0) {
       contextBlocks.push(
-        `以下是用户本次选中的拾光记录（按发生时间排序，只读事实源）：\n\n${formatStreamHandoff(moments)}`,
+        `以下是用户本次选中的拾光记录（按发生时间排序，只读事实源）：\n\n${formatMomentHandoff(moments)}`,
       );
     }
     if (artifactDetails.length > 0) {
@@ -1461,9 +1318,9 @@ export class UserHub extends DurableObject<Env> {
       );
     }
     const modelContent = contextBlocks.join("\n\n");
-    const hasStreamRef = moments.length > 0;
-    const triggerType = hasStreamRef ? "stream_handoff" : "user_message";
-    const triggerSource = channel === "feishu" ? "feishu_dm" : hasStreamRef ? "handoff" : "chat";
+    const hasMomentRef = moments.length > 0;
+    const triggerType = hasMomentRef ? "moment_handoff" : "user_message";
+    const triggerSource = channel === "feishu" ? "feishu_dm" : hasMomentRef ? "handoff" : "chat";
 
     const inputData: ShiguangUserInputData = {
       message_id: userMessageId,
@@ -1473,7 +1330,7 @@ export class UserHub extends DurableObject<Env> {
       trigger_type: triggerType,
       trigger_source: triggerSource,
       origin_message_id: userMessageId,
-      source_stream_ids: streamIds,
+      source_moment_ids: momentIds,
       source_artifact_ids: artifactIds,
       created_at: now,
     };
@@ -1516,7 +1373,7 @@ export class UserHub extends DurableObject<Env> {
       meta.triggerType = triggerType;
       meta.triggerSource = triggerSource;
       meta.originMessageId = userMessageId;
-      meta.sourceStreamIds = streamIds;
+      meta.sourceMomentIds = momentIds;
       meta.sourceArtifactIds = artifactIds;
       meta.profileModelTier = profile.model_tier;
       meta.profileCostTier = profile.cost_tier;
@@ -1535,7 +1392,7 @@ export class UserHub extends DurableObject<Env> {
             session_id: taskId,
             channel,
             content: display,
-            ...(streamIds.length ? { referenced_stream_ids: streamIds } : {}),
+            ...(momentIds.length ? { referenced_moment_ids: momentIds } : {}),
             ...(artifactIds.length ? { referenced_artifact_ids: artifactIds } : {}),
             turn_id: turnId,
             created_at: toIso(now)!,
@@ -1961,7 +1818,7 @@ export class UserHub extends DurableObject<Env> {
       trigger_type: runRow.trigger_type,
       trigger_source: runRow.trigger_source,
       origin_message_id: runRow.origin_message_id,
-      source_stream_ids: [],
+      source_moment_ids: [],
       source_artifact_ids: [],
       created_at: now,
     };
@@ -2089,7 +1946,7 @@ export class UserHub extends DurableObject<Env> {
           scheduleStatus: "active",
           once: isOnce,
           nextRunAt: fireAtMs ?? undefined,
-          sourceStreamIds: input.source_stream_ids ?? [],
+          sourceMomentIds: input.source_moment_ids ?? [],
           sourceArtifactIds: input.source_artifact_ids ?? [],
         },
         now,
@@ -2142,7 +1999,7 @@ export class UserHub extends DurableObject<Env> {
         originChannel: targetChannel,
         targetChannel,
         effort,
-        sourceStreamIds: input.source_stream_ids ?? [],
+        sourceMomentIds: input.source_moment_ids ?? [],
         sourceArtifactIds: input.source_artifact_ids ?? [],
       },
       now,
@@ -2509,7 +2366,7 @@ export class UserHub extends DurableObject<Env> {
       trigger_type: "user_message",
       trigger_source: isReopen ? "task_reopen" : "task_reply",
       origin_message_id: runRow.origin_message_id,
-      source_stream_ids: [],
+      source_moment_ids: [],
       source_artifact_ids: input.priorArtifactIds ?? [],
       created_at: now,
     };
@@ -2772,7 +2629,7 @@ export class UserHub extends DurableObject<Env> {
     const batch = customPrompt === undefined ? await readDreamingBatch(this.db) : null;
     const prompt = batch
       ? buildDreamingUserPrompt({
-          newEntries: batch.newEntries,
+          newMoments: batch.newMoments,
           taskConclusions: batch.taskConclusions,
           memoryFiles: await listMemoryFiles(this.db),
           userDisplayName: (await getOwnerProfile(this.db)).display_name,
@@ -2857,7 +2714,7 @@ export class UserHub extends DurableObject<Env> {
       trigger_type: "dreaming",
       trigger_source: triggerSource,
       origin_message_id: null,
-      source_stream_ids: [],
+      source_moment_ids: [],
       source_artifact_ids: [],
       created_at: now,
     };
@@ -2917,8 +2774,8 @@ export class UserHub extends DurableObject<Env> {
     const preferenceKey =
       period === "evening" ? "evening_briefing_preference" : "briefing_preference";
     const preference = (await getSetting(this.db, preferenceKey)) ?? "";
-    const recentEntries = (
-      await listStreamRows(this.db, { limit: 25, ftsVirtual: this.streamFtsVirtual })
+    const recentMoments = (
+      await listMoments(this.db, { limit: 25, ftsVirtual: this.momentFtsVirtual })
     ).items;
     const tasks = await listTasks(this.db, { kind: "one_off" });
     const routines = await listTasks(this.db, { kind: "routine" });
@@ -2935,7 +2792,7 @@ export class UserHub extends DurableObject<Env> {
         botName: bot.name.trim() || "拾光",
         focusAreas: bot.focus_areas,
         preference,
-        recentEntries,
+        recentMoments,
         tasks,
         routines,
         memoryIndex,
@@ -3025,8 +2882,8 @@ export class UserHub extends DurableObject<Env> {
     const now = this.now();
     const targetDate = date ?? localDateKey(this.timezone, now);
     const bot = await getBotProfile(this.db);
-    const recentEntries = (
-      await listStreamRows(this.db, { limit: 30, ftsVirtual: this.streamFtsVirtual })
+    const recentMoments = (
+      await listMoments(this.db, { limit: 30, ftsVirtual: this.momentFtsVirtual })
     ).items;
     const webRoot = await getChannelRoot(this.db, "web");
     const chatUserMessages = webRoot
@@ -3048,7 +2905,7 @@ export class UserHub extends DurableObject<Env> {
       {
         date: targetDate,
         botName: bot.name.trim() || "拾光",
-        recentEntries,
+        recentMoments,
         chatUserMessages,
         chatOutboxMessages,
         tasks,
@@ -4147,9 +4004,8 @@ export class UserHub extends DurableObject<Env> {
           machineOnline: this.getMachineSockets().length > 0,
         };
       },
-      searchStream: async (query, limit) =>
-        (await listStreamRows(this.db, { q: query, limit, ftsVirtual: this.streamFtsVirtual }))
-          .items,
+      searchMoments: async (query, limit) =>
+        (await listMoments(this.db, { q: query, limit, ftsVirtual: this.momentFtsVirtual })).items,
       listMemoryFiles: () => listMemoryFiles(this.db),
       readMemoryFile: async (path, sessionId) => {
         const file = await getMemoryFile(this.db, safeMemoryPath(path));

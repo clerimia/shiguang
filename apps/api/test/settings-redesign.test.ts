@@ -18,10 +18,9 @@ import {
   deleteMemoryFile,
   ensureSoulFile,
   getMemoryTree,
-  INSTRUCTIONS_PATH,
   SOUL_PATH,
 } from "../src/durable/repos/memory";
-import { DEFAULT_INSTRUCTIONS_MD, DEFAULT_SOUL_MD } from "../src/durable/schema";
+import { DEFAULT_SOUL_MD, initializeSchema, seedDatabase } from "../src/durable/schema";
 import { getHub } from "../src/durable/user-hub";
 import type { Env } from "../src/env";
 import { MACHINE_BUNDLE_JS, MACHINE_BUNDLE_SHA256 } from "../src/generated/machine-bundle";
@@ -41,11 +40,10 @@ beforeEach(async () => {
 });
 
 describe("Settings redesign backend", () => {
-  it("migrates legacy instructions/instructions.md to SOUL.md, hides from tree, and aliases routes", async () => {
+  it("seeds and protects SOUL.md and preserves edits across repeated initialization", async () => {
     const cookie = await login();
     const hub = getHub(bindings);
 
-    // 1. Fresh DB exposes crisp DEFAULT_SOUL_MD via /api/settings/soul and /instructions alias.
     const getSoulRes = await app.request("/api/settings/soul", { headers: { cookie } }, bindings);
     expect(getSoulRes.status).toBe(200);
     const soulFile = (await getSoulRes.json()) as {
@@ -54,23 +52,10 @@ describe("Settings redesign backend", () => {
       version: number;
     };
     expect(soulFile.path).toBe(SOUL_PATH);
-    expect(soulFile.content_md).toContain("身份与气质");
+    expect(soulFile.content_md).toBe(DEFAULT_SOUL_MD);
+    expect(soulFile.version).toBe(1);
 
-    const aliasRes = await app.request(
-      "/api/settings/instructions",
-      { headers: { cookie } },
-      bindings,
-    );
-    expect(aliasRes.status).toBe(200);
-    const aliasFile = (await aliasRes.json()) as {
-      path: string;
-      content_md: string;
-      version: number;
-    };
-    expect(aliasFile.path).toBe(SOUL_PATH);
-    expect(aliasFile.version).toBe(soulFile.version);
-
-    // 2. Hidden from memoryTree and protected from deletion.
+    // Hidden from memoryTree and protected from deletion.
     await runInDurableObject(hub, async (_instance, state) => {
       const db = new DurableObjectSqliteDatabase(state.storage);
       const tree = await getMemoryTree(db);
@@ -82,7 +67,7 @@ describe("Settings redesign backend", () => {
       ).rejects.toThrow("不能删除");
     });
 
-    // 3. PUT /api/settings/soul supports optimistic concurrency (409) and /instructions writes SOUL.md.
+    // A stale write must leave the saved version intact.
     const updateRes = await app.request(
       "/api/settings/soul",
       {
@@ -101,7 +86,7 @@ describe("Settings redesign backend", () => {
     expect(updated.file.version).toBe(soulFile.version + 1);
 
     const conflictRes = await app.request(
-      "/api/settings/instructions",
+      "/api/settings/soul",
       {
         method: "PUT",
         headers: { cookie, "content-type": "application/json" },
@@ -111,63 +96,25 @@ describe("Settings redesign backend", () => {
     );
     expect(conflictRes.status).toBe(409);
 
-    // 4. Customized legacy instructions/instructions.md migrates verbatim when SOUL.md is absent.
+    const reloaded = await app.request("/api/settings/soul", { headers: { cookie } }, bindings);
+    expect(reloaded.status).toBe(200);
+    expect(await reloaded.json()).toMatchObject({ path: SOUL_PATH, version: updated.file.version });
+
     await runInDurableObject(hub, async (_instance, state) => {
       const db = new DurableObjectSqliteDatabase(state.storage);
-      await db.run(`DELETE FROM memory_files WHERE path = ?`, SOUL_PATH);
-      await db.run(
-        `INSERT INTO memory_files (path, folder, title, content_md, version, updated_by, updated_at)
-         VALUES (?, 'instructions', '自定义准则', ?, 3, 'user', ?)`,
-        INSTRUCTIONS_PATH,
-        "# 自定义人格\n只用要点回答。",
-        Date.now(),
-      );
-      const migrated = await ensureSoulFile(db, Date.now());
-      expect(migrated.path).toBe(SOUL_PATH);
-      expect(migrated.content_md).toContain("只用要点回答");
-      expect(migrated.version).toBe(3);
+      await initializeSchema(db);
+      await seedDatabase(db, Date.now() + 60_000);
+      const saved = await ensureSoulFile(db, Date.now());
+      expect(saved.path).toBe(SOUL_PATH);
+      expect(saved.version).toBe(updated.file.version);
+      expect(saved.content_md).toContain("偏爱极简直接的中文回复。");
       expect(
-        await db.get(`SELECT path FROM memory_files WHERE path = ?`, INSTRUCTIONS_PATH),
-      ).toBeUndefined();
+        await db.all(`SELECT title, content FROM memory_fts WHERE path = ?`, SOUL_PATH),
+      ).toEqual([{ title: saved.title, content: saved.content_md }]);
     });
+  });
 
-    // 5. Untouched system DEFAULT_INSTRUCTIONS_MD migrates to crisp DEFAULT_SOUL_MD.
-    await runInDurableObject(hub, async (_instance, state) => {
-      const db = new DurableObjectSqliteDatabase(state.storage);
-      await db.run(`DELETE FROM memory_files WHERE path = ?`, SOUL_PATH);
-      await db.run(
-        `INSERT INTO memory_files (path, folder, title, content_md, version, updated_by, updated_at)
-         VALUES (?, 'instructions', '助手行为准则', ?, 1, 'system', ?)`,
-        INSTRUCTIONS_PATH,
-        DEFAULT_INSTRUCTIONS_MD,
-        Date.now(),
-      );
-      const migrated = await ensureSoulFile(db, Date.now());
-      expect(migrated.content_md).toBe(DEFAULT_SOUL_MD);
-      expect(
-        await db.get(`SELECT path FROM memory_files WHERE path = ?`, INSTRUCTIONS_PATH),
-      ).toBeUndefined();
-    });
-
-    // 5b. Older system-seeded v1 instructions with outdated wording also migrate to DEFAULT_SOUL_MD.
-    await runInDurableObject(hub, async (_instance, state) => {
-      const db = new DurableObjectSqliteDatabase(state.storage);
-      await db.run(`DELETE FROM memory_files WHERE path = ?`, SOUL_PATH);
-      await db.run(
-        `INSERT INTO memory_files (path, folder, title, content_md, version, updated_by, updated_at)
-         VALUES (?, 'instructions', '助手行为准则', ?, 1, 'system', ?)`,
-        INSTRUCTIONS_PATH,
-        "# 助手行为准则\n- 旧版本系统默认规则（Machine 是 Bot 自己的电脑）。",
-        Date.now(),
-      );
-      const migrated = await ensureSoulFile(db, Date.now());
-      expect(migrated.content_md).toBe(DEFAULT_SOUL_MD);
-      expect(
-        await db.get(`SELECT path FROM memory_files WHERE path = ?`, INSTRUCTIONS_PATH),
-      ).toBeUndefined();
-    });
-
-    // 6. Core prompt injects SOUL.md section header while keeping Dreaming rules protecting SOUL.md.
+  it("injects the SOUL.md section into the Dreaming prompt", () => {
     const core = buildCorePromptSection({
       bot: {
         name: "拾光",

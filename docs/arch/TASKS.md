@@ -57,7 +57,7 @@
 
 ### 4.1 多 Channel 独立根 Session 与全局共享边界
 
-拾光采用 **一 Channel 一根会话（1 Channel ↔ 1 Root Session）** 模型，取代旧版“Web 与飞书合并同一条 `ROOT_CONVERSATION_ID`”设计：
+拾光采用 **一 Channel 一根会话（1 Channel ↔ 1 Root Session）** 模型：
 
 | 维度                    | 隔离 / 共享策略     | 规范与不变量                                                                                                                                                       |
 | :---------------------- | :------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -82,7 +82,7 @@
 | **对话隔离** | 按 Channel 长期连续，永不塞入后台工具日志                                                                                                                                                                               | 一次性 Task 独立子 `Conversation`（可续聊）；周期触发每次开全新子 `Conversation`（防滚雪球）                                            |
 | **独有工具** | 后台任务 5 件套：`task_start`、`task_list`、`task_get`、`task_update`、`task_cancel`                                                                                                                                    | Home 在线直出 7 文件原语 + 增强 `exec`；Companion `device_list` / `device_invoke`（含 `browser`）；重型/从设备拉取的 `publish_artifact` |
 | **禁用工具** | **禁止**挂载任何 Home 文件/`exec` 与 Companion 设备/浏览器工具                                                                                                                                                          | **禁止**挂载 `task_start` / `task_update` / `task_cancel` 等后台派发操控工具（**严格 1 层扁平，禁止嵌套派发**）                         |
-| **共有工具** | `memory`、`stream_search`、`web_search`、`web_fetch`、`list_artifacts`、`read_artifact`、`skill_load`、`tool_search` / `tool_call`、**定时触发 5 件套（`schedule_*`）**、轻量 `publish_artifact`（≤~2000 字自包含文本） | 同左（含 `schedule_*`，允许后台任务在执行中按需创建单次预约或落库定时规则）                                                             |
+| **共有工具** | `memory`、`moment_search`、`web_search`、`web_fetch`、`list_artifacts`、`read_artifact`、`skill_load`、`tool_search` / `tool_call`、**定时触发 5 件套（`schedule_*`）**、轻量 `publish_artifact`（≤~2000 字自包含文本） | 同左（含 `schedule_*`，允许后台任务在执行中按需创建单次预约或落库定时规则）                                                             |
 
 **核心不变量**：
 
@@ -133,7 +133,7 @@
 
 1. **`tasks`（任务定义 / 聚合实体）**：
    - `id`、`title`、`prompt`、`kind`（`one_off` | `scheduled` | `system`）、`effort`、`origin_channel`、`target_channel`、`status`（收敛为 5 组：`scheduled / queued`、`running`、`waiting`、`done`、`failed / cancelled`）、`latest_run_id`、`latest_conclusion_json`、`is_system`（系统内置节律为 `1`，禁止删除）、`expected_outputs_json`、`prior_artifact_ids_json`。
-2. **`task_triggers`（统一触发器，取代旧 `timers` 与 `tasks.crons_json`）**：
+2. **`task_triggers`（统一触发器）**：
    - `id`、`task_id`、`trigger_kind`（`once` | `cron`）、`cron_expr`（可空）、`fire_at`（`once` 目标时刻，可空）、`timezone`、`enabled`、`overlap_policy`（默认 `skip`）、`misfire_grace_ms`（默认 30 分钟；系统节律可按需配置）、`next_fire_at`、`last_fired_at`。
    - 废除独立的 `set_follow_up` 闹钟表与 `routine_setup` 会话类型：一次性提醒/预约即 `trigger_kind = "once"`，周期例行即 `trigger_kind = "cron"`，定时配置直接在主对话内经 `schedule_create`（带 `preview → confirm`）完成。
 3. **`task_runs`（每次执行的独立运行记录 & 派发 Inbox）**：
@@ -254,7 +254,7 @@
 
 ### 演进阶段
 
-- **P0 · 多 Channel 根会话与数据模型迁移**：将单一 `ROOT_CONVERSATION_ID` 升级为 `channel_root:<channel_id>` 映射；新增 `task_triggers` 表、为 `tasks / task_runs` 补齐 `origin_channel` / `target_channel` / `dedupe_key` / `effort` / `is_system` 字段，迁移旧 `timers` 与 `tasks.crons_json`，移除 `routine_setup` 会话路径。
+- **P0 · 多 Channel 根会话与数据模型**：`channel_roots` 独立映射各通道，`task_triggers` 管理触发计划，`tasks` 与 `task_runs` 分别保存任务及其每次执行。
 - **P1 · DO 内 Timer → Inbox → Scheduler 引擎**：重写 `UserHub.alarm()` 为纯 Timer 幂等投递；实现统一 Scheduler（并发上限 3、Overlap `skip`、Misfire 折叠、ModelGuard 门控）；将早晚简报、陪伴日记、Dreaming 迁入受保护系统内置触发器。
 - **P2 · 主子工具面硬剥离与 5+5 工具集**：从根 Session 移出 Home 文件/`exec` 与设备工具，收口为后台任务 5 件套 + 定时触发 5 件套；后台 Worker 移除 Routine 只读阉割并禁用嵌套派发。
 - **P3 · 三态回流、续聊与非阻塞 `waiting` 透传**：实现终态回执写入目标 Channel 根 Session `InboxDoc`（忙/闲/审批挂起三态）及未消化任务上下文注入；实现一次性任务 reopen 续聊与 `waiting` 卡片投影至目标 Channel 且交互直连子任务。

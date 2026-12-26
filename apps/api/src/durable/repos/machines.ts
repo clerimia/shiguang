@@ -63,7 +63,7 @@ const insertNode = async (
   }
 };
 
-/** Seed an existing v1 installation once. Revocation must survive a cold start. */
+/** Seed the environment token only once so revocation survives cold starts. */
 export const bootstrapMachines = async (
   db: SqliteDatabase,
   envToken: string | undefined,
@@ -72,11 +72,7 @@ export const bootstrapMachines = async (
   if (await getSetting(db, "machines_initialized")) return;
   const hash = envToken?.trim() ? await sha256Hex(envToken.trim()) : null;
   await db.transaction(async (tx) => {
-    const first = await tx.get<{ id: string }>(
-      "SELECT id FROM machine_nodes ORDER BY created_at,id LIMIT 1",
-    );
-    if (first) await setSetting(tx, DEFAULT_ID, first.id, now);
-    else if (hash) await insertNode(tx, DEFAULT_MACHINE_NODE_ID, "My VPS", hash, now);
+    if (hash) await insertNode(tx, DEFAULT_MACHINE_NODE_ID, "My VPS", hash, now);
     await setSetting(tx, "machines_initialized", true, now);
   });
 };

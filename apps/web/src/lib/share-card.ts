@@ -1,4 +1,4 @@
-import type { StreamEntry, StreamThreadDetail } from "@shiguang/shared";
+import type { Moment, ThreadDetail } from "@shiguang/shared";
 import { formatMomentDisplay, normalizeTagName } from "./stream-helpers";
 import { formatDate, formatTime } from "./utils";
 
@@ -143,8 +143,8 @@ const loadSameOriginImage = async (url: string): Promise<HTMLImageElement | null
 };
 
 export interface ShareCardSource {
-  entry?: StreamEntry | null;
-  thread?: StreamThreadDetail | null;
+  entry?: Moment | null;
+  thread?: ThreadDetail | null;
 }
 
 export const renderShareCardBlob = async (source: ShareCardSource): Promise<Blob> => {
@@ -169,9 +169,7 @@ export const renderShareCardBlob = async (source: ShareCardSource): Promise<Blob
       : [];
 
   const primaryImageUrl = !isThread
-    ? (entry?.attachments.find((att) => att.kind === "image" && att.url)?.url ??
-      entry?.image_url ??
-      null)
+    ? (entry?.attachments.find((att) => att.kind === "image" && att.url)?.url ?? null)
     : null;
   const img = primaryImageUrl ? await loadSameOriginImage(primaryImageUrl) : null;
 

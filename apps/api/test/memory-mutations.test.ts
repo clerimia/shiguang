@@ -5,7 +5,7 @@ import {
   createMemoryFolder,
   deleteMemoryFile,
   getMemoryFile,
-  INSTRUCTIONS_PATH,
+  SOUL_PATH,
   MEMORY_INDEX_PATH,
   PROFILE_PATH,
   saveMemoryFileByUser,
@@ -87,7 +87,7 @@ describe("Memory mutations", () => {
       for (const name of ["root.md", "instructions/extra.md", "topics//note.md"]) {
         await expect(save(name)).rejects.toThrow("请在主题文件夹中新建文件");
       }
-      for (const name of [PROFILE_PATH, MEMORY_INDEX_PATH, INSTRUCTIONS_PATH]) {
+      for (const name of [PROFILE_PATH, MEMORY_INDEX_PATH, SOUL_PATH]) {
         await expect(
           db.transaction((tx) => deleteMemoryFile(tx, name, "user", null, now, 1)),
         ).rejects.toThrow("不能删除");

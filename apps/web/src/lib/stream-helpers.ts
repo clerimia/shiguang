@@ -1,4 +1,4 @@
-import type { StreamAttachment, StreamAttachmentInput } from "@shiguang/shared";
+import type { MomentAttachment, MomentAttachmentInput } from "@shiguang/shared";
 import { dayKey } from "./utils";
 
 const HASHTAG_REGEX =
@@ -153,31 +153,19 @@ export const compressImageIfNeeded = async (file: File): Promise<File> => {
   }
 };
 
-export const r2KeyFromMediaUrl = (url: string | null | undefined): string | null => {
-  if (!url) return null;
-  const prefix = "/api/media/";
-  if (!url.startsWith(prefix)) return null;
-  try {
-    return decodeURIComponent(url.slice(prefix.length));
-  } catch {
-    return url.slice(prefix.length);
-  }
-};
-
-export const attachmentToInput = (att: StreamAttachment): StreamAttachmentInput | null => {
+export const attachmentToInput = (att: MomentAttachment): MomentAttachmentInput => {
   if (att.kind === "link") {
-    if (!att.url) return null;
+    if (!att.url) throw new Error("链接地址缺失");
     return {
       kind: "link",
       url: att.url,
       ...(att.title ? { title: att.title } : {}),
     };
   }
-  const r2Key = r2KeyFromMediaUrl(att.url);
-  if (!r2Key) return null;
+  if (!att.r2_key) throw new Error("附件存储引用缺失");
   return {
     kind: att.kind,
-    r2_key: r2Key,
+    r2_key: att.r2_key,
     ...(att.filename ? { filename: att.filename } : {}),
     ...(att.mime_type ? { mime_type: att.mime_type } : {}),
     ...(att.size_bytes !== null ? { size_bytes: att.size_bytes } : {}),
@@ -190,7 +178,6 @@ export const attachmentToInput = (att: StreamAttachment): StreamAttachmentInput 
 export const entryPreviewText = (entry: {
   content: string;
   attachments?: Array<{ kind: string; filename?: string | null; title?: string | null }>;
-  image_url?: string | null;
 }): string => {
   const text = entry.content.trim();
   if (text) return text;
@@ -201,7 +188,6 @@ export const entryPreviewText = (entry: {
     if (first.kind === "file") return first.filename || "文件记录";
     if (first.kind === "link") return first.title || "链接记录";
   }
-  if (entry.image_url) return "图片记录";
   return "拾光记录";
 };
 

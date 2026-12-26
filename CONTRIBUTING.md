@@ -33,7 +33,7 @@ pnpm dev
 - 同步写入（拾光（Moment Stream）、记忆、任务创建）直接读写 DO SQLite；需要模型思考的动作进入 Event Inbox，返回 `202`。
 - 业务错误抛 `ApiError(status, code, message)`；错误响应统一由 `errorResponse` 序列化。
 - SQL 放在 `src/durable/repos/`，不要散落在路由或 Agent 代码里。
-- 修改 schema 时，只能在 `src/durable/schema.ts` 的迁移列表**追加**新版本；不要改写已发布的迁移。
+- 发布前直接维护 `apps/api/src/durable/schema.ts` 中唯一的当前结构。空库一次建成，重复初始化不覆盖用户数据；不添加版本序列、历史回填或旧表适配。
 - 搜索优先走 FTS5 trigram，并保留短查询/无 FTS 时的 `LIKE` 降级路径。
 - 高风险操作（VPS Machine、受限外部 MCP 工具等）必须走通用审批挂起流程，不得直接执行。
 
@@ -76,7 +76,7 @@ pnpm build
   - `feat(web): add stream multi-select handoff`
   - `fix(api): return 409 on stale memory version`
   - `docs: record optional workflows decision`
-- 一个提交解决一件事；数据库迁移与对应代码放在同一个提交/PR。
+- 一个提交解决一件事；数据库定义与对应代码放在同一个提交/PR。
 - PR 描述写清：用户可见变化、验证方式、风险与回滚方式。
 
 ## 测试

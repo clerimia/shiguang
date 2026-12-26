@@ -9,16 +9,16 @@
 
 ## 1. 先读什么
 
-| 你在做什么                      | 先读                                                                                                      |
-| ------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| 理解产品范围与用户故事          | [README.md](README.md)、[docs/PRODUCT.md](docs/PRODUCT.md)（User Stories）                                |
-| 改架构 / 事件流 / 审批          | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（RFC-0000）                                                  |
-| 改存储域 / 产出物 / Vault       | [docs/arch/STORAGE.md](docs/arch/STORAGE.md)（RFC-0001）                                                  |
-| 改工具面 / 延迟加载 / 压缩      | [docs/arch/TOOLS.md](docs/arch/TOOLS.md)（RFC-0002）                                                      |
-| 改 Machine / 多设备 / 浏览器    | [docs/arch/MACHINE.md](docs/arch/MACHINE.md)（RFC-0003）                                                  |
-| 改 Task / 定时调度 / 多 Channel | [docs/arch/TASKS.md](docs/arch/TASKS.md)（RFC-0004）                                                      |
-| 改一刻、线索、离线补传或引用    | [术语](GLOSSARY.md)、[Epic 2](docs/PRODUCT.md#moment-stream)、[RFC-0005 草案](docs/arch/MOMENT-STREAM.md) |
-| 改前端 / 视觉 / 组件            | [DESIGN.md](DESIGN.md)（硬性约束，必读）                                                                  |
+| 你在做什么                      | 先读                                                                                                 |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| 理解产品范围与用户故事          | [README.md](README.md)、[docs/PRODUCT.md](docs/PRODUCT.md)（User Stories）                           |
+| 改架构 / 事件流 / 审批          | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（RFC-0000）                                             |
+| 改存储域 / 产出物 / Vault       | [docs/arch/STORAGE.md](docs/arch/STORAGE.md)（RFC-0001）                                             |
+| 改工具面 / 延迟加载 / 压缩      | [docs/arch/TOOLS.md](docs/arch/TOOLS.md)（RFC-0002）                                                 |
+| 改 Machine / 多设备 / 浏览器    | [docs/arch/MACHINE.md](docs/arch/MACHINE.md)（RFC-0003）                                             |
+| 改 Task / 定时调度 / 多 Channel | [docs/arch/TASKS.md](docs/arch/TASKS.md)（RFC-0004）                                                 |
+| 改一刻、线索、离线补传或引用    | [术语](GLOSSARY.md)、[Epic 2](docs/PRODUCT.md#moment-stream)、[RFC-0005](docs/arch/MOMENT-STREAM.md) |
+| 改前端 / 视觉 / 组件            | [DESIGN.md](DESIGN.md)（硬性约束，必读）                                                             |
 
 `CLAUDE.md` 通过 `@AGENTS.md` 引入本文件；修改索引只改这里。
 
@@ -91,7 +91,7 @@ docs/
     STORAGE.md              RFC-0001：五处存储域、Vault、Agent 工作区与 Artifacts 生命周期
     TOOLS.md                RFC-0002：工具分层、延迟加载、压缩友好与审批/重放矩阵
     MACHINE.md              RFC-0003：Home 与 Companion 设备分层、零唤醒 WSS 与浏览器接管
-    MOMENT-STREAM.md        RFC-0005 草案：一刻、时间流、线索与旧追记兼容
+    MOMENT-STREAM.md        RFC-0005：一刻、时间流、线索与精确引用
     TASKS.md                RFC-0004：多 Channel 根会话、异步任务编排与 Timer→Inbox→Scheduler 引擎
 DESIGN.md                   设计体系与硬性约束
 AGENTS.md                   本索引
@@ -106,6 +106,7 @@ CLAUDE.md                   指向本索引
 - TypeScript strict + `noUncheckedIndexedAccess` + `noUnusedLocals`；提交前跑 `typecheck`、`lint`、`test`、`build`。
 - 前后端共享 Zod 契约；新增 API 字段先改 `packages/shared/src/contracts.ts`。
 - 前端数据用 TanStack Query；实时用 WSS，断线重连后失效查询。
+- **发布前数据库**：直接维护 `apps/api/src/durable/schema.ts` 的当前结构，验证从空库启动与重复初始化；不引入历史版本链。
 - **单人实例，免 D1**：1 个部署对应 1 个 `UserHub` Durable Object（SQLite）+ R2 媒体与产物存储；所有外部请求统一先经 Worker 网关转发至 DO。
 - **单人边界**：本项目仅服务单人自部署场景，不引入多成员/协管视角或邮件发信链路。
 - **高风险操作走通用审批挂起**：不要绕过 `approvals` 与 `ToolPark` / Signal 挂起确认机制（服务于受限 MCP 工具及 `confirm_high_risk` 协管电脑上的高危操作；Bot 专属 `autonomous` 电脑默认自动执行）。

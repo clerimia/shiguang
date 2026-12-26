@@ -63,7 +63,7 @@ export type ProductionKind = z.infer<typeof productionKindSchema>;
 /** What triggered a run. */
 export const triggerTypeSchema = z.enum([
   "user_message",
-  "stream_handoff",
+  "moment_handoff",
   "background_task",
   "routine_schedule",
   "follow_up_timer",
@@ -205,15 +205,16 @@ export const bootstrapSchema = z.object({
 export type Bootstrap = z.infer<typeof bootstrapSchema>;
 
 /* ------------------------------------------------------------------ */
-/* Stream (拾光 — pure recording, zero AI pollution)                   */
+/* Moment Stream (拾光 — pure recording, zero AI pollution)                   */
 /* ------------------------------------------------------------------ */
 
-export const streamAttachmentKindSchema = z.enum(["image", "audio", "file", "link"]);
-export type StreamAttachmentKind = z.infer<typeof streamAttachmentKindSchema>;
+export const momentAttachmentKindSchema = z.enum(["image", "audio", "file", "link"]);
+export type MomentAttachmentKind = z.infer<typeof momentAttachmentKindSchema>;
 
-export const streamAttachmentSchema = z.object({
+export const momentAttachmentSchema = z.object({
   id: idSchema,
-  kind: streamAttachmentKindSchema,
+  kind: momentAttachmentKindSchema,
+  r2_key: z.string().nullable(),
   url: z.string().nullable(),
   filename: z.string().nullable(),
   mime_type: z.string().nullable(),
@@ -224,9 +225,9 @@ export const streamAttachmentSchema = z.object({
   title: z.string().nullable(),
   domain: z.string().nullable(),
 });
-export type StreamAttachment = z.infer<typeof streamAttachmentSchema>;
+export type MomentAttachment = z.infer<typeof momentAttachmentSchema>;
 
-export const streamMediaAttachmentInputSchema = z.object({
+export const momentMediaAttachmentInputSchema = z.object({
   kind: z.enum(["image", "audio", "file"]),
   r2_key: z.string().min(1).max(512),
   filename: z.string().trim().min(1).max(255).optional(),
@@ -237,19 +238,19 @@ export const streamMediaAttachmentInputSchema = z.object({
   height: z.number().int().positive().optional(),
 });
 
-export const streamLinkAttachmentInputSchema = z.object({
+export const momentLinkAttachmentInputSchema = z.object({
   kind: z.literal("link"),
   url: z.string().url().max(2048),
   title: z.string().trim().max(200).optional(),
 });
 
-export const streamAttachmentInputSchema = z.union([
-  streamMediaAttachmentInputSchema,
-  streamLinkAttachmentInputSchema,
+export const momentAttachmentInputSchema = z.union([
+  momentMediaAttachmentInputSchema,
+  momentLinkAttachmentInputSchema,
 ]);
-export type StreamAttachmentInput = z.infer<typeof streamAttachmentInputSchema>;
+export type MomentAttachmentInput = z.infer<typeof momentAttachmentInputSchema>;
 
-export const streamMediaUploadResponseSchema = z.object({
+export const momentMediaUploadResponseSchema = z.object({
   kind: z.enum(["image", "audio", "file"]),
   r2_key: z.string().min(1),
   url: z.string().min(1),
@@ -258,60 +259,57 @@ export const streamMediaUploadResponseSchema = z.object({
   size_bytes: z.number().int().nonnegative(),
   duration_ms: z.number().int().nonnegative().nullable(),
 });
-export type StreamMediaUploadResponse = z.infer<typeof streamMediaUploadResponseSchema>;
+export type MomentMediaUploadResponse = z.infer<typeof momentMediaUploadResponseSchema>;
 
-export const streamTagSchema = z.object({
+export const tagSchema = z.object({
   id: idSchema,
   name: z.string().min(1).max(40),
   color_token: z.string().nullable(),
   count: z.number().int().nonnegative().optional(),
   created_at: isoTimestampSchema,
 });
-export type StreamTag = z.infer<typeof streamTagSchema>;
+export type Tag = z.infer<typeof tagSchema>;
 
-export const createStreamTagSchema = z.object({
+export const createTagSchema = z.object({
   name: z.string().trim().min(1).max(40),
   color_token: z.string().trim().max(40).nullable().optional(),
 });
-export type CreateStreamTagRequest = z.infer<typeof createStreamTagSchema>;
+export type CreateTagRequest = z.infer<typeof createTagSchema>;
 
-export const updateStreamTagSchema = z.object({
+export const updateTagSchema = z.object({
   name: z.string().trim().min(1).max(40).optional(),
   color_token: z.string().trim().max(40).nullable().optional(),
 });
-export type UpdateStreamTagRequest = z.infer<typeof updateStreamTagSchema>;
+export type UpdateTagRequest = z.infer<typeof updateTagSchema>;
 
-export const streamThreadSummarySchema = z.object({
+export const threadSummarySchema = z.object({
   id: idSchema,
   title: z.string().min(1).max(80),
-  entry_count: z.number().int().nonnegative(),
+  moment_count: z.number().int().nonnegative(),
   latest_happened_at: isoTimestampSchema.nullable(),
   latest_preview: z.string(),
   created_at: isoTimestampSchema,
   updated_at: isoTimestampSchema,
 });
-export type StreamThreadSummary = z.infer<typeof streamThreadSummarySchema>;
+export type ThreadSummary = z.infer<typeof threadSummarySchema>;
 
-export const createStreamThreadSchema = z.object({
+export const createThreadSchema = z.object({
   title: z.string().trim().min(1).max(80),
 });
-export type CreateStreamThreadRequest = z.infer<typeof createStreamThreadSchema>;
+export type CreateThreadRequest = z.infer<typeof createThreadSchema>;
 
-export const updateStreamThreadSchema = z.object({
+export const updateThreadSchema = z.object({
   title: z.string().trim().min(1).max(80),
 });
-export type UpdateStreamThreadRequest = z.infer<typeof updateStreamThreadSchema>;
+export type UpdateThreadRequest = z.infer<typeof updateThreadSchema>;
 
-export const streamEntrySchema = z.object({
+export const momentSchema = z.object({
   id: idSchema,
-  root_id: idSchema.nullable(),
   content: z.string(),
-  image_url: z.string().nullable(),
-  reply_count: z.number().int().nonnegative(),
   thread_id: idSchema.nullable(),
   thread_title: z.string().nullable(),
-  thread_entry_count: z.number().int().nonnegative(),
-  attachments: z.array(streamAttachmentSchema),
+  thread_moment_count: z.number().int().nonnegative(),
+  attachments: z.array(momentAttachmentSchema),
   tags: z.array(z.string()),
   pinned: z.boolean(),
   happened_at: isoTimestampSchema,
@@ -319,27 +317,18 @@ export const streamEntrySchema = z.object({
   created_at: isoTimestampSchema,
   updated_at: isoTimestampSchema,
 });
-export type StreamEntry = z.infer<typeof streamEntrySchema>;
+export type Moment = z.infer<typeof momentSchema>;
 
-/** Legacy reply-based thread shape retained for backward compatibility. */
-export const streamThreadSchema = z.object({
-  root: streamEntrySchema,
-  replies: z.array(streamEntrySchema),
+export const threadDetailSchema = z.object({
+  thread: threadSummarySchema,
+  items: z.array(momentSchema),
 });
-export type StreamThread = z.infer<typeof streamThreadSchema>;
+export type ThreadDetail = z.infer<typeof threadDetailSchema>;
 
-/** Chrono Thread detail (moments ordered by happened_at ASC). */
-export const streamThreadDetailSchema = z.object({
-  thread: streamThreadSummarySchema,
-  items: z.array(streamEntrySchema),
-});
-export type StreamThreadDetail = z.infer<typeof streamThreadDetailSchema>;
-
-export const createStreamEntrySchema = z
+export const createMomentSchema = z
   .object({
     content: z.string().trim().max(20_000).optional(),
-    image_r2_key: z.string().min(1).max(512).optional(),
-    attachments: z.array(streamAttachmentInputSchema).max(20).optional(),
+    attachments: z.array(momentAttachmentInputSchema).max(20).optional(),
     tags: z.array(z.string().trim().min(1).max(40)).max(20).optional(),
     happened_at: isoTimestampSchema.optional(),
     pinned: z.boolean().optional(),
@@ -347,28 +336,22 @@ export const createStreamEntrySchema = z
     thread_title: z.string().trim().min(1).max(80).optional(),
     client_event_id: clientEventIdSchema.optional(),
   })
-  .refine(
-    (v) =>
-      Boolean(v.content?.trim()) ||
-      Boolean(v.image_r2_key) ||
-      Boolean(v.attachments && v.attachments.length > 0),
-    {
-      message: "content, image, or attachments is required",
-    },
-  );
-export type CreateStreamEntryRequest = z.infer<typeof createStreamEntrySchema>;
+  .refine((v) => Boolean(v.content?.trim()) || Boolean(v.attachments && v.attachments.length > 0), {
+    message: "content or attachments is required",
+  });
+export type CreateMomentRequest = z.infer<typeof createMomentSchema>;
 
-export const updateStreamEntrySchema = z.object({
+export const updateMomentSchema = z.object({
   content: z.string().max(20_000).optional(),
   happened_at: isoTimestampSchema.optional(),
   pinned: z.boolean().optional(),
   thread_id: idSchema.nullable().optional(),
   tags: z.array(z.string().trim().min(1).max(40)).max(20).optional(),
-  attachments: z.array(streamAttachmentInputSchema).max(20).optional(),
+  attachments: z.array(momentAttachmentInputSchema).max(20).optional(),
 });
-export type UpdateStreamEntryRequest = z.infer<typeof updateStreamEntrySchema>;
+export type UpdateMomentRequest = z.infer<typeof updateMomentSchema>;
 
-export const streamListQuerySchema = z.object({
+export const momentListQuerySchema = z.object({
   q: z.string().trim().max(200).optional(),
   tag: z.string().trim().max(40).optional(),
   thread_id: idSchema.optional(),
@@ -376,21 +359,21 @@ export const streamListQuerySchema = z.object({
     (v) => (v === "true" ? true : v === "false" ? false : v === "" ? undefined : v),
     z.boolean().optional(),
   ),
-  kind: streamAttachmentKindSchema.optional(),
+  kind: momentAttachmentKindSchema.optional(),
   from: isoTimestampSchema.optional(),
   to: isoTimestampSchema.optional(),
   cursor: z.string().optional(),
   limit: z.coerce.number().int().min(1).max(100).optional(),
 });
-export type StreamListQuery = z.infer<typeof streamListQuerySchema>;
+export type MomentListQuery = z.infer<typeof momentListQuerySchema>;
 
-export const streamListResponseSchema = z.object({
-  items: z.array(streamEntrySchema),
+export const momentListResponseSchema = z.object({
+  items: z.array(momentSchema),
   next_cursor: z.string().nullable(),
 });
-export type StreamListResponse = z.infer<typeof streamListResponseSchema>;
+export type MomentListResponse = z.infer<typeof momentListResponseSchema>;
 
-export const streamCaptureRequestSchema = z
+export const momentCaptureRequestSchema = z
   .object({
     content: z.string().trim().max(20_000).optional(),
     url: z.string().url().max(2048).optional(),
@@ -403,21 +386,21 @@ export const streamCaptureRequestSchema = z
   .refine((v) => Boolean(v.content?.trim() || v.url), {
     message: "content or url is required",
   });
-export type StreamCaptureRequest = z.infer<typeof streamCaptureRequestSchema>;
+export type MomentCaptureRequest = z.infer<typeof momentCaptureRequestSchema>;
 
-export const streamCaptureSettingsSchema = z.object({
+export const momentCaptureSettingsSchema = z.object({
   enabled: z.boolean(),
   token_preview: z.string().nullable(),
   updated_at: isoTimestampSchema.nullable(),
-  endpoint_path: z.literal("/api/stream/capture"),
+  endpoint_path: z.literal("/api/moments/capture"),
 });
-export type StreamCaptureSettings = z.infer<typeof streamCaptureSettingsSchema>;
+export type MomentCaptureSettings = z.infer<typeof momentCaptureSettingsSchema>;
 
-export const streamCaptureRotateResponseSchema = z.object({
+export const momentCaptureRotateResponseSchema = z.object({
   token: z.string().min(16),
-  settings: streamCaptureSettingsSchema,
+  settings: momentCaptureSettingsSchema,
 });
-export type StreamCaptureRotateResponse = z.infer<typeof streamCaptureRotateResponseSchema>;
+export type MomentCaptureRotateResponse = z.infer<typeof momentCaptureRotateResponseSchema>;
 
 /* ------------------------------------------------------------------ */
 /* Artifacts (显式原子交付产出物)                                      */
@@ -518,7 +501,7 @@ export type EditableField = z.infer<typeof editableFieldSchema>;
 export const textPartSchema = z.object({
   type: z.literal("text"),
   text: z.string(),
-  source_stream_ids: z.array(idSchema).optional(),
+  source_moment_ids: z.array(idSchema).optional(),
   source_artifact_ids: z.array(idSchema).optional(),
 });
 export type TextPart = z.infer<typeof textPartSchema>;
@@ -721,7 +704,7 @@ export const userMessageSchema = z.object({
   session_id: idSchema,
   channel: channelSchema.default("web"),
   content: z.string(),
-  referenced_stream_ids: z.array(idSchema).optional(),
+  referenced_moment_ids: z.array(idSchema).optional(),
   referenced_artifact_ids: z.array(idSchema).optional(),
   turn_id: idSchema.nullable(),
   created_at: isoTimestampSchema,
@@ -738,7 +721,7 @@ export type ChatHistoryResponse = z.infer<typeof chatHistoryResponseSchema>;
 export const chatSendSchema = z
   .object({
     text: z.string().trim().max(20_000).optional(),
-    handoff_stream_ids: z.array(idSchema).max(20).optional(),
+    handoff_moment_ids: z.array(idSchema).max(20).optional(),
     handoff_thread_ids: z.array(idSchema).max(10).optional(),
     artifact_ids: z.array(idSchema).max(10).optional(),
     channel: channelSchema.optional(),
@@ -747,11 +730,11 @@ export const chatSendSchema = z
   .refine(
     (v) =>
       Boolean(v.text?.trim()) ||
-      Boolean(v.handoff_stream_ids?.length) ||
+      Boolean(v.handoff_moment_ids?.length) ||
       Boolean(v.handoff_thread_ids?.length) ||
       Boolean(v.artifact_ids?.length),
     {
-      message: "text, handoff_stream_ids, handoff_thread_ids, or artifact_ids is required",
+      message: "text, handoff_moment_ids, handoff_thread_ids, or artifact_ids is required",
     },
   );
 export type ChatSendRequest = z.infer<typeof chatSendSchema>;
@@ -969,7 +952,7 @@ export const createTaskSchema = z
     times: z.array(z.string().trim().min(1).max(40)).max(10).optional(),
     timezone: z.string().trim().min(1).max(64).optional(),
     once: z.boolean().optional(),
-    source_stream_ids: z.array(idSchema).max(20).optional(),
+    source_moment_ids: z.array(idSchema).max(20).optional(),
     source_artifact_ids: z.array(idSchema).max(10).optional(),
     client_event_id: clientEventIdSchema.optional(),
   })
@@ -1745,7 +1728,7 @@ export const wsFrameSchema = z.discriminatedUnion("type", [
     changed_files_count: z.number().int().nonnegative(),
   }),
   z.object({
-    type: z.literal("stream.updated"),
+    type: z.literal("moments.updated"),
   }),
   z.object({ type: z.literal("ping") }),
 ]);

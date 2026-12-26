@@ -11,9 +11,9 @@ import {
   type PendingHandoffItem,
 } from "../lib/handoff";
 
-const streamItem = (id: string): PendingHandoffItem => ({
+const momentItem = (id: string): PendingHandoffItem => ({
   id,
-  kind: "stream",
+  kind: "moment",
   preview: `stream ${id}`,
 });
 
@@ -24,9 +24,9 @@ const artifactItem = (id: string, version = 1): PendingHandoffItem => ({
   version,
 });
 
-const streamThreadItem = (id: string): PendingHandoffItem => ({
+const threadItem = (id: string): PendingHandoffItem => ({
   id,
-  kind: "stream_thread",
+  kind: "thread",
   preview: `thread ${id}`,
 });
 
@@ -35,11 +35,11 @@ describe("pending handoff", () => {
     sessionStorage.clear();
   });
 
-  it("stores and reads stream, stream_thread, and artifact items", () => {
-    writePendingHandoff([streamItem("a"), streamThreadItem("th1"), artifactItem("doc1", 2)]);
+  it("stores and reads moment, thread, and artifact items", () => {
+    writePendingHandoff([momentItem("a"), threadItem("th1"), artifactItem("doc1", 2)]);
     expect(readPendingHandoff()).toEqual([
-      streamItem("a"),
-      streamThreadItem("th1"),
+      momentItem("a"),
+      threadItem("th1"),
       artifactItem("doc1", 2),
     ]);
     clearPendingHandoff();
@@ -48,27 +48,27 @@ describe("pending handoff", () => {
 
   it("merges without duplicates across same kind+id while keeping distinct kinds", () => {
     const merged = mergePendingHandoff(
-      [streamItem("shared"), artifactItem("doc1", 1)],
+      [momentItem("shared"), artifactItem("doc1", 1)],
       [
-        { id: "shared", kind: "stream", preview: "dup" },
-        streamThreadItem("shared"),
+        { id: "shared", kind: "moment", preview: "dup" },
+        threadItem("shared"),
         artifactItem("shared", 3),
-        streamItem("b"),
+        momentItem("b"),
       ],
     );
     expect(merged).toEqual([
-      streamItem("shared"),
+      momentItem("shared"),
       artifactItem("doc1", 1),
-      streamThreadItem("shared"),
+      threadItem("shared"),
       artifactItem("shared", 3),
-      streamItem("b"),
+      momentItem("b"),
     ]);
   });
 
   it("caps the queue at 20 items", () => {
     const merged = mergePendingHandoff(
       [],
-      Array.from({ length: 25 }, (_, index) => streamItem(String(index))),
+      Array.from({ length: 25 }, (_, index) => momentItem(String(index))),
     );
     expect(merged).toHaveLength(20);
   });

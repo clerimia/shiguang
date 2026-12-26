@@ -43,7 +43,7 @@ export interface TaskRow {
   latest_conclusion_json: string | null;
   turn_id: string | null;
   origin_message_id: string | null;
-  source_stream_ids_json: string;
+  source_moment_ids_json: string;
   source_artifact_ids_json: string;
   completed_at: number | null;
   seen_at: number | null;
@@ -248,7 +248,7 @@ export const createTaskRow = async (
     nextRunAt?: number | null;
     turnId?: string | null;
     originMessageId?: string | null;
-    sourceStreamIds?: string[];
+    sourceMomentIds?: string[];
     sourceArtifactIds?: string[];
   },
   now: number,
@@ -275,7 +275,7 @@ export const createTaskRow = async (
       (id, kind, title, prompt, status, source, source_channel, origin_channel, target_channel,
        effort, is_system, expected_outputs_json, crons_json, times_json, timezone,
        schedule_status, once, next_run_at, latest_run_id, latest_conclusion_json,
-       turn_id, origin_message_id, source_stream_ids_json, source_artifact_ids_json,
+       turn_id, origin_message_id, source_moment_ids_json, source_artifact_ids_json,
        completed_at, seen_at, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
     id,
@@ -298,7 +298,7 @@ export const createTaskRow = async (
     nextRun,
     input.turnId ?? null,
     input.originMessageId ?? null,
-    JSON.stringify(input.sourceStreamIds ?? []),
+    JSON.stringify(input.sourceMomentIds ?? []),
     JSON.stringify(input.sourceArtifactIds ?? []),
     now,
     now,
@@ -515,7 +515,7 @@ export const ensureSystemTaskRow = async (
       (id, kind, title, prompt, status, source, source_channel, origin_channel, target_channel,
        effort, is_system, expected_outputs_json, crons_json, times_json, timezone,
        schedule_status, once, next_run_at, latest_run_id, latest_conclusion_json,
-       turn_id, origin_message_id, source_stream_ids_json, source_artifact_ids_json,
+       turn_id, origin_message_id, source_moment_ids_json, source_artifact_ids_json,
        completed_at, seen_at, created_at, updated_at)
      VALUES (?, 'one_off', ?, '', 'running', ?, ?, ?, ?, 'medium', ?, '[]', '[]', '[]', 'Asia/Shanghai',
        NULL, 0, NULL, NULL, NULL, NULL, NULL, '[]', '[]', NULL, NULL, ?, ?)`,

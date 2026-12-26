@@ -1,67 +1,62 @@
-import { badRequest } from "../lib/errors";
+export const MOMENT_MEDIA_KEY_PATTERN =
+  /^moments\/owner\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:png|jpg|webp|gif|webm|m4a|mp3|ogg|wav|pdf|txt|md|csv|json|zip|docx|xlsx|pptx|doc|xls|ppt)$/;
 
-export const IMAGE_KEY_PATTERN =
-  /^media\/owner\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:png|jpg|webp|gif)$/;
-
-export const STREAM_MEDIA_KEY_PATTERN =
-  /^stream\/owner\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:png|jpg|webp|gif|webm|m4a|mp3|ogg|wav|pdf|txt|md|csv|json|zip|docx|xlsx|pptx|doc|xls|ppt)$/;
-
-const STREAM_INLINE_EXT_PATTERN = /\.(?:png|jpg|webp|gif|webm|m4a|mp3|ogg|wav)$/;
+const MOMENT_INLINE_EXT_PATTERN = /\.(?:png|jpg|webp|gif|webm|m4a|mp3|ogg|wav)$/;
 
 export const IMPORT_KEY_PATTERN =
   /^media\/owner\/imports\/[0-9a-f-]{36}\.(?:md|txt|pdf|docx|png|jpe?g|webp|gif)$/;
 
 export const ARTIFACT_KEY_PATTERN = /^artifacts\/[A-Za-z0-9_-]+\/v[1-9]\d*$/;
 
-export const MAX_STREAM_IMAGE_BYTES = 10 * 1024 * 1024;
-export const MAX_STREAM_AUDIO_BYTES = 20 * 1024 * 1024;
-export const MAX_STREAM_FILE_BYTES = 20 * 1024 * 1024;
+export const MAX_MOMENT_IMAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_MOMENT_AUDIO_BYTES = 20 * 1024 * 1024;
+export const MAX_MOMENT_FILE_BYTES = 20 * 1024 * 1024;
 
-export type StreamUploadSpec = {
+export type MomentUploadSpec = {
   kind: "image" | "audio" | "file";
   ext: string;
   mimeType: string;
   maxBytes: number;
 };
 
-const STREAM_MIME_ALLOWLIST = new Map<string, Omit<StreamUploadSpec, "mimeType">>([
+const MOMENT_MIME_ALLOWLIST = new Map<string, Omit<MomentUploadSpec, "mimeType">>([
   // Images (max 10MB)
-  ["image/png", { kind: "image", ext: "png", maxBytes: MAX_STREAM_IMAGE_BYTES }],
-  ["image/jpeg", { kind: "image", ext: "jpg", maxBytes: MAX_STREAM_IMAGE_BYTES }],
-  ["image/webp", { kind: "image", ext: "webp", maxBytes: MAX_STREAM_IMAGE_BYTES }],
-  ["image/gif", { kind: "image", ext: "gif", maxBytes: MAX_STREAM_IMAGE_BYTES }],
+  ["image/png", { kind: "image", ext: "png", maxBytes: MAX_MOMENT_IMAGE_BYTES }],
+  ["image/jpeg", { kind: "image", ext: "jpg", maxBytes: MAX_MOMENT_IMAGE_BYTES }],
+  ["image/webp", { kind: "image", ext: "webp", maxBytes: MAX_MOMENT_IMAGE_BYTES }],
+  ["image/gif", { kind: "image", ext: "gif", maxBytes: MAX_MOMENT_IMAGE_BYTES }],
   // Audio (max 20MB)
-  ["audio/webm", { kind: "audio", ext: "webm", maxBytes: MAX_STREAM_AUDIO_BYTES }],
-  ["audio/mp4", { kind: "audio", ext: "m4a", maxBytes: MAX_STREAM_AUDIO_BYTES }],
-  ["audio/x-m4a", { kind: "audio", ext: "m4a", maxBytes: MAX_STREAM_AUDIO_BYTES }],
-  ["audio/m4a", { kind: "audio", ext: "m4a", maxBytes: MAX_STREAM_AUDIO_BYTES }],
-  ["audio/mpeg", { kind: "audio", ext: "mp3", maxBytes: MAX_STREAM_AUDIO_BYTES }],
-  ["audio/ogg", { kind: "audio", ext: "ogg", maxBytes: MAX_STREAM_AUDIO_BYTES }],
-  ["audio/wav", { kind: "audio", ext: "wav", maxBytes: MAX_STREAM_AUDIO_BYTES }],
-  ["audio/x-wav", { kind: "audio", ext: "wav", maxBytes: MAX_STREAM_AUDIO_BYTES }],
+  ["audio/webm", { kind: "audio", ext: "webm", maxBytes: MAX_MOMENT_AUDIO_BYTES }],
+  ["audio/mp4", { kind: "audio", ext: "m4a", maxBytes: MAX_MOMENT_AUDIO_BYTES }],
+  ["audio/x-m4a", { kind: "audio", ext: "m4a", maxBytes: MAX_MOMENT_AUDIO_BYTES }],
+  ["audio/m4a", { kind: "audio", ext: "m4a", maxBytes: MAX_MOMENT_AUDIO_BYTES }],
+  ["audio/mpeg", { kind: "audio", ext: "mp3", maxBytes: MAX_MOMENT_AUDIO_BYTES }],
+  ["audio/ogg", { kind: "audio", ext: "ogg", maxBytes: MAX_MOMENT_AUDIO_BYTES }],
+  ["audio/wav", { kind: "audio", ext: "wav", maxBytes: MAX_MOMENT_AUDIO_BYTES }],
+  ["audio/x-wav", { kind: "audio", ext: "wav", maxBytes: MAX_MOMENT_AUDIO_BYTES }],
   // Files (max 20MB)
-  ["application/pdf", { kind: "file", ext: "pdf", maxBytes: MAX_STREAM_FILE_BYTES }],
-  ["text/plain", { kind: "file", ext: "txt", maxBytes: MAX_STREAM_FILE_BYTES }],
-  ["text/markdown", { kind: "file", ext: "md", maxBytes: MAX_STREAM_FILE_BYTES }],
-  ["text/csv", { kind: "file", ext: "csv", maxBytes: MAX_STREAM_FILE_BYTES }],
-  ["application/json", { kind: "file", ext: "json", maxBytes: MAX_STREAM_FILE_BYTES }],
-  ["application/zip", { kind: "file", ext: "zip", maxBytes: MAX_STREAM_FILE_BYTES }],
-  ["application/x-zip-compressed", { kind: "file", ext: "zip", maxBytes: MAX_STREAM_FILE_BYTES }],
+  ["application/pdf", { kind: "file", ext: "pdf", maxBytes: MAX_MOMENT_FILE_BYTES }],
+  ["text/plain", { kind: "file", ext: "txt", maxBytes: MAX_MOMENT_FILE_BYTES }],
+  ["text/markdown", { kind: "file", ext: "md", maxBytes: MAX_MOMENT_FILE_BYTES }],
+  ["text/csv", { kind: "file", ext: "csv", maxBytes: MAX_MOMENT_FILE_BYTES }],
+  ["application/json", { kind: "file", ext: "json", maxBytes: MAX_MOMENT_FILE_BYTES }],
+  ["application/zip", { kind: "file", ext: "zip", maxBytes: MAX_MOMENT_FILE_BYTES }],
+  ["application/x-zip-compressed", { kind: "file", ext: "zip", maxBytes: MAX_MOMENT_FILE_BYTES }],
   [
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    { kind: "file", ext: "docx", maxBytes: MAX_STREAM_FILE_BYTES },
+    { kind: "file", ext: "docx", maxBytes: MAX_MOMENT_FILE_BYTES },
   ],
   [
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    { kind: "file", ext: "xlsx", maxBytes: MAX_STREAM_FILE_BYTES },
+    { kind: "file", ext: "xlsx", maxBytes: MAX_MOMENT_FILE_BYTES },
   ],
   [
     "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    { kind: "file", ext: "pptx", maxBytes: MAX_STREAM_FILE_BYTES },
+    { kind: "file", ext: "pptx", maxBytes: MAX_MOMENT_FILE_BYTES },
   ],
-  ["application/msword", { kind: "file", ext: "doc", maxBytes: MAX_STREAM_FILE_BYTES }],
-  ["application/vnd.ms-excel", { kind: "file", ext: "xls", maxBytes: MAX_STREAM_FILE_BYTES }],
-  ["application/vnd.ms-powerpoint", { kind: "file", ext: "ppt", maxBytes: MAX_STREAM_FILE_BYTES }],
+  ["application/msword", { kind: "file", ext: "doc", maxBytes: MAX_MOMENT_FILE_BYTES }],
+  ["application/vnd.ms-excel", { kind: "file", ext: "xls", maxBytes: MAX_MOMENT_FILE_BYTES }],
+  ["application/vnd.ms-powerpoint", { kind: "file", ext: "ppt", maxBytes: MAX_MOMENT_FILE_BYTES }],
 ]);
 
 const REJECTED_EXTENSIONS = new Set([
@@ -83,10 +78,10 @@ const REJECTED_EXTENSIONS = new Set([
   "py",
 ]);
 
-export function classifyStreamUpload(
+export function classifyMomentUpload(
   rawMimeType: string,
   filename?: string,
-): StreamUploadSpec | null {
+): MomentUploadSpec | null {
   const baseMime = (rawMimeType.split(";")[0] ?? "").trim().toLowerCase();
   const extMatch = filename ? /\.([a-zA-Z0-9]+)$/.exec(filename.trim()) : null;
   const fileExt = extMatch?.[1]?.toLowerCase() ?? "";
@@ -106,7 +101,7 @@ export function classifyStreamUpload(
     return null;
   }
 
-  const matched = STREAM_MIME_ALLOWLIST.get(baseMime);
+  const matched = MOMENT_MIME_ALLOWLIST.get(baseMime);
   if (matched) {
     // Allow .md files uploaded as text/plain to keep .md extension
     if (baseMime === "text/plain" && fileExt === "md") {
@@ -122,27 +117,23 @@ export function classifyStreamUpload(
         kind: "file",
         ext: "md",
         mimeType: "text/markdown",
-        maxBytes: MAX_STREAM_FILE_BYTES,
+        maxBytes: MAX_MOMENT_FILE_BYTES,
       };
     }
     if (fileExt === "csv") {
-      return { kind: "file", ext: "csv", mimeType: "text/csv", maxBytes: MAX_STREAM_FILE_BYTES };
+      return { kind: "file", ext: "csv", mimeType: "text/csv", maxBytes: MAX_MOMENT_FILE_BYTES };
     }
   }
 
   return null;
 }
 
-export function isValidStreamMediaKey(key: string): boolean {
-  return IMAGE_KEY_PATTERN.test(key) || STREAM_MEDIA_KEY_PATTERN.test(key);
+export function isValidMomentMediaKey(key: string): boolean {
+  return MOMENT_MEDIA_KEY_PATTERN.test(key);
 }
 
-export function isInlineStreamMediaKey(key: string): boolean {
-  return STREAM_MEDIA_KEY_PATTERN.test(key) && STREAM_INLINE_EXT_PATTERN.test(key);
-}
-
-export function assertOwnerImage(key: string) {
-  if (!IMAGE_KEY_PATTERN.test(key)) throw badRequest("媒体 key 不合法");
+export function isInlineMomentMediaKey(key: string): boolean {
+  return MOMENT_MEDIA_KEY_PATTERN.test(key) && MOMENT_INLINE_EXT_PATTERN.test(key);
 }
 
 export interface MediaStore {

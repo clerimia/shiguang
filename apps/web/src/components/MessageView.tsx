@@ -34,7 +34,7 @@ import { useToast } from "./toast";
 import { Spinner, StatusPill } from "./ui";
 
 const TextPart = ({ part }: { part: Extract<MessagePart, { type: "text" }> }) => {
-  const sources = part.source_stream_ids ?? [];
+  const sources = part.source_moment_ids ?? [];
   const artifacts = part.source_artifact_ids ?? [];
   return (
     <div className="min-w-0">
@@ -43,7 +43,7 @@ const TextPart = ({ part }: { part: Extract<MessagePart, { type: "text" }> }) =>
         <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
           {sources.length > 0 && (
             <Link
-              to={`/stream/${encodeURIComponent(sources[0]!)}`}
+              to={`/stream/moments/${encodeURIComponent(sources[0]!)}`}
               className="hover:text-foreground hover:underline"
             >
               来源 {sources.length > 1 ? `+${sources.length - 1}` : ""}

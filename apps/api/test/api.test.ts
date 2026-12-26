@@ -10,7 +10,7 @@ import {
   machineTokenRotateResponseSchema,
   memoryTreeSchema,
   settingsOverviewSchema,
-  streamEntrySchema,
+  momentSchema,
   taskDetailSchema,
   type OutboxMessage,
 } from "@shiguang/shared";
@@ -111,15 +111,19 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
     expect(revoked.status).toBe(401);
   });
 
-  it("handles Stream pure recording (zero AI), threads, edit, search, and delete", async () => {
+  it("keeps Moments independent through thread membership, edit, search and deletion without triggering AI", async () => {
     const cookie = await login();
-    const createdRes = await api(cookie, "/api/stream", {
+    const createdRes = await api(cookie, "/api/moments", {
       method: "POST",
-      body: { content: "今天在咖啡店想到一个新的产品构思" },
+      body: {
+        content: "今天在咖啡店想到一个新的产品构思",
+        thread_title: "产品构思",
+        happened_at: "2026-10-01T08:00:00Z",
+      },
     });
     expect(createdRes.status).toBe(201);
-    const entry = streamEntrySchema.parse(await createdRes.json());
-    expect(entry.reply_count).toBe(0);
+    const entry = momentSchema.parse(await createdRes.json());
+    expect(entry.thread_moment_count).toBe(1);
 
     // Pure recording must NOT trigger any AI run or outbox reply.
     const history = chatHistoryResponseSchema.parse(
@@ -127,46 +131,54 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
     );
     expect(history.messages).toHaveLength(0);
 
-    const replyRes = await api(cookie, `/api/stream/${entry.id}/replies`, {
-      method: "POST",
-      body: { content: "补充：重点是低打扰和异步任务。" },
-    });
-    expect(replyRes.status).toBe(201);
-
-    const thread = await (
-      await api(cookie, `/api/stream/${entry.id}`)
-    ).json<{
-      root: { reply_count: number };
-      replies: Array<{ content: string }>;
-    }>();
-    expect(thread.root.reply_count).toBe(1);
-    expect(thread.replies[0]?.content).toContain("低打扰");
+    const second = momentSchema.parse(
+      await (
+        await api(cookie, "/api/moments", {
+          method: "POST",
+          body: {
+            content: "补充：重点是低打扰和异步任务。",
+            thread_id: entry.thread_id,
+            happened_at: "2026-10-02T08:00:00Z",
+          },
+        })
+      ).json(),
+    );
+    const getThread = async () =>
+      (await api(cookie, `/api/moments/threads/${entry.thread_id}`)).json<{
+        items: Array<{ id: string }>;
+      }>();
+    expect((await getThread()).items.map((m) => m.id)).toEqual([entry.id, second.id]);
+    expect(
+      momentSchema.parse(await (await api(cookie, `/api/moments/${entry.id}`)).json())
+        .thread_moment_count,
+    ).toBe(2);
 
     const searched = await (
-      await api(cookie, "/api/stream?q=咖啡店")
+      await api(cookie, "/api/moments?q=咖啡店")
     ).json<{ items: Array<{ id: string }> }>();
     expect(searched.items.map((i) => i.id)).toContain(entry.id);
 
-    const patchRes = await api(cookie, `/api/stream/${entry.id}`, {
+    const patchRes = await api(cookie, `/api/moments/${entry.id}`, {
       method: "PATCH",
       body: { content: "更新后的产品构思" },
     });
     expect(patchRes.status).toBe(200);
-    expect(streamEntrySchema.parse(await patchRes.json()).content).toBe("更新后的产品构思");
+    expect(momentSchema.parse(await patchRes.json()).content).toBe("更新后的产品构思");
 
-    const delRes = await api(cookie, `/api/stream/${entry.id}`, { method: "DELETE" });
+    const delRes = await api(cookie, `/api/moments/${entry.id}`, { method: "DELETE" });
     expect(delRes.status).toBe(200);
-    // In the Chrono Thread model, replies are promoted to independent Moments in the same Thread.
+    expect((await getThread()).items.map((m) => m.id)).toEqual([second.id]);
+    expect((await api(cookie, `/api/moments/${entry.id}`)).status).toBe(404);
     const afterDel = await (
-      await api(cookie, "/api/stream")
+      await api(cookie, "/api/moments")
     ).json<{ items: Array<{ id: string }> }>();
-    expect(afterDel.items.map((i) => i.id)).not.toContain(entry.id);
+    expect(afterDel.items.map((i) => i.id)).toEqual([second.id]);
     for (const remaining of afterDel.items) {
-      expect((await api(cookie, `/api/stream/${remaining.id}`, { method: "DELETE" })).status).toBe(
+      expect((await api(cookie, `/api/moments/${remaining.id}`, { method: "DELETE" })).status).toBe(
         200,
       );
     }
-    const afterDelAll = await (await api(cookie, "/api/stream")).json<{ items: unknown[] }>();
+    const afterDelAll = await (await api(cookie, "/api/moments")).json<{ items: unknown[] }>();
     expect(afterDelAll.items).toHaveLength(0);
   });
 
@@ -642,14 +654,14 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
       (await api(cookie, `/api/settings/capabilities/mcp/${mcp.id}`, { method: "DELETE" })).status,
     ).toBe(200);
 
-    // Ensure DO sqlite has all v1 tables cleanly
+    // Verify the application schema in the running Durable Object.
     const tables = await runInDurableObject(hub, async (_instance, state) => {
       const cursor = state.storage.sql.exec(`SELECT name FROM sqlite_master WHERE type='table'`);
       return cursor.toArray().map((row) => String(row.name));
     });
     expect(tables).toContain("artifacts");
     expect(tables).toContain("artifact_revisions");
-    expect(tables).toContain("stream_entries");
+    expect(tables).toContain("moments");
     expect(tables).toContain("tasks");
     expect(tables).toContain("task_runs");
     expect(tables).toContain("task_triggers");
@@ -657,6 +669,14 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
     expect(tables).toContain("channel_events");
     expect(tables).toContain("mcp_servers");
     expect(tables).toContain("machine_nodes");
-    expect(tables).not.toContain("corridor_atoms");
+    expect(tables).toEqual(
+      expect.arrayContaining([
+        "threads",
+        "tags",
+        "moment_tags",
+        "moment_attachments",
+        "moment_fts",
+      ]),
+    );
   });
 });

@@ -4,17 +4,16 @@ import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/
 import { env, reset, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  streamCaptureRotateResponseSchema,
-  streamCaptureSettingsSchema,
-  streamEntrySchema,
-  streamListResponseSchema,
-  streamTagSchema,
-  streamThreadDetailSchema,
-  streamThreadSummarySchema,
+  momentCaptureRotateResponseSchema,
+  momentCaptureSettingsSchema,
+  momentSchema,
+  momentListResponseSchema,
+  tagSchema,
+  threadDetailSchema,
+  threadSummarySchema,
 } from "@shiguang/shared";
 import { UserInputEntry } from "../src/agent/pi-extension";
 import { getChannelRoot } from "../src/durable/repos/triggers";
-import { migrateStreamChronoV5 } from "../src/durable/schema";
 import type { Env } from "../src/env";
 import { app } from "../src/http/app";
 import { extractHtmlTitle, fetchLinkTitle, isSafeExternalUrl } from "../src/services/link-preview";
@@ -74,7 +73,7 @@ const readHandoffInput = async () => {
         );
         const page = await conv!.entries({ order: "ascending" }, 20, undefined, BACKGROUND_CONTEXT);
         const entry = page.items.find(UserInputEntry.is);
-        return entry && { model: JSON.stringify(entry.model), ids: entry.data.source_stream_ids };
+        return entry && { model: JSON.stringify(entry.model), ids: entry.data.source_moment_ids };
       });
       if (!input?.model) throw new Error("Waiting for the user turn");
       return input;
@@ -87,73 +86,45 @@ beforeEach(async () => {
   await reset();
 });
 
-describe("Stream Chrono backend", () => {
-  it("migrates legacy v4 image_r2_key and root_id replies into attachments and threads idempotently", async () => {
+describe("Moment Stream backend", () => {
+  it("rolls back the entire capture on attachment failure and can replay the same event", async () => {
     const { USER_HUB } = bindings;
-    await runInDurableObject(
-      USER_HUB.get(USER_HUB.idFromName("mig-v5-test")),
-      async (hub, state) => {
-        await hub.bootstrap();
-        const db = new DurableObjectSqliteDatabase(state.storage);
-
-        // Insert legacy rows simulating v4 state (happened_at = 0, image_r2_key set, root_id reply)
-        await db.run(
-          `INSERT INTO stream_entries
-          (id, root_id, content, image_r2_key, happened_at, pinned, thread_id, deleted_at, created_at, updated_at)
-         VALUES (?, NULL, ?, ?, 0, 0, NULL, NULL, ?, ?)`,
-          "legacy_root",
-          "第一行标题\n第二行正文",
-          "media/owner/11111111-1111-4111-8111-111111111111.png",
-          1000,
-          1000,
-        );
-        await db.run(
-          `INSERT INTO stream_entries
-          (id, root_id, content, image_r2_key, happened_at, pinned, thread_id, deleted_at, created_at, updated_at)
-         VALUES (?, ?, ?, NULL, 0, 0, NULL, NULL, ?, ?)`,
-          "legacy_reply",
-          "legacy_root",
-          "这是一条旧追记",
-          2000,
-          2000,
-        );
-
-        // Run v5 migration twice to confirm idempotency
-        await migrateStreamChronoV5(db, 5000);
-        await migrateStreamChronoV5(db, 6000);
-
-        const rootRow = await db.get<{
-          happened_at: number;
-          thread_id: string | null;
-        }>(`SELECT happened_at, thread_id FROM stream_entries WHERE id = 'legacy_root'`);
-        const replyRow = await db.get<{
-          happened_at: number;
-          root_id: string | null;
-          thread_id: string | null;
-        }>(`SELECT happened_at, root_id, thread_id FROM stream_entries WHERE id = 'legacy_reply'`);
-
-        expect(rootRow?.happened_at).toBe(1000);
-        expect(replyRow?.happened_at).toBe(2000);
-        expect(rootRow?.thread_id).toBeTruthy();
-        expect(replyRow?.thread_id).toBe(rootRow?.thread_id);
-        expect(replyRow?.root_id).toBeNull();
-
-        const attachments = await db.all<{ kind: string; r2_key: string }>(
-          `SELECT kind, r2_key FROM stream_attachments WHERE entry_id = 'legacy_root'`,
-        );
-        expect(attachments).toHaveLength(1);
-        expect(attachments[0]).toEqual({
-          kind: "image",
-          r2_key: "media/owner/11111111-1111-4111-8111-111111111111.png",
-        });
-
-        const thread = await db.get<{ title: string }>(
-          `SELECT title FROM stream_threads WHERE id = ?`,
-          rootRow!.thread_id,
-        );
-        expect(thread?.title).toBe("第一行标题");
-      },
-    );
+    await runInDurableObject(USER_HUB.get(USER_HUB.newUniqueId()), async (hub, state) => {
+      await hub.bootstrap();
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      // Simulate a failure on the second attachment, after a new Thread and Moment exist.
+      await db.exec(`CREATE UNIQUE INDEX test_attachment_failure ON moment_attachments(moment_id)`);
+      const input = {
+        client_event_id: "capture-retry-once",
+        thread_title: "骑行",
+        content: "途中 #出行",
+        attachments: ["a", "b"].map((name) => ({
+          kind: "link" as const,
+          url: `https://example.com/${name}`,
+          title: name,
+        })),
+      };
+      await expect(hub.createMoment(input)).rejects.toThrow(/unique/i);
+      for (const table of [
+        "moments",
+        "threads",
+        "moment_attachments",
+        "moment_tags",
+        "moment_fts",
+      ]) {
+        expect(await db.all(`SELECT * FROM ${table}`)).toEqual([]);
+      }
+      await db.exec(`DROP INDEX test_attachment_failure`);
+      const saved = await hub.createMoment(input);
+      expect(saved.deduplicated).toBe(false);
+      expect(saved.moment.attachments.map((a) => a.title)).toEqual(["a", "b"]);
+      expect(saved.moment.tags).toEqual(["出行"]);
+      expect(await hub.createMoment(input)).toMatchObject({
+        deduplicated: true,
+        moment: { id: saved.moment.id },
+      });
+      expect(await hub.listThreads()).toMatchObject([{ title: "骑行", moment_count: 1 }]);
+    });
   });
 
   it("supports happened_at ordering, composite cursor pagination, idempotent client_event_id, inline tags, and bare URL extraction", async () => {
@@ -162,7 +133,7 @@ describe("Stream Chrono backend", () => {
     const earlier = "2026-11-09T08:00:00.000Z";
     const later = "2026-11-11T08:00:00.000Z";
 
-    const r1 = await api(cookie, "/api/stream", {
+    const r1 = await api(cookie, "/api/moments", {
       method: "POST",
       body: {
         content: "阅读 https://example.com/post#anchor-only 很有启发 #阅读 #思考",
@@ -171,13 +142,13 @@ describe("Stream Chrono backend", () => {
       },
     });
     expect(r1.status).toBe(201);
-    const e1 = streamEntrySchema.parse(await r1.json());
+    const e1 = momentSchema.parse(await r1.json());
     expect(e1.tags.sort()).toEqual(["思考", "阅读"]);
     expect(e1.tags).not.toContain("anchor-only");
     expect(e1.attachments.some((a) => a.kind === "link" && a.domain === "example.com")).toBe(true);
 
     // Duplicate client_event_id returns same entry without creating a duplicate
-    const r1Dup = await api(cookie, "/api/stream", {
+    const r1Dup = await api(cookie, "/api/moments", {
       method: "POST",
       body: {
         content: "重复提交的内容",
@@ -186,37 +157,37 @@ describe("Stream Chrono backend", () => {
       },
     });
     expect(r1Dup.status).toBe(201);
-    const e1Dup = streamEntrySchema.parse(await r1Dup.json());
+    const e1Dup = momentSchema.parse(await r1Dup.json());
     expect(e1Dup.id).toBe(e1.id);
 
-    const r2 = await api(cookie, "/api/stream", {
+    const r2 = await api(cookie, "/api/moments", {
       method: "POST",
       body: { content: "同时间另一条", happened_at: sameTime, pinned: true },
     });
-    const e2 = streamEntrySchema.parse(await r2.json());
+    const e2 = momentSchema.parse(await r2.json());
 
-    const r3 = await api(cookie, "/api/stream", {
+    const r3 = await api(cookie, "/api/moments", {
       method: "POST",
       body: { content: "更早一条", happened_at: earlier },
     });
-    const e3 = streamEntrySchema.parse(await r3.json());
+    const e3 = momentSchema.parse(await r3.json());
 
-    const r4 = await api(cookie, "/api/stream", {
+    const r4 = await api(cookie, "/api/moments", {
       method: "POST",
       body: { content: "最新一条", happened_at: later },
     });
-    const e4 = streamEntrySchema.parse(await r4.json());
+    const e4 = momentSchema.parse(await r4.json());
 
     // Paginate 2 at a time and verify zero duplicates and exact order
-    const p1 = streamListResponseSchema.parse(
-      await (await api(cookie, "/api/stream?limit=2")).json(),
+    const p1 = momentListResponseSchema.parse(
+      await (await api(cookie, "/api/moments?limit=2")).json(),
     );
     expect(p1.items).toHaveLength(2);
     expect(p1.next_cursor).toBeTruthy();
 
-    const p2 = streamListResponseSchema.parse(
+    const p2 = momentListResponseSchema.parse(
       await (
-        await api(cookie, `/api/stream?limit=2&cursor=${encodeURIComponent(p1.next_cursor!)}`)
+        await api(cookie, `/api/moments?limit=2&cursor=${encodeURIComponent(p1.next_cursor!)}`)
       ).json(),
     );
     expect(p2.items).toHaveLength(2);
@@ -228,18 +199,18 @@ describe("Stream Chrono backend", () => {
     expect(orderedIds[3]).toBe(e3.id);
 
     // Pinned filter accepts both true and false correctly
-    const pinnedList = streamListResponseSchema.parse(
-      await (await api(cookie, "/api/stream?pinned=true")).json(),
+    const pinnedList = momentListResponseSchema.parse(
+      await (await api(cookie, "/api/moments?pinned=true")).json(),
     );
     expect(pinnedList.items.map((i) => i.id)).toEqual([e2.id]);
-    const unpinnedList = streamListResponseSchema.parse(
-      await (await api(cookie, "/api/stream?pinned=false")).json(),
+    const unpinnedList = momentListResponseSchema.parse(
+      await (await api(cookie, "/api/moments?pinned=false")).json(),
     );
     expect(unpinnedList.items.map((i) => i.id)).not.toContain(e2.id);
 
     // Kind filter for link
-    const linkList = streamListResponseSchema.parse(
-      await (await api(cookie, "/api/stream?kind=link")).json(),
+    const linkList = momentListResponseSchema.parse(
+      await (await api(cookie, "/api/moments?kind=link")).json(),
     );
     expect(linkList.items.map((i) => i.id)).toEqual([e1.id]);
   });
@@ -253,7 +224,7 @@ describe("Stream Chrono backend", () => {
       "file",
       new File([new Uint8Array([137, 80, 78, 71])], "pic.png", { type: "image/png" }),
     );
-    const pngRes = await api(cookie, "/api/stream/media", { method: "POST", body: pngForm });
+    const pngRes = await api(cookie, "/api/moments/media", { method: "POST", body: pngForm });
     expect(pngRes.status).toBe(201);
     const pngData = (await pngRes.json()) as { kind: string; r2_key: string; url: string };
     expect(pngData.kind).toBe("image");
@@ -263,6 +234,24 @@ describe("Stream Chrono backend", () => {
     expect(pngGet.headers.get("cache-control")).toBe("private, max-age=3600");
     expect(pngGet.headers.get("content-disposition")).toBeNull();
 
+    const photo = momentSchema.parse(
+      await (
+        await api(cookie, "/api/moments", {
+          method: "POST",
+          body: { attachments: [{ kind: "image", r2_key: pngData.r2_key, filename: "pic.png" }] },
+        })
+      ).json(),
+    );
+    expect(photo.attachments).toMatchObject([
+      { kind: "image", r2_key: pngData.r2_key, url: pngData.url },
+    ]);
+    const edit = async (body: unknown) =>
+      momentSchema.parse(
+        await (await api(cookie, `/api/moments/${photo.id}`, { method: "PATCH", body })).json(),
+      );
+    expect((await edit({ content: "骑行途中" })).attachments).toEqual(photo.attachments);
+    expect((await edit({ attachments: [] })).attachments).toEqual([]);
+
     // Valid Audio with codecs param + duration_ms
     const audioForm = new FormData();
     audioForm.set(
@@ -270,7 +259,7 @@ describe("Stream Chrono backend", () => {
       new File([new Uint8Array([1, 2, 3, 4])], "voice.webm", { type: "audio/webm;codecs=opus" }),
     );
     audioForm.set("duration_ms", "4500");
-    const audioRes = await api(cookie, "/api/stream/media", { method: "POST", body: audioForm });
+    const audioRes = await api(cookie, "/api/moments/media", { method: "POST", body: audioForm });
     expect(audioRes.status).toBe(201);
     const audioData = (await audioRes.json()) as { kind: string; url: string; duration_ms: number };
     expect(audioData.kind).toBe("audio");
@@ -286,7 +275,7 @@ describe("Stream Chrono backend", () => {
       "file",
       new File([new Uint8Array([37, 80, 68, 70])], "notes.pdf", { type: "application/pdf" }),
     );
-    const pdfRes = await api(cookie, "/api/stream/media", { method: "POST", body: pdfForm });
+    const pdfRes = await api(cookie, "/api/moments/media", { method: "POST", body: pdfForm });
     expect(pdfRes.status).toBe(201);
     const pdfData = (await pdfRes.json()) as { kind: string; r2_key: string; url: string };
     expect(pdfData.kind).toBe("file");
@@ -307,7 +296,7 @@ describe("Stream Chrono backend", () => {
     for (const [name, type] of rejected) {
       const form = new FormData();
       form.set("file", new File(["payload"], name, { type }));
-      const res = await api(cookie, "/api/stream/media", { method: "POST", body: form });
+      const res = await api(cookie, "/api/moments/media", { method: "POST", body: form });
       expect(res.status).toBe(400);
     }
   });
@@ -315,16 +304,16 @@ describe("Stream Chrono backend", () => {
   it("supports Threads & Tags CRUD, FTS search across tags/files/threads, and safe unlink on delete", async () => {
     const cookie = await login();
 
-    const thrRes = await api(cookie, "/api/stream/threads", {
+    const thrRes = await api(cookie, "/api/moments/threads", {
       method: "POST",
       body: { title: "年度复盘线索" },
     });
     expect(thrRes.status).toBe(201);
-    const thread = streamThreadSummarySchema.parse(await thrRes.json());
+    const thread = threadSummarySchema.parse(await thrRes.json());
 
-    const m1 = streamEntrySchema.parse(
+    const m1 = momentSchema.parse(
       await (
-        await api(cookie, "/api/stream", {
+        await api(cookie, "/api/moments", {
           method: "POST",
           body: {
             content: "第一步：整理目标",
@@ -334,7 +323,7 @@ describe("Stream Chrono backend", () => {
             attachments: [
               {
                 kind: "file",
-                r2_key: "stream/owner/22222222-2222-4222-8222-222222222222.pdf",
+                r2_key: "moments/owner/22222222-2222-4222-8222-222222222222.pdf",
                 filename: "roadmap-2027.pdf",
                 mime_type: "application/pdf",
                 size_bytes: 2048,
@@ -345,9 +334,9 @@ describe("Stream Chrono backend", () => {
       ).json(),
     );
 
-    const m2 = streamEntrySchema.parse(
+    const m2 = momentSchema.parse(
       await (
-        await api(cookie, "/api/stream", {
+        await api(cookie, "/api/moments", {
           method: "POST",
           body: {
             content: "第二步：复盘完成",
@@ -359,16 +348,16 @@ describe("Stream Chrono backend", () => {
     );
 
     // Thread detail ordered happened_at ASC
-    const detail = streamThreadDetailSchema.parse(
-      await (await api(cookie, `/api/stream/threads/${thread.id}`)).json(),
+    const detail = threadDetailSchema.parse(
+      await (await api(cookie, `/api/moments/threads/${thread.id}`)).json(),
     );
     expect(detail.items.map((i) => i.id)).toEqual([m1.id, m2.id]);
-    expect(detail.thread.entry_count).toBe(2);
+    expect(detail.thread.moment_count).toBe(2);
 
     // Rename thread and search by new thread title + filename + tag
-    const renamed = streamThreadSummarySchema.parse(
+    const renamed = threadSummarySchema.parse(
       await (
-        await api(cookie, `/api/stream/threads/${thread.id}`, {
+        await api(cookie, `/api/moments/threads/${thread.id}`, {
           method: "PATCH",
           body: { title: "路线图专题" },
         })
@@ -376,25 +365,25 @@ describe("Stream Chrono backend", () => {
     );
     expect(renamed.title).toBe("路线图专题");
 
-    const hitByThread = streamListResponseSchema.parse(
-      await (await api(cookie, `/api/stream?q=${encodeURIComponent("路线图专题")}`)).json(),
+    const hitByThread = momentListResponseSchema.parse(
+      await (await api(cookie, `/api/moments?q=${encodeURIComponent("路线图专题")}`)).json(),
     );
     expect(hitByThread.items.map((i) => i.id)).toContain(m1.id);
 
-    const hitByFile = streamListResponseSchema.parse(
-      await (await api(cookie, "/api/stream?q=roadmap-2027")).json(),
+    const hitByFile = momentListResponseSchema.parse(
+      await (await api(cookie, "/api/moments?q=roadmap-2027")).json(),
     );
     expect(hitByFile.items.map((i) => i.id)).toEqual([m1.id]);
 
     // Tags CRUD: rename & delete without deleting moments
-    const tagsRes = (await (await api(cookie, "/api/stream/tags")).json()) as { items: unknown[] };
-    const tag = streamTagSchema.parse(tagsRes.items[0]);
+    const tagsRes = (await (await api(cookie, "/api/moments/tags")).json()) as { items: unknown[] };
+    const tag = tagSchema.parse(tagsRes.items[0]);
     expect(tag.name).toBe("规划");
     expect(tag.count).toBe(1);
 
-    const updatedTag = streamTagSchema.parse(
+    const updatedTag = tagSchema.parse(
       await (
-        await api(cookie, `/api/stream/tags/${tag.id}`, {
+        await api(cookie, `/api/moments/tags/${tag.id}`, {
           method: "PATCH",
           body: { name: "战略规划" },
         })
@@ -402,21 +391,21 @@ describe("Stream Chrono backend", () => {
     );
     expect(updatedTag.name).toBe("战略规划");
 
-    const hitByTag = streamListResponseSchema.parse(
-      await (await api(cookie, `/api/stream?q=${encodeURIComponent("战略规划")}`)).json(),
+    const hitByTag = momentListResponseSchema.parse(
+      await (await api(cookie, `/api/moments?q=${encodeURIComponent("战略规划")}`)).json(),
     );
     expect(hitByTag.items.map((i) => i.id)).toEqual([m1.id]);
 
-    expect((await api(cookie, `/api/stream/tags/${tag.id}`, { method: "DELETE" })).status).toBe(
+    expect((await api(cookie, `/api/moments/tags/${tag.id}`, { method: "DELETE" })).status).toBe(
       200,
     );
     // Delete thread unlinks moments without deleting them
     expect(
-      (await api(cookie, `/api/stream/threads/${thread.id}`, { method: "DELETE" })).status,
+      (await api(cookie, `/api/moments/threads/${thread.id}`, { method: "DELETE" })).status,
     ).toBe(200);
 
-    const remaining = streamListResponseSchema.parse(
-      await (await api(cookie, "/api/stream")).json(),
+    const remaining = momentListResponseSchema.parse(
+      await (await api(cookie, "/api/moments")).json(),
     );
     expect(remaining.items.map((i) => i.id).sort()).toEqual([m1.id, m2.id].sort());
     expect(remaining.items.every((i) => i.thread_id === null)).toBe(true);
@@ -429,7 +418,7 @@ describe("Stream Chrono backend", () => {
     // Disabled initially -> 401
     expect(
       (
-        await api("", "/api/stream/capture", {
+        await api("", "/api/moments/capture", {
           method: "POST",
           body: { content: "should fail" },
         })
@@ -437,15 +426,15 @@ describe("Stream Chrono backend", () => {
     ).toBe(401);
 
     // Rotate token -> returns plaintext ONCE
-    const rotated = streamCaptureRotateResponseSchema.parse(
-      await (await api(cookie, "/api/settings/stream-capture/rotate", { method: "POST" })).json(),
+    const rotated = momentCaptureRotateResponseSchema.parse(
+      await (await api(cookie, "/api/settings/moment-capture/rotate", { method: "POST" })).json(),
     );
     expect(rotated.token.startsWith("sg_cap_")).toBe(true);
     expect(rotated.settings.enabled).toBe(true);
 
     // Settings GET never returns plaintext token
-    const settings = streamCaptureSettingsSchema.parse(
-      await (await api(cookie, "/api/settings/stream-capture")).json(),
+    const settings = momentCaptureSettingsSchema.parse(
+      await (await api(cookie, "/api/settings/moment-capture")).json(),
     );
     expect(settings.token_preview).not.toBe(rotated.token);
     expect(settings.enabled).toBe(true);
@@ -453,7 +442,7 @@ describe("Stream Chrono backend", () => {
     // Wrong token -> 401
     expect(
       (
-        await api("", "/api/stream/capture", {
+        await api("", "/api/moments/capture", {
           method: "POST",
           body: { content: "bad token" },
           headers: { authorization: "Bearer sg_cap_wrong" },
@@ -462,7 +451,7 @@ describe("Stream Chrono backend", () => {
     ).toBe(401);
 
     // Valid token -> 201 write succeeds
-    const cap1 = await api("", "/api/stream/capture", {
+    const cap1 = await api("", "/api/moments/capture", {
       method: "POST",
       body: {
         content: "来自外部捷径的记录 #快捷指令",
@@ -477,7 +466,7 @@ describe("Stream Chrono backend", () => {
     expect(body1.created).toBe(true);
 
     // Idempotent duplicate capture
-    const capDup = await api("", "/api/stream/capture", {
+    const capDup = await api("", "/api/moments/capture", {
       method: "POST",
       body: { content: "duplicate", client_event_id: "evt_cap_0001" },
       headers: { authorization: `Bearer ${rotated.token}` },
@@ -488,10 +477,10 @@ describe("Stream Chrono backend", () => {
       created: false,
     });
 
-    // Strictly write-only: GET /api/stream with capture token MUST return 401
+    // Strictly write-only: GET /api/moments with capture token MUST return 401
     expect(
       (
-        await api("", "/api/stream", {
+        await api("", "/api/moments", {
           method: "GET",
           headers: { authorization: `Bearer ${rotated.token}` },
         })
@@ -499,13 +488,13 @@ describe("Stream Chrono backend", () => {
     ).toBe(401);
 
     // Disable token -> subsequent capture returns 401
-    const disabled = streamCaptureSettingsSchema.parse(
-      await (await api(cookie, "/api/settings/stream-capture", { method: "DELETE" })).json(),
+    const disabled = momentCaptureSettingsSchema.parse(
+      await (await api(cookie, "/api/settings/moment-capture", { method: "DELETE" })).json(),
     );
     expect(disabled.enabled).toBe(false);
     expect(
       (
-        await api("", "/api/stream/capture", {
+        await api("", "/api/moments/capture", {
           method: "POST",
           body: { content: "after disable" },
           headers: { authorization: `Bearer ${rotated.token}` },
@@ -516,15 +505,15 @@ describe("Stream Chrono backend", () => {
 
   it("supports multipart/form-data on write-only Capture Webhook with security checks and idempotency", async () => {
     const cookie = await login();
-    const rotated = streamCaptureRotateResponseSchema.parse(
-      await (await api(cookie, "/api/settings/stream-capture/rotate", { method: "POST" })).json(),
+    const rotated = momentCaptureRotateResponseSchema.parse(
+      await (await api(cookie, "/api/settings/moment-capture/rotate", { method: "POST" })).json(),
     );
 
     // 401 without valid token
     const unauthForm = new FormData();
     unauthForm.set("content", "should fail");
     expect(
-      (await api("", "/api/stream/capture", { method: "POST", body: unauthForm })).status,
+      (await api("", "/api/moments/capture", { method: "POST", body: unauthForm })).status,
     ).toBe(401);
 
     // Reject HTML and SVG uploads with 400
@@ -534,7 +523,7 @@ describe("Stream Chrono backend", () => {
     ] as const) {
       const badForm = new FormData();
       badForm.set("file", new File(["<script>alert(1)</script>"], name, { type }));
-      const res = await api("", "/api/stream/capture", {
+      const res = await api("", "/api/moments/capture", {
         method: "POST",
         body: badForm,
         headers: { authorization: `Bearer ${rotated.token}` },
@@ -554,13 +543,13 @@ describe("Stream Chrono backend", () => {
       new File([new Uint8Array([137, 80, 78, 71])], "board.png", { type: "image/png" }),
     );
 
-    const res1 = await api("", "/api/stream/capture", {
+    const res1 = await api("", "/api/moments/capture", {
       method: "POST",
       body: form,
       headers: { authorization: `Bearer ${rotated.token}` },
     });
     expect(res1.status).toBe(201);
-    const created1 = streamEntrySchema.parse(await res1.json());
+    const created1 = momentSchema.parse(await res1.json());
     expect(created1.content).toBe("随手拍一张白板");
     expect(created1.pinned).toBe(true);
     expect(created1.thread_title).toBe("会议速记");
@@ -577,13 +566,13 @@ describe("Stream Chrono backend", () => {
       "file",
       new File([new Uint8Array([137, 80, 78, 71])], "dup.png", { type: "image/png" }),
     );
-    const resDup = await api("", "/api/stream/capture", {
+    const resDup = await api("", "/api/moments/capture", {
       method: "POST",
       body: dupForm,
       headers: { authorization: `Bearer ${rotated.token}` },
     });
     expect(resDup.status).toBe(201);
-    const dupEntry = streamEntrySchema.parse(await resDup.json());
+    const dupEntry = momentSchema.parse(await resDup.json());
     expect(dupEntry.id).toBe(created1.id);
 
     // Multi-file upload (PDF + audio with duration_ms) + repeated/comma tags + url
@@ -601,13 +590,13 @@ describe("Stream Chrono backend", () => {
       new File([new Uint8Array([1, 2, 3])], "memo.webm", { type: "audio/webm;codecs=opus" }),
     );
 
-    const multiRes = await api("", "/api/stream/capture", {
+    const multiRes = await api("", "/api/moments/capture", {
       method: "POST",
       body: multiForm,
       headers: { authorization: `Bearer ${rotated.token}` },
     });
     expect(multiRes.status).toBe(201);
-    const multiEntry = streamEntrySchema.parse(await multiRes.json());
+    const multiEntry = momentSchema.parse(await multiRes.json());
     expect(multiEntry.tags.sort()).toEqual(["复盘", "语音", "资料"].sort());
     expect(multiEntry.attachments.map((a) => a.kind).sort()).toEqual(["audio", "file", "link"]);
     expect(multiEntry.attachments.find((a) => a.kind === "audio")?.duration_ms).toBe(3200);
@@ -671,9 +660,9 @@ describe("Stream Chrono backend", () => {
       await runInDurableObject(stub, async (hub, state) => {
         await hub.bootstrap();
         const db = new DurableObjectSqliteDatabase(state.storage);
-        await db.run(`INSERT INTO stream_threads(id, title, created_at, updated_at)
+        await db.run(`INSERT INTO threads(id, title, created_at, updated_at)
         VALUES ('repair', '修车线索', 1, 1), ('private', '其他线索', 1, 1)`);
-        await db.run(`INSERT INTO stream_entries(id, thread_id, content, happened_at, created_at, updated_at, deleted_at) VALUES
+        await db.run(`INSERT INTO moments(id, thread_id, content, happened_at, created_at, updated_at, deleted_at) VALUES
         ('A', 'repair', 'moment-A', 1000, 5, 5, NULL),
         ('B', 'repair', 'moment-B', 2000, 2, 2, NULL),
         ('C', 'repair', 'moment-C', 4000, 3, 3, NULL),
@@ -683,7 +672,7 @@ describe("Stream Chrono backend", () => {
       });
       const res = await api(cookie, "/api/chat/send", {
         method: "POST",
-        body: { handoff_stream_ids: selected, handoff_thread_ids: wholeThread ? ["repair"] : [] },
+        body: { handoff_moment_ids: selected, handoff_thread_ids: wholeThread ? ["repair"] : [] },
       });
       expect(res.status).toBe(202);
 
@@ -697,24 +686,24 @@ describe("Stream Chrono backend", () => {
 
   it("rejects a missing Moment or empty Thread rather than sending a partial reference", async () => {
     const cookie = await login();
-    const thread = streamThreadSummarySchema.parse(
+    const thread = threadSummarySchema.parse(
       await (
-        await api(cookie, "/api/stream/threads", {
+        await api(cookie, "/api/moments/threads", {
           method: "POST",
           body: { title: "空线索" },
         })
       ).json(),
     );
-    const moment = streamEntrySchema.parse(
+    const moment = momentSchema.parse(
       await (
-        await api(cookie, "/api/stream", {
+        await api(cookie, "/api/moments", {
           method: "POST",
           body: { content: "只留在草稿里" },
         })
       ).json(),
     );
     for (const scope of [
-      { handoff_stream_ids: [moment.id, "missing"] },
+      { handoff_moment_ids: [moment.id, "missing"] },
       { handoff_thread_ids: [thread.id] },
     ]) {
       const response = await api(cookie, "/api/chat/send", {
@@ -731,19 +720,19 @@ describe("Stream Chrono backend", () => {
 
   it("acknowledges a retry after deletion but rejects a new send of the deleted Moment", async () => {
     const cookie = await login();
-    const moment = streamEntrySchema.parse(
+    const moment = momentSchema.parse(
       await (
-        await api(cookie, "/api/stream", { method: "POST", body: { content: "原记录" } })
+        await api(cookie, "/api/moments", { method: "POST", body: { content: "原记录" } })
       ).json(),
     );
     const send = (client_event_id: string) =>
       api(cookie, "/api/chat/send", {
         method: "POST",
-        body: { handoff_stream_ids: [moment.id], client_event_id },
+        body: { handoff_moment_ids: [moment.id], client_event_id },
       });
     const accepted = await send("chat-retry-01");
     expect(accepted.status).toBe(202);
-    expect((await api(cookie, `/api/stream/${moment.id}`, { method: "DELETE" })).status).toBe(200);
+    expect((await api(cookie, `/api/moments/${moment.id}`, { method: "DELETE" })).status).toBe(200);
     const retry = await send("chat-retry-01");
     expect(retry.status).toBe(202);
     expect(await retry.json()).toEqual(await accepted.json());
@@ -752,19 +741,19 @@ describe("Stream Chrono backend", () => {
 
   it("includes ordered thread content, tags and attachment summaries in the model input", async () => {
     const cookie = await login();
-    const thr = streamThreadSummarySchema.parse(
+    const thr = threadSummarySchema.parse(
       await (
-        await api(cookie, "/api/stream/threads", {
+        await api(cookie, "/api/moments/threads", {
           method: "POST",
           body: { title: "设计线索" },
         })
       ).json(),
     );
-    await api(cookie, "/api/stream", {
+    await api(cookie, "/api/moments", {
       method: "POST",
       body: { content: "想法 A #设计", thread_id: thr.id, happened_at: "2026-12-05T09:00:00.000Z" },
     });
-    await api(cookie, "/api/stream", {
+    await api(cookie, "/api/moments", {
       method: "POST",
       body: {
         content: "想法 B",

@@ -16,7 +16,7 @@ import {
   capabilitiesConfigSchema,
   capabilityTestSchema,
   chatSendSchema,
-  createStreamEntrySchema,
+  createMomentSchema,
   createTaskSchema,
   dailyBriefingSchema,
   defaultNotificationPreferences,
@@ -51,19 +51,19 @@ import {
   runConclusionSchema,
   runTraceSchema,
   sessionKindSchema,
-  streamAttachmentInputSchema,
-  streamAttachmentKindSchema,
-  streamAttachmentSchema,
-  streamCaptureRequestSchema,
-  streamCaptureRotateResponseSchema,
-  streamCaptureSettingsSchema,
-  streamEntrySchema,
-  streamListQuerySchema,
-  streamTagSchema,
-  streamThreadDetailSchema,
-  streamThreadSummarySchema,
+  momentAttachmentInputSchema,
+  momentAttachmentKindSchema,
+  momentAttachmentSchema,
+  momentCaptureRequestSchema,
+  momentCaptureRotateResponseSchema,
+  momentCaptureSettingsSchema,
+  momentSchema,
+  momentListQuerySchema,
+  tagSchema,
+  threadDetailSchema,
+  threadSummarySchema,
   taskEffortSchema,
-  updateStreamEntrySchema,
+  updateMomentSchema,
   taskReplySchema,
   taskRunSchema,
   taskRunStatusSchema,
@@ -116,15 +116,17 @@ describe("shared contracts (single-user v1)", () => {
     ).toBe(true);
   });
 
-  it("validates Stream Chrono entries, attachments, tags, threads, capture webhook, and handoff", () => {
-    expect(createStreamEntrySchema.safeParse({}).success).toBe(false);
-    expect(createStreamEntrySchema.safeParse({ content: "  " }).success).toBe(false);
-    expect(createStreamEntrySchema.safeParse({ content: "今天想到一个点子" }).success).toBe(true);
-    expect(createStreamEntrySchema.safeParse({ image_r2_key: "stream/img_1.png" }).success).toBe(
-      true,
-    );
+  it("validates Moments, attachments, tags, threads, capture webhook, and handoff", () => {
+    expect(createMomentSchema.safeParse({}).success).toBe(false);
+    expect(createMomentSchema.safeParse({ content: "  " }).success).toBe(false);
+    expect(createMomentSchema.safeParse({ content: "今天想到一个点子" }).success).toBe(true);
     expect(
-      createStreamEntrySchema.safeParse({
+      createMomentSchema.safeParse({
+        attachments: [{ kind: "image", r2_key: "moments/owner/photo.png" }],
+      }).success,
+    ).toBe(true);
+    expect(
+      createMomentSchema.safeParse({
         attachments: [{ kind: "link", url: "https://example.com/post" }],
         tags: ["阅读"],
         thread_title: "产品灵感",
@@ -133,11 +135,11 @@ describe("shared contracts (single-user v1)", () => {
       }).success,
     ).toBe(true);
     expect(
-      createStreamEntrySchema.safeParse({
+      createMomentSchema.safeParse({
         attachments: [
           {
             kind: "audio",
-            r2_key: "stream/owner/abc.webm",
+            r2_key: "moments/owner/abc.webm",
             mime_type: "audio/webm",
             duration_ms: 4200,
           },
@@ -145,7 +147,7 @@ describe("shared contracts (single-user v1)", () => {
       }).success,
     ).toBe(true);
     expect(
-      updateStreamEntrySchema.safeParse({
+      updateMomentSchema.safeParse({
         pinned: true,
         thread_id: null,
         tags: ["工作"],
@@ -153,20 +155,21 @@ describe("shared contracts (single-user v1)", () => {
       }).success,
     ).toBe(true);
 
-    expect(streamAttachmentKindSchema.safeParse("audio").success).toBe(true);
-    expect(streamAttachmentKindSchema.safeParse("video").success).toBe(false);
+    expect(momentAttachmentKindSchema.safeParse("audio").success).toBe(true);
+    expect(momentAttachmentKindSchema.safeParse("video").success).toBe(false);
     expect(
-      streamAttachmentInputSchema.safeParse({
+      momentAttachmentInputSchema.safeParse({
         kind: "file",
-        r2_key: "stream/owner/doc.pdf",
+        r2_key: "moments/owner/doc.pdf",
         filename: "doc.pdf",
         mime_type: "application/pdf",
         size_bytes: 1024,
       }).success,
     ).toBe(true);
     expect(
-      streamAttachmentSchema.safeParse({
+      momentAttachmentSchema.safeParse({
         id: "att_1",
+        r2_key: null,
         kind: "link",
         url: "https://example.com",
         filename: null,
@@ -180,7 +183,7 @@ describe("shared contracts (single-user v1)", () => {
       }).success,
     ).toBe(true);
 
-    const tag = streamTagSchema.parse({
+    const tag = tagSchema.parse({
       id: "tag_1",
       name: "读书",
       color_token: null,
@@ -189,25 +192,22 @@ describe("shared contracts (single-user v1)", () => {
     });
     expect(tag.count).toBe(3);
 
-    const threadSummary = streamThreadSummarySchema.parse({
+    const threadSummary = threadSummarySchema.parse({
       id: "thr_1",
       title: "产品思考",
-      entry_count: 2,
+      moment_count: 2,
       latest_happened_at: now,
       latest_preview: "最新一条",
       created_at: now,
       updated_at: now,
     });
 
-    const entry = streamEntrySchema.parse({
-      id: "str_1",
-      root_id: null,
+    const entry = momentSchema.parse({
+      id: "mom_1",
       content: "灵感记录",
-      image_url: null,
-      reply_count: 2,
       thread_id: "thr_1",
       thread_title: "产品思考",
-      thread_entry_count: 2,
+      thread_moment_count: 2,
       attachments: [],
       tags: ["产品"],
       pinned: true,
@@ -216,44 +216,44 @@ describe("shared contracts (single-user v1)", () => {
       created_at: now,
       updated_at: now,
     });
-    expect(entry.reply_count).toBe(2);
+    expect(entry.thread_moment_count).toBe(2);
     expect(entry.pinned).toBe(true);
-    expect(
-      streamThreadDetailSchema.safeParse({ thread: threadSummary, items: [entry] }).success,
-    ).toBe(true);
+    expect(threadDetailSchema.safeParse({ thread: threadSummary, items: [entry] }).success).toBe(
+      true,
+    );
 
-    expect(streamListQuerySchema.parse({ pinned: "false" }).pinned).toBe(false);
-    expect(streamListQuerySchema.parse({ pinned: "true" }).pinned).toBe(true);
-    expect(streamListQuerySchema.parse({ kind: "audio", tag: "读书" })).toMatchObject({
+    expect(momentListQuerySchema.parse({ pinned: "false" }).pinned).toBe(false);
+    expect(momentListQuerySchema.parse({ pinned: "true" }).pinned).toBe(true);
+    expect(momentListQuerySchema.parse({ kind: "audio", tag: "读书" })).toMatchObject({
       kind: "audio",
       tag: "读书",
     });
 
-    expect(streamCaptureRequestSchema.safeParse({}).success).toBe(false);
-    expect(streamCaptureRequestSchema.safeParse({ url: "https://example.com" }).success).toBe(true);
-    expect(streamCaptureRequestSchema.safeParse({ content: "快速记录" }).success).toBe(true);
+    expect(momentCaptureRequestSchema.safeParse({}).success).toBe(false);
+    expect(momentCaptureRequestSchema.safeParse({ url: "https://example.com" }).success).toBe(true);
+    expect(momentCaptureRequestSchema.safeParse({ content: "快速记录" }).success).toBe(true);
 
-    const captureSettings = streamCaptureSettingsSchema.parse({
+    const captureSettings = momentCaptureSettingsSchema.parse({
       enabled: true,
       token_preview: "sg_cap_****abcd",
       updated_at: now,
-      endpoint_path: "/api/stream/capture",
+      endpoint_path: "/api/moments/capture",
     });
     expect(
-      streamCaptureRotateResponseSchema.safeParse({
+      momentCaptureRotateResponseSchema.safeParse({
         token: "sg_cap_0123456789abcdef0123456789abcdef",
         settings: captureSettings,
       }).success,
     ).toBe(true);
 
-    expect(wsFrameSchema.safeParse({ type: "stream.updated" }).success).toBe(true);
+    expect(wsFrameSchema.safeParse({ type: "moments.updated" }).success).toBe(true);
   });
 
-  it("validates Chat send with text, stream handoff, thread handoff, or artifact references", () => {
+  it("validates Chat send with text, moment handoff, thread handoff, or artifact references", () => {
     expect(chatSendSchema.safeParse({}).success).toBe(false);
     expect(chatSendSchema.safeParse({ text: "   " }).success).toBe(false);
     expect(chatSendSchema.safeParse({ text: "整理一下" }).success).toBe(true);
-    expect(chatSendSchema.safeParse({ handoff_stream_ids: ["str_1"] }).success).toBe(true);
+    expect(chatSendSchema.safeParse({ handoff_moment_ids: ["mom_1"] }).success).toBe(true);
     expect(chatSendSchema.safeParse({ handoff_thread_ids: ["thr_1"] }).success).toBe(true);
     expect(chatSendSchema.safeParse({ artifact_ids: ["art_1"] }).success).toBe(true);
     expect(chatSendSchema.safeParse({ text: "飞书消息", channel: "feishu" }).success).toBe(true);
@@ -261,7 +261,7 @@ describe("shared contracts (single-user v1)", () => {
 
   it("accepts all 7 message part types including artifact and generic approval_request, degrading unknown types to text", () => {
     const parts = [
-      { type: "text", text: "你好", source_stream_ids: ["str_1"], source_artifact_ids: ["art_1"] },
+      { type: "text", text: "你好", source_moment_ids: ["mom_1"], source_artifact_ids: ["art_1"] },
       {
         type: "task_status",
         task_id: "task_1",

@@ -22,7 +22,7 @@
   },
   "migrations": [
     {
-      "tag": "v1",
+      "tag": "user-hub",
       "new_sqlite_classes": ["UserHub"],
     },
   ],

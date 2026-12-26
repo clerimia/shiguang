@@ -1,4 +1,4 @@
-import type { StreamEntry } from "@shiguang/shared";
+import type { Moment } from "@shiguang/shared";
 import {
   Check,
   ExternalLink,
@@ -49,25 +49,24 @@ export function MomentCard({
   onRetryOffline,
   onDiscardOffline,
 }: {
-  entry: StreamEntry;
+  entry: Moment;
   isLastInFeed: boolean;
   isSelected: boolean;
   isOffline?: boolean;
   offlineError?: string;
-  onOpenDetail: (entry: StreamEntry) => void;
+  onOpenDetail: (entry: Moment) => void;
   onOpenThread: (threadId: string) => void;
   onTagClick: (tag: string) => void;
-  onHandoff: (entry: StreamEntry) => void;
-  onShare: (entry: StreamEntry) => void;
-  onTogglePin: (entry: StreamEntry) => void;
+  onHandoff: (entry: Moment) => void;
+  onShare: (entry: Moment) => void;
+  onTogglePin: (entry: Moment) => void;
   onRequestSelect: (id: string) => void;
-  onDelete: (entry: StreamEntry) => void;
+  onDelete: (entry: Moment) => void;
   onRetryOffline?: () => void;
   onDiscardOffline?: () => void;
 }) {
   const images = entry.attachments.filter((att) => att.kind === "image" && Boolean(att.url));
-  const legacyImage = images.length === 0 && entry.image_url ? entry.image_url : null;
-  const thumbUrl = mediaUrl(images[0]?.url ?? legacyImage);
+  const thumbUrl = mediaUrl(images[0]?.url);
   const extraImages = Math.max(0, images.length - 1);
 
   const files = entry.attachments.filter((att) => att.kind === "file");
@@ -93,7 +92,7 @@ export function MomentCard({
         {!isLastInFeed && <span className="w-[1.5px] flex-1 bg-warm/30" />}
       </div>
 
-      {/* 3-column Chrono card (single-layer .today-card) */}
+      {/* 3-column Moment card (single-layer .today-card) */}
       <article
         onClick={isClickable ? () => onOpenDetail(entry) : undefined}
         className={cn(
@@ -250,7 +249,7 @@ export function MomentCard({
                   <span className="size-1.5 shrink-0 rounded-full bg-warm" aria-hidden="true" />
                   <span className="truncate">
                     {entry.thread_title}
-                    {entry.thread_entry_count > 0 ? ` · ${entry.thread_entry_count}` : ""}
+                    {entry.thread_moment_count > 0 ? ` · ${entry.thread_moment_count}` : ""}
                   </span>
                 </button>
               )}

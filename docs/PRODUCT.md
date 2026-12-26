@@ -140,7 +140,7 @@ Moment Stream（零打扰捕获） → 连续 Chat（Web / 飞书私聊） / 异
 - 录入文字、图片、语音、文件、链接、标签、置顶或外部速记 Webhook（支持 `application/json` 与 `multipart/form-data` 多文件直传）仅做秒级落库（链接标题预览采用 SSRF 安全的纯 HTML 提取），**绝不触发任何 LLM 推理**。
 - 主时间轴按 `happened_at` 倒序分组并渲染连续贯通的竖向时间轴轨道；桌面端 ≥3 天显示右侧日期快跳轨道；卡片支持自动标题+正文层级、尾部 `#标签` 去重、无图文档微缩预览与零公链本地分享（PNG 卡片保存/复制、系统分享、附件勾选下载、复制文字与打印 PDF，绝不生成 `/share/:token` 公网链接）。
 - 断网或网络失败时，不含上传件的文字或链接（可附标签、线索和置顶状态）自动写入 IndexedDB 本地队列（显示「待同步」），联网后基于 `client_event_id` 幂等自动补传；支持 Android PWA `share_target` 从系统分享菜单直达 `记下一刻`。
-- 设置页「通用 → 拾光外部速记」提供纯只写 Webhook 密钥（`POST /api/stream/capture`）生成、轮换、停用与 JSON / `multipart/form-data` 示例复制，不支持读/改/删。
+- 设置页「通用 → 拾光外部速记」提供纯只写 Webhook 密钥（`POST /api/moments/capture`）生成、轮换、停用与 JSON / `multipart/form-data` 示例复制，不支持读/改/删。
 
 #### US-04 · 沿命名线索（Thread）正序串联
 
@@ -204,7 +204,7 @@ Moment Stream（零打扰捕获） → 连续 Chat（Web / 飞书私聊） / 异
 
 - **保留差异**：拾光是单人自部署、跨端访问；可离线暂存部分输入，不承诺媒体全面离线。敏感资料归 Vault，不能把置顶当作保险箱。Bot 的简报、日记与整理留在各自入口。
 - **不纳入本次重设**：视频、原生桌面小组件、设备备份格式、周报、按筛选条件批量导出。分享一组内容与备份整个实例是不同需求。
-- **工程落点**：[RFC-0005：Moment Stream（草案）](arch/MOMENT-STREAM.md) 记录兼容规则、数据流和验收样例。
+- **工程落点**：[RFC-0005：Moment Stream](arch/MOMENT-STREAM.md) 记录领域关系、数据流和验收样例。
 
 ---
 
