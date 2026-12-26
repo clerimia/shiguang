@@ -4,7 +4,7 @@ import type {
   MachineNode,
   MachinePairing,
 } from "@shiguang/shared";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRight, Copy } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useToast } from "@/components/toast";
@@ -85,6 +85,7 @@ function Problem({
 }
 
 const stages = { checking: "检查环境", downloading: "下载程序", verifying: "校验签名" };
+const pollInterval = 2000;
 
 function awaitingPairing(stage: MachineInstallationStatus["stage"]) {
   return stage === "waiting" || stage in stages;
@@ -98,12 +99,16 @@ function Installation({
 }: Pick<DialogProps, "nodes" | "onRetry" | "onClose"> & { ticket: Ticket }) {
   const client = useQueryClient();
   const [now, setNow] = useState(Date.now);
-  const remaining = Math.ceil((Date.parse(ticket.expires_at) - now) / 1000);
+  const expiresAt = Date.parse(ticket.expires_at);
+  const remaining = Math.max(0, Math.ceil((expiresAt - now) / 1000));
+  const atExpiry = remaining === 0;
   // A reissued code has no installation ID. Its existing connection cannot prove redemption.
   const session = "id" in ticket ? ticket : null;
   const [timedOut, setTimedOut] = useState(false);
   const poll = useQuery({
-    queryKey: ["machine-installation", session?.id],
+    // A request started before expiry cannot settle the final pairing check.
+    queryKey: ["machine-installation", session?.id, atExpiry],
+    placeholderData: keepPreviousData,
     queryFn: async ({ signal }) => {
       if (!session) throw new Error("缺少安装会话");
       const result = await api.machineInstallationStatus(session.id, signal);
@@ -114,9 +119,12 @@ function Installation({
     enabled: ({ state }) => {
       if (!session || timedOut || state.status === "error") return false;
       const stage = state.data?.stage ?? session.stage;
-      return stage === "paired" || (remaining > 0 && awaitingPairing(stage));
+      return stage === "paired" || (awaitingPairing(stage) && (!atExpiry || !state.data));
     },
-    refetchInterval: 2000,
+    refetchInterval: ({ state }) =>
+      state.data?.stage === "paired" || state.dataUpdatedAt + pollInterval < expiresAt
+        ? pollInterval
+        : false,
     retry: false,
     gcTime: 0,
     refetchOnWindowFocus: false,
@@ -124,12 +132,17 @@ function Installation({
   const status: MachineInstallationStatus | null = poll.data ?? session;
   const stage = status?.stage ?? "waiting";
   const nodeId = status?.node_id;
-  const countingDown = awaitingPairing(stage) && remaining > 0;
+  const countingDown = awaitingPairing(stage) && !atExpiry;
   useEffect(() => {
     if (!countingDown) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [countingDown]);
+    const tick = () => setNow(Date.now());
+    const timer = window.setInterval(tick, 1000);
+    const deadline = window.setTimeout(tick, expiresAt - Date.now());
+    return () => {
+      window.clearInterval(timer);
+      window.clearTimeout(deadline);
+    };
+  }, [countingDown, expiresAt]);
   useEffect(() => {
     if (nodeId) void client.invalidateQueries({ queryKey: settingsKeys.overview });
   }, [client, nodeId, stage]);
@@ -148,7 +161,9 @@ function Installation({
       />
     );
   }
-  if (stage === "failed" || stage === "expired" || (awaitingPairing(stage) && !countingDown)) {
+  const unpairedAtExpiry =
+    atExpiry && awaitingPairing(stage) && (!session || (poll.isSuccess && !poll.isPlaceholderData));
+  if (stage === "failed" || stage === "expired" || unpairedAtExpiry) {
     return (
       <Problem
         message={stage === "failed" ? status?.error || "安装失败" : "配对码已过期"}
@@ -156,8 +171,9 @@ function Installation({
       />
     );
   }
+  let problem = null;
   if (poll.isError || stage === "online" || timedOut) {
-    return (
+    problem = (
       <Problem
         message={timedOut ? "已配对，设备未上线。请检查主机上的服务。" : "无法获取安装状态"}
         label="重试"
@@ -167,6 +183,7 @@ function Installation({
         }}
       />
     );
+    if (stage !== "waiting") return problem;
   }
   if (stage === "paired") return <Status tone="warning">已配对，等待设备上线</Status>;
   if (stage !== "waiting") {
@@ -181,7 +198,14 @@ function Installation({
       </div>
     );
   }
-  return <InstallCommand ticket={ticket} remaining={remaining} />;
+  return (
+    <>
+      <div hidden={poll.isError}>
+        <InstallCommand ticket={ticket} remaining={remaining} />
+      </div>
+      {problem}
+    </>
+  );
 }
 
 function VerifyConnection({
@@ -297,7 +321,7 @@ function InstallCommand({ ticket, remaining }: { ticket: Ticket; remaining: numb
           aria-invalid={!!error}
         />
       )}
-      {command && (
+      {remaining > 0 && command && (
         <code
           data-agent-hidden
           className="block rounded-xl bg-muted p-4 font-mono text-[13px] leading-5 wrap-anywhere select-all"
@@ -367,7 +391,7 @@ function InstallCommand({ ticket, remaining }: { ticket: Ticket; remaining: numb
           {existing ? "配对码有效期" : "等待连接"} <span className="tabular-nums">{time}</span>
         </Status>
         <Button
-          disabled={!command}
+          disabled={!command || remaining === 0}
           aria-label={mode === "ssh" ? "复制本机 SSH 命令" : "复制安装命令"}
           onClick={() => void copy()}
         >

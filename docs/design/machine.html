@@ -272,14 +272,14 @@
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h2M7 17.5h2"/></svg>';
     const row = (name, online = true) =>
       `<div class="line">${icon}<span>${name}</span><span class="dot ${online ? "" : "off"}">${online ? "在线" : "离线"}</span><button aria-label="管理 ${name}" onclick="target='${name}';show(7)">•••</button></div>`;
-    let role = "服务器",
+    let installRole = "服务器",
       target = "hk-web",
       empty = false,
       added = false,
       home = false,
       timer;
     function paint() {
-      list.innerHTML = `<h2>专属电脑 ${home ? "" : `<button onclick="role='专属电脑';show(2)">＋ 添加专属电脑</button>`}</h2>${home ? row("studio") : ""}<h2>受管服务器<button onclick="role='服务器';show(2)">＋ 添加服务器</button></h2>${empty ? "" : row("hk-web") + row("osaka-backup", false)}${added ? row("tokyo-vps") : ""}`;
+      list.innerHTML = `<h2>专属电脑 ${home ? "" : `<button onclick="installRole='专属电脑';show(2)">＋ 添加专属电脑</button>`}</h2>${home ? row("studio") : ""}<h2>受管服务器<button onclick="installRole='服务器';show(2)">＋ 添加服务器</button></h2>${empty ? "" : row("hk-web") + row("osaka-backup", false)}${added ? row("tokyo-vps") : ""}`;
     }
     function show(i) {
       clearTimeout(timer);
@@ -292,7 +292,7 @@
         return;
       }
       if (!sheet.open) sheet.showModal();
-      title.textContent = i >= 7 ? target : "添加" + role;
+      title.textContent = i >= 7 ? target : "添加" + installRole;
       let s =
         i < 4
           ? `<div class="tabs"><button class="${i === 2 ? "on" : ""}" onclick="show(2)">安装命令</button><button class="${i === 3 ? "on" : ""}" onclick="show(3)">SSH 安装</button></div>`
@@ -309,8 +309,8 @@
         s += `<p class="dot bad">安装包签名校验失败</p><footer><button class="primary" onclick="show(2)">重新获取命令</button></footer>`;
       if (i === 6)
         s +=
-          row(role === "服务器" ? "tokyo-vps" : "studio") +
-          `<footer><button class="primary" onclick="if(role==='服务器')added=true;else home=true;paint();sheet.close()">完成</button></footer>`;
+          row(installRole === "服务器" ? "tokyo-vps" : "studio") +
+          `<footer><button class="primary" onclick="if(installRole==='服务器')added=true;else home=true;paint();sheet.close()">完成</button></footer>`;
       if (i === 7)
         s += `<div class="line"><span>高危操作确认</span><input type="checkbox" checked aria-label="高危操作确认"></div><div class="line"><span>浏览器画面</span><button onclick="show(8)">查看</button></div><div class="line"><span>远程桌面</span>未安装</div><footer><button onclick="show(10)">维护</button><button onclick="sheet.close()">关闭</button></footer>`;
       if (i === 8 || i === 9)

@@ -239,6 +239,7 @@ function ManageMachine({
       </Modal>
     );
   }
+  let confirmation = null;
   if (action) {
     const description = {
       primary: `${home ? `「${home}」将转为受管服务器，恢复高危操作确认。` : ""}新专属电脑默认自动执行。文件和浏览器资料不迁移，系统账号不变。`,
@@ -250,7 +251,7 @@ function ManageMachine({
       enable: undefined,
       remove: "连接和凭据将失效，设备文件和交付历史会保留。",
     }[action];
-    return (
+    confirmation = (
       <ConfirmDialog
         open
         title={`「${label}」${actions[action]}？`}
@@ -388,6 +389,7 @@ function ManageMachine({
           </div>
         </CollapsiblePanel>
       </Collapsible>
+      {confirmation}
     </Modal>
   );
 }
@@ -473,7 +475,7 @@ function BrowserActions({ id, space }: { id: string; space: MachineView["space"]
     mutationFn: (action: "open" | "navigate" | "snapshot") =>
       api.machineBrowser(id, {
         action,
-        spaceId: Number(space),
+        spaceId: space === "2" ? 2 : 1,
         ...(action === "navigate" && { url: url.trim() }),
       }),
   });

@@ -184,6 +184,8 @@ function ViewSession({
                   event.metaKey ||
                   event.altKey ||
                   event.shiftKey ||
+                  event.key === "Tab" ||
+                  event.key === "Escape" ||
                   !keys.includes(event.key)
                 )
                   return;

@@ -536,7 +536,8 @@ describe("Single-user 5-group SettingsPage", () => {
         await vi.advanceTimersByTimeAsync(ms);
       });
     const click = async (label: string) => {
-      const button = [...document.body.querySelectorAll<HTMLElement>('button,[role="radio"]')].find(
+      const scope = document.querySelector('[role="alertdialog"]') ?? document.body;
+      const button = [...scope.querySelectorAll<HTMLElement>('button,[role="radio"]')].find(
         (el) => el.getAttribute("aria-label") === label || el.textContent?.trim() === label,
       );
       expect(button, label).toBeTruthy();
@@ -557,6 +558,7 @@ describe("Single-user 5-group SettingsPage", () => {
         } as MachineInstallationStatus,
         pass: false,
         pollError: false,
+        pollDelay: 0,
       };
       vi.stubGlobal(
         "fetch",
@@ -577,8 +579,12 @@ describe("Single-user 5-group SettingsPage", () => {
             });
           if (url === `${machines}/installations` && method === "POST")
             return jsonResponse(state.installation, 201);
-          if (url === `${machines}/installations/${state.installation.id}` && method === "GET")
-            return state.pollError ? jsonResponse({}, 503) : jsonResponse(state.status);
+          if (url === `${machines}/installations/${state.installation.id}` && method === "GET") {
+            const response = state.pollError ? jsonResponse({}, 503) : jsonResponse(state.status);
+            if (state.pollDelay)
+              await new Promise((resolve) => setTimeout(resolve, state.pollDelay));
+            return response;
+          }
           if (url === "/api/settings/capabilities/test")
             return jsonResponse({ ok: state.pass, latency_ms: 3 });
           if (url === `${machines}/srv/maintenance` && method === "POST") {
@@ -598,7 +604,7 @@ describe("Single-user 5-group SettingsPage", () => {
               pairing_code: "REPAIR",
               install_ps1_path: "/api/machine/install.ps1",
               install_sh_path: state.installation.install_sh_path,
-              expires_at: futureExpiry,
+              expires_at: state.installation.expires_at,
             });
           if (url === `${machines}/srv` && method === "PATCH")
             return jsonResponse({ ...server, ...body });
@@ -684,6 +690,28 @@ describe("Single-user 5-group SettingsPage", () => {
       expect(document.body.textContent).not.toContain(ticket.pairing_code);
     });
 
+    it("keeps the SSH draft and advanced options across a failed status poll and retry", async () => {
+      const { calls, state } = await openDevices([]);
+      await click("添加服务器");
+      await click("本机 SSH 命令");
+      const target = () => document.querySelector<HTMLInputElement>('[aria-label="SSH 目标"]');
+      await setInputValue(target()!, "ops@host:222");
+      await click("高级选项");
+      await click("当前账号");
+      await click("浏览器 · 需 Chromium");
+      await click("远程桌面 · 需 Xvfb");
+      state.pollError = true;
+      await advance(2100);
+      expect(document.body.textContent).toContain("无法获取安装状态");
+      state.pollError = false;
+      await click("重试");
+      expect(document.body.textContent).not.toContain("无法获取安装状态");
+      expect(target()?.value).toBe("ops@host:222");
+      expect(document.body.textContent).toContain("--user current --browser --desktop");
+      expect(calls.filter((c) => c.method === "POST")).toHaveLength(1);
+      expect(JSON.stringify(calls)).not.toMatch(/ops@host|PAIR_SECRET/);
+    });
+
     it("shows Node requirements, retries polling in place and replaces failed or expired commands", async () => {
       const { calls, polls, state } = await openDevices([], {
         ...ticket,
@@ -720,8 +748,80 @@ describe("Single-user 5-group SettingsPage", () => {
       await click("重新获取命令");
       expect(document.body.textContent).toContain("NEW_CODE");
       await advance(2300);
+      await advance();
       expect(document.body.textContent).toContain("配对码已过期");
       expect(document.body.textContent).not.toContain("NEW_CODE");
+    });
+
+    it.each(["paired", "online"] as const)(
+      "checks once at expiry and accepts a last-second %s result despite a slow previous poll",
+      async (stage) => {
+        const { state, polls, tests } = await openDevices([]);
+        vi.setSystemTime(Date.parse(futureExpiry) - 3000);
+        await click("添加服务器");
+        state.pollDelay = 4000;
+        await advance(1000);
+        await advance(1100);
+        expect(polls()).toHaveLength(2);
+        state.status = { ...state.status, stage, node_id: server.id };
+        state.pass = true;
+        state.pollDelay = 1500;
+        await advance(1000);
+        expect(polls()).toHaveLength(3);
+        const copy = document.querySelector<HTMLButtonElement>('[aria-label="复制安装命令"]');
+        expect(copy?.disabled).toBe(true);
+        expect(document.body.textContent).not.toContain(ticket.pairing_code);
+        expect(document.body.textContent).not.toContain("配对码已过期");
+        await advance(1600);
+        await advance();
+        expect(polls()).toHaveLength(3);
+        if (stage === "paired") {
+          expect(document.body.textContent).toContain("已配对，等待设备上线");
+          expect(tests()).toHaveLength(0);
+          state.status.stage = "online";
+          state.pollDelay = 0;
+        }
+        await advance(3000);
+        await advance();
+        expect(polls()).toHaveLength(stage === "paired" ? 4 : 3);
+        expect(tests().map((call) => call.body)).toEqual([
+          { capability: "machine", node_id: "srv" },
+        ]);
+        expect(document.body.textContent).toContain("已上线");
+      },
+    );
+
+    it("makes one final check when expiry coincides with a poll and keeps the failure reason", async () => {
+      const { state, polls } = await openDevices([]);
+      vi.setSystemTime(Date.parse(futureExpiry) - 2000);
+      state.status.stage = "verifying";
+      await click("添加服务器");
+      state.status = { ...state.status, stage: "failed", error: "安装包签名校验失败" };
+      await advance(2000);
+      await advance();
+      expect(document.body.textContent).toContain("安装包签名校验失败");
+      await advance(4000);
+      expect(polls()).toHaveLength(2);
+    });
+
+    it("retries a failed final check on the same session and stops on confirmed expiry", async () => {
+      const { calls, state, polls } = await openDevices([]);
+      vi.setSystemTime(Date.parse(futureExpiry) - 1000);
+      await click("添加服务器");
+      state.pollError = true;
+      await advance(1000);
+      await advance();
+      expect(document.body.textContent).toContain("无法获取安装状态");
+      expect(document.body.textContent).not.toContain("配对码已过期");
+      await advance(4000);
+      expect(polls()).toHaveLength(2);
+      state.pollError = false;
+      state.status.stage = "expired";
+      await click("重试");
+      expect(document.body.textContent).toContain("配对码已过期");
+      await advance(4000);
+      expect(polls()).toHaveLength(3);
+      expect(calls.filter((c) => c.method === "POST")).toHaveLength(1);
     });
 
     it("resumes the same paired session after a startup timeout, even after code expiry", async () => {
@@ -807,6 +907,39 @@ describe("Single-user 5-group SettingsPage", () => {
         { action: "navigate", spaceId: 1, url: "https://example.org/" },
         { action: "snapshot", spaceId: 1 },
         { action: "snapshot", spaceId: 2 },
+      ]);
+    });
+
+    it("keeps the selected space, address, snapshot and expanded sections when unbinding is canceled", async () => {
+      const { calls } = await openDevices([{ ...server, capabilities: ["browser"] }]);
+      await click("管理 hk-web");
+      await click("临时");
+      await click("浏览器操作");
+      const address = () => document.querySelector<HTMLInputElement>('[aria-label="网页地址"]');
+      await setInputValue(address()!, "https://example.org/draft");
+      await click("查看快照");
+      await click("高级选项");
+      await click("解绑");
+      await click("取消");
+      expect(calls.some((call) => call.method === "DELETE")).toBe(false);
+      expect(address()?.value).toBe("https://example.org/draft");
+      expect(document.querySelector("pre")?.textContent).toContain("ref=abc");
+      for (const label of ["浏览器操作", "高级选项"]) {
+        const trigger = [...document.querySelectorAll("button")].find(
+          (button) => button.textContent?.trim() === label,
+        );
+        expect(trigger?.getAttribute("aria-expanded")).toBe("true");
+      }
+      await click("导航");
+      expect(calls.at(-1)?.body).toEqual({
+        action: "navigate",
+        spaceId: 2,
+        url: "https://example.org/draft",
+      });
+      await click("解绑");
+      await click("解绑");
+      expect(calls.filter((call) => call.method === "DELETE").map((call) => call.url)).toEqual([
+        `${machines}/srv`,
       ]);
     });
 
@@ -916,6 +1049,7 @@ describe("Single-user 5-group SettingsPage", () => {
 
     it("uses explicit replacement only for confirmed Go re-pairing and ignores the old connection", async () => {
       const { calls, polls } = await openDevices([server]);
+      vi.setSystemTime(Date.parse(futureExpiry) - 1500);
       await click("管理 hk-web");
       await click("高级选项");
       await click("重新配对");
@@ -924,6 +1058,8 @@ describe("Single-user 5-group SettingsPage", () => {
       expect(calls.find((call) => call.method === "POST")?.url).toBe(`${machines}/srv/pairing`);
       expect(document.body.textContent).toContain("--user dedicated --replace");
       expect(document.body.textContent).not.toContain("已上线");
+      await advance(2100);
+      expect(document.body.textContent).toContain("配对码已过期");
       expect(polls()).toHaveLength(0);
     });
   });

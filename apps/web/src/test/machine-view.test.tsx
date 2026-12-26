@@ -237,6 +237,32 @@ describe("Machine view", () => {
     );
   });
 
+  it("leaves physical Tab and Escape to the dialog while forwarding other control keys", async () => {
+    await render(["browser.view", "view.release"]);
+    await click("管理 studio");
+    await click("浏览器画面");
+    await frame(sockets[0]!);
+    await click("接管");
+    await act(async () => sockets[0]!.finish());
+    const control = sockets[1]!;
+    const screen = await frame(control);
+    screen.focus();
+    const press = (key: string, shiftKey = false) =>
+      screen.dispatchEvent(
+        new KeyboardEvent("keydown", { key, shiftKey, bubbles: true, cancelable: true }),
+      );
+    expect(press("ArrowDown")).toBe(false);
+    expect(press("Tab")).toBe(true);
+    expect(press("Tab", true)).toBe(true);
+    await act(async () => {
+      press("Escape");
+    });
+    expect(control.sent).toEqual([{ type: "key", key: "ArrowDown" }]);
+    expect(document.querySelector("img")).toBeNull();
+    expect(control.readyState).toBe(2);
+    expect(request).not.toHaveBeenCalled();
+  });
+
   it("always uses space 1 for desktop and never releases on close or disconnect", async () => {
     await render(["desktop.open", "view.release"]);
     await click("管理 studio");
