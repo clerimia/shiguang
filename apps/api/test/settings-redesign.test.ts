@@ -1,6 +1,11 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
-import { machineNodeSchema, machinePairingSchema, modelConfigSchema } from "@shiguang/shared";
+import {
+  machineInstallationSchema,
+  machineNodeSchema,
+  machinePairingSchema,
+  modelConfigSchema,
+} from "@shiguang/shared";
 import { env, reset, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { lookupPiModel } from "../src/agent/model-catalog";
@@ -283,18 +288,36 @@ describe("Settings redesign backend", () => {
   it("enforces single-primary atomic demotion for machine roles and serves public installer endpoints", async () => {
     const cookie = await login();
 
-    // Register first device as primary -> autonomous & default
-    const reg1Res = await app.request(
-      "/api/settings/capabilities/machines",
-      {
-        method: "POST",
-        headers: { cookie, "content-type": "application/json" },
-        body: JSON.stringify({ name: "VPS-1", role: "primary" }),
-      },
-      bindings,
-    );
-    expect(reg1Res.status).toBe(201);
-    const pair1 = machinePairingSchema.parse(await reg1Res.json());
+    const register = async (role: "primary" | "server", hostname: string) => {
+      const res = await app.request(
+        "/api/settings/capabilities/machines/installations",
+        {
+          method: "POST",
+          headers: { cookie, "content-type": "application/json" },
+          body: JSON.stringify({ role }),
+        },
+        bindings,
+      );
+      const { pairing_code } = machineInstallationSchema.parse(await res.json());
+      const paired = await app.request(
+        "/api/machine/pair",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ pairing_code, hostname }),
+        },
+        bindings,
+      );
+      expect(paired.status).toBe(200);
+      const { node_id } = (await paired.json()) as { node_id: string };
+      const reissue = await app.request(
+        `/api/settings/capabilities/machines/${node_id}/pairing`,
+        { method: "POST", headers: { cookie } },
+        bindings,
+      );
+      return machinePairingSchema.parse(await reissue.json());
+    };
+    const pair1 = await register("primary", "VPS-1");
     expect(pair1.node.role).toBe("primary");
     expect(pair1.node.trust_mode).toBe("autonomous");
     expect(pair1.node.is_default).toBe(true);
@@ -302,22 +325,10 @@ describe("Settings redesign backend", () => {
     expect(pair1.install_ps1_path).toBe("/api/machine/install.ps1");
     expect(pair1.bundle_sha256).toBe(MACHINE_BUNDLE_SHA256);
 
-    // Register second device as companion -> confirm_high_risk
-    const reg2Res = await app.request(
-      "/api/settings/capabilities/machines",
-      {
-        method: "POST",
-        headers: { cookie, "content-type": "application/json" },
-        body: JSON.stringify({ name: "Laptop" }),
-      },
-      bindings,
-    );
-    expect(reg2Res.status).toBe(201);
-    const pair2 = machinePairingSchema.parse(await reg2Res.json());
-    expect(pair2.node.role).toBe("companion");
+    const pair2 = await register("server", "VPS-2");
+    expect(pair2.node.role).toBe("server");
     expect(pair2.node.trust_mode).toBe("confirm_high_risk");
 
-    // Promote Laptop to primary -> VPS-1 demoted atomically to companion, Laptop becomes default
     const patchRes = await app.request(
       `/api/settings/capabilities/machines/${pair2.node.id}`,
       {
@@ -342,7 +353,7 @@ describe("Settings redesign backend", () => {
       items: Array<{ id: string; role: string; is_default?: boolean }>;
     };
     const vps1 = items.find((i) => i.id === pair1.node.id)!;
-    expect(vps1.role).toBe("companion");
+    expect(vps1).toMatchObject({ role: "server", trust_mode: "confirm_high_risk" });
     expect(vps1.is_default).toBe(false);
 
     // Public installer endpoints work WITHOUT cookie and return exact headers/SHA-256.

@@ -3,8 +3,11 @@ import {
   botUpdateSchema,
   capabilityTestSchema,
   feishuConfigUpdateSchema,
+  machineInstallationCreateSchema,
+  machineBrowserSchema,
+  machineMaintenanceSchema,
+  machineViewSchema,
   machineNodeUpdateSchema,
-  machineRegisterSchema,
   machinePatchSchema,
   mcpServerCreateSchema,
   mcpServerUpdateSchema,
@@ -21,10 +24,11 @@ import {
 } from "@shiguang/shared";
 import { z } from "zod";
 import { getHub } from "../../durable/user-hub";
-import { notFound } from "../../lib/errors";
+import { badRequest, notFound } from "../../lib/errors";
 import { SOUL_PATH } from "../../durable/repos/memory";
+import { isSafeExternalUrl } from "../../services/link-preview";
 import type { AppEnv } from "../types";
-import { readJson } from "../validate";
+import { readJson, readQuery } from "../validate";
 
 export const settingsRoutes = new Hono<AppEnv>().basePath("/api/settings");
 
@@ -116,9 +120,41 @@ settingsRoutes.patch("/capabilities/skills/:id", async (c) => {
 settingsRoutes.get("/capabilities/machines", async (c) =>
   c.json({ items: await getHub(c.env).listMachineNodes() }),
 );
-settingsRoutes.post("/capabilities/machines", async (c) => {
-  const input = await readJson(c, machineRegisterSchema);
-  return c.json(await getHub(c.env).registerMachine(input), 201);
+settingsRoutes.post("/capabilities/machines", (c) =>
+  c.json({ error: { code: "GONE", message: "请通过安装会话添加设备" } }, 410),
+);
+settingsRoutes.post("/capabilities/machines/installations", async (c) => {
+  const input = await readJson(c, machineInstallationCreateSchema);
+  return c.json(await getHub(c.env).createMachineInstallation(input), 201);
+});
+settingsRoutes.get("/capabilities/machines/installations/:id", async (c) =>
+  c.json(await getHub(c.env).machineInstallationStatus(c.req.param("id"))),
+);
+settingsRoutes.post("/capabilities/machines/:id/maintenance", async (c) => {
+  const input = await readJson(c, machineMaintenanceSchema);
+  const id = c.req.param("id");
+  if (input.action === "uninstall" && input.confirm !== id) throw badRequest("请确认卸载目标设备");
+  return c.json(await getHub(c.env).maintainMachine(id, input), 202);
+});
+settingsRoutes.post("/capabilities/machines/:id/browser", async (c) => {
+  const input = await readJson(c, machineBrowserSchema);
+  if (input.action === "resume") throw badRequest("请显式交还控制权");
+  if (input.url !== undefined && !isSafeExternalUrl(input.url))
+    throw badRequest("需要有效的公开网页地址");
+  if (input.spaceId && input.spaceId > 2) throw badRequest("无效的浏览器空间");
+  return c.json(await getHub(c.env).callMachineRpc("browser", input, 30000, c.req.param("id")));
+});
+settingsRoutes.post("/capabilities/machines/:id/release", async (c) => {
+  await readJson(c, z.object({}).strict());
+  return c.json(await getHub(c.env).releaseMachineView(c.req.param("id")));
+});
+settingsRoutes.get("/capabilities/machines/:id/view", async (c) => {
+  if (c.req.header("Upgrade")?.toLowerCase() !== "websocket") return c.body(null, 426);
+  if (!c.req.header("Origin")) return c.body(null, 403);
+  readQuery(c, machineViewSchema);
+  const request = new Request(c.req.raw);
+  request.headers.set("X-Hub-Session", JSON.stringify(c.var.session));
+  return getHub(c.env).fetch(request);
 });
 settingsRoutes.post("/capabilities/machines/:id/pairing", async (c) =>
   c.json(await getHub(c.env).pairExistingMachine(c.req.param("id"))),

@@ -403,6 +403,16 @@ describe("Installer script generators", () => {
     );
     if (!bashResult.notFound) {
       expect(bashResult.exitCode, bashResult.stderr).toBe(0);
+      // Parsing alone misses a bracket expression that rejects every public hostname.
+      const validation = sh.slice(sh.indexOf("reject_ctrl()"), sh.indexOf("systemd_quote()"));
+      await execFileAsync("bash", [
+        "-c",
+        `${validation}\nset -e
+validate_ws_url 'wss://example.org/api/machine/ws'
+validate_ws_url 'wss://demo.example.org:8443/api/machine/ws'
+validate_ws_url 'wss://[::1]:8787/api/machine/ws'
+if (validate_ws_url 'ws://example.org/api/machine/ws'); then exit 1; fi`,
+      ]);
     }
   });
 

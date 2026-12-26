@@ -371,7 +371,8 @@ Moment Stream（零打扰捕获） → 连续 Chat（Web / 飞书私聊） / 异
 
 **验收标准（AC）**
 
-- 允许接入 `0` 或 `1` 台启用的 `primary`（**Home**，Bot 专属常驻持久电脑，默认 `autonomous`）以及 `0~N` 台 `companion`（**我的电脑**，个人协管设备，默认 `confirm_high_risk`）。
+- 允许 `0~1` 台 `primary`（**Home**，Bot 专属工作区，默认 `autonomous`）、`0~N` 台 `server`（**受管服务器**，默认 `confirm_high_risk`）、`0~N` 台 `companion`（**我的设备**，独立授权，默认 `confirm_high_risk`）。无 Home 时也能按 ID 使用 Server，不能把第一台 Server 自动当作 Home。
+- [设备接入](arch/MACHINE-ONBOARDING.md)从用途入口直接生成十分钟安装会话，兑换前不占正式设备，配对后按主机名自动命名。仅目标节点握手并通过目录探测后才显示接入成功。更换专属电脑不迁移磁盘或登录态，原 Home 恢复高危审批。
 - `0` 台电脑时平滑降级为纯大脑模式，不影响拾光、对话、记忆、简报与云端工具。
 - Home 在线时提供持久工作台（工具链、仓库、缓存长期保留），支持高效读写文件与执行命令；设备名不区分大小写全局唯一，指定目标离线或不支持所需能力时明确失败，绝不静默换机。
 - 定时例行任务（Routine）与一次性任务遵循同一设备信任档位与审批边界（Home `autonomous` / Companion `confirm_high_risk`），不单设只读阉割。

@@ -489,6 +489,18 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     updated_at INTEGER NOT NULL
   )`,
 
+  `CREATE UNIQUE INDEX IF NOT EXISTS machine_home ON machine_nodes(role) WHERE role='primary'`,
+
+  `CREATE TABLE IF NOT EXISTS machine_installations (
+    id TEXT PRIMARY KEY,
+    role TEXT NOT NULL CHECK (role IN ('primary','server')),
+    code_hash TEXT UNIQUE,
+    expires_at INTEGER NOT NULL,
+    stage TEXT NOT NULL DEFAULT 'waiting',
+    node_id TEXT,
+    error TEXT
+  )`,
+
   `CREATE TABLE IF NOT EXISTS machine_pairings (
     node_id TEXT PRIMARY KEY REFERENCES machine_nodes(id) ON DELETE CASCADE,
     code_hash TEXT NOT NULL UNIQUE,

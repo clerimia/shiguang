@@ -1,389 +1,224 @@
-import {
-  defaultTrustModeForRole,
-  type MachineNode,
-  type MachinePairing,
-  type MachineRole,
-  type MachineTokenRotateResponse,
+import type {
+  MachineInstallationCreate,
+  MachineMaintenance,
+  MachineNode,
+  MachineView,
 } from "@shiguang/shared";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Copy, Monitor, MoreHorizontal, Plus } from "lucide-react";
-import { useEffect, useState } from "react";
+import { ChevronRight, Laptop, Monitor, MoreHorizontal, Plus, Server } from "lucide-react";
+import { useState } from "react";
 import { useToast } from "@/components/toast";
 import { ConfirmDialog, Field, Modal, Spinner } from "@/components/ui";
-import { Button, buttonVariants } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
+import { Button } from "@/components/ui/button";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
-import { RadioChipGroup } from "@/components/ui/radio-group";
+import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { api } from "@/lib/api";
-import {
-  buildInstallCommand,
-  buildSshPushCommand,
-  validateSshTarget,
-  type DeviceOs,
-} from "./machineCommands";
+import { MachineViewDialog } from "./MachineViewDialog";
+import { MachineInstallationDialog } from "./MachineInstallationDialog";
 import { safeFailure } from "./safeFailure";
 import { settingsKeys } from "./sections";
-import { Card, Status } from "./SettingsUi";
+import { Status, SwitchRow } from "./SettingsUi";
 
-const labels = {
-  rename: "重命名",
-  makePrimary: "设为 Home",
-  makeCompanion: "转为个人电脑",
-  trustAutonomous: "设为自动执行",
-  trustConfirm: "设为高危需审批",
-  pair: "重发配对码",
-  rotate: "轮换令牌",
-  disable: "停用",
-  enable: "启用",
-  remove: "移除设备",
-};
+const groups = [
+  { role: "primary", title: "专属电脑", add: "添加专属电脑", icon: Monitor },
+  { role: "server", title: "受管服务器", add: "添加服务器", icon: Server },
+  { role: "companion", title: "我的设备", add: null, icon: Laptop },
+] as const;
+const statusLabels = { online: "在线", offline: "离线", connecting: "连接中", error: "异常" };
+const statusTones = {
+  online: "success",
+  offline: "muted",
+  connecting: "warning",
+  error: "error",
+} as const;
 
-const ROLE_OPTIONS: Array<{ value: MachineRole; label: string }> = [
-  { value: "primary", label: "Home 常驻 VPS" },
-  { value: "companion", label: "个人电脑" },
-];
-
-const OS_OPTIONS: Array<{ value: DeviceOs; label: string }> = [
-  { value: "linux", label: "Linux" },
-  { value: "macos", label: "macOS" },
-  { value: "windows", label: "Windows" },
-];
-
-type Action = keyof typeof labels;
-type Command = { action: "create" } | { action: Action; node: MachineNode; label: string };
-
-const inferDeviceOs = (platform: string | null | undefined): DeviceOs => {
-  const lower = (platform ?? "").toLowerCase();
-  if (lower.includes("win")) return "windows";
-  if (lower.includes("darwin") || lower.includes("mac")) return "macos";
-  return "linux";
-};
+type InstallTarget = MachineInstallationCreate | { node: MachineNode };
 
 export function MachinesCard({ nodes }: { nodes: MachineNode[] }) {
-  const [command, setCommand] = useState<Command | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
+  const managed = nodes.find((node) => node.id === selected);
+  const home = nodes.find((node) => node.role === "primary");
+  const label = (node: MachineNode) =>
+    nodes.some((other) => other.id !== node.id && other.name === node.name)
+      ? `${node.name} (${node.id})`
+      : node.name;
+
+  // Mint a code only on an explicit click, never on mount or query invalidation.
+  const install = useMutation({
+    gcTime: 0,
+    mutationFn: async (target: InstallTarget) =>
+      "node" in target
+        ? api.reissueMachinePairing(target.node.id)
+        : api.createMachineInstallation(target),
+  });
+  const target = install.variables;
   return (
-    <>
-      <Card>
-        <div className="flex items-center justify-between gap-2 px-4 py-3.5">
-          <h2 className="flex items-center gap-2 text-[15px] font-medium text-heading">
-            <Monitor size={17} /> 设备
-            <span className="text-xs font-normal text-muted-foreground tabular-nums">
-              {nodes.length}
-            </span>
-          </h2>
-          <Button variant="ghost" size="sm" onClick={() => setCommand({ action: "create" })}>
-            <Plus size={14} /> 添加设备
-          </Button>
-        </div>
-        {nodes.length === 0 ? (
-          <div className="px-4 py-6 text-center text-sm text-muted-foreground">暂无设备</div>
-        ) : (
-          nodes.map((node) => {
-            const duplicate = nodes.some(
-              (other) => other.id !== node.id && other.name === node.name,
-            );
-            const label = duplicate ? `${node.name} (${node.id})` : node.name;
-            return (
-              <MachineRow
+    <div className="space-y-8 pt-4">
+      {groups.map(({ role, title, add, icon: Icon }) => {
+        const items = nodes.filter((node) => node.role === role);
+        if (role === "companion" && !items.length) return null;
+        return (
+          <section key={role} aria-label={title}>
+            <div className="mb-2 flex min-h-9 items-center justify-between gap-2">
+              <h2 className="text-base font-medium text-heading">{title}</h2>
+              {add && !(role === "primary" && home) && (
+                <Button
+                  variant="ghost"
+                  className="gap-1 text-sm text-accent-foreground"
+                  onClick={() => install.mutate({ role })}
+                >
+                  <Plus aria-hidden />
+                  {add}
+                </Button>
+              )}
+            </div>
+            {items.map((node) => (
+              <div
                 key={node.id}
-                node={node}
-                label={label}
-                onAction={(action) => setCommand({ action, node, label })}
-              />
-            );
-          })
-        )}
-      </Card>
-      {command && (
-        <MachineDialog command={command} nodes={nodes} onClose={() => setCommand(null)} />
+                className="group flex min-h-[54px] items-center gap-2 px-1 py-2 sm:gap-3"
+              >
+                <Icon aria-hidden size={21} strokeWidth={1.5} className="shrink-0" />
+                <span className="min-w-0 flex-1 text-[15px] wrap-anywhere">{label(node)}</span>
+                <Status tone={node.enabled ? statusTones[node.status] : "muted"}>
+                  {node.enabled ? statusLabels[node.status] : "已禁用"}
+                </Status>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="reveal"
+                  aria-label={`管理 ${label(node)}`}
+                  onClick={() => setSelected(node.id)}
+                >
+                  <MoreHorizontal />
+                </Button>
+              </div>
+            ))}
+          </section>
+        );
+      })}
+      {managed && (
+        <ManageMachine
+          key={managed.id}
+          node={managed}
+          label={label(managed)}
+          home={home && label(home)}
+          onClose={() => setSelected(null)}
+          onPair={() => {
+            setSelected(null);
+            install.mutate({ node: managed });
+          }}
+        />
       )}
-    </>
+      {target && (
+        <MachineInstallationDialog
+          title={
+            "node" in target
+              ? `重新配对 · ${label(target.node)}`
+              : target.role === "primary"
+                ? "添加专属电脑"
+                : "添加服务器"
+          }
+          installation={install.data}
+          error={install.error}
+          nodes={nodes}
+          onRetry={() => install.mutate(target)}
+          onClose={install.reset}
+        />
+      )}
+    </div>
   );
 }
 
-function MachineRow({
+const actions = {
+  primary: "设为专属电脑",
+  server: "转为受管服务器",
+  autonomous: "自动执行",
+  confirm_high_risk: "开启高危操作确认",
+  pair: "重新配对",
+  disable: "禁用",
+  enable: "启用",
+  remove: "解绑",
+};
+type Action = keyof typeof actions;
+
+function ManageMachine({
   node,
   label,
-  onAction,
+  home,
+  onClose,
+  onPair,
 }: {
   node: MachineNode;
   label: string;
-  onAction: (action: Action) => void;
+  home?: string;
+  onClose: () => void;
+  onPair: () => void;
 }) {
+  const [action, setAction] = useState<Action | "rename" | null>(null);
+  const [name, setName] = useState(node.name);
+  const [space, setSpace] = useState<MachineView["space"]>("1");
+  const [view, setView] = useState<MachineView["kind"] | null>(null);
+  const capabilities = new Set(node.enabled && node.status === "online" ? node.capabilities : []);
+  const canRelease = capabilities.has("view.release");
+  const client = useQueryClient();
   const { toast } = useToast();
+  const release = useMutation({
+    mutationFn: async () => {
+      const result = await api.machineRelease(node.id);
+      if (!result?.released) throw new Error();
+    },
+    onSuccess: () => toast(`${label} · 已交还控制权`),
+    onError: (error) => toast(safeFailure(error), "error"),
+  });
   const ping = useMutation({
     mutationFn: () => api.testCapability({ capability: "machine", node_id: node.id }),
     onSuccess: (result) => {
       const text = result.ok ? `已连通 · ${result.latency_ms}ms` : safeFailure(result.error);
       toast(`${label} · ${text}`, result.ok ? "success" : "error");
     },
-    onError: (error) => toast(`${label} · ${safeFailure(error)}`, "error"),
-  });
-
-  const online = node.enabled && node.status === "online";
-  const statusMap = { online: "在线", offline: "离线", connecting: "连接中", error: "异常" };
-  const roleLabel = node.role === "primary" ? "Home" : "个人电脑";
-  const trustLabel = node.trust_mode === "autonomous" ? "自动执行" : "高危需审批";
-
-  const actions: Action[] = ["rename"];
-  if (node.enabled) {
-    actions.push(node.role === "primary" ? "makeCompanion" : "makePrimary");
-    actions.push(node.trust_mode === "autonomous" ? "trustConfirm" : "trustAutonomous");
-    actions.push("pair", "rotate", "disable");
-  } else {
-    actions.push("enable");
-  }
-  actions.push("remove");
-
-  const meta = [
-    roleLabel,
-    trustLabel,
-    node.hostname !== node.name && node.hostname,
-    node.platform,
-    node.protocol_version && `v${node.protocol_version}`,
-    node.workspace_root,
-  ]
-    .filter(Boolean)
-    .join(" · ");
-
-  return (
-    <div className="min-w-0 px-4 py-3">
-      <div className="flex items-center gap-2">
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <span className="text-sm font-medium wrap-anywhere text-heading">{label}</span>
-            {node.role === "primary" && <Status tone="info">Home</Status>}
-            <Status tone={online ? "success" : "muted"}>
-              {node.enabled ? statusMap[node.status] : "已停用"}
-            </Status>
-          </div>
-          <div className="mt-0.5 truncate text-xs text-muted-foreground">{meta}</div>
-        </div>
-        {node.enabled && (
-          <Button
-            variant="ghost"
-            size="sm"
-            aria-label={`测试连接 ${label}`}
-            disabled={ping.isPending}
-            onClick={() => ping.mutate()}
-          >
-            {ping.isPending && <Spinner className="size-3.5" />}测试连接
-          </Button>
-        )}
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            className={buttonVariants({ variant: "ghost", size: "icon-sm" })}
-            aria-label={`${label} 操作`}
-          >
-            <MoreHorizontal size={16} />
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="max-h-(--available-height) overflow-y-auto">
-            {actions.map((action) => (
-              <DropdownMenuItem
-                key={action}
-                value={action}
-                variant={action === "remove" ? "destructive" : "default"}
-                onSelect={() => onAction(action)}
-              >
-                {labels[action]}
-              </DropdownMenuItem>
-            ))}
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </div>
-    </div>
-  );
-}
-
-function MachineDialog({
-  command,
-  nodes,
-  onClose,
-}: {
-  command: Command;
-  nodes: MachineNode[];
-  onClose: () => void;
-}) {
-  const client = useQueryClient();
-  const { toast } = useToast();
-  const [name, setName] = useState(command.action === "rename" ? command.node.name : "");
-  const [role, setRole] = useState<MachineRole>("companion");
-  const [os, setOs] = useState<DeviceOs>(
-    command.action === "pair" ? inferDeviceOs(command.node.platform) : "linux",
-  );
-  // Purely client-side to build the SSH push command — never sent to the backend.
-  const [sshTarget, setSshTarget] = useState("");
-  const [pairing, setPairing] = useState<MachinePairing | null>(null);
-  const [rotatedToken, setRotatedToken] = useState<MachineTokenRotateResponse | null>(null);
-
-  const sshValidation = os !== "windows" && sshTarget.trim() ? validateSshTarget(sshTarget) : null;
-  const sshError = sshValidation && !sshValidation.ok ? sshValidation.error : null;
-
-  const save = useMutation({
-    mutationFn: async () => {
-      if (command.action === "create") {
-        const res = await api.createMachine({
-          name: name.trim(),
-          role,
-          trust_mode: defaultTrustModeForRole(role),
-        });
-        setPairing(res);
-        return;
-      }
-      const id = command.node.id;
-      switch (command.action) {
-        case "pair":
-          setPairing(await api.reissueMachinePairing(id));
-          return;
-        case "rotate":
-          setRotatedToken(await api.rotateMachineToken(id));
-          return;
-        case "remove":
-          await api.deleteMachine(id);
-          break;
-        case "rename":
-          await api.patchMachine(id, { name: name.trim() });
-          break;
-        case "makePrimary":
-          await api.patchMachine(id, { role: "primary", is_default: true });
-          break;
-        case "makeCompanion":
-          await api.patchMachine(id, { role: "companion" });
-          break;
-        case "trustAutonomous":
-          await api.patchMachine(id, { trust_mode: "autonomous" });
-          break;
-        case "trustConfirm":
-          await api.patchMachine(id, { trust_mode: "confirm_high_risk" });
-          break;
-        case "enable":
-        case "disable":
-          await api.patchMachine(id, { enabled: command.action === "enable" });
-          break;
-      }
-      onClose();
-    },
-    onSuccess: () => client.invalidateQueries({ queryKey: settingsKeys.overview }),
     onError: (error) => toast(safeFailure(error), "error"),
   });
-
-  if (pairing) {
-    const liveNode = nodes.find((node) => node.id === pairing.node.id) ?? pairing.node;
+  const save = useMutation({
+    mutationFn: async (choice: Exclude<Action, "pair"> | "rename") => {
+      switch (choice) {
+        case "rename":
+          await api.patchMachine(node.id, { name: name.trim() });
+          break;
+        case "remove":
+          await api.deleteMachine(node.id);
+          break;
+        case "primary":
+        case "server":
+          await api.patchMachine(node.id, { role: choice });
+          break;
+        case "autonomous":
+        case "confirm_high_risk":
+          await api.patchMachine(node.id, { trust_mode: choice });
+          break;
+        case "disable":
+        case "enable":
+          await api.patchMachine(node.id, { enabled: choice === "enable" });
+      }
+    },
+    onSuccess: () => {
+      onClose();
+      void client.invalidateQueries({ queryKey: settingsKeys.overview });
+    },
+    onError: (error) => toast(safeFailure(error), "error"),
+  });
+  if (action === "rename") {
+    const canSave = name.trim() !== "" && name.trim() !== node.name && !save.isPending;
     return (
-      <PairingStepDialog
-        pairing={pairing}
-        liveNode={liveNode}
-        os={os}
-        sshTarget={sshTarget}
-        onSshTargetChange={setSshTarget}
-        onReissue={setPairing}
-        onClose={onClose}
-      />
-    );
-  }
-
-  if (rotatedToken) {
-    return <RotatedTokenDialog credential={rotatedToken} onClose={onClose} />;
-  }
-
-  if (command.action === "create") {
-    const valid = Boolean(name.trim()) && !sshError;
-    return (
-      <Modal open size="md" title="添加设备" onClose={() => !save.isPending && onClose()}>
+      <Modal open size="sm" title="重命名设备" onClose={() => !save.isPending && setAction(null)}>
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            if (valid && !save.isPending) save.mutate();
+            if (canSave) save.mutate("rename");
           }}
         >
           <Field label="设备名称">
             <Input
-              name="name"
-              aria-label="设备名称"
-              required
-              maxLength={64}
-              placeholder="例如：amiri"
-              value={name}
-              readOnly={save.isPending}
-              onValueChange={setName}
-            />
-          </Field>
-          <div className="mb-4">
-            <span className="mb-1.5 block text-[12px] leading-4 font-medium text-foreground/80">
-              设备角色
-            </span>
-            <RadioChipGroup
-              aria-label="设备角色"
-              options={ROLE_OPTIONS}
-              value={role}
-              onChange={(next) => {
-                if (next) setRole(next);
-              }}
-            />
-          </div>
-          <div className="mb-4">
-            <span className="mb-1.5 block text-[12px] leading-4 font-medium text-foreground/80">
-              系统
-            </span>
-            <RadioChipGroup
-              aria-label="系统"
-              options={OS_OPTIONS}
-              value={os}
-              onChange={(next) => {
-                if (next) setOs(next);
-              }}
-            />
-          </div>
-          {os !== "windows" && (
-            <Field label="SSH 目标（可选）">
-              <Input
-                name="ssh_target"
-                aria-label="SSH 目标"
-                className="font-mono text-[13px]"
-                placeholder="root@1.2.3.4"
-                value={sshTarget}
-                aria-invalid={Boolean(sshError)}
-                readOnly={save.isPending}
-                onValueChange={setSshTarget}
-              />
-              {sshError && (
-                <div className="mt-1.5">
-                  <Status tone="error">{sshError}</Status>
-                </div>
-              )}
-            </Field>
-          )}
-          <div className="flex justify-end gap-2 pt-2">
-            <Button type="button" variant="ghost" disabled={save.isPending} onClick={onClose}>
-              取消
-            </Button>
-            <Button type="submit" variant="brand" disabled={!valid || save.isPending}>
-              {save.isPending && <Spinner />}下一步
-            </Button>
-          </div>
-        </form>
-      </Modal>
-    );
-  }
-
-  if (command.action === "rename") {
-    const valid = Boolean(name.trim()) && name.trim() !== command.node.name;
-    return (
-      <Modal open size="sm" title="重命名设备" onClose={() => !save.isPending && onClose()}>
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (valid && !save.isPending) save.mutate();
-          }}
-        >
-          <Field label="设备名称">
-            <Input
-              name="name"
               aria-label="设备名称"
               required
               maxLength={64}
@@ -393,10 +228,10 @@ function MachineDialog({
             />
           </Field>
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="ghost" disabled={save.isPending} onClick={onClose}>
+            <Button variant="ghost" disabled={save.isPending} onClick={() => setAction(null)}>
               取消
             </Button>
-            <Button type="submit" variant="brand" disabled={!valid || save.isPending}>
+            <Button type="submit" disabled={!canSave}>
               {save.isPending && <Spinner />}保存
             </Button>
           </div>
@@ -404,276 +239,300 @@ function MachineDialog({
       </Modal>
     );
   }
-
-  const { action, label } = command;
-  const description = {
-    pair: "旧配对码将立即失效。",
-    rotate: "旧令牌将立即失效，当前连接将断开。",
-    disable: "当前连接将断开。",
-    remove: "连接和凭据将失效，设备文件和交付历史会保留。",
-    makePrimary: undefined,
-    makeCompanion: undefined,
-    trustAutonomous: undefined,
-    trustConfirm: undefined,
-    enable: undefined,
-  }[action];
-  const positiveAction =
-    action === "enable" ||
-    action === "makePrimary" ||
-    action === "pair" ||
-    action === "trustConfirm";
+  if (action) {
+    const description = {
+      primary: `${home ? `「${home}」将转为受管服务器，恢复高危操作确认。` : ""}新专属电脑默认自动执行。文件和浏览器资料不迁移，系统账号不变。`,
+      server: "恢复高危操作确认，停止作为默认工作区。文件和系统账号不变。",
+      autonomous: "高危操作将不再请求确认。",
+      confirm_high_risk: undefined,
+      pair: "旧配对码立即失效。新配对码兑换后，原连接令牌失效。",
+      disable: "当前连接将断开。",
+      enable: undefined,
+      remove: "连接和凭据将失效，设备文件和交付历史会保留。",
+    }[action];
+    return (
+      <ConfirmDialog
+        open
+        title={`「${label}」${actions[action]}？`}
+        description={description}
+        confirmLabel={actions[action]}
+        variant={
+          action === "enable" || action === "confirm_high_risk" || action === "pair"
+            ? "brand"
+            : "destructive"
+        }
+        pending={save.isPending}
+        onClose={() => setAction(null)}
+        onConfirm={() => (action === "pair" ? onPair() : save.mutate(action))}
+      />
+    );
+  }
+  const roleAction =
+    node.role === "companion" ? null : node.role === "primary" ? "server" : "primary";
+  const browserView = capabilities.has("browser.view");
+  const desktopView = capabilities.has("desktop.open");
+  if (view) {
+    if (!(view === "browser" ? browserView : desktopView)) setView(null);
+    else
+      return (
+        <MachineViewDialog
+          id={node.id}
+          label={label}
+          kind={view}
+          space={view === "browser" ? space : "1"}
+          onClose={() => setView(null)}
+          onRelease={
+            canRelease
+              ? () => {
+                  setView(null);
+                  release.mutate();
+                }
+              : undefined
+          }
+        />
+      );
+  }
   return (
-    <ConfirmDialog
-      open
-      title={`「${label}」${labels[action]}？`}
-      description={description}
-      confirmLabel={labels[action]}
-      variant={positiveAction ? "brand" : "destructive"}
-      pending={save.isPending}
-      onClose={onClose}
-      onConfirm={() => save.mutate()}
-    />
-  );
-}
-
-function CommandRow({
-  label,
-  command,
-  copyAriaLabel,
-}: {
-  label: string;
-  command: string;
-  copyAriaLabel: string;
-}) {
-  const { toast } = useToast();
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(command);
-      toast(`已复制${label}`, "success");
-    } catch {
-      toast("复制失败", "error");
-    }
-  };
-
-  return (
-    <div className="space-y-1.5">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[12px] font-medium text-foreground/80">{label}</span>
+    <Modal open title={label} onClose={onClose}>
+      <div className="-mx-4">
+        <SwitchRow
+          label="高危操作确认"
+          checked={node.trust_mode === "confirm_high_risk"}
+          disabled={!node.enabled}
+          onChange={(checked) => setAction(checked ? "confirm_high_risk" : "autonomous")}
+        />
+      </div>
+      {(browserView || capabilities.has("browser")) && (
+        <div className="flex min-h-12 flex-wrap items-center justify-between gap-2">
+          浏览器空间
+          <SegmentedControl<MachineView["space"]>
+            aria-label="浏览器空间"
+            value={space}
+            onValueChange={(next) => next && setSpace(next)}
+          >
+            <SegmentedControlItem value="1">持久</SegmentedControlItem>
+            <SegmentedControlItem value="2">临时</SegmentedControlItem>
+          </SegmentedControl>
+        </div>
+      )}
+      {capabilities.has("browser") && <BrowserActions key={space} id={node.id} space={space} />}
+      <div className="flex flex-wrap items-center gap-2 py-2">
+        {browserView && (
+          <Button
+            variant="secondary"
+            disabled={release.isPending}
+            onClick={() => setView("browser")}
+          >
+            浏览器画面
+          </Button>
+        )}
+        {desktopView && (
+          <Button
+            variant="secondary"
+            disabled={release.isPending}
+            onClick={() => setView("desktop")}
+          >
+            远程桌面
+          </Button>
+        )}
+        {canRelease && (
+          <Button variant="ghost" disabled={release.isPending} onClick={() => release.mutate()}>
+            {release.isPending && <Spinner />}交还控制权
+          </Button>
+        )}
+        {capabilities.has("stat") && (
+          <Button variant="ghost" disabled={ping.isPending} onClick={() => ping.mutate()}>
+            {ping.isPending && <Spinner />}测试连接
+          </Button>
+        )}
         <Button
-          type="button"
           variant="ghost"
-          size="xs"
-          aria-label={copyAriaLabel}
-          onClick={() => void copy()}
+          onClick={() => {
+            setName(node.name);
+            setAction("rename");
+          }}
         >
-          <Copy size={12} /> 复制
+          重命名
         </Button>
       </div>
-      <code
-        data-agent-hidden
-        className="block rounded-xl bg-muted px-3 py-2.5 font-mono text-[12px] leading-5 wrap-anywhere text-foreground select-all"
-      >
-        {command}
-      </code>
-    </div>
+      <Collapsible className="pt-2">
+        <CollapsibleTrigger>
+          <ChevronRight aria-hidden size={15} className="group-data-[open]:rotate-90" />
+          高级选项
+        </CollapsibleTrigger>
+        <CollapsiblePanel className="pt-2">
+          {node.role !== "companion" && capabilities.has("maintenance") && (
+            <Maintenance node={node} label={label} onClose={onClose} />
+          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {node.enabled && roleAction && (
+              <Button variant="ghost" onClick={() => setAction(roleAction)}>
+                {actions[roleAction]}
+              </Button>
+            )}
+            {node.enabled && (
+              <Button variant="ghost" onClick={() => setAction("pair")}>
+                重新配对
+              </Button>
+            )}
+            <Button variant="ghost" onClick={() => setAction(node.enabled ? "disable" : "enable")}>
+              {node.enabled ? "禁用" : "启用"}
+            </Button>
+            <Button
+              variant="ghost"
+              className="text-destructive"
+              onClick={() => setAction("remove")}
+            >
+              解绑
+            </Button>
+          </div>
+        </CollapsiblePanel>
+      </Collapsible>
+    </Modal>
   );
 }
 
-function PairingStepDialog({
-  pairing,
-  liveNode,
-  os,
-  sshTarget,
-  onSshTargetChange,
-  onReissue,
+function Maintenance({
+  node,
+  label,
   onClose,
 }: {
-  pairing: MachinePairing;
-  liveNode: MachineNode;
-  os: DeviceOs;
-  sshTarget: string;
-  onSshTargetChange: (next: string) => void;
-  onReissue: (next: MachinePairing) => void;
+  node: MachineNode;
+  label: string;
   onClose: () => void;
 }) {
+  const [confirm, setConfirm] = useState(false);
   const client = useQueryClient();
   const { toast } = useToast();
-  const [expired, setExpired] = useState(() => Date.parse(pairing.expires_at) <= Date.now());
-  const isOnline = liveNode.enabled && liveNode.status === "online";
-
-  useEffect(() => {
-    const MAX_TIMEOUT_MS = 2_147_483_647;
-    let timer: number | undefined;
-    const schedule = () => {
-      const remaining = Date.parse(pairing.expires_at) - Date.now();
-      if (remaining <= 0) {
-        setExpired(true);
-        return;
-      }
-      setExpired(false);
-      timer = window.setTimeout(schedule, Math.min(remaining, MAX_TIMEOUT_MS));
-    };
-    schedule();
-    return () => {
-      if (timer !== undefined) window.clearTimeout(timer);
-    };
-  }, [pairing.expires_at]);
-
-  const reissue = useMutation({
-    mutationFn: () => api.reissueMachinePairing(pairing.node.id),
-    onSuccess: (next) => {
-      onReissue(next);
-      void client.invalidateQueries({ queryKey: settingsKeys.overview });
-      toast("配对码已更新", "success");
+  const maintenance = useMutation({
+    mutationFn: async (body: MachineMaintenance) => {
+      const result = await api.machineMaintenance(node.id, body);
+      if (result?.accepted !== true) throw new Error();
+    },
+    onSuccess: (_, { action }) => {
+      const operation = {
+        update: "更新",
+        uninstall: "卸载",
+        enable_updates: "开启自动更新",
+        disable_updates: "关闭自动更新",
+      }[action];
+      toast(`${label} · ${operation}请求已受理`);
+      if (action === "uninstall") onClose();
+      return client.invalidateQueries({ queryKey: settingsKeys.overview });
     },
     onError: (error) => toast(safeFailure(error), "error"),
   });
-
-  const origin = window.location.origin;
-  let installCommand = "";
-  let installError: string | null = null;
-  try {
-    installCommand = buildInstallCommand({
-      origin,
-      os,
-      pairingCode: pairing.pairing_code,
-      installShPath: pairing.install_sh_path,
-      installPs1Path: pairing.install_ps1_path,
-    });
-  } catch (error) {
-    installError = error instanceof Error ? error.message : "无法生成安装命令";
-  }
-
-  const sshResult =
-    os !== "windows" && sshTarget.trim() && !installError
-      ? (() => {
-          try {
-            return buildSshPushCommand({
-              target: sshTarget,
-              origin,
-              pairingCode: pairing.pairing_code,
-              installShPath: pairing.install_sh_path,
-            });
-          } catch (error) {
-            return {
-              ok: false as const,
-              error: error instanceof Error ? error.message : "命令无效",
-            };
-          }
-        })()
-      : null;
-
   return (
-    <Modal
-      open
-      size="md"
-      title={`安装并连接 · ${pairing.node.name}`}
-      onClose={onClose}
-      footer={
-        <>
-          <Button
-            type="button"
-            variant="secondary"
-            disabled={reissue.isPending}
-            onClick={() => reissue.mutate()}
-          >
-            {reissue.isPending && <Spinner />}重新生成
-          </Button>
-          <Button type="button" variant="brand" onClick={onClose}>
-            完成
-          </Button>
-        </>
-      }
-    >
-      <div className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          {isOnline ? (
-            <Status tone="success">已上线</Status>
-          ) : expired ? (
-            <Status tone="error">配对码已过期</Status>
-          ) : (
-            <Status tone="warning">等待连接</Status>
-          )}
-          <span className="text-xs text-muted-foreground tabular-nums">
-            {isOnline
-              ? [liveNode.hostname, liveNode.platform].filter(Boolean).join(" · ")
-              : expired
-                ? "请重新生成"
-                : "10 分钟内有效"}
-          </span>
-        </div>
-
-        {!isOnline && (
-          <>
-            {installError ? (
-              <Status tone="error">{installError}</Status>
-            ) : (
-              <CommandRow
-                label="目标机执行"
-                command={installCommand}
-                copyAriaLabel="复制安装命令"
-              />
-            )}
-
-            {os !== "windows" && (
-              <div className="space-y-2">
-                <Field label="SSH 目标（本机推送）">
-                  <Input
-                    name="ssh_target_step2"
-                    aria-label="SSH 目标"
-                    className="font-mono text-[13px]"
-                    placeholder="root@1.2.3.4"
-                    value={sshTarget}
-                    aria-invalid={Boolean(sshResult && !sshResult.ok)}
-                    onValueChange={onSshTargetChange}
-                  />
-                </Field>
-                {sshResult && !sshResult.ok && <Status tone="error">{sshResult.error}</Status>}
-                {sshResult && sshResult.ok && (
-                  <CommandRow
-                    label="本机 SSH 一键推送"
-                    command={sshResult.command}
-                    copyAriaLabel="复制 SSH 推送命令"
-                  />
-                )}
-              </div>
-            )}
-          </>
-        )}
+    <>
+      <div className="-mx-4">
+        <SwitchRow
+          label="自动更新"
+          checked={node.auto_update ?? true}
+          disabled={maintenance.isPending}
+          onChange={(checked) =>
+            maintenance.mutate({ action: checked ? "enable_updates" : "disable_updates" })
+          }
+        />
       </div>
-    </Modal>
+      <div className="flex flex-wrap gap-2 pb-2">
+        <Button
+          variant="secondary"
+          disabled={maintenance.isPending}
+          onClick={() => maintenance.mutate({ action: "update" })}
+        >
+          立即更新
+        </Button>
+        <Button
+          variant="ghost"
+          className="text-destructive"
+          disabled={maintenance.isPending}
+          onClick={() => setConfirm(true)}
+        >
+          卸载
+        </Button>
+      </div>
+      {confirm && (
+        <ConfirmDialog
+          open
+          title={`卸载「${label}」上的拾光服务并解绑？`}
+          description="工作区将保留。"
+          confirmLabel="确认卸载"
+          pending={maintenance.isPending}
+          onClose={() => setConfirm(false)}
+          onConfirm={() => maintenance.mutate({ action: "uninstall", confirm: node.id })}
+        />
+      )}
+    </>
   );
 }
 
-function RotatedTokenDialog({
-  credential,
-  onClose,
-}: {
-  credential: MachineTokenRotateResponse;
-  onClose: () => void;
-}) {
-  const { toast } = useToast();
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(credential.plain_token);
-      toast("已复制连接令牌", "success");
-    } catch {
-      toast("复制失败", "error");
-    }
-  };
+function BrowserActions({ id, space }: { id: string; space: MachineView["space"] }) {
+  const [url, setUrl] = useState("");
+  const browser = useMutation({
+    gcTime: 0,
+    mutationFn: (action: "open" | "navigate" | "snapshot") =>
+      api.machineBrowser(id, {
+        action,
+        spaceId: Number(space),
+        ...(action === "navigate" && { url: url.trim() }),
+      }),
+  });
+  const valid = /^https?:\/\//i.test(url.trim()) && URL.canParse(url.trim());
   return (
-    <Modal open title={`${credential.node.name} · 连接令牌`} onClose={onClose}>
-      <div data-agent-hidden className="space-y-3">
-        <code className="block rounded-xl bg-muted px-3 py-2.5 font-mono text-[12px] wrap-anywhere select-all">
-          {credential.plain_token}
-        </code>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <Status tone="warning">仅显示一次</Status>
-          <Button size="sm" variant="secondary" onClick={() => void copy()}>
-            <Copy size={14} /> 复制连接令牌
+    <Collapsible className="py-2">
+      <CollapsibleTrigger>
+        <ChevronRight aria-hidden size={15} className="group-data-[open]:rotate-90" />
+        浏览器操作
+      </CollapsibleTrigger>
+      <CollapsiblePanel className="space-y-3 pt-3">
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="secondary"
+            disabled={browser.isPending}
+            onClick={() => browser.mutate("open")}
+          >
+            开启浏览器
           </Button>
+          <Button
+            variant="ghost"
+            disabled={browser.isPending}
+            onClick={() => browser.mutate("snapshot")}
+          >
+            查看快照
+          </Button>
+          {browser.isPending && <Spinner />}
         </div>
-      </div>
-    </Modal>
+        <form
+          className="flex items-center gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (valid && !browser.isPending) browser.mutate("navigate");
+          }}
+        >
+          <Input
+            type="url"
+            aria-label="网页地址"
+            placeholder="https://"
+            required
+            autoComplete="off"
+            maxLength={4096}
+            value={url}
+            onValueChange={setUrl}
+          />
+          <Button type="submit" variant="secondary" disabled={!valid || browser.isPending}>
+            导航
+          </Button>
+        </form>
+        {browser.error && <Status tone="error">{safeFailure(browser.error)}</Status>}
+        {browser.data?.text && (
+          <pre
+            data-agent-hidden
+            className="max-h-48 overflow-y-auto text-[13px] wrap-anywhere whitespace-pre-wrap"
+          >
+            {browser.data.text}
+          </pre>
+        )}
+      </CollapsiblePanel>
+    </Collapsible>
   );
 }

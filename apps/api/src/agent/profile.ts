@@ -39,10 +39,12 @@ export const costTierForThinkingLevel = (level: ThinkingLevel): CostTier => {
 };
 
 export const MACHINE_TOOL_NAMES = [
+  "device_list",
   "machine_list",
   "machine_read",
   "machine_write",
   "machine_exec",
+  "machine_browser",
 ] as const;
 
 export const TOOL_SETS: Record<ToolSet, string[]> = {
@@ -86,10 +88,7 @@ export const TOOL_SETS: Record<ToolSet, string[]> = {
     "publish_artifact",
     "list_artifacts",
     "read_artifact",
-    "machine_list",
-    "machine_read",
-    "machine_write",
-    "machine_exec",
+    ...MACHINE_TOOL_NAMES,
     "mcp_list_tools",
     "mcp_call",
     "send_message",

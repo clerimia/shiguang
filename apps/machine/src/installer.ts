@@ -135,7 +135,7 @@ reject_ctrl() {
 validate_ws_url() {
   local url="$1"
   reject_ctrl "ws-url" "$url"
-  if [[ "$url" =~ ^wss://[A-Za-z0-9.:\\[\\]-]+/api/machine/ws$ ]]; then
+  if [[ "$url" =~ ^wss://([A-Za-z0-9.-]+|\\[[0-9a-fA-F:]+\\])(:[0-9]+)?/api/machine/ws$ ]]; then
     return 0
   fi
   if [[ "$url" =~ ^ws://(localhost|127\\.[0-9.]+|\\[::1\\])(:[0-9]+)?/api/machine/ws$ ]]; then
@@ -189,6 +189,8 @@ Options:
   --ws-url <url>       Override WebSocket URL
   --no-service         Skip systemd/launchd registration
   --skip-pair          Install and configure without pairing
+  --confirm-root       Explicitly permit the legacy service to run as root
+  --replace            Explicitly replace an existing Linux pairing
   -h, --help           Show this help
 EOF
 }
@@ -205,6 +207,8 @@ main() {
   local ws_url="$DEFAULT_WS_URL"
   local no_service=0
   local skip_pair=0
+  local confirm_root=0
+  local replace_pair=0
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -244,6 +248,14 @@ main() {
         ws_url="\${1#--ws-url=}"
         shift
         ;;
+      --replace)
+        replace_pair=1
+        shift
+        ;;
+      --confirm-root)
+        confirm_root=1
+        shift
+        ;;
       --no-service)
         no_service=1
         shift
@@ -263,6 +275,16 @@ main() {
         ;;
     esac
   done
+
+  # Never put the one-time code in a URL or report arbitrary terminal output.
+  progress() {
+    [[ "\${skip_pair:-1}" == 0 && "\${pairing_code:-}" =~ ^pair_[a-f0-9]{32}$ ]] || return 0
+    printf '{"pairing_code":"%s","stage":"%s"}' "$pairing_code" "$1" | \\
+      curl -qfs --max-time 5 -H 'Content-Type: application/json' --data-binary @- \\
+        -o /dev/null -- "\${BUNDLE_URL%/*}/progress" || :
+  }
+  trap 'progress failed' EXIT
+  progress checking
 
   # 1. Verify Node.js >= 22
   local node_bin
@@ -289,6 +311,10 @@ main() {
   os_name="$(uname -s)"
   local uid
   uid="$(id -u)"
+  if [[ "$uid" -eq 0 && "$confirm_root" -ne 1 ]]; then
+    echo 'Error: Run the legacy installer as a non-root account. Use --confirm-root only to grant full root access.' >&2
+    exit 1
+  fi
 
   if [[ -z "$install_dir" ]]; then
     if [[ "$os_name" == "Linux" && "$uid" -eq 0 ]]; then
@@ -315,21 +341,28 @@ main() {
   local env_file="$install_dir/.env"
   local creds_file="$install_dir/.env.machine-credentials.json"
   local log_dir="$install_dir/logs"
+  if [[ "$os_name" == Linux && -e "$creds_file" && "$replace_pair" -ne 1 ]]; then
+    echo 'Existing credentials retained. Use the device menu to re-pair explicitly.' >&2
+    exit 1
+  fi
 
   # 4. Download & verify bundle integrity (SHA-256)
   local tmp_bundle=""
   local tmp_env=""
   cleanup() {
+    if (( $? != 0 )); then progress failed; fi
     if [[ -n "\${tmp_bundle:-}" && -f "\${tmp_bundle:-}" ]]; then rm -f -- "$tmp_bundle"; fi
     if [[ -n "\${tmp_env:-}" && -f "\${tmp_env:-}" ]]; then rm -f -- "$tmp_env"; fi
     unset pairing_code 2>/dev/null || true
   }
   trap cleanup EXIT
 
+  progress downloading
   tmp_bundle="$(mktemp "$install_dir/.machine-daemon.XXXXXX.tmp")"
   echo "[shiguang-machine] Downloading daemon v$BUNDLE_VERSION from $BUNDLE_URL ..."
   curl -fsSL --proto "$CURL_PROTO" --max-redirs 0 --connect-timeout 15 --max-time 60 -o "$tmp_bundle" -- "$BUNDLE_URL"
 
+  progress verifying
   local actual_sha256
   actual_sha256="$(compute_sha256 "$tmp_bundle" "$node_bin")"
   if [[ "$actual_sha256" != "$EXPECTED_SHA256" ]]; then

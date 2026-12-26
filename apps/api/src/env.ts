@@ -12,6 +12,9 @@ export interface Env {
   TIMEZONE?: string;
   VAPID_PUBLIC_KEY?: string;
   VAPID_SUBJECT?: string;
+  MACHINE_RELEASE_VERSION?: string;
+  MACHINE_RELEASE_PUBLIC_KEY?: string;
+  MACHINE_RELEASE_BASE_URL?: string;
 
   /* secrets (all sensitive runtime configs can also be saved encrypted in UserHub DO) */
   APP_PASSCODE?: string;

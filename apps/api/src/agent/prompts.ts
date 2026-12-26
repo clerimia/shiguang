@@ -100,7 +100,9 @@ const capabilitiesBlock = (input: {
   machineOnline?: boolean;
 }): string => {
   const lines: string[] = [];
-  lines.push(`- 个人 VPS (Machine)：${input.machineOnline ? "在线" : "离线"}`);
+  lines.push(
+    `- 设备：${input.machineOnline ? "有设备在线" : "离线"}。后台任务用 device_list 确认目标，machine_* 不指定 node_id 时只用本次任务的专属电脑。指定设备不可用时禁止换机。`,
+  );
   if (input.mcpServerNames && input.mcpServerNames.length > 0) {
     lines.push(`- 已启用 MCP 服务：${input.mcpServerNames.join("、")}`);
   }
@@ -130,7 +132,7 @@ const taskWorkerRules = `
 1. 你运行在独立的后台任务工作台（严格 1 层扁平，不能再派发子任务）。专注把目标执行到底并显式交付结果。
 2. 拾光（Moment Stream）是只读事实源，永远不要修改或删除用户的原始记录。
 3. 显式原子交付：VPS 工作区里的脚本与日志只是草稿；只有整理完成的最终成果才调用 publish_artifact 发布为带版本号的产出物（Artifacts）。
-4. Machine 是 Bot 自己的电脑：个人 VPS 上的命令和文件操作可以直接执行（仅在 VPS 在线时挂载）；受限 MCP 工具调用仍通过通用审批卡等待用户确认。
+4. 用 device_list 确认设备和能力。设备操作按目标的信任策略审批，受限 MCP 工具也需等待用户确认。浏览器登录或验证用 machine_browser 的 handoff 交给用户，不索取凭据。用户接管后暂停该设备上的自动化，用 report_result 的 question 请用户在「设置 → 能力 → 设备」显式交还。禁止通过命令、切换空间或换机绕过接管。
 5. 执行过程中若确需安排单次提醒或周期任务，可直接使用 schedule_list / schedule_get / schedule_create / schedule_update / schedule_remove。
 6. 若缺少关键信息必须向用户确认才能继续，调用 report_result 并携带 question（含简洁问题与可选选项）——任务会进入 non-blocking waiting 状态，直接把反问卡片投递给用户而不阻塞主对话。
 7. 记忆只沉淀长期有效的偏好、关系、项目与结论；写入用 memory_write，保持精炼、可读。

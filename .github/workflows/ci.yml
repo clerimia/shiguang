@@ -17,6 +17,25 @@ env:
   WRANGLER_SEND_METRICS: "false"
 
 jobs:
+  machine:
+    name: Machine (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/machine/go
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: apps/machine/go/go.mod
+          cache-dependency-path: apps/machine/go/go.sum
+      - run: go vet ./... && go test -race ./...
+      - run: |
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOARCH="$arch" go build -trimpath -o "$RUNNER_TEMP/shiguang-machine-linux-$arch" .
+          done
+
   verify:
     name: Verify
     runs-on: ubuntu-latest
@@ -51,6 +70,9 @@ jobs:
 
       - name: Test
         run: pnpm test
+
+      - name: Verify signed Linux installer in isolated shell
+        run: pnpm --filter @shiguang/api exec vitest run --root ../.. apps/api/test/machine-installer.test.ts
 
       - name: Build web and Worker bundle
         run: pnpm build

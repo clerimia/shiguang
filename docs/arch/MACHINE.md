@@ -13,6 +13,8 @@
 
 ---
 
+> 接入流程、Server 角色、唯一 Home 路由与权限以 [RFC-0006](MACHINE-ONBOARDING.md) 为准。下文是原始设计，非当前交付清单。
+
 ## 1. 摘要（Summary）
 
 本 RFC 定义拾光的统一多设备执行协议 **Machine**：底层复用**单一反向 WSS 连接协议 + Cloudflare DO WebSocket Hibernation 零唤醒保活**；产品与权限层明确区分 **`primary`（Home：Bot 专属常驻电脑）** 与 **`companion`（我的电脑：个人协管设备）** 两个角色；规定管理面 API、7 个文件原语 + 1 个增强 `exec`、以及复用同一协议但彼此解耦的 `browser` / `desktop.open` 浏览器与桌面接管机制。

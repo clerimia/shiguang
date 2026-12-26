@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  /><title>拾光 · 设备接入交互稿</title>
+  <!-- 独立离线规格样张；颜色采样自 styles.css 的 background / modal-surface / foreground / heading / accent-foreground / success。Figtree、系统中文字体。桌面 200 + 24 + 648，移动单列。去掉通用硬件卡片，固定名称与状态两列。
+[设置导航]  专属电脑                      添加专属电脑
+            受管服务器                    添加服务器
+            ▤ 机器名                      • 在线   ⋯
+-->
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: rgb(221 222 227);
+      color: rgb(60 59 65);
+      font:
+        15px/1.55 Figtree,
+        system-ui,
+        "PingFang SC",
+        "Microsoft YaHei",
+        sans-serif;
+    }
+    button,
+    select,
+    input {
+      font: inherit;
+      color: inherit;
+      border: 0;
+      padding: 8px 12px;
+      border-radius: 11px;
+      background: transparent;
+    }
+    button,
+    summary,
+    select {
+      cursor: pointer;
+    }
+    button:hover,
+    select,
+    input,
+    code,
+    .active {
+      background: rgb(52 52 81/0.065);
+    }
+    :focus-visible {
+      outline: 2px solid rgb(0 104 201);
+      outline-offset: 3px;
+    }
+    header,
+    footer,
+    .line,
+    h2 {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    header {
+      max-width: 920px;
+      margin: 5vh auto 16px;
+      padding: 0 12px;
+    }
+    header select {
+      margin-left: auto;
+      background: rgb(255 255 255/0.55);
+    }
+    main {
+      margin: auto;
+      width: min(920px, 96%);
+      padding: 30px 24px;
+      min-height: 580px;
+      display: grid;
+      grid-template-columns: 200px minmax(0, 1fr);
+      gap: 24px;
+      border-radius: 24px;
+      background: rgb(247 247 247);
+    }
+    nav span {
+      padding: 11px 18px;
+      display: block;
+      border-radius: 12px;
+    }
+    nav h1 {
+      margin: 0 18px 30px;
+    }
+    h1,
+    h2 {
+      font-size: 19px;
+      font-weight: 500;
+      margin: 0;
+      color: rgb(43 42 49);
+    }
+    h2 {
+      font-size: 16px;
+      margin: 34px 0 8px;
+      justify-content: space-between;
+    }
+    h2 button {
+      font-size: 14px;
+      color: rgb(0 104 201);
+    }
+    .tabs {
+      display: flex;
+      font-size: 14px;
+      padding: 3px;
+      border-radius: 13px;
+      background: rgb(118 118 128/0.12);
+    }
+    .tabs > * {
+      padding: 6px 0;
+      flex: 1;
+      text-align: center;
+      border-radius: 10px;
+    }
+    .tabs .on {
+      background: white;
+      box-shadow: 0 1px 3px rgb(0 0 0/0.08);
+    }
+    .line {
+      padding: 8px 4px;
+      min-height: 54px;
+    }
+    .line > span:first-of-type,
+    .grow {
+      flex: 1;
+    }
+    .dot {
+      font-size: 14px;
+    }
+    .dot:before {
+      content: "";
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: rgb(31 138 87);
+      margin-right: 7px;
+      vertical-align: 2px;
+    }
+    .off:before {
+      background: rgb(140 141 147);
+    }
+    .wait:before {
+      background: rgb(184 116 42);
+    }
+    .bad:before {
+      background: rgb(229 72 77);
+    }
+    svg {
+      width: 21px;
+      height: 21px;
+    }
+    dialog {
+      width: min(450px, 94%);
+      padding: 24px;
+      border: 0;
+      border-radius: 22px;
+      background: rgb(247 247 247);
+      color: inherit;
+      box-shadow: 0 20px 60px rgb(0 0 0/0.12);
+    }
+    dialog::backdrop {
+      background: rgb(30 31 41/0.25);
+      backdrop-filter: blur(6px);
+    }
+    footer {
+      margin-top: 22px;
+      justify-content: flex-end;
+    }
+    code {
+      display: block;
+      padding: 16px;
+      border-radius: 12px;
+      font:
+        14px/1.6 ui-monospace,
+        monospace;
+      overflow-wrap: anywhere;
+      margin: 18px 0;
+    }
+    summary {
+      font-size: 14px;
+      padding: 8px 0;
+    }
+    .primary {
+      background: rgb(60 59 65);
+      color: white;
+      border-radius: 22px;
+      padding: 10px 20px;
+    }
+    .primary:hover {
+      background: rgb(43 42 49);
+    }
+    article {
+      margin-top: 18px;
+    }
+    .example {
+      margin-top: 14px;
+      width: 100%;
+    }
+    small {
+      font-size: 13px;
+      color: rgb(92 91 99);
+    }
+    @media (max-width: 740px) {
+      nav {
+        display: none;
+      }
+      main {
+        display: block;
+        width: 100%;
+        padding: 20px 14px;
+        min-height: 80vh;
+        border-radius: 20px 20px 0 0;
+      }
+      header {
+        margin: 12px auto;
+        font-size: 13px;
+      }
+      .tabs {
+        font-size: 13px;
+      }
+      .line {
+        gap: 8px;
+      }
+      dialog {
+        padding: 18px;
+      }
+    }
+  </style>
+  <header>
+    拾光 · 设备接入交互稿<select id="demo" aria-label="预览场景">
+      <option>设备列表</option>
+      <option>空状态</option>
+      <option>安装命令</option>
+      <option>SSH 安装</option>
+      <option>连接中</option>
+      <option>校验失败</option>
+      <option>已上线</option>
+      <option>设备管理</option>
+      <option>观察浏览器</option>
+      <option>手动接管</option>
+      <option>维护</option>
+      <option>确认卸载</option>
+    </select>
+  </header>
+  <main>
+    <nav>
+      <h1>设置</h1>
+      <span>账号</span><span>模型</span><span class="active">能力</span><span>通用</span
+      ><span>其它</span>
+    </nav>
+    <section>
+      <div class="tabs">
+        <span class="on">设备</span><span>应用与工具</span><span>技能</span><span>聊天工具</span>
+      </div>
+      <div id="list"></div>
+    </section>
+  </main>
+  <dialog id="sheet">
+    <div class="line">
+      <h1 class="grow" id="title"></h1>
+      <button aria-label="关闭" onclick="sheet.close()">✕</button>
+    </div>
+    <article id="content"></article>
+  </dialog>
+  <script>
+    const icon =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h2M7 17.5h2"/></svg>';
+    const row = (name, online = true) =>
+      `<div class="line">${icon}<span>${name}</span><span class="dot ${online ? "" : "off"}">${online ? "在线" : "离线"}</span><button aria-label="管理 ${name}" onclick="target='${name}';show(7)">•••</button></div>`;
+    let role = "服务器",
+      target = "hk-web",
+      empty = false,
+      added = false,
+      home = false,
+      timer;
+    function paint() {
+      list.innerHTML = `<h2>专属电脑 ${home ? "" : `<button onclick="role='专属电脑';show(2)">＋ 添加专属电脑</button>`}</h2>${home ? row("studio") : ""}<h2>受管服务器<button onclick="role='服务器';show(2)">＋ 添加服务器</button></h2>${empty ? "" : row("hk-web") + row("osaka-backup", false)}${added ? row("tokyo-vps") : ""}`;
+    }
+    function show(i) {
+      clearTimeout(timer);
+      demo.selectedIndex = i;
+      if (i < 2) {
+        sheet.close();
+        empty = !!i;
+        home = added = false;
+        paint();
+        return;
+      }
+      if (!sheet.open) sheet.showModal();
+      title.textContent = i >= 7 ? target : "添加" + role;
+      let s =
+        i < 4
+          ? `<div class="tabs"><button class="${i === 2 ? "on" : ""}" onclick="show(2)">安装命令</button><button class="${i === 3 ? "on" : ""}" onclick="show(3)">SSH 安装</button></div>`
+          : "";
+      if (i === 2)
+        s += `<code>curl -fsSL https://demo.invalid/api/machine/install-linux.sh | bash -s -- --code '示例'</code><details><summary>高级选项</summary><div class="line">运行身份<select><option>独立账号</option><option>当前账号</option><option>root</option></select></div></details><footer><span class="dot wait grow">等待连接　09:58</span><button class="primary" onclick="show(4)">模拟复制</button></footer>`;
+      if (i === 3)
+        s += `<input class="example" readonly value="root@203.0.113.7:22" aria-label="示例地址"><p>主机指纹　SHA256:示例</p><small>演示不接收真实凭据</small><footer><button class="primary" onclick="show(4)">模拟确认并安装</button></footer>`;
+      if (i === 4) {
+        s += `<p class="dot">检查环境</p><p class="dot">下载程序</p><p class="dot wait">校验签名</p><footer><button onclick="show(5)">模拟失败</button><button onclick="show(6)">模拟上线</button></footer>`;
+        timer = setTimeout(() => show(6), 4500);
+      }
+      if (i === 5)
+        s += `<p class="dot bad">安装包签名校验失败</p><footer><button class="primary" onclick="show(2)">重新获取命令</button></footer>`;
+      if (i === 6)
+        s +=
+          row(role === "服务器" ? "tokyo-vps" : "studio") +
+          `<footer><button class="primary" onclick="if(role==='服务器')added=true;else home=true;paint();sheet.close()">完成</button></footer>`;
+      if (i === 7)
+        s += `<div class="line"><span>高危操作确认</span><input type="checkbox" checked aria-label="高危操作确认"></div><div class="line"><span>浏览器画面</span><button onclick="show(8)">查看</button></div><div class="line"><span>远程桌面</span>未安装</div><footer><button onclick="show(10)">维护</button><button onclick="sheet.close()">关闭</button></footer>`;
+      if (i === 8 || i === 9)
+        s += `<div class="line"><span>浏览器</span><span class="dot">${i === 8 ? "观察中" : "已接管"}</span></div><code style="padding:48px 12px;text-align:center">example.org<br>浏览器画面示意</code><footer><button onclick="sheet.close()">关闭画面</button><button class="primary" onclick="show(${i === 8 ? 9 : 8})">${i === 8 ? "接管" : "交还控制权"}</button></footer>`;
+      if (i === 10)
+        s += `<div class="line"><span>自动更新</span><input aria-label="自动更新" type="checkbox" checked></div><footer><button onclick="show(11)">卸载</button><button onclick="show(7)">返回</button></footer>`;
+      if (i === 11)
+        s += `<p>卸载此设备上的拾光服务并解绑？工作区将保留。</p><footer><button onclick="show(10)">取消</button><button class="primary" onclick="sheet.close()">模拟卸载</button></footer>`;
+      content.innerHTML = s;
+    }
+    demo.onchange = () => show(demo.selectedIndex);
+    sheet.onclose = () => {
+      clearTimeout(timer);
+      demo.selectedIndex = empty ? 1 : 0;
+    };
+    paint();
+  </script>
+</html>

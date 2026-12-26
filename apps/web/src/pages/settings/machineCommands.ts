@@ -1,4 +1,16 @@
 export type DeviceOs = "linux" | "macos" | "windows";
+export type InstallUser = "dedicated" | "current" | "root";
+export const linuxInstaller = "/api/machine/install-linux.sh";
+
+interface InstallOptions {
+  origin: string;
+  pairingCode: string;
+  installShPath?: string;
+  user?: InstallUser;
+  browser?: boolean;
+  desktop?: boolean;
+  replace?: boolean;
+}
 
 const SSH_TARGET_RE =
   /^(?:([A-Za-z0-9_][A-Za-z0-9._-]{0,63})@)?(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9][A-Za-z0-9.-]{0,252})(?::(\d{1,5}))?$/;
@@ -54,8 +66,12 @@ function escapePowerShellSingleQuote(value: string): string {
 }
 
 function normalizeInstallUrl(origin: string, path: string): string {
-  const safePath = path.startsWith("/") ? path : `/${path}`;
-  const full = `${origin.replace(/\/+$/, "")}${safePath}`;
+  const site = new URL(origin);
+  const loopback = /^(?:localhost|127(?:\.\d+){3}|\[::1\])$/.test(site.hostname);
+  if (site.protocol !== "https:" && !(loopback && site.protocol === "http:")) {
+    throw new Error("请通过 HTTPS 获取安装命令");
+  }
+  const full = `${site.origin}${path}`;
   if (DANGEROUS_ORIGIN_RE.test(full)) {
     throw new Error("当前站点地址包含不支持的字符");
   }
@@ -68,36 +84,42 @@ export function buildInstallCommand({
   pairingCode,
   installShPath = "/api/machine/install.sh",
   installPs1Path = "/api/machine/install.ps1",
-}: {
-  origin: string;
-  os: DeviceOs;
-  pairingCode: string;
-  installShPath?: string;
-  installPs1Path?: string;
-}): string {
+  user = "dedicated",
+  browser = false,
+  desktop = false,
+  replace = false,
+}: InstallOptions & { os: DeviceOs; installPs1Path?: string }): string {
   if (os === "windows") {
+    if (installPs1Path !== "/api/machine/install.ps1") throw new Error("不支持的安装脚本");
     const url = normalizeInstallUrl(origin, installPs1Path);
     return `& ([scriptblock]::Create((irm ${url}))) -Code ${escapePowerShellSingleQuote(pairingCode)}`;
   }
+  if (installShPath !== linuxInstaller && installShPath !== "/api/machine/install.sh") {
+    throw new Error("不支持的安装脚本");
+  }
   const url = normalizeInstallUrl(origin, installShPath);
-  return `curl -fsSL ${url} | bash -s -- --code ${escapePosixSingleQuote(pairingCode)}`;
+  let args = `--code ${escapePosixSingleQuote(pairingCode)}`;
+  if (installShPath === linuxInstaller) {
+    args += ` --user ${user}`;
+    if (user === "root") args += " --confirm-root";
+    else if (os === "linux") {
+      if (browser) args += " --browser";
+      if (desktop) args += " --desktop";
+    }
+  }
+  if (replace && os === "linux") args += " --replace";
+  // Only feed Bash a complete download. Keep the script variable local to this command.
+  return `(script=$(curl -fsSL ${url}) && printf '%s\\n' "$script" | bash -s -- ${args})`;
 }
 
 export function buildSshPushCommand({
   target,
-  origin,
-  pairingCode,
-  installShPath = "/api/machine/install.sh",
-}: {
-  target: string;
-  origin: string;
-  pairingCode: string;
-  installShPath?: string;
-}): { ok: true; command: string } | { ok: false; error: string } {
+  ...options
+}: InstallOptions & { target: string }):
+  { ok: true; command: string } | { ok: false; error: string } {
   const parsed = validateSshTarget(target);
   if (!parsed.ok) return parsed;
-  const url = normalizeInstallUrl(origin, installShPath);
-  const remoteScript = `curl -fsSL ${url} | bash -s -- --code ${escapePosixSingleQuote(pairingCode)}`;
+  const remoteScript = buildInstallCommand({ ...options, os: "linux" });
   const portFlag = parsed.value.port !== undefined ? `-p ${parsed.value.port} ` : "";
   const escapedRemote = remoteScript.replace(/([\\"`$])/g, "\\$1");
   return {

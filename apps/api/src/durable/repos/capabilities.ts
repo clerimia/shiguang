@@ -8,7 +8,6 @@ import type {
   SkillItem,
 } from "@shiguang/shared";
 import { newId, toIso } from "@shiguang/shared";
-import { maskSecret } from "../../lib/secrets";
 import type { SqliteExecutor } from "../sqlite";
 import { getConfigRow, setConfig } from "./settings";
 
@@ -186,25 +185,16 @@ export interface MachineNodeRow {
   updated_at: number;
 }
 
-export const mapMachineNode = (
-  row: MachineNodeRow,
-  maskedOverride?: string | null,
-): MachineNode => ({
+export const mapMachineNode = (row: MachineNodeRow): MachineNode => ({
   id: row.id,
   name: row.name,
   enabled: row.enabled === 1,
-  role: row.role === "primary" ? "primary" : "companion",
+  role: row.role ?? "companion",
+  is_default: row.role === "primary" && row.enabled === 1,
   trust_mode: row.trust_mode === "autonomous" ? "autonomous" : "confirm_high_risk",
   status: row.status,
   has_token: Boolean(row.token_hash),
-  masked_token:
-    maskedOverride !== undefined
-      ? maskedOverride
-      : row.token_enc
-        ? "****"
-        : row.token_hash
-          ? maskSecret(row.token_hash)
-          : null,
+  masked_token: row.token_hash ? "****" : null,
   workspace_root: row.workspace_root,
   hostname: row.hostname,
   platform: row.platform,
@@ -216,12 +206,6 @@ export const mapMachineNode = (
   updated_at: toIso(row.updated_at)!,
 });
 
-export const getPrimaryMachineNodeRow = async (
-  db: SqliteExecutor,
-): Promise<MachineNodeRow | null> =>
-  (await db.get<MachineNodeRow>(`SELECT * FROM machine_nodes ORDER BY created_at ASC LIMIT 1`)) ??
-  null;
-
 export const getMachineNodeByTokenHash = async (
   db: SqliteExecutor,
   tokenHash: string,
@@ -230,52 +214,6 @@ export const getMachineNodeByTokenHash = async (
     `SELECT * FROM machine_nodes WHERE token_hash = ? AND enabled = 1 LIMIT 1`,
     tokenHash,
   )) ?? null;
-
-export const upsertPrimaryMachineNode = async (
-  db: SqliteExecutor,
-  input: {
-    id?: string;
-    name?: string;
-    enabled?: boolean;
-    tokenHash?: string;
-    tokenEnc?: string | null;
-    workspaceRoot?: string;
-  },
-  now: number,
-): Promise<MachineNodeRow> => {
-  const existing = await getPrimaryMachineNodeRow(db);
-  if (existing) {
-    await db.run(
-      `UPDATE machine_nodes
-          SET name = ?, enabled = ?, token_hash = ?, token_enc = ?, workspace_root = ?, updated_at = ?
-        WHERE id = ?`,
-      input.name ?? existing.name,
-      (input.enabled ?? existing.enabled === 1) ? 1 : 0,
-      input.tokenHash ?? existing.token_hash,
-      input.tokenEnc !== undefined ? input.tokenEnc : existing.token_enc,
-      input.workspaceRoot ?? existing.workspace_root,
-      now,
-      existing.id,
-    );
-    return (await getPrimaryMachineNodeRow(db))!;
-  }
-  const id = input.id ?? DEFAULT_MACHINE_NODE_ID;
-  await db.run(
-    `INSERT INTO machine_nodes
-      (id, name, enabled, token_hash, token_enc, workspace_root, status,
-       hostname, platform, node_version, uptime_sec, disk_free_mb, last_heartbeat_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'offline', NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)`,
-    id,
-    input.name ?? "My VPS",
-    (input.enabled ?? true) ? 1 : 0,
-    input.tokenHash ?? "",
-    input.tokenEnc ?? null,
-    input.workspaceRoot ?? "/opt/shiguang-machine/workspace",
-    now,
-    now,
-  );
-  return (await getPrimaryMachineNodeRow(db))!;
-};
 
 export const updateMachineTelemetry = async (
   db: SqliteExecutor,

@@ -87,7 +87,7 @@ describe("Machine pairing", () => {
     expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
       method: "POST",
       redirect: "error",
-      body: JSON.stringify({ pairing_code: PAIRING_CODE }),
+      body: JSON.stringify({ pairing_code: PAIRING_CODE, hostname: os.hostname() }),
     });
     const saved = JSON.parse(await fs.readFile(credentialsFile, "utf8")) as Record<string, string>;
     expect(saved).toEqual({

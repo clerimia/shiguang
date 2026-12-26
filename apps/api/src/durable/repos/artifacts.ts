@@ -19,6 +19,7 @@ interface ArtifactRow {
   summary: string;
   task_id: string | null;
   run_id: string | null;
+  source_machine_id: string | null;
   source_machine_path: string | null;
   deleted_at: number | null;
   created_at: number;
@@ -37,6 +38,7 @@ interface ArtifactRevisionRow {
   change_note: string;
   task_id: string | null;
   run_id: string | null;
+  source_machine_id: string | null;
   source_machine_path: string | null;
   created_at: number;
 }
@@ -52,6 +54,7 @@ const mapSummary = (row: ArtifactRow): ArtifactSummary => ({
   summary: row.summary,
   task_id: row.task_id,
   run_id: row.run_id,
+  source_machine_id: row.source_machine_id,
   source_machine_path: row.source_machine_path,
   created_at: toIso(row.created_at)!,
   updated_at: toIso(row.updated_at)!,
@@ -73,6 +76,7 @@ const mapRevision = (row: ArtifactRevisionRow): ArtifactRevision => ({
   change_note: row.change_note,
   task_id: row.task_id,
   run_id: row.run_id,
+  source_machine_id: row.source_machine_id,
   source_machine_path: row.source_machine_path,
   created_at: toIso(row.created_at)!,
 });
@@ -109,6 +113,7 @@ export interface PublishArtifactParams {
   changeNote?: string;
   taskId?: string | null;
   runId?: string | null;
+  sourceMachineId?: string | null;
   sourceMachinePath?: string | null;
 }
 
@@ -127,13 +132,14 @@ export const publishArtifactRecord = (
     const version = existing ? Number(existing.current_version) + 1 : 1;
     const taskId = input.taskId ?? existing?.task_id ?? null;
     const runId = input.runId ?? existing?.run_id ?? null;
-    const sourcePath = input.sourceMachinePath ?? existing?.source_machine_path ?? null;
+    const sourcePath = input.sourceMachinePath ?? null;
+    const sourceId = sourcePath ? (input.sourceMachineId ?? null) : null;
 
     if (existing) {
       await tx.run(
         `UPDATE artifacts
             SET title = ?, type = ?, mime_type = ?, language = ?, current_version = ?,
-                size_bytes = ?, summary = ?, task_id = ?, run_id = ?, source_machine_path = ?,
+                size_bytes = ?, summary = ?, task_id = ?, run_id = ?, source_machine_id = ?, source_machine_path = ?,
                 updated_at = ?
           WHERE id = ?`,
         input.title || existing.title,
@@ -145,6 +151,7 @@ export const publishArtifactRecord = (
         input.summary ?? existing.summary,
         taskId,
         runId,
+        sourceId,
         sourcePath,
         now,
         id,
@@ -153,8 +160,8 @@ export const publishArtifactRecord = (
       await tx.run(
         `INSERT INTO artifacts
           (id, title, type, mime_type, language, current_version, size_bytes, summary,
-           task_id, run_id, source_machine_path, deleted_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+           task_id, run_id, source_machine_id, source_machine_path, deleted_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
         id,
         input.title,
         input.type,
@@ -164,6 +171,7 @@ export const publishArtifactRecord = (
         input.summary ?? "",
         taskId,
         runId,
+        sourceId,
         sourcePath,
         now,
         now,
@@ -174,8 +182,8 @@ export const publishArtifactRecord = (
     await tx.run(
       `INSERT INTO artifact_revisions
         (id, artifact_id, version, mime_type, content_text, r2_key, size_bytes, sha256,
-         change_note, task_id, run_id, source_machine_path, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         change_note, task_id, run_id, source_machine_id, source_machine_path, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       revId,
       id,
       version,
@@ -187,6 +195,7 @@ export const publishArtifactRecord = (
       input.changeNote ?? (existing ? "" : "初始版本"),
       taskId,
       runId,
+      sourceId,
       sourcePath,
       now,
     );

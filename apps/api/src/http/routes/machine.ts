@@ -1,5 +1,9 @@
 import { Hono } from "hono";
-import { machinePairSchema } from "@shiguang/shared";
+import {
+  machineInstallationProgressSchema,
+  machinePairSchema,
+  machineReleaseSchema,
+} from "@shiguang/shared";
 import {
   buildInstallPs1,
   buildInstallSh,
@@ -7,7 +11,8 @@ import {
   MACHINE_BUNDLE_SHA256,
 } from "../../generated/machine-bundle";
 import { getHub } from "../../durable/user-hub";
-import { unauthorized } from "../../lib/errors";
+import { conflict, unauthorized } from "../../lib/errors";
+import { buildLinuxInstaller } from "../../services/machine-installer";
 import type { AppEnv } from "../types";
 
 export const machineRoutes = new Hono<AppEnv>();
@@ -23,6 +28,37 @@ machineRoutes.get("/api/machine/bundle.mjs", () => {
       "Cache-Control": "no-store",
     },
   });
+});
+
+machineRoutes.on("GET", ["/api/machine/install-linux.sh", "/api/machine/release"], (c) => {
+  const version = c.env.MACHINE_RELEASE_VERSION;
+  const publicKey = c.env.MACHINE_RELEASE_PUBLIC_KEY?.replaceAll("\\n", "\n");
+  c.header("Cache-Control", "no-store");
+  if (version && publicKey) {
+    try {
+      const baseUrl =
+        c.env.MACHINE_RELEASE_BASE_URL ??
+        `https://github.com/clerimia/shiguang/releases/download/machine-${version}`;
+      const release = machineReleaseSchema.parse({ version, baseUrl });
+      const script = buildLinuxInstaller({
+        origin: requestOrigin(c.req.url),
+        version,
+        baseUrl,
+        publicKey,
+      });
+      if (c.req.path === "/api/machine/release") return c.json(release);
+      return c.body(script, 200, {
+        "Content-Type": "text/x-sh; charset=utf-8",
+        "X-Content-Type-Options": "nosniff",
+      });
+    } catch {
+      // Do not reflect the configured release URL or key into the error response.
+    }
+  }
+  return c.json(
+    { error: { code: "RELEASE_UNAVAILABLE", message: "尚未配置可验证的 Linux 安装包" } },
+    503,
+  );
 });
 
 machineRoutes.get("/api/machine/install.sh", (c) => {
@@ -71,12 +107,25 @@ machineRoutes.get("/api/machine/install.ps1", (c) => {
   }
 });
 
+machineRoutes.post("/api/machine/progress", async (c) => {
+  const parsed = machineInstallationProgressSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success)
+    return c.json({ error: { code: "BAD_REQUEST", message: "安装进度无效" } }, 400);
+  const accepted = await getHub(c.env).reportMachineProgress(parsed.data);
+  if (!accepted) throw conflict("配对码或进度已失效");
+  return c.json({ ok: true });
+});
+
 machineRoutes.post("/api/machine/pair", async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = machinePairSchema.safeParse(body);
   if (!parsed.success)
     return c.json({ error: { code: "BAD_REQUEST", message: "配对码无效" } }, 400);
-  const result = await getHub(c.env).redeemMachinePairing(parsed.data.pairing_code);
+  const result = await getHub(c.env).redeemMachinePairing(
+    parsed.data.pairing_code,
+    parsed.data.hostname,
+  );
+  if (!result) throw conflict("配对码不存在、已过期或已使用");
   return c.json(result);
 });
 
@@ -91,11 +140,8 @@ machineRoutes.get("/api/machine/ws", async (c) => {
   const token = c.req.header("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
   if (!token) throw unauthorized("缺少 Machine Bearer Token");
 
-  const hub = getHub(c.env);
-  const nodeId = await hub.verifyMachineToken(token);
-  if (!nodeId) throw unauthorized("Machine Token 无效或节点已禁用");
-
-  const request = new Request(c.req.raw);
-  request.headers.set("X-Machine-Node-Id", nodeId);
-  return hub.fetch(request);
+  // Authenticate at socket acceptance, not in a separate RPC racing token revocation.
+  const response = await getHub(c.env).fetch(c.req.raw);
+  if (response.status === 401) throw unauthorized("Machine Token 无效或节点已禁用");
+  return response;
 });

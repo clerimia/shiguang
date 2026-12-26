@@ -1,7 +1,8 @@
 import type {
   Bootstrap,
   MachineNode,
-  MachinePairing,
+  MachineInstallation,
+  MachineInstallationStatus,
   MemoryFile,
   ModelConfig,
   ModelDiscoverResponse,
@@ -246,8 +247,8 @@ describe("Single-user 5-group SettingsPage", () => {
     expect(container.textContent).toContain("能力");
     expect(container.textContent).toContain("通用");
     expect(container.textContent).toContain("其它");
-    expect(container.textContent).toContain("Home");
-    expect(container.textContent).toContain("自动执行");
+    expect(container.textContent).toContain("专属电脑");
+    expect(container.textContent).not.toContain("添加专属电脑");
     expect(container.textContent).toContain("在线");
     expect(container.textContent).not.toContain("MCP 服务");
     expect(container.textContent).not.toContain("飞书个人私聊");
@@ -265,7 +266,7 @@ describe("Single-user 5-group SettingsPage", () => {
     await clickTab("应用与工具");
     await vi.waitFor(() => expect(container.textContent).toContain("MCP 服务"));
     expect(container.textContent).toContain("网页搜索");
-    expect(container.textContent).not.toContain("添加设备");
+    expect(container.textContent).not.toContain("添加服务器");
 
     await clickTab("技能");
     await vi.waitFor(() => expect(container.textContent).toContain("暂无技能"));
@@ -508,118 +509,422 @@ describe("Single-user 5-group SettingsPage", () => {
     });
   });
 
-  it("supports 2-step Device Onboarding, validates SSH target client-side, never sends SSH target, and flips to 已上线", async () => {
-    const newNodeOffline: MachineNode = {
+  describe("device onboarding", () => {
+    const machines = "/api/settings/capabilities/machines";
+    const server: MachineNode = {
       ...machineFixture,
-      id: "node_new",
-      name: "mini-pc",
-      role: "companion",
-      trust_mode: "confirm_high_risk",
-      status: "offline",
+      id: "srv",
+      name: "hk-web",
+      capabilities: ["stat"],
       is_default: false,
-      hostname: null,
-      platform: null,
-    };
-    const pairingFixture: MachinePairing = {
-      node: newNodeOffline,
-      pairing_code: "PAIR_SECRET_999",
-      expires_at: futureExpiry,
-      ws_path: "/ws/machine",
-      install_sh_path: "/api/machine/install.sh",
-      install_ps1_path: "/api/machine/install.ps1",
-    };
-
-    const calls: Array<{ url: string; method: string; body: unknown }> = [];
-    let currentOverview: SettingsOverview = overviewFixture;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn<typeof fetch>(async (input, init) => {
-        const url = String(input);
-        const method = init?.method ?? "GET";
-        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-        calls.push({ url, method, body });
-        if (url === "/api/bootstrap") return jsonResponse(bootstrapFixture);
-        if (url === "/api/settings/overview") return jsonResponse(currentOverview);
-        if (url === "/api/settings/capabilities/machines" && method === "POST") {
-          currentOverview = {
-            ...currentOverview,
-            capabilities: {
-              ...currentOverview.capabilities,
-              machines: [machineFixture, newNodeOffline],
-            },
-          };
-          return jsonResponse(pairingFixture, 201);
-        }
-        return jsonResponse({}, 404);
-      }),
-    );
-
-    await renderSettings("/settings?section=capabilities");
-    await vi.waitFor(() => expect(container.textContent).toContain("添加设备"));
-
-    const addBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((btn) =>
-      btn.textContent?.includes("添加设备"),
-    )!;
-    await act(async () => addBtn.click());
-
-    await vi.waitFor(() =>
-      expect(document.body.querySelector('input[aria-label="设备名称"]')).toBeTruthy(),
-    );
-
-    const nameInput = document.body.querySelector<HTMLInputElement>(
-      'input[aria-label="设备名称"]',
-    )!;
-    const sshInput = document.body.querySelector<HTMLInputElement>('input[aria-label="SSH 目标"]')!;
-    await setInputValue(nameInput, "mini-pc");
-    await setInputValue(sshInput, "root@host; rm -rf /");
-
-    await vi.waitFor(() =>
-      expect(document.body.textContent).toContain("格式应为 user@host 或 host"),
-    );
-    const nextBtn = [...document.body.querySelectorAll<HTMLButtonElement>("button")].find(
-      (btn) => btn.textContent?.trim() === "下一步",
-    )!;
-    expect(nextBtn.disabled).toBe(true);
-
-    await setInputValue(sshInput, "root@1.2.3.4");
-    await vi.waitFor(() => expect(nextBtn.disabled).toBe(false));
-    await act(async () => nextBtn.click());
-
-    await vi.waitFor(() =>
-      expect(
-        calls.some((c) => c.url === "/api/settings/capabilities/machines" && c.method === "POST"),
-      ).toBe(true),
-    );
-    const postCall = calls.find(
-      (c) => c.url === "/api/settings/capabilities/machines" && c.method === "POST",
-    )!;
-    // SSH target must never be sent to the backend.
-    expect(postCall.body).toEqual({
-      name: "mini-pc",
-      role: "companion",
+      role: "server",
       trust_mode: "confirm_high_risk",
-    });
-
-    await vi.waitFor(() => expect(document.body.textContent).toContain("等待连接"));
-    expect(document.body.textContent).toContain("curl -fsSL");
-    expect(document.body.textContent).toContain("PAIR_SECRET_999");
-    expect(document.body.textContent).toContain("ssh -- 'root@1.2.3.4'");
-
-    // Simulate WebSocket machine.status_update invalidating overview with online status
-    currentOverview = {
-      ...currentOverview,
-      capabilities: {
-        ...currentOverview.capabilities,
-        machines: [
-          machineFixture,
-          { ...newNodeOffline, status: "online", hostname: "mini-pc", platform: "linux" },
-        ],
-      },
     };
-    await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: ["settings", "overview"] });
+    const companion: MachineNode = { ...server, id: "laptop", name: "laptop", role: "companion" };
+    const ticket: MachineInstallation = {
+      id: "try1",
+      role: "server",
+      stage: "waiting",
+      node_id: null,
+      error: null,
+      expires_at: futureExpiry,
+      pairing_code: "PAIR_SECRET_999",
+      install_sh_path: "/api/machine/install-linux.sh",
+    };
+    const advance = async (ms = 25) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    const click = async (label: string) => {
+      const button = [...document.body.querySelectorAll<HTMLElement>('button,[role="radio"]')].find(
+        (el) => el.getAttribute("aria-label") === label || el.textContent?.trim() === label,
+      );
+      expect(button, label).toBeTruthy();
+      await act(async () => button!.click());
+      await advance();
+    };
+    async function openDevices(nodes: MachineNode[], installation = ticket) {
+      const calls: Array<{ url: string; method: string; body: unknown }> = [];
+      const state = {
+        installation,
+        status: {
+          id: installation.id,
+          role: installation.role,
+          stage: installation.stage,
+          node_id: null,
+          error: null,
+          expires_at: installation.expires_at,
+        } as MachineInstallationStatus,
+        pass: false,
+        pollError: false,
+      };
+      vi.stubGlobal(
+        "fetch",
+        vi.fn<typeof fetch>(async (input, init) => {
+          const url = String(input);
+          const method = init?.method ?? "GET";
+          const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+          calls.push({ url, method, body });
+          if (url === "/api/bootstrap") return jsonResponse(bootstrapFixture);
+          if (url === "/api/settings/overview")
+            return jsonResponse({
+              ...overviewFixture,
+              capabilities: {
+                ...overviewFixture.capabilities,
+                machine: nodes.find((node) => node.role === "primary") ?? null,
+                machines: nodes,
+              },
+            });
+          if (url === `${machines}/installations` && method === "POST")
+            return jsonResponse(state.installation, 201);
+          if (url === `${machines}/installations/${state.installation.id}` && method === "GET")
+            return state.pollError ? jsonResponse({}, 503) : jsonResponse(state.status);
+          if (url === "/api/settings/capabilities/test")
+            return jsonResponse({ ok: state.pass, latency_ms: 3 });
+          if (url === `${machines}/srv/maintenance` && method === "POST") {
+            const node = nodes.find((item) => item.id === "srv");
+            if (node && ["enable_updates", "disable_updates"].includes(body.action)) {
+              node.auto_update = body.action === "enable_updates";
+            }
+            return jsonResponse({ accepted: true }, 202);
+          }
+          if (url === `${machines}/srv/browser` && method === "POST")
+            return jsonResponse({
+              text: body.action === "snapshot" ? "heading [ref=abc] <script>" : "ok",
+            });
+          if (url === `${machines}/srv/pairing`)
+            return jsonResponse({
+              node: nodes.find((node) => node.id === "srv"),
+              pairing_code: "REPAIR",
+              install_ps1_path: "/api/machine/install.ps1",
+              install_sh_path: state.installation.install_sh_path,
+              expires_at: futureExpiry,
+            });
+          if (url === `${machines}/srv` && method === "PATCH")
+            return jsonResponse({ ...server, ...body });
+          if (url === `${machines}/srv` && method === "DELETE") return jsonResponse({ ok: true });
+          return jsonResponse({}, 404);
+        }),
+      );
+      await renderSettings("/settings?section=capabilities");
+      await vi.waitFor(() => expect(container.textContent).toContain("添加服务器"));
+      vi.useFakeTimers();
+      return {
+        state,
+        calls,
+        polls: () => calls.filter((c) => c.url.includes("/installations/")),
+        tests: () => calls.filter((c) => c.url.endsWith("/test")),
+      };
+    }
+    afterEach(() => {
+      vi.useRealTimers();
     });
 
-    await vi.waitFor(() => expect(document.body.textContent).toContain("已上线"));
+    it("creates by purpose, keeps SSH local and verifies the paired target before reporting success", async () => {
+      const { state, calls, polls, tests } = await openDevices([machineFixture]);
+      expect(container.textContent).not.toContain("我的设备");
+      await click("添加服务器");
+      expect(calls.filter((call) => call.method === "POST")).toEqual([
+        { url: `${machines}/installations`, method: "POST", body: { role: "server" } },
+      ]);
+      expect(document.body.querySelector('input:not([aria-hidden="true"])')).toBeNull();
+      expect(document.body.textContent).toContain("--user dedicated");
+      expect(document.body.textContent).not.toContain("--replace");
+      await click("本机 SSH 命令");
+      const ssh = document.body.querySelector<HTMLInputElement>('input[aria-label="SSH 目标"]')!;
+      await setInputValue(ssh, "user@host;id");
+      expect(ssh.getAttribute("aria-invalid")).toBe("true");
+      await setInputValue(ssh, "ops@host:222");
+      expect(document.body.textContent).toContain("ssh -p 222 -- 'ops@host'");
+      expect(document.body.querySelector('input[type="password"]')).toBeNull();
+      state.status.stage = "verifying";
+      await advance(2100);
+      expect(document.body.textContent).toContain("校验签名");
+      expect(document.body.textContent).not.toContain(ticket.pairing_code);
+      state.status = { ...state.status, stage: "paired", node_id: server.id };
+      await advance(2100);
+      expect(document.body.textContent).toContain("已配对");
+      expect(tests()).toHaveLength(0);
+      state.status.stage = "online";
+      await advance(2100);
+      await advance();
+      expect(tests().map((call) => call.body)).toEqual([{ capability: "machine", node_id: "srv" }]);
+      expect(document.body.textContent).not.toContain("已上线");
+      const count = polls().length;
+      state.pass = true;
+      await click("重新测试");
+      await advance(5000);
+      expect(polls()).toHaveLength(count);
+      expect(tests()).toHaveLength(2);
+      expect(document.body.textContent).toContain("已上线");
+      expect(JSON.stringify(calls)).not.toMatch(/ops@host|PAIR_SECRET/);
+    });
+
+    it("requires explicit root confirmation and stops polling on close", async () => {
+      const { calls, polls } = await openDevices([], { ...ticket, role: "primary" });
+      await click("添加专属电脑");
+      expect(calls.find((c) => c.method === "POST")?.body).toEqual({ role: "primary" });
+      await click("高级选项");
+      expect(document.body.textContent).not.toMatch(/--browser|--desktop/);
+      await click("浏览器 · 需 Chromium");
+      await click("远程桌面 · 需 Xvfb");
+      await click("当前账号");
+      expect(document.body.textContent).toContain("--user current --browser --desktop");
+      await click("root");
+      expect(document.body.textContent).not.toContain("--confirm-root");
+      await click("确认使用 root");
+      expect(document.body.textContent).toContain("--user root --confirm-root");
+      expect(document.body.textContent).not.toMatch(/--browser|--desktop|Chromium|Xvfb/);
+      await click("独立账号");
+      expect(document.body.textContent).not.toMatch(/--browser|--desktop/);
+      await click("关闭");
+      const count = polls().length;
+      await advance(5100);
+      expect(polls()).toHaveLength(count);
+      expect(document.body.textContent).not.toContain(ticket.pairing_code);
+    });
+
+    it("shows Node requirements, retries polling in place and replaces failed or expired commands", async () => {
+      const { calls, polls, state } = await openDevices([], {
+        ...ticket,
+        install_sh_path: "/api/machine/install.sh",
+      });
+      state.pollError = true;
+      await click("添加服务器");
+      await advance();
+      expect(document.body.textContent).toContain("无法获取安装状态");
+      state.pollError = false;
+      await click("重试");
+      expect(document.body.textContent).toContain("需 Node.js ≥ 22 · 非 root 账号");
+      expect(document.body.textContent).toContain("/api/machine/install.sh");
+      expect(document.body.textContent).not.toMatch(/--user|高级选项/);
+      expect(calls.filter((c) => c.method === "POST")).toHaveLength(1);
+      state.status = { ...state.status, stage: "failed", error: "安装包签名校验失败" };
+      await advance(2100);
+      expect(document.body.textContent).toContain("安装包签名校验失败");
+      const count = polls().length;
+      await advance(5100);
+      expect(polls()).toHaveLength(count);
+      state.installation = {
+        ...ticket,
+        id: "try2",
+        pairing_code: "NEW_CODE",
+        expires_at: new Date(Date.now() + 1500).toISOString(),
+      };
+      state.status = {
+        ...state.status,
+        id: "try2",
+        stage: "waiting",
+        expires_at: state.installation.expires_at,
+      };
+      await click("重新获取命令");
+      expect(document.body.textContent).toContain("NEW_CODE");
+      await advance(2300);
+      expect(document.body.textContent).toContain("配对码已过期");
+      expect(document.body.textContent).not.toContain("NEW_CODE");
+    });
+
+    it("resumes the same paired session after a startup timeout, even after code expiry", async () => {
+      const { state, calls, polls } = await openDevices([], {
+        ...ticket,
+        expires_at: new Date(Date.now() + 5000).toISOString(),
+      });
+      state.status = { ...state.status, stage: "paired", node_id: server.id };
+      await click("添加服务器");
+      await advance();
+      await advance(61_000);
+      expect(document.body.textContent).toContain("请检查主机上的服务");
+      const count = polls().length;
+      await advance(5000);
+      expect(polls()).toHaveLength(count);
+      state.pass = true;
+      state.status.stage = "online";
+      await click("重试");
+      await advance();
+      await advance();
+      expect(document.body.textContent).toContain("已上线");
+      expect(calls.filter((c) => c.url === `${machines}/installations`)).toHaveLength(1);
+    });
+
+    it.each([
+      ["禁用", "PATCH", { enabled: false }],
+      ["解绑", "DELETE", undefined],
+    ] as const)("confirms %s on the selected server only", async (label, method, body) => {
+      const { calls, tests } = await openDevices([machineFixture, server]);
+      await click("管理 hk-web");
+      await click("测试连接");
+      expect(tests()[0]?.body).toEqual({ capability: "machine", node_id: "srv" });
+      await click("高级选项");
+      await click(label);
+      expect(calls.some((call) => call.method === method)).toBe(false);
+      await click(label);
+      expect(calls.find((call) => call.method === method)).toEqual({
+        url: `${machines}/srv`,
+        method,
+        body,
+      });
+    });
+
+    it.each([
+      { status: "offline" },
+      { status: "connecting" },
+      { status: "error" },
+      { enabled: false },
+      { capabilities: [] },
+    ] satisfies Partial<MachineNode>[])("hides unavailable actions for %o", async (override) => {
+      const node: MachineNode = {
+        ...server,
+        capabilities: ["maintenance", "browser", "browser.view", "desktop.open", "view.release"],
+        ...override,
+      };
+      await openDevices([node]);
+      await click("管理 hk-web");
+      await click("高级选项");
+      expect(document.body.textContent).not.toMatch(
+        /浏览器|远程桌面|交还控制权|自动更新|立即更新|卸载|未安装|测试连接/,
+      );
+    });
+
+    it("supports browser actions without a view and scopes the snapshot to its space", async () => {
+      const { calls } = await openDevices([{ ...server, capabilities: ["browser"] }]);
+      await click("管理 hk-web");
+      expect(document.body.textContent).not.toMatch(/浏览器画面|远程桌面|接管|交还控制权/);
+      await click("浏览器操作");
+      await click("开启浏览器");
+      const input = document.querySelector<HTMLInputElement>('input[aria-label="网页地址"]')!;
+      await setInputValue(input, "javascript:alert(1)");
+      await click("导航");
+      await setInputValue(input, "https://example.org/");
+      await click("导航");
+      await click("查看快照");
+      expect(document.body.querySelector("pre")?.textContent).toBe("heading [ref=abc] <script>");
+      await click("临时");
+      expect(document.body.textContent).not.toContain("ref=abc");
+      await click("浏览器操作");
+      await click("查看快照");
+      expect(calls.filter((c) => c.url === `${machines}/srv/browser`).map((c) => c.body)).toEqual([
+        { action: "open", spaceId: 1 },
+        { action: "navigate", spaceId: 1, url: "https://example.org/" },
+        { action: "snapshot", spaceId: 1 },
+        { action: "snapshot", spaceId: 2 },
+      ]);
+    });
+
+    it("refreshes reported updates and requires a separate, device-specific uninstall confirmation", async () => {
+      const { calls } = await openDevices([
+        machineFixture,
+        { ...server, capabilities: ["maintenance"], auto_update: false },
+      ]);
+      const requests = () =>
+        calls.filter((c) => c.url === `${machines}/srv/maintenance`).map((c) => c.body);
+      await click("管理 hk-web");
+      expect(document.body.textContent).not.toMatch(/自动更新|立即更新|卸载|解绑/);
+      await click("高级选项");
+      await click("自动更新");
+      await advance();
+      expect(document.querySelector('[aria-label="自动更新"]')?.getAttribute("aria-checked")).toBe(
+        "true",
+      );
+      await click("自动更新");
+      await click("立即更新");
+      expect(requests()).toEqual([
+        { action: "enable_updates" },
+        { action: "disable_updates" },
+        { action: "update" },
+      ]);
+      await click("卸载");
+      expect(document.body.textContent).toContain("卸载「hk-web」上的拾光服务并解绑？");
+      expect(document.body.textContent).toContain("工作区将保留");
+      await click("取消");
+      await click("卸载");
+      expect(requests()).toHaveLength(3);
+      await click("确认卸载");
+      expect(requests()[3]).toEqual({ action: "uninstall", confirm: "srv" });
+      expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+      expect(document.body.textContent).toContain("卸载请求已受理");
+      expect(document.body.textContent).not.toMatch(/卸载成功|已卸载/);
+    });
+
+    it("keeps Companion separate and only switches Home after confirmation", async () => {
+      const { calls } = await openDevices([machineFixture, server, companion]);
+      expect(container.textContent).toContain("我的设备");
+      await click("管理 laptop");
+      await click("高级选项");
+      expect(document.body.textContent).not.toMatch(/设为专属电脑|转为受管服务器/);
+      await click("关闭");
+      await click("管理 hk-web");
+      await click("高级选项");
+      expect(document.body.textContent).not.toContain("设为默认");
+      await click("设为专属电脑");
+      expect(document.body.textContent).toContain("「amiri」将转为受管服务器");
+      expect(calls.some((call) => call.method === "PATCH")).toBe(false);
+      await click("设为专属电脑");
+      expect(calls.find((call) => call.method === "PATCH")).toEqual({
+        url: `${machines}/srv`,
+        method: "PATCH",
+        body: { role: "primary" },
+      });
+    });
+
+    it("renames the selected device without exposing unavailable features", async () => {
+      const { calls } = await openDevices([machineFixture, server]);
+      await click("管理 hk-web");
+      expect(document.body.textContent).not.toMatch(/浏览器画面|远程桌面|未开放/);
+      await click("重命名");
+      const name = document.body.querySelector<HTMLInputElement>('input[aria-label="设备名称"]')!;
+      expect(name.value).toBe(server.name);
+      await setInputValue(name, "  ");
+      await click("保存");
+      expect(calls.some((call) => call.method === "PATCH")).toBe(false);
+      await setInputValue(name, "  backup  ");
+      await click("保存");
+      expect(calls.find((call) => call.method === "PATCH")).toEqual({
+        url: `${machines}/srv`,
+        method: "PATCH",
+        body: { name: "backup" },
+      });
+    });
+
+    it.each([
+      ["darwin", "/api/machine/install.sh"],
+      ["win32", "/api/machine/install.ps1"],
+    ])(
+      "keeps the legacy installer for %s re-pairing on a Go-enabled deployment",
+      async (platform, script) => {
+        await openDevices([{ ...server, role: "companion", platform }]);
+        await click("管理 hk-web");
+        await click("高级选项");
+        await click("重新配对");
+        await click("重新配对");
+        expect(document.body.textContent).toContain(script);
+        expect(document.body.textContent).toContain("需 Node.js ≥ 22");
+        expect(document.body.textContent).not.toMatch(
+          /install-linux|--user|--replace|高级选项|非 root 账号/,
+        );
+        if (platform === "darwin") {
+          await click("本机 SSH 命令");
+          await setInputValue(
+            document.body.querySelector<HTMLInputElement>('input[aria-label="SSH 目标"]')!,
+            "user@host",
+          );
+          expect(document.body.textContent).toContain(script);
+        } else {
+          expect(document.body.textContent).not.toContain("本机 SSH 命令");
+        }
+      },
+    );
+
+    it("uses explicit replacement only for confirmed Go re-pairing and ignores the old connection", async () => {
+      const { calls, polls } = await openDevices([server]);
+      await click("管理 hk-web");
+      await click("高级选项");
+      await click("重新配对");
+      expect(calls.some((call) => call.method === "POST")).toBe(false);
+      await click("重新配对");
+      expect(calls.find((call) => call.method === "POST")?.url).toBe(`${machines}/srv/pairing`);
+      expect(document.body.textContent).toContain("--user dedicated --replace");
+      expect(document.body.textContent).not.toContain("已上线");
+      expect(polls()).toHaveLength(0);
+    });
   });
 });

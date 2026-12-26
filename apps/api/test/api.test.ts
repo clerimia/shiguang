@@ -7,6 +7,7 @@ import {
   chatHistoryResponseSchema,
   companionDiarySchema,
   inspectorOverviewSchema,
+  machineInstallationSchema,
   machineTokenRotateResponseSchema,
   memoryTreeSchema,
   settingsOverviewSchema,
@@ -551,7 +552,15 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
   it("manages 4-group Settings, MCP CRUD, Skills toggle, Machine token rotation, and high-risk Approval gate", async () => {
     const cookie = await login();
 
-    // Rotate machine token
+    // The legacy token endpoint only rotates an existing Home.
+    const installation = await api(cookie, "/api/settings/capabilities/machines/installations", {
+      method: "POST",
+      body: { role: "primary" },
+    });
+    const { pairing_code } = machineInstallationSchema.parse(await installation.json());
+    expect(
+      (await api("", "/api/machine/pair", { method: "POST", body: { pairing_code } })).status,
+    ).toBe(200);
     const rotRes = await api(cookie, "/api/settings/capabilities/machine/rotate-token", {
       method: "POST",
     });

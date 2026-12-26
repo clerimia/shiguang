@@ -24,7 +24,6 @@ import {
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import {
-  machineWsFrameSchema,
   newId,
   notificationFor,
   toIso,
@@ -61,11 +60,16 @@ import {
   type GeneralSettings,
   type InspectorOverview,
   type InspectorRuntimeTask,
+  machineViewSchema,
+  type MachineMaintenance,
+  type MachineInstallation,
+  type MachineInstallationCreate,
+  type MachineInstallationStatus,
+  type MachineInstallationProgress,
   type MachineNode,
   type MachineNodeUpdateRequest,
   type MachinePairing,
   type MachinePatch,
-  type MachineRegisterRequest,
   type MachineRpcMethod,
   type MachineRpcParamsMap,
   type MachineRpcResultMap,
@@ -144,7 +148,7 @@ import { MACHINE_BUNDLE_SHA256 } from "../generated/machine-bundle";
 import type { Env } from "../env";
 import { isValidCron, nextRunAt } from "../lib/cron";
 import { ApiError, badRequest, conflict, notFound } from "../lib/errors";
-import { decryptSecret, encryptSecret, maskSecret, sha256Hex } from "../lib/secrets";
+import { decryptSecret, encryptSecret, sha256Hex } from "../lib/secrets";
 import { OWNER_HUB_ID, type SessionPayload } from "../lib/session";
 import { safeMemoryPath, truncate } from "../lib/text";
 import { localDateKey, localDayRange } from "../lib/time";
@@ -200,16 +204,12 @@ import {
   deleteMcpServerRow,
   getMachineNodeByTokenHash,
   getMcpServerRow,
-  getPrimaryMachineNodeRow,
   listMcpServerRows,
   listSkills,
-  mapMachineNode,
   mapMcpServer,
   recordMcpServerStatus,
   setSkillEnabled,
-  updateMachineTelemetry,
   updateMcpServerRow,
-  upsertPrimaryMachineNode,
 } from "./repos/capabilities";
 import {
   claimInboundChannelEvent,
@@ -225,14 +225,17 @@ import {
   upsertBriefing,
   upsertDiary,
 } from "./repos/daily";
+import { MachineRuntime, type MachineAttachment } from "./machine-runtime";
 import { confirmDreamingBatch, readDreamingBatch } from "./repos/dreaming";
 import {
   bootstrapMachines,
+  createInstallation,
+  installationStatus,
   issuePairing,
-  listMachines,
   patchMachine,
   redeemPairing,
   removeMachine,
+  reportProgress,
   rotateToken as rotateMachineTokenForNode,
 } from "./repos/machines";
 import {
@@ -431,29 +434,12 @@ const scheduledInput = (prompt: string, planned: number | null, now: number) =>
 const normalizeOutboxChannel = (channel: string, sourceChannel: Channel): string =>
   channel === "chat" ? `chat:${sourceChannel}` : channel;
 
-interface PendingRpc {
-  nodeId: string;
-  epoch: string;
-  method: MachineRpcMethod;
-  resolve: (value: unknown) => void;
-  reject: (reason: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
-}
-
-interface MachineSocketAttachment {
-  kind: "machine";
-  nodeId: string;
-  epoch: string;
-  protocolVersion?: number;
-  capabilities?: MachineRpcMethod[];
-}
-
 interface WebSocketAttachment {
   kind: "web";
   session: SessionPayload;
 }
 
-type SocketAttachment = MachineSocketAttachment | WebSocketAttachment;
+type SocketAttachment = MachineAttachment | WebSocketAttachment;
 
 export class UserHub extends DurableObject<Env> {
   private db!: DurableObjectSqliteDatabase;
@@ -467,7 +453,7 @@ export class UserHub extends DurableObject<Env> {
   private alarmQueue: Promise<void> = Promise.resolve();
   private clockOffsetMs = 0;
   private readonly handledFailures = new Set<number>();
-  private readonly pendingMachineRpcs = new Map<string, PendingRpc>();
+  private machineRuntime!: MachineRuntime;
   private readonly pendingAttachments = new Map<
     string,
     { name: string; path: string; imageKey: string | null }
@@ -491,6 +477,10 @@ export class UserHub extends DurableObject<Env> {
       }
 
       this.db = new DurableObjectSqliteDatabase(this.ctx.storage);
+      this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+      this.machineRuntime = new MachineRuntime(this.ctx, this.db, this.now, (frame) =>
+        this.broadcast(frame),
+      );
       const now = this.now();
       await initializeSchema(this.db);
       await seedDatabase(this.db, now);
@@ -722,11 +712,14 @@ export class UserHub extends DurableObject<Env> {
       ...(thinkingLevel && !effort ? { thinkingLevel } : {}),
     });
     const modelRef: ModelRef = runtimeRef(profile.model_tier);
-    const machineOnline = this.getMachineSockets().length > 0;
+    const machines = kind === "task" ? await this.listMachineNodes() : [];
+    const homeId = machines.find((node) => node.role === "primary" && node.enabled)?.id ?? null;
+    const machineOnline = machines.some((node) => node.enabled && node.status === "online");
     const tools = toolsForSet(profile.tool_set, this.extension.tools ?? [], { machineOnline });
     return {
       profile,
       modelRef,
+      homeId,
       agentChange: { model: modelRef, tools, maxTurns: maxTurnsFor(profile, thinkingLevel) },
     };
   }
@@ -830,7 +823,9 @@ export class UserHub extends DurableObject<Env> {
 
   async revokeAllSessions(): Promise<number> {
     await this.ready;
-    return bumpSessionVersion(this.db, this.now());
+    const version = await bumpSessionVersion(this.db, this.now());
+    this.machineRuntime.closeAllViews();
+    return version;
   }
 
   private async needsOnboarding(db: SqliteExecutor, bot: Bot): Promise<boolean> {
@@ -1123,15 +1118,22 @@ export class UserHub extends DurableObject<Env> {
     input: PublishArtifactInput & { taskId?: string | null; runId?: string | null },
   ): Promise<{ artifact: ArtifactSummary; revision: ArtifactRevision; isNew: boolean }> {
     await this.ready;
+    const sourceId =
+      input.source_machine_path && input.content_text === undefined
+        ? (input.source_machine_id ?? (await this.getMachineNode())?.id)
+        : undefined;
+    if (input.source_machine_path && input.content_text === undefined && !sourceId)
+      throw badRequest("没有指定来源设备或专属电脑");
     return publishArtifact(
       {
         db: this.db,
         media: this.env.MEDIA,
         now: this.now(),
-        readMachine: (params) => this.callMachineRpc("read_artifact_bytes", params),
+        readMachine: (params) =>
+          this.callMachineRpc("read_artifact_bytes", params, 35_000, sourceId),
         broadcast: (frame) => this.broadcast(frame),
       },
-      input,
+      { ...input, source_machine_id: sourceId },
     );
   }
 
@@ -1762,7 +1764,7 @@ export class UserHub extends DurableObject<Env> {
     },
   ): Promise<void> {
     const now = this.now();
-    const { profile, agentChange } = await this.resolveAgentConfig(
+    const { profile, agentChange, homeId } = await this.resolveAgentConfig(
       "task",
       taskRow.source,
       taskRow.effort,
@@ -1783,6 +1785,7 @@ export class UserHub extends DurableObject<Env> {
           meta.sessionId = runRow.id;
           meta.taskId = taskRow.id;
           meta.runId = runRow.id;
+          meta.homeId = homeId;
           meta.kind = "task";
           meta.source = taskRow.source;
           meta.title = taskRow.title;
@@ -3081,80 +3084,85 @@ export class UserHub extends DurableObject<Env> {
     return ensureSoulFile(this.db, this.now());
   }
 
-  private async readMaskedMachineNode(): Promise<MachineNode | null> {
-    const row = await getPrimaryMachineNodeRow(this.db);
-    if (!row) return null;
-    let masked: string | null = row.token_enc ? "****" : null;
-    if (row.token_enc && this.env.SESSION_SECRET) {
-      try {
-        masked = maskSecret(await decryptSecret(row.token_enc, this.env.SESSION_SECRET));
-      } catch {
-        masked = "****";
-      }
-    }
-    const isConnected = this.getMachineSockets().length > 0;
-    return mapMachineNode(
-      { ...row, status: isConnected ? "online" : row.status === "online" ? "offline" : row.status },
-      masked,
-    );
-  }
-
   async listMachineNodes(): Promise<MachineNode[]> {
     await this.ready;
-    const nodes = await listMachines(this.db);
-    return nodes.map((node) => {
-      const socket = this.getMachineSockets(node.id).at(-1);
-      const attachment = socket?.deserializeAttachment() as MachineSocketAttachment | undefined;
-      return {
-        ...node,
-        status: attachment?.protocolVersion ? "online" : socket ? "connecting" : "offline",
-        ...(attachment?.protocolVersion ? { protocol_version: attachment.protocolVersion } : {}),
-        ...(attachment?.capabilities ? { capabilities: attachment.capabilities } : {}),
-      };
-    });
+    return this.machineRuntime.list();
   }
 
-  async registerMachine(input: MachineRegisterRequest): Promise<MachinePairing> {
+  private get machineInstallPath(): MachineInstallation["install_sh_path"] {
+    return this.env.MACHINE_RELEASE_VERSION?.trim() && this.env.MACHINE_RELEASE_PUBLIC_KEY?.trim()
+      ? "/api/machine/install-linux.sh"
+      : "/api/machine/install.sh";
+  }
+
+  async createMachineInstallation(input: MachineInstallationCreate): Promise<MachineInstallation> {
     await this.ready;
-    return issuePairing(this.db, input, this.now(), { bundleSha256: MACHINE_BUNDLE_SHA256 });
+    return createInstallation(this.db, input, this.now(), this.machineInstallPath);
+  }
+
+  async machineInstallationStatus(id: string): Promise<MachineInstallationStatus> {
+    await this.ready;
+    const status = await installationStatus(this.db, id, this.now());
+    if (status.node_id && this.machineRuntime.isOnline(status.node_id)) status.stage = "online";
+    return status;
+  }
+
+  async reportMachineProgress(input: MachineInstallationProgress) {
+    await this.ready;
+    return reportProgress(this.db, input, this.now());
   }
 
   async pairExistingMachine(id: string): Promise<MachinePairing> {
     await this.ready;
-    const node = (await this.listMachineNodes()).find((item) => item.id === id);
-    if (!node) throw notFound("电脑不存在");
-    return issuePairing(this.db, { id }, this.now(), { bundleSha256: MACHINE_BUNDLE_SHA256 });
+    const pairing = await issuePairing(this.db, id, this.now(), {
+      bundleSha256: MACHINE_BUNDLE_SHA256,
+      installShPath: this.machineInstallPath,
+    });
+    return { ...pairing, node: this.machineRuntime.withConnection(pairing.node) };
   }
 
-  async redeemMachinePairing(code: string) {
+  async redeemMachinePairing(code: string, hostname?: string) {
     await this.ready;
-    const result = await redeemPairing(this.db, code, this.now());
-    if (!result) throw conflict("配对码不存在、已过期或已使用");
+    const result = await redeemPairing(this.db, code, this.now(), hostname);
+    if (result) this.machineRuntime.disconnect(result.node_id);
     return result;
   }
 
   async patchMachineNode(id: string, input: MachinePatch): Promise<MachineNode> {
     await this.ready;
     await patchMachine(this.db, id, input, this.now());
+    if (input.enabled === false) this.machineRuntime.disconnect(id);
     return (await this.listMachineNodes()).find((node) => node.id === id)!;
   }
 
   async removeMachineNode(id: string): Promise<{ ok: true }> {
     await this.ready;
-    this.getMachineSockets(id).forEach((socket) => {
-      try {
-        socket.close(4003, "Machine removed");
-      } catch {
-        /* closed */
-      }
-    });
-    await removeMachine(this.db, id, this.now());
+    await removeMachine(this.db, id);
+    this.machineRuntime.disconnect(id);
     return { ok: true };
+  }
+
+  async maintainMachine(id: string, input: MachineMaintenance) {
+    await this.ready;
+    if (input.action === "uninstall" && input.confirm !== id)
+      throw badRequest("请确认卸载目标设备");
+    const node = (await this.listMachineNodes()).find((n) => n.id === id);
+    if (!node || node.role === "companion") throw badRequest("仅支持管理已接入的 Linux 主机");
+    const result = await this.callMachineRpc("maintenance", { action: input.action }, 20_000, id);
+    if (input.action === "uninstall") await this.removeMachineNode(id);
+    return result;
+  }
+
+  async releaseMachineView(id: string) {
+    await this.ready;
+    this.machineRuntime.closeViews(id);
+    return this.callMachineRpc("view.release", {}, 10_000, id);
   }
 
   async rotateMachineTokenForNode(id: string): Promise<MachineTokenRotateResponse> {
     await this.ready;
     const result = await rotateMachineTokenForNode(this.db, id, this.now());
+    this.machineRuntime.disconnect(id);
     const node = (await this.listMachineNodes()).find((item) => item.id === id);
     if (!node) throw notFound("电脑不存在");
     return { node, plain_token: result.plain_token, ws_path: result.ws_path };
@@ -3162,38 +3170,24 @@ export class UserHub extends DurableObject<Env> {
 
   async getMachineNode(): Promise<MachineNode | null> {
     const nodes = await this.listMachineNodes();
-    return nodes.find((node) => node.is_default) ?? nodes[0] ?? null;
+    return nodes.find((node) => node.role === "primary") ?? null;
+  }
+
+  private async requireHomeId() {
+    const home = await this.getMachineNode();
+    if (!home) throw notFound("未设置专属电脑");
+    return home.id;
   }
 
   async updateMachineNode(input: MachineNodeUpdateRequest): Promise<MachineNode> {
-    await this.ready;
-    const now = this.now();
-    await upsertPrimaryMachineNode(
-      this.db,
-      {
-        ...(input.name !== undefined ? { name: input.name } : {}),
-        ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
-        ...(input.workspace_root !== undefined ? { workspaceRoot: input.workspace_root } : {}),
-      },
-      now,
-    );
-    if (input.rotate_token) {
-      await this.rotateMachineToken();
-    }
-    return (await this.readMaskedMachineNode())!;
+    const id = await this.requireHomeId();
+    const node = await this.patchMachineNode(id, input);
+    if (input.rotate_token) return (await this.rotateMachineTokenForNode(id)).node;
+    return node;
   }
 
   async rotateMachineToken(): Promise<MachineTokenRotateResponse> {
-    await this.ready;
-    const plainBytes = crypto.getRandomValues(new Uint8Array(32));
-    const plainToken = `sgm_${[...plainBytes].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
-    const tokenHash = await sha256Hex(plainToken);
-    const tokenEnc = this.env.SESSION_SECRET
-      ? await encryptSecret(plainToken, this.env.SESSION_SECRET)
-      : null;
-    await upsertPrimaryMachineNode(this.db, { tokenHash, tokenEnc, enabled: true }, this.now());
-    const node = (await this.readMaskedMachineNode())!;
-    return { node, plain_token: plainToken, ws_path: "/api/machine/ws" };
+    return this.rotateMachineTokenForNode(await this.requireHomeId());
   }
 
   async verifyMachineToken(token: string): Promise<string | null> {
@@ -3207,14 +3201,15 @@ export class UserHub extends DurableObject<Env> {
 
   async getCapabilitiesConfig(): Promise<CapabilitiesConfig> {
     await this.ready;
-    const [search, feishu, mcpServers, skills, machine] = await Promise.all([
+    const [search, feishu, mcpServers, skills, machines] = await Promise.all([
       this.getSearchCapability(),
       this.getFeishuConfig(),
       this.listMcpServers(),
       this.listSkillItems(),
-      this.getMachineNode(),
+      this.listMachineNodes(),
     ]);
-    return { search, feishu, mcp_servers: mcpServers, skills, machine };
+    const machine = machines.find((node) => node.role === "primary") ?? null;
+    return { search, feishu, mcp_servers: mcpServers, skills, machine, machines };
   }
 
   async testCapability(input: CapabilityTestRequest): Promise<ConnectionTestResponse> {
@@ -3262,8 +3257,10 @@ export class UserHub extends DurableObject<Env> {
       });
     }
     return timed(async () => {
-      const res = await this.callMachineRpc("stat", { path: "." }, 10_000);
-      return { detail: res.exists ? `VPS 在线，工作区可访问` : "VPS 在线，工作区目录待创建" };
+      const res = await this.callMachineRpc("stat", { path: "." }, 10_000, input.node_id);
+      return res.exists && res.kind === "dir"
+        ? { detail: "工作区可访问" }
+        : { error: "工作区目录不可访问" };
     });
   }
 
@@ -3453,10 +3450,6 @@ export class UserHub extends DurableObject<Env> {
   /* WebSockets (Web UI + VPS Machine Bridge over DO Hibernation)      */
   /* ---------------------------------------------------------------- */
 
-  private getMachineSockets(nodeId?: string): WebSocket[] {
-    return this.ctx.getWebSockets(nodeId ? `machine:${nodeId}` : "machine");
-  }
-
   private getWebSockets(): WebSocket[] {
     return this.ctx.getWebSockets("web");
   }
@@ -3468,37 +3461,8 @@ export class UserHub extends DurableObject<Env> {
     nodeId?: string,
   ): Promise<MachineRpcResultMap[M]> {
     await this.ready;
-    const sockets = this.getMachineSockets(nodeId);
-    const socket = sockets.at(-1);
-    if (!socket) {
-      throw new ApiError(503, "MACHINE_OFFLINE", nodeId ? "指定电脑当前未连接" : "没有在线电脑");
-    }
-    const attachment = socket.deserializeAttachment() as MachineSocketAttachment;
-    if (attachment.capabilities && !attachment.capabilities.includes(method)) {
-      throw badRequest(`电脑不支持 ${method}`);
-    }
-    const id = newId("rpc");
-    return new Promise<MachineRpcResultMap[M]>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingMachineRpcs.delete(id);
-        reject(new ApiError(504, "MACHINE_TIMEOUT", `电脑调用 ${method} 超时，操作结果未知`));
-      }, timeoutMs);
-      this.pendingMachineRpcs.set(id, {
-        nodeId: attachment.nodeId,
-        epoch: attachment.epoch,
-        method,
-        resolve: (value) => resolve(value as MachineRpcResultMap[M]),
-        reject,
-        timer,
-      });
-      try {
-        socket.send(JSON.stringify({ type: "rpc_request", id, method, params }));
-      } catch (err) {
-        clearTimeout(timer);
-        this.pendingMachineRpcs.delete(id);
-        reject(err instanceof Error ? err : new Error("电脑 WebSocket 发送失败"));
-      }
-    });
+    const target = await this.machineRuntime.select(method, nodeId);
+    return this.machineRuntime.call(target, method, params, timeoutMs);
   }
 
   override async fetch(request: Request): Promise<Response> {
@@ -3508,37 +3472,10 @@ export class UserHub extends DurableObject<Env> {
     }
     const url = new URL(request.url);
     if (url.pathname === "/api/machine/ws") {
-      const nodeId = request.headers.get("X-Machine-Node-Id");
+      const token = request.headers.get("Authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
+      const nodeId = token && (await this.verifyMachineToken(token));
       if (!nodeId) return new Response(null, { status: 401 });
-      for (const old of this.getMachineSockets(nodeId)) {
-        try {
-          old.close(1000, "Replaced by new connection");
-        } catch {
-          /* stale socket */
-        }
-      }
-      const pair = new WebSocketPair();
-      const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
-      const epoch = newId("epoch");
-      this.ctx.acceptWebSocket(server, ["machine", `machine:${nodeId}`]);
-      server.serializeAttachment({
-        kind: "machine",
-        nodeId,
-        epoch,
-      } satisfies MachineSocketAttachment);
-      await updateMachineTelemetry(
-        this.db,
-        nodeId,
-        { status: "online", lastHeartbeatAt: this.now() },
-        this.now(),
-      );
-      await this.broadcast({
-        type: "machine.status_update",
-        node_id: nodeId,
-        status: "online",
-        last_heartbeat_at: toIso(this.now()),
-      });
-      return new Response(null, { status: 101, webSocket: client });
+      return this.machineRuntime.connect(nodeId, url.searchParams.get("viewId"));
     }
 
     const session = JSON.parse(
@@ -3547,6 +3484,17 @@ export class UserHub extends DurableObject<Env> {
     if (!session || session.sub !== OWNER_HUB_ID) {
       return new Response(null, { status: 401 });
     }
+    const viewPath = /^\/api\/settings\/capabilities\/machines\/([a-zA-Z0-9_-]+)\/view$/.exec(
+      url.pathname,
+    );
+    if (viewPath) {
+      if (session.exp <= Date.now() || session.ver !== (await getSessionVersion(this.db)))
+        return new Response(null, { status: 401 });
+      const params = machineViewSchema.safeParse(Object.fromEntries(url.searchParams));
+      if (!params.success) return new Response(null, { status: 400 });
+      return this.machineRuntime.openView(viewPath[1]!, params.data, session);
+    }
+    if (url.pathname !== "/ws") return new Response(null, { status: 404 });
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
     this.ctx.acceptWebSocket(server, ["web"]);
@@ -3556,15 +3504,10 @@ export class UserHub extends DurableObject<Env> {
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    if (typeof message !== "string") return;
     const attachment = ws.deserializeAttachment() as SocketAttachment | null;
     if (!attachment) return;
-
-    if (attachment.kind === "machine") {
-      await this.handleMachineMessage(ws, attachment.nodeId, message);
-      return;
-    }
-
+    if (attachment.kind !== "web") return this.machineRuntime.receive(ws, attachment, message);
+    if (typeof message !== "string") return;
     if (!(await this.validateWebSocket(ws, attachment.session))) return;
     try {
       const parsed = JSON.parse(message) as { type?: string };
@@ -3574,120 +3517,18 @@ export class UserHub extends DurableObject<Env> {
     }
   }
 
-  private async handleMachineMessage(ws: WebSocket, nodeId: string, raw: string): Promise<void> {
-    let data: unknown;
-    try {
-      data = JSON.parse(raw);
-    } catch {
-      return;
-    }
-    const parsed = machineWsFrameSchema.safeParse(data);
-    if (!parsed.success) return;
-    const frame = parsed.data;
-    const now = this.now();
-
-    if (frame.type === "hello") {
-      const machine = ws.deserializeAttachment() as MachineSocketAttachment;
-      const capabilities =
-        frame.protocolVersion === 1
-          ? frame.capabilities.filter((method) =>
-              ["list", "read", "write", "exec", "stat", "read_artifact_bytes"].includes(method),
-            )
-          : frame.capabilities;
-      ws.serializeAttachment({ ...machine, protocolVersion: frame.protocolVersion, capabilities });
-      await updateMachineTelemetry(
-        this.db,
-        nodeId,
-        {
-          status: "online",
-          hostname: frame.hostname,
-          platform: frame.platform,
-          nodeVersion: frame.nodeVersion,
-          workspaceRoot: frame.workspace,
-          lastHeartbeatAt: now,
-        },
-        now,
-      );
-      await this.broadcast({
-        type: "machine.status_update",
-        node_id: nodeId,
-        status: "online",
-        hostname: frame.hostname,
-        last_heartbeat_at: toIso(now),
-      });
-      return;
-    }
-
-    if (frame.type === "heartbeat") {
-      await updateMachineTelemetry(
-        this.db,
-        nodeId,
-        {
-          status: "online",
-          hostname: frame.hostname,
-          platform: frame.platform,
-          nodeVersion: frame.nodeVersion,
-          workspaceRoot: frame.workspace,
-          uptimeSec: frame.uptimeSec,
-          diskFreeMb: frame.diskFreeMb,
-          lastHeartbeatAt: now,
-        },
-        now,
-      );
-      ws.send(JSON.stringify({ type: "heartbeat_ack", timestamp: now }));
-      await this.broadcast({
-        type: "machine.status_update",
-        node_id: nodeId,
-        status: "online",
-        hostname: frame.hostname,
-        last_heartbeat_at: toIso(now),
-      });
-      return;
-    }
-
-    if (frame.type === "rpc_response") {
-      const pending = this.pendingMachineRpcs.get(frame.id);
-      const current = ws.deserializeAttachment() as MachineSocketAttachment;
-      if (
-        !pending ||
-        pending.nodeId !== nodeId ||
-        pending.epoch !== current.epoch ||
-        (frame.method && pending.method !== frame.method)
-      ) {
-        return;
-      }
-      clearTimeout(pending.timer);
-      this.pendingMachineRpcs.delete(frame.id);
-      if (frame.ok) pending.resolve(frame.result);
-      else pending.reject(new ApiError(500, frame.error.code, frame.error.message));
-    }
-  }
-
   override async webSocketClose(ws: WebSocket): Promise<void> {
     const attachment = ws.deserializeAttachment() as SocketAttachment | null;
+    if (attachment && attachment.kind !== "web") return this.machineRuntime.closed(ws, attachment);
     try {
       ws.close();
     } catch {
-      // ignore
+      // Already closed by the peer.
     }
-    if (attachment?.kind === "machine") {
-      const machine = attachment;
-      for (const [id, pending] of this.pendingMachineRpcs) {
-        if (pending.nodeId !== machine.nodeId || pending.epoch !== machine.epoch) continue;
-        clearTimeout(pending.timer);
-        pending.reject(new ApiError(503, "MACHINE_DISCONNECTED", "电脑连接已断开，操作结果未知"));
-        this.pendingMachineRpcs.delete(id);
-      }
-      if (this.getMachineSockets(machine.nodeId).filter((s) => s !== ws).length === 0) {
-        const now = this.now();
-        await updateMachineTelemetry(this.db, attachment.nodeId, { status: "offline" }, now);
-        await this.broadcast({
-          type: "machine.status_update",
-          node_id: attachment.nodeId,
-          status: "offline",
-        });
-      }
-    }
+  }
+
+  override async webSocketError(ws: WebSocket): Promise<void> {
+    await this.webSocketClose(ws);
   }
 
   private async validateWebSocket(ws: WebSocket, session: SessionPayload): Promise<boolean> {
@@ -4001,7 +3842,9 @@ export class UserHub extends DurableObject<Env> {
         return {
           enabledSkills: skills.filter((s) => s.enabled),
           mcpServerNames: mcpRows.filter((s) => s.enabled === 1).map((s) => s.name),
-          machineOnline: this.getMachineSockets().length > 0,
+          machineOnline: (await this.listMachineNodes()).some(
+            (node) => node.enabled && node.status === "online",
+          ),
         };
       },
       searchMoments: async (query, limit) =>
@@ -4073,6 +3916,7 @@ export class UserHub extends DurableObject<Env> {
           ...(input.language !== undefined ? { language: input.language } : {}),
           ...(input.summary ? { summary: input.summary } : {}),
           ...(input.contentText !== undefined ? { content_text: input.contentText } : {}),
+          ...(input.sourceMachineId ? { source_machine_id: input.sourceMachineId } : {}),
           ...(input.sourceMachinePath ? { source_machine_path: input.sourceMachinePath } : {}),
           ...(input.changeNote ? { change_note: input.changeNote } : {}),
           taskId: input.taskId ?? null,
@@ -4102,34 +3946,56 @@ export class UserHub extends DurableObject<Env> {
         return getArtifactDetail(this.db, id);
       },
 
+      machineNodes: () => this.listMachineNodes(),
+      machineBrowser: (nodeId, input) => this.callMachineRpc("browser", input, 35_000, nodeId),
       machineList: (input) =>
-        this.callMachineRpc("list", {
-          path: input.path ?? ".",
-          recursive: input.recursive ?? false,
-          maxEntries: input.maxEntries ?? 200,
-        }),
+        this.callMachineRpc(
+          "list",
+          {
+            path: input.path ?? ".",
+            recursive: input.recursive ?? false,
+            maxEntries: input.maxEntries ?? 200,
+          },
+          35_000,
+          input.nodeId,
+        ),
       machineRead: (input) =>
-        this.callMachineRpc("read", {
-          path: input.path,
-          offset: input.offset ?? 0,
-          maxBytes: input.maxBytes ?? 262_144,
-          encoding: input.encoding ?? "utf8",
-        }),
+        this.callMachineRpc(
+          "read",
+          {
+            path: input.path,
+            offset: input.offset ?? 0,
+            maxBytes: input.maxBytes ?? 262_144,
+            encoding: input.encoding ?? "utf8",
+          },
+          35_000,
+          input.nodeId,
+        ),
       machineWrite: (input) =>
-        this.callMachineRpc("write", {
-          path: input.path,
-          content: input.content,
-          encoding: input.encoding ?? "utf8",
-          createDirs: input.createDirs ?? true,
-          append: input.append ?? false,
-        }),
+        this.callMachineRpc(
+          "write",
+          {
+            path: input.path,
+            content: input.content,
+            encoding: input.encoding ?? "utf8",
+            createDirs: input.createDirs ?? true,
+            append: input.append ?? false,
+          },
+          35_000,
+          input.nodeId,
+        ),
       machineExec: (input) =>
-        this.callMachineRpc("exec", {
-          command: input.command,
-          ...(input.cwd ? { cwd: input.cwd } : {}),
-          timeoutMs: input.timeoutMs ?? 30_000,
-          maxOutputBytes: input.maxOutputBytes ?? 65_536,
-        }),
+        this.callMachineRpc(
+          "exec",
+          {
+            command: input.command,
+            ...(input.cwd ? { cwd: input.cwd } : {}),
+            timeoutMs: input.timeoutMs ?? 30_000,
+            maxOutputBytes: input.maxOutputBytes ?? 65_536,
+          },
+          (input.timeoutMs ?? 30_000) + 5000,
+          input.nodeId,
+        ),
 
       listMcpServersInfo: async () =>
         (await listMcpServerRows(this.db)).map((r) => ({

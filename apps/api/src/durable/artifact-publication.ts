@@ -77,7 +77,8 @@ export async function publishArtifact(
         changeNote: input.change_note ?? "",
         taskId: input.taskId,
         runId: input.runId,
-        sourceMachinePath: input.source_machine_path,
+        sourceMachineId: input.content_text === undefined ? input.source_machine_id : null,
+        sourceMachinePath: input.content_text === undefined ? input.source_machine_path : null,
       },
       now,
     );

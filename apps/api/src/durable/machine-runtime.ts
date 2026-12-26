@@ -2,6 +2,8 @@ import {
   MACHINE_V1_METHODS,
   machineRpcRequestSchema,
   machineWsFrameSchema,
+  machineViewInputSchema,
+  type MachineView,
   newId,
   toIso,
   type MachineNode,
@@ -14,7 +16,6 @@ import { ApiError, badRequest, notFound } from "../lib/errors";
 import type { SessionPayload } from "../lib/session";
 import { updateMachineTelemetry } from "./repos/capabilities";
 import { listMachines } from "./repos/machines";
-import { getSessionVersion } from "./repos/settings";
 import type { SqliteDatabase } from "./sqlite";
 
 type Connection = {
@@ -23,10 +24,12 @@ type Connection = {
   epoch: string;
   version?: number;
   methods?: MachineRpcMethod[];
+  autoUpdate?: boolean;
 };
 type View = {
   kind: "desktop";
   side: "owner" | "daemon";
+  mode: MachineView["mode"];
   nodeId: string;
   viewId: string;
   epoch: string;
@@ -65,9 +68,8 @@ export function selectMachine(nodes: MachineNode[], method: MachineRpcMethod, ta
     if (!supports(node)) throw badRequest(`指定的电脑不支持 ${method}`);
     return node.id;
   }
-  const eligible = nodes.filter(supports);
-  const node = eligible.find((item) => item.is_default) ?? eligible[0];
-  if (!node) throw new ApiError(503, "MACHINE_OFFLINE", `没有支持 ${method} 的在线电脑`);
+  const node = nodes.find((item) => item.role === "primary" && supports(item));
+  if (!node) throw new ApiError(503, "MACHINE_OFFLINE", `没有支持 ${method} 的在线专属电脑`);
   return node.id;
 }
 
@@ -85,17 +87,25 @@ export class MachineRuntime {
     return this.ctx.getWebSockets(`machine:${id}`).find(live);
   }
 
+  isOnline(nodeId: string) {
+    const current = this.socket(nodeId);
+    return Boolean(current && link(current).version);
+  }
+
+  withConnection(node: MachineNode): MachineNode {
+    const socket = node.enabled && this.socket(node.id);
+    const data = socket ? link(socket) : undefined;
+    return {
+      ...node,
+      status: data?.version ? "online" : socket ? "connecting" : "offline",
+      protocol_version: data?.version,
+      auto_update: data?.autoUpdate,
+      capabilities: data?.methods ?? [],
+    };
+  }
+
   async list(): Promise<MachineNode[]> {
-    return (await listMachines(this.db)).map((node) => {
-      const socket = node.enabled && this.socket(node.id);
-      const data = socket ? link(socket) : undefined;
-      return {
-        ...node,
-        status: data?.version ? "online" : socket ? "connecting" : "offline",
-        protocol_version: data?.version,
-        capabilities: data?.methods ?? [],
-      };
-    });
+    return (await listMachines(this.db)).map((node) => this.withConnection(node));
   }
 
   async select(method: MachineRpcMethod, target?: string) {
@@ -109,6 +119,10 @@ export class MachineRuntime {
       this.pending.delete(id);
       entry.reject(new ApiError(503, "MACHINE_DISCONNECTED", "电脑已断开，操作结果未知"));
     }
+  }
+
+  closeAllViews() {
+    for (const socket of this.ctx.getWebSockets("desktop")) close(socket);
   }
 
   closeViews(nodeId: string) {
@@ -161,7 +175,18 @@ export class MachineRuntime {
         method,
         timer,
         reject,
-        resolve: (result) => resolve(result as MachineRpcResultMap[M]),
+        resolve: (result) => {
+          if (request.data.method === "maintenance") {
+            const { action } = request.data.params;
+            if (action === "disable_updates" || action === "enable_updates") {
+              socket.serializeAttachment({
+                ...link(socket),
+                autoUpdate: action === "enable_updates",
+              } satisfies Connection);
+            }
+          }
+          resolve(result as MachineRpcResultMap[M]);
+        },
       });
       try {
         socket.send(JSON.stringify(request.data));
@@ -198,6 +223,7 @@ export class MachineRuntime {
         ...data,
         version: msg.protocolVersion,
         methods,
+        autoUpdate: methods.includes("maintenance") ? msg.autoUpdate : undefined,
       } satisfies Connection);
     } else if (!data.version) return close(ws, 4000);
     if (msg.type === "rpc_response") {
@@ -255,10 +281,15 @@ export class MachineRuntime {
     });
   }
 
-  // noVNC uses an independent, expiring, one-to-one binary WebSocket pair.
-  openDesktop(nodeId: string, spaceId: number, session: SessionPayload): Response {
+  // Keep screen pixels and user input off the JSON RPC and task transcript.
+  openView(nodeId: string, { kind, mode, space }: MachineView, session: SessionPayload): Response {
+    const method = kind === "browser" ? "browser.view" : "desktop.open";
     const control = this.socket(nodeId);
-    if (!control || !link(control).methods?.includes("desktop.open"))
+    if (
+      !control ||
+      !link(control).methods?.includes(method) ||
+      (mode === "control" && !link(control).methods?.includes("view.release"))
+    )
       return new Response(null, { status: 503 });
     if (this.ctx.getWebSockets(`desktop:${nodeId}`).some(live))
       return new Response(null, { status: 409 });
@@ -267,6 +298,7 @@ export class MachineRuntime {
     const data: View = {
       kind: "desktop",
       side: "owner",
+      mode,
       nodeId,
       viewId,
       epoch: link(control).epoch,
@@ -275,9 +307,12 @@ export class MachineRuntime {
     };
     const response = this.acceptView(data);
     this.ctx.waitUntil(
-      this.call(nodeId, "desktop.open", { spaceId, viewId }, 15_000).catch(() =>
-        this.closeView(viewId),
-      ),
+      this.call(nodeId, method, { spaceId: space === "2" ? 2 : 1, viewId, mode }, 15_000)
+        .then(() => {
+          if (this.ctx.getWebSockets(`view:${viewId}`).filter(live).length !== 2)
+            this.closeView(viewId);
+        })
+        .catch(() => this.closeView(viewId)),
     );
     setTimeout(() => this.closeView(viewId), Math.max(0, expires - Date.now()));
     return response;
@@ -311,20 +346,34 @@ export class MachineRuntime {
   private closeView(id: string) {
     for (const socket of this.ctx.getWebSockets(`view:${id}`)) if (live(socket)) close(socket);
   }
-  private async relay(ws: WebSocket, data: View, raw: string | ArrayBuffer) {
+  // Logout closes both peers in revokeAllSessions. Do not read SQLite on every frame.
+  private relay(ws: WebSocket, data: View, raw: string | ArrayBuffer) {
     const peer = this.ctx
       .getWebSockets(`view:${data.viewId}`)
       .find((s) => live(s) && view(s).side !== data.side);
-    if (
-      !peer ||
-      !live(ws) ||
-      typeof raw === "string" ||
-      raw.byteLength > 4 * 1024 * 1024 ||
-      data.expires <= Date.now() ||
-      data.sessionVersion !== (await getSessionVersion(this.db))
-    )
+    if (!peer || !live(ws) || data.expires <= Date.now() || view(peer).epoch !== data.epoch)
       return this.closeView(data.viewId);
     try {
+      const control = this.socket(data.nodeId);
+      if (!control || link(control).epoch !== data.epoch || !live(peer))
+        return this.closeView(data.viewId);
+      if (data.side === "owner") {
+        if (
+          data.mode !== "control" ||
+          typeof raw !== "string" ||
+          raw.length > 4096 ||
+          new TextEncoder().encode(raw).length > 4096
+        )
+          return this.closeView(data.viewId);
+        const input = machineViewInputSchema.parse(JSON.parse(raw));
+        peer.send(JSON.stringify(input));
+        return;
+      }
+      if (typeof raw === "string" || raw.byteLength > 4 * 1024 * 1024)
+        return this.closeView(data.viewId);
+      const bytes = new Uint8Array(raw);
+      if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes.at(-2) !== 0xff || bytes.at(-1) !== 0xd9)
+        return this.closeView(data.viewId);
       peer.send(raw);
     } catch {
       this.closeView(data.viewId);

@@ -1500,16 +1500,73 @@ export const machineRegisterSchema = z
   })
   .strict();
 export type MachineRegisterRequest = z.infer<typeof machineRegisterSchema>;
+const pairingCode = z.string().trim().min(24).max(128);
 export const machinePairSchema = z
-  .object({ pairing_code: z.string().trim().min(24).max(128) })
+  .object({
+    pairing_code: pairingCode,
+    hostname: z
+      .string()
+      .trim()
+      .min(1)
+      .max(255)
+      .regex(/^[^\p{Cc}]+$/u)
+      .optional(),
+  })
   .strict();
+
+export const machineInstallationCreateSchema = z
+  .object({ role: z.enum(["primary", "server"]) })
+  .strict();
+export type MachineInstallationCreate = z.infer<typeof machineInstallationCreateSchema>;
+const reportedStage = z.enum(["checking", "downloading", "verifying", "failed"]);
+export const machineInstallationProgressSchema = z
+  .object({ pairing_code: pairingCode, stage: reportedStage })
+  .strict();
+export type MachineInstallationProgress = z.infer<typeof machineInstallationProgressSchema>;
+export const machineInstallationStatusSchema = machineInstallationCreateSchema.extend({
+  id: idSchema,
+  stage: z.enum(["waiting", ...reportedStage.options, "paired", "online", "expired"]),
+  expires_at: isoTimestampSchema,
+  node_id: idSchema.nullable(),
+  error: z.string().max(256).nullable(),
+});
+export type MachineInstallationStatus = z.infer<typeof machineInstallationStatusSchema>;
+export const machineInstallationSchema = machineInstallationStatusSchema.extend({
+  pairing_code: pairingCode,
+  install_sh_path: z.enum(["/api/machine/install-linux.sh", "/api/machine/install.sh"]),
+});
+export type MachineInstallation = z.infer<typeof machineInstallationSchema>;
 export const machinePatchSchema = machineRegisterSchema.partial().extend({
   enabled: z.boolean().optional(),
   is_default: z.literal(true).optional(),
 });
 export type MachinePatch = z.infer<typeof machinePatchSchema>;
 
+export const machineMaintenanceSchema = z
+  .object({
+    action: z.enum(["update", "uninstall", "enable_updates", "disable_updates"]),
+    confirm: idSchema.optional(),
+  })
+  .strict();
+export type MachineMaintenance = z.infer<typeof machineMaintenanceSchema>;
+export const machineReleaseSchema = z
+  .object({
+    version: z.string().regex(/^v\d+\.\d+\.\d+$/),
+    baseUrl: z.url({ protocol: /^https$/ }),
+  })
+  .strict();
+export const machineViewSchema = z
+  .object({
+    kind: z.enum(["browser", "desktop"]),
+    mode: z.enum(["observe", "control"]),
+    space: z.enum(["1", "2"]).default("1"),
+  })
+  .strict()
+  .refine((v) => v.kind === "browser" || v.space === "1");
+export type MachineView = z.infer<typeof machineViewSchema>;
+
 export const machineNodeSchema = z.object({
+  auto_update: z.boolean().optional(),
   id: idSchema,
   is_default: z.boolean().optional(),
   role: machineRoleSchema.default("companion"),

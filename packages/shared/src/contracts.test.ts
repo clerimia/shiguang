@@ -832,8 +832,10 @@ describe("shared contracts (single-user v1)", () => {
       platform: "linux-x64",
       nodeVersion: "v22.23.5",
       workspace: "/opt/shiguang-machine/workspace",
+      capabilities: ["read_artifact_bytes"],
     });
-    expect(hello.capabilities).toContain("read_artifact_bytes");
+    expect(hello.capabilities).toEqual(["read_artifact_bytes"]);
+    expect(machineHelloSchema.safeParse({ ...hello, capabilities: undefined }).success).toBe(false);
 
     const hb = machineHeartbeatSchema.parse({
       type: "heartbeat",

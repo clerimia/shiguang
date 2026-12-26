@@ -18,8 +18,11 @@ const publicRoutes = new Set([
   "POST /api/moments/capture",
   "GET /api/machine/ws",
   "POST /api/machine/pair",
+  "POST /api/machine/progress",
   "GET /api/machine/bundle.mjs",
   "GET /api/machine/install.sh",
+  "GET /api/machine/install-linux.sh",
+  "GET /api/machine/release",
   "GET /api/machine/install.ps1",
 ]);
 
@@ -44,6 +47,27 @@ export const setSession = async (c: Context<AppEnv>, ver: number) => {
 export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
   const { path, method } = c.req;
   if (publicRoutes.has(`${method} ${path}`)) return next();
+
+  if (
+    path.startsWith("/api/settings/capabilities/machine") ||
+    path === "/api/settings/capabilities/test"
+  ) {
+    const origin = c.req.header("Origin");
+    const site = c.req.header("Sec-Fetch-Site");
+    const target = new URL(c.req.url);
+    // Vite rewrites the Host header on loopback, not the browser's Fetch Metadata.
+    const devProxy =
+      site === "same-origin" &&
+      ["127.0.0.1", "localhost", "[::1]"].includes(target.hostname) &&
+      /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(origin ?? "");
+    if (
+      site === "cross-site" ||
+      site === "same-site" ||
+      (origin && origin !== target.origin && !devProxy)
+    ) {
+      throw new ApiError(403, "FORBIDDEN", "请使用同源请求");
+    }
+  }
 
   const secret = sessionSecret(c);
   const cookie = getCookie(c, SESSION_COOKIE);

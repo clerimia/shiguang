@@ -26,6 +26,7 @@
 | **RFC-0003** | [docs/arch/MACHINE.md](arch/MACHINE.md)             | `Home` 常驻主电脑与 `Companion` 协管设备分层、零唤醒 WSS、标准原语与浏览器/桌面接管                               |
 | **RFC-0004** | [docs/arch/TASKS.md](arch/TASKS.md)                 | 多 Channel 独立根会话、主子硬剥离编排、Fire-and-Steer、三态回流与 DO 内 Timer → Inbox → Scheduler                 |
 | **RFC-0005** | [docs/arch/MOMENT-STREAM.md](arch/MOMENT-STREAM.md) | 一刻、命名线索、离线捕获与 Chat 精确引用                                                                          |
+| **RFC-0006** | [Machine 接入与管理](arch/MACHINE-ONBOARDING.md)    | Home / Server / Companion、临时安装会话、Go 客户端、签名分发与发布门槛                                            |
 
 ---
 

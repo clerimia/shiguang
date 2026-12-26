@@ -32,11 +32,15 @@ import type {
   LoginResponse,
   MachineBrowserInput,
   MachineBrowserResult,
+  MachineInstallation,
+  MachineInstallationCreate,
+  MachineInstallationStatus,
+  MachineMaintenance,
+  MachineView,
   MachineNode,
   MachineNodeUpdateRequest,
   MachinePairing,
   MachinePatch,
-  MachineRegisterRequest,
   MachineTokenRotateResponse,
   McpServer,
   McpServerCreateRequest,
@@ -444,12 +448,17 @@ export const api = {
     }),
   listMachines: () =>
     request<{ items: MachineNode[] }>("/api/settings/capabilities/machines", { cache: "no-store" }),
-  createMachine: (body: MachineRegisterRequest) =>
-    request<MachinePairing>("/api/settings/capabilities/machines", {
+  createMachineInstallation: (body: MachineInstallationCreate) =>
+    request<MachineInstallation>("/api/settings/capabilities/machines/installations", {
       method: "POST",
       cache: "no-store",
       body,
     }),
+  machineInstallationStatus: (id: string, signal?: AbortSignal) =>
+    request<MachineInstallationStatus>(
+      `/api/settings/capabilities/machines/installations/${encodeURIComponent(id)}`,
+      { cache: "no-store", signal },
+    ),
   reissueMachinePairing: (id: string) =>
     request<MachinePairing>(
       `/api/settings/capabilities/machines/${encodeURIComponent(id)}/pairing`,
@@ -486,10 +495,33 @@ export const api = {
       },
     ),
 
-  testCapability: (body: CapabilityTestRequest) =>
+  machineMaintenance: (id: string, body: MachineMaintenance) =>
+    request<{ accepted: true }>(
+      `/api/settings/capabilities/machines/${encodeURIComponent(id)}/maintenance`,
+      { method: "POST", cache: "no-store", body },
+    ),
+  machineRelease: (id: string) =>
+    request<{ released: true }>(
+      `/api/settings/capabilities/machines/${encodeURIComponent(id)}/release`,
+      { method: "POST", cache: "no-store", body: {} },
+    ),
+  machineView: (id: string, view: MachineView) => {
+    const url = new URL(
+      `/api/settings/capabilities/machines/${encodeURIComponent(id)}/view${qs(view)}`,
+      window.location.origin,
+    );
+    url.protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const socket = new WebSocket(url.href);
+    socket.binaryType = "arraybuffer";
+    return socket;
+  },
+
+  testCapability: (body: CapabilityTestRequest, signal?: AbortSignal) =>
     request<ConnectionTestResponse>("/api/settings/capabilities/test", {
       method: "POST",
+      cache: "no-store",
       body,
+      signal,
     }),
 
   soul: () => request<MemoryFile>("/api/settings/soul"),

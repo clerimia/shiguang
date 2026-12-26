@@ -1,0 +1,131 @@
+{
+  "hello": {
+    "type": "hello",
+    "protocolVersion": 2,
+    "hostname": "sample-host",
+    "platform": "linux",
+    "nodeVersion": "dev",
+    "workspace": "/workspace",
+    "capabilities": ["list", "read", "write", "exec", "stat", "read_artifact_bytes"]
+  },
+  "requests": [
+    { "type": "rpc_request", "id": "1", "method": "stat", "params": { "path": "." } },
+    {
+      "type": "rpc_request",
+      "id": "2",
+      "method": "write",
+      "params": { "path": "d/a.txt", "content": "abc" }
+    },
+    { "type": "rpc_request", "id": "3", "method": "list", "params": { "path": "d" } },
+    {
+      "type": "rpc_request",
+      "id": "4",
+      "method": "read",
+      "params": { "path": "d/a.txt", "offset": 1, "maxBytes": 1 }
+    },
+    {
+      "type": "rpc_request",
+      "id": "5",
+      "method": "read_artifact_bytes",
+      "params": { "path": "d/a.txt" }
+    },
+    {
+      "type": "rpc_request",
+      "id": "6",
+      "method": "exec",
+      "params": { "command": "printf ok", "cwd": "d" }
+    },
+    { "type": "rpc_request", "id": "7", "method": "read", "params": { "path": "../outside" } }
+  ],
+  "responses": [
+    {
+      "type": "rpc_response",
+      "id": "1",
+      "method": "stat",
+      "ok": true,
+      "result": {
+        "path": ".",
+        "exists": true,
+        "kind": "dir",
+        "mode": 448,
+        "sizeBytes": 4096,
+        "modifiedAt": "2026-01-01T00:00:00Z"
+      }
+    },
+    {
+      "type": "rpc_response",
+      "id": "2",
+      "method": "write",
+      "ok": true,
+      "result": { "path": "d/a.txt", "bytesWritten": 3 }
+    },
+    {
+      "type": "rpc_response",
+      "id": "3",
+      "method": "list",
+      "ok": true,
+      "result": {
+        "path": "d",
+        "entries": [
+          {
+            "name": "a.txt",
+            "path": "d/a.txt",
+            "kind": "file",
+            "sizeBytes": 3,
+            "modifiedAt": "2026-01-01T00:00:00Z"
+          }
+        ],
+        "truncated": false
+      }
+    },
+    {
+      "type": "rpc_response",
+      "id": "4",
+      "method": "read",
+      "ok": true,
+      "result": {
+        "path": "d/a.txt",
+        "content": "b",
+        "encoding": "utf8",
+        "sizeBytes": 3,
+        "truncated": true
+      }
+    },
+    {
+      "type": "rpc_response",
+      "id": "5",
+      "method": "read_artifact_bytes",
+      "ok": true,
+      "result": {
+        "path": "d/a.txt",
+        "filename": "a.txt",
+        "mimeType": "text/plain; charset=utf-8",
+        "sizeBytes": 3,
+        "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "contentBase64": "YWJj"
+      }
+    },
+    {
+      "type": "rpc_response",
+      "id": "6",
+      "method": "exec",
+      "ok": true,
+      "result": {
+        "exitCode": 0,
+        "signal": null,
+        "stdout": "ok",
+        "stderr": "",
+        "durationMs": 1,
+        "timedOut": false,
+        "truncated": false
+      }
+    },
+    {
+      "type": "rpc_response",
+      "id": "7",
+      "method": "read",
+      "ok": false,
+      "error": { "code": "PATH_OUTSIDE_WORKSPACE", "message": "path outside workspace" }
+    }
+  ]
+}

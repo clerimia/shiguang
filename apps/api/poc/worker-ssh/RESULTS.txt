@@ -1,0 +1,48 @@
+RFC-0006 P1 · Worker 原生 SSH 安装离线实验
+
+结论（2026-12-26）
+
+暂不放行。ssh2 1.17.0 在本地 workerd 可以加载并构造 Client。传入内存 Duplex 后，
+客户端尚未写出 SSH 版本标识就因动态 Wasm 编译受限而失败。此结论限于下述版本和
+打包方式。其他客户端或构建期静态导入 Wasm 的方案仍需独立验证。
+
+从仓库根目录复现
+
+  node apps/api/poc/worker-ssh/run.mjs
+  pnpm exec eslint apps/api/poc/worker-ssh
+  pnpm exec prettier --check apps/api/poc/worker-ssh
+
+实测 Windows，Node 24.21.0，pnpm 9.15.0。使用仓库已安装的 Wrangler 所依赖的
+workerd 1.20261119.1 和 esbuild 0.28.2，兼容日期 2026-11-01，nodejs_compat。
+需本地 pnpm store 已有 ssh2 1.17.0、asn1 0.2.6、safer-buffer 2.1.2、
+bcrypt-pbkdf 1.0.2、tweetnacl 0.14.5。缺包时离线安装失败，不能由此推断运行时不兼容。
+run.mjs 用缓存索引中的完整性值在独立临时目录还原依赖，禁用安装脚本和可选原生扩展，
+运行完清理。esbuild 补齐 CommonJS 的 require 和文件路径变量，保留库的原始初始化逻辑。
+仅运行 workerd test，未配置监听端口，默认出站绑定拒绝 IPv4/IPv6。无真实目标或凭据。
+
+实测关键输出（省略栈帧）
+
+  Progress: resolved 5, reused 5, downloaded 0, added 5, done
+  fixture: pin matched, changed key rejected
+  CompileError: WebAssembly.instantiate(): Wasm code generation disallowed by embedder
+  client: {"connected":true,"bytes":0,"verified":false,"handshake":false} abort(CompileError: WebAssembly.instantiate(): Wasm code generation disallowed by embedder). Build with -s ASSERTIONS=1 for more info.
+  BLOCKED before SSH identification
+  [ PASS ] probe
+
+PASS 表示精确复现了阻断。其他异常、超时或推进到发送数据都会使断言失败。connected 仅指
+Client 接受了内存流。ssh2 的 lib/protocol/crypto.js 在初始化时加载 crypto/poly1305.js，
+后者尝试从字节动态实例化 Wasm。lib/client.js 等待 cryptoInit 成功才调用 proto.start()。
+失败发生在协商算法前。实验只销毁了模拟流，没有验证真实连接的限时清理。
+
+指纹正反例使用 ssh2 自带的 Ed25519 测试公钥，比较 SSH 公钥二进制的 SHA-256 与预设值，
+再改变末字节，验证拒绝。实际 hostVerifier 调用次数为零。未验证真实对端身份、主机签名、
+握手、出站 TCP、密码或私钥认证、安装及回连。内存流无对端，解除阻断后需另加模拟对端。
+
+放行前还需独立证据
+
+1. Worker 目标环境支持受限出站 TCP，完成 SSH 握手。仅允许授权安装目标和固定安装流程，
+   无通用转发或任意命令入口。认证前核对经独立可信渠道确认的主机指纹，缺失或变化即中止。
+2. 在另行授权的环境分别验证密码和私钥认证。单次短时会话，凭据不落库、不进日志、事件或
+   模型。验证拒绝、取消、超时和中断时均能关闭连接并释放临时资源。
+3. 验证固定版本、签名、哈希、配对及指定节点 hello 和 stat('.')。签名异常、安装失败或
+   回连失败不得报成功。验收前仅提供明确标示的本机 SSH 命令，不收取远程安装凭据。

@@ -21,7 +21,7 @@ import {
   type ToolExecutionApi,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
-import { arr, bool, int, obj, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type {
   ArtifactDetail,
   ArtifactSummary,
@@ -31,6 +31,9 @@ import type {
   Channel,
   CostTier,
   EditableField,
+  MachineNode,
+  MachineBrowserInput,
+  MachineBrowserResult,
   MachineExecResult,
   MachineListResult,
   MachineReadResult,
@@ -70,6 +73,7 @@ import { isProtectedMemory, MEMORY_INDEX_PATH } from "../durable/repos/memory";
 import { isValidCron, nextRunAt } from "../lib/cron";
 import { safeMemoryPath, truncate } from "../lib/text";
 import { localDateKey } from "../lib/time";
+import { browserActions, machineApproval, taskBrowser, taskMachine } from "./machine-target";
 import { sanitizeBriefingPayload } from "./dreaming";
 import { rejectPayload } from "./pi-providers";
 import { COST_BUDGETS, MACHINE_TOOL_NAMES, TOOL_SETS } from "./profile";
@@ -118,6 +122,7 @@ export const TaskCallbackEntry = defineEntry<ShiguangTaskCallbackData>("shiguang
 export const AnchorEntry = defineEntry<{ created_at: number }>("shiguang.anchor");
 
 export interface ShiguangSessionMeta extends JsonObject {
+  homeId: string | null;
   sessionId: string;
   taskId: string;
   runId: string;
@@ -154,6 +159,7 @@ export const ShiguangSessionMetaDoc = defineDoc<ShiguangSessionMeta>({
   history: "latest",
   fork: "initial",
   initial: () => ({
+    homeId: null,
     sessionId: "main",
     taskId: "main",
     runId: "main",
@@ -222,7 +228,7 @@ export const ShiguangRunBufferDoc = defineDoc<ShiguangRunBuffer>({
 });
 
 /**
- * Generic HITL approval signal serving high-risk VPS Machine commands/writes
+ * Generic HITL approval signal serving high-risk Machine operations
  * and restricted MCP tool calls.
  */
 export const ApprovalSignal = defineSignal({
@@ -294,6 +300,7 @@ export interface ShiguangHost {
     language?: string | null;
     summary?: string;
     contentText?: string;
+    sourceMachineId?: string;
     sourceMachinePath?: string;
     changeNote?: string;
     taskId?: string | null;
@@ -308,18 +315,23 @@ export interface ShiguangHost {
   readArtifact(id: string, version?: number): Promise<ArtifactDetail | null>;
 
   /* VPS Machine */
+  machineNodes(): Promise<MachineNode[]>;
+  machineBrowser(nodeId: string, input: MachineBrowserInput): Promise<MachineBrowserResult>;
   machineList(input: {
+    nodeId: string;
     path?: string;
     recursive?: boolean;
     maxEntries?: number;
   }): Promise<MachineListResult>;
   machineRead(input: {
+    nodeId: string;
     path: string;
     offset?: number;
     maxBytes?: number;
     encoding?: "utf8" | "base64";
   }): Promise<MachineReadResult>;
   machineWrite(input: {
+    nodeId: string;
     path: string;
     content: string;
     encoding?: "utf8" | "base64";
@@ -327,6 +339,7 @@ export interface ShiguangHost {
     append?: boolean;
   }): Promise<MachineWriteResult>;
   machineExec(input: {
+    nodeId: string;
     command: string;
     cwd?: string;
     timeoutMs?: number;
@@ -944,6 +957,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       content_text: opt(
         str({ description: "文本/代码/JSON 正文（与 source_machine_path 二选一）" }),
       ),
+      source_machine_id: opt(str({ description: "来源设备 ID，省略时仅使用本次任务的专属电脑" })),
       source_machine_path: opt(str({ description: "个人 VPS 工作区相对路径，拉取其内容并发布" })),
       change_note: opt(str({ description: "版本变更说明" })),
     }),
@@ -970,6 +984,15 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
           );
         }
       }
+      const source =
+        args.source_machine_path?.trim() && args.content_text === undefined
+          ? taskMachine(
+              await host.machineNodes(),
+              meta.homeId,
+              args.source_machine_id,
+              "read_artifact_bytes",
+            )
+          : null;
       const { artifact, isNew } = await host.publishArtifact({
         ...(args.artifact_id?.trim() ? { artifactId: args.artifact_id.trim() } : {}),
         title: args.title.trim(),
@@ -978,8 +1001,8 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
         ...(args.language !== undefined ? { language: args.language } : {}),
         ...(args.summary?.trim() ? { summary: args.summary.trim() } : {}),
         ...(args.content_text !== undefined ? { contentText: args.content_text } : {}),
-        ...(args.source_machine_path?.trim()
-          ? { sourceMachinePath: args.source_machine_path.trim() }
+        ...(source && args.source_machine_path
+          ? { sourceMachineId: source.id, sourceMachinePath: args.source_machine_path.trim() }
           : {}),
         ...(args.change_note?.trim() ? { changeNote: args.change_note.trim() } : {}),
         taskId: meta.kind === "task" ? meta.taskId : null,
@@ -1065,28 +1088,62 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
   /* Personal VPS Machine tools                                        */
   /* ---------------------------------------------------------------- */
 
+  const deviceListTool = defineTool({
+    name: "device_list",
+    description:
+      "列出设备及其 ID、用途、状态和能力。只有明确指定目标时才将其 ID 传给 machine_*；不得在失败时换机。",
+    replay: "safe",
+    parameters: obj({}),
+    execute: async () =>
+      textResult(
+        JSON.stringify(
+          (await host.machineNodes()).map(
+            ({ id, name, role, trust_mode, status, enabled, capabilities }) => ({
+              id,
+              name,
+              role,
+              trust_mode,
+              status,
+              enabled,
+              capabilities,
+            }),
+          ),
+        ),
+      ),
+  });
+  const nodeId = opt(str({ description: "device_list 返回的设备 ID，缺省只用本次任务的专属电脑" }));
   const machineListTool = defineTool({
     name: "machine_list",
     description: "列出个人 VPS 工作区内的文件与目录（只读）。",
     replay: "safe",
     parameters: obj({
+      node_id: nodeId,
       path: opt(str({ description: "相对路径，默认 ." })),
       recursive: opt(bool()),
       max_entries: opt(int({ minimum: 1, maximum: 500 })),
     }),
-    execute: async (args) => {
+    execute: async (args, api, context) => {
       try {
+        const node = taskMachine(
+          await host.machineNodes(),
+          (await readMeta(api, context)).homeId,
+          args.node_id,
+          "list",
+        );
+
+        const label = `${node.name} (${node.id})\n`;
         const res = await host.machineList({
+          nodeId: node.id,
           path: args.path ?? ".",
           recursive: args.recursive ?? false,
           maxEntries: args.max_entries ?? 200,
         });
-        if (res.entries.length === 0) return textResult(`目录 ${res.path} 为空。`);
+        if (res.entries.length === 0) return textResult(label + `目录 ${res.path} 为空。`);
         const lines = res.entries.map(
           (e) => `${e.kind === "dir" ? "[DIR]" : "[FILE]"} ${e.path} (${e.sizeBytes}B)`,
         );
         if (res.truncated) lines.push("...（已截断）");
-        return textResult(lines.join("\n"));
+        return textResult(label + lines.join("\n"));
       } catch (err) {
         return textResult(
           `VPS 调用失败：${err instanceof Error ? err.message : String(err)}`,
@@ -1101,19 +1158,29 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
     description: "读取个人 VPS 工作区内的文件内容（只读）。",
     replay: "safe",
     parameters: obj({
+      node_id: nodeId,
       path: str({ description: "相对工作区的文件路径" }),
       offset: opt(int({ minimum: 0 })),
       max_bytes: opt(int({ minimum: 1, maximum: 262_144 })),
     }),
-    execute: async (args) => {
+    execute: async (args, api, context) => {
       try {
+        const node = taskMachine(
+          await host.machineNodes(),
+          (await readMeta(api, context)).homeId,
+          args.node_id,
+          "read",
+        );
+
+        const label = `${node.name} (${node.id})\n`;
         const res = await host.machineRead({
+          nodeId: node.id,
           path: args.path,
           ...(args.offset !== undefined ? { offset: args.offset } : {}),
           ...(args.max_bytes !== undefined ? { maxBytes: args.max_bytes } : {}),
         });
         return textResult(
-          `${truncate(res.content, 16_000)}${res.truncated ? "\n\n...（内容已截断）" : ""}`,
+          `${label}${truncate(res.content, 16_000)}${res.truncated ? "\n\n...（内容已截断）" : ""}`,
         );
       } catch (err) {
         return textResult(
@@ -1126,9 +1193,10 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
 
   const machineWriteTool = defineTool({
     name: "machine_write",
-    description: "在个人 VPS 工作区内写入文件。Bot 可直接管理自己的工作区。",
-    replay: "safe",
+    description: "在个人 VPS 工作区内写入文件。按设备信任策略审批。",
+    replay: "unsafe",
     parameters: obj({
+      node_id: nodeId,
       path: str({ description: "相对工作区的文件路径" }),
       content: str(),
       append: opt(bool()),
@@ -1136,7 +1204,17 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
     execute: async (args, api, context) => {
       const approvalId = await api.memo<string>("approvalId", context);
       try {
+        const node = taskMachine(
+          await host.machineNodes(),
+          (await readMeta(api, context)).homeId,
+          args.node_id,
+          "write",
+        );
+        if (machineApproval(node, "write", args.path) && !approvalId)
+          return textResult("设备权限已变化，请重新发起审批。", true);
+        const label = `${node.name} (${node.id})\n`;
         const res = await host.machineWrite({
+          nodeId: node.id,
           path: args.path,
           content: args.content,
           createDirs: true,
@@ -1145,7 +1223,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
         if (approvalId) {
           await host.recordApprovalExecution(approvalId, { ok: true, ...res });
         }
-        return textResult(`已写入 VPS 工作区 ${res.path}（${res.bytesWritten} bytes）。`);
+        return textResult(label + `已写入工作区 ${res.path}（${res.bytesWritten} bytes）。`);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         if (approvalId) {
@@ -1158,10 +1236,10 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
 
   const machineExecTool = defineTool({
     name: "machine_exec",
-    description:
-      "在个人 VPS 工作区内执行 Shell 命令。Machine 是 Bot 自己的执行环境，可直接执行命令。",
-    replay: "safe",
+    description: "在个人 VPS 工作区内执行 Shell 命令。按设备信任策略审批。",
+    replay: "unsafe",
     parameters: obj({
+      node_id: nodeId,
       command: str({ description: "Shell 命令" }),
       cwd: opt(str({ description: "相对工作区的子目录" })),
       timeout_ms: opt(int({ minimum: 100, maximum: 120_000 })),
@@ -1169,7 +1247,17 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
     execute: async (args, api, context) => {
       const approvalId = await api.memo<string>("approvalId", context);
       try {
+        const node = taskMachine(
+          await host.machineNodes(),
+          (await readMeta(api, context)).homeId,
+          args.node_id,
+          "exec",
+        );
+        if (machineApproval(node, "exec", args.command) && !approvalId)
+          return textResult("设备权限已变化，请重新发起审批。", true);
+        const label = `${node.name} (${node.id})\n`;
         const res = await host.machineExec({
+          nodeId: node.id,
           command: args.command,
           ...(args.cwd ? { cwd: args.cwd } : {}),
           ...(args.timeout_ms !== undefined ? { timeoutMs: args.timeout_ms } : {}),
@@ -1189,13 +1277,63 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
         ]
           .filter(Boolean)
           .join("\n\n");
-        return textResult(summary, res.exitCode !== 0 || res.timedOut);
+        return textResult(label + summary, res.exitCode !== 0 || res.timedOut);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         if (approvalId) {
           await host.recordApprovalExecution(approvalId, { ok: false, error: message });
         }
         return textResult(`VPS 执行失败：${message}`, true);
+      }
+    },
+  });
+
+  const browserHandoff =
+    "用户已接管，请暂停该设备的自动化。请用户在「设置 → 能力 → 设备」完成操作并显式交还控制权，关闭画面不会交还。";
+  const machineBrowserTool = defineTool({
+    name: "machine_browser",
+    description:
+      "操作声明 browser 能力的设备。先 snapshot 获取元素引用，登录和验证用 handoff 交给用户。",
+    replay: "unsafe",
+    parameters: obj({
+      node_id: nodeId,
+      action: oneOf(browserActions),
+      spaceId: opt(int({ minimum: 1, maximum: 2, description: "1 持久（默认），2 临时" })),
+      name: opt(str({ maxLength: 120 })),
+      url: opt(
+        str({ maxLength: 4096, description: "open 可选、navigate 必填的公开 HTTP(S) 网页地址" }),
+      ),
+      ref: opt(str({ maxLength: 256, description: "click / fill 的快照元素引用" })),
+      text: opt(str({ maxLength: 8192, description: "fill 的内容，禁止填写登录凭据或验证码" })),
+    }),
+    execute: async (args, api, context) => {
+      const approvalId = await api.memo<string>("approvalId", context);
+      let label = "";
+      try {
+        const { node, input, approval } = taskBrowser(
+          await host.machineNodes(),
+          (await readMeta(api, context)).homeId,
+          args,
+        );
+        label = `${node.name} (${node.id})\n`;
+        if (approval && !approvalId)
+          return textResult(label + "设备权限已变化，请重新发起审批。", true);
+        const result = await host.machineBrowser(node.id, input);
+        if (approvalId) await host.recordApprovalExecution(approvalId, { ok: true });
+        const userControlled =
+          input.action === "handoff" ||
+          (input.action === "list" && result.text === "user") ||
+          result.spaces?.some((space) => space.ownership === "user");
+        const lines = [userControlled ? browserHandoff : "", result.text];
+        if (result.spaces) lines.push(JSON.stringify(result.spaces));
+        return textResult(label + lines.filter(Boolean).join("\n"));
+      } catch (error) {
+        if (approvalId) await host.recordApprovalExecution(approvalId, { ok: false });
+        const message = error instanceof Error ? error.message : String(error);
+        if (/user controls this device|view\.release|用户已接管/i.test(message)) {
+          return textResult(label + browserHandoff, true);
+        }
+        return textResult(label + `浏览器调用失败：${message}`, true);
       }
     },
   });
@@ -1932,7 +2070,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
   );
 
   /* ---------------------------------------------------------------- */
-  /* MCP HITL Approval Hook (ToolPark + ApprovalSignal)                */
+  /* Machine and MCP HITL Approval Hook (ToolPark + ApprovalSignal) */
   /* ---------------------------------------------------------------- */
 
   const evaluateApprovalNeed = async (call: {
@@ -1978,10 +2116,53 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
 
   const toolHooks = hook(ToolTask, {
     beforeTool: async (call, api, context) => {
-      const gate = await evaluateApprovalNeed({
-        name: call.name,
-        arguments: call.arguments as unknown as JsonObject,
-      });
+      const machineGate = async () => {
+        const args = call.arguments as JsonObject;
+        const meta = await readMeta(api, context);
+        if (call.name === "machine_browser") {
+          return taskBrowser(await host.machineNodes(), meta.homeId, args).approval;
+        }
+        const method = call.name === "machine_exec" ? "exec" : "write";
+        const node = taskMachine(
+          await host.machineNodes(),
+          meta.homeId,
+          typeof args.node_id === "string" ? args.node_id : undefined,
+          method,
+        );
+        // A parked operation must still wait for its decision if the trust setting changes.
+        const risk = machineApproval(
+          node,
+          method,
+          String(method === "exec" ? args.command : args.path),
+        );
+        if (!risk) return null;
+        return { ...risk, payload: { ...risk.payload, cwd: args.cwd ?? "." } };
+      };
+      const isMachine =
+        call.name === "machine_exec" ||
+        call.name === "machine_write" ||
+        call.name === "machine_browser";
+      let gate: Awaited<ReturnType<typeof evaluateApprovalNeed>>;
+      if (isMachine) {
+        // Resuming a rejection or expiry does not require the device to be online.
+        type SavedGate = Awaited<ReturnType<typeof machineGate>>;
+        const saved = await api.memo<SavedGate>("machineGate", context);
+        if (saved !== undefined) gate = saved;
+        else {
+          let decision: SavedGate;
+          try {
+            decision = await machineGate();
+          } catch (error) {
+            return { block: error instanceof Error ? error.message : "设备不可用" };
+          }
+          gate = await api.memo("machineGate", decision, context);
+        }
+      } else {
+        gate = await evaluateApprovalNeed({
+          name: call.name,
+          arguments: call.arguments as unknown as JsonObject,
+        });
+      }
       if (!gate) return undefined;
 
       const approvalId = await api.memo("approvalId", newId("approval"), context);
@@ -2087,7 +2268,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       if (decision !== "approved" || approval?.status !== "approved") {
         return { block: `用户已拒绝此次操作（${call.name}），未执行。` };
       }
-      if (approval.edited_params_json) {
+      if (!isMachine && approval.edited_params_json) {
         const edited = JSON.parse(approval.edited_params_json) as Record<string, string>;
         return { arguments: { ...call.arguments, ...edited } as JsonObject };
       }
@@ -2404,10 +2585,12 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       publishArtifactTool,
       listArtifactsTool,
       readArtifactTool,
+      deviceListTool,
       machineListTool,
       machineReadTool,
       machineWriteTool,
       machineExecTool,
+      machineBrowserTool,
       mcpListToolsTool,
       mcpCallToolDef,
       sendMessageTool,
@@ -2440,10 +2623,7 @@ export const ALL_SHIGUANG_TOOL_NAMES = [
   "publish_artifact",
   "list_artifacts",
   "read_artifact",
-  "machine_list",
-  "machine_read",
-  "machine_write",
-  "machine_exec",
+  ...MACHINE_TOOL_NAMES,
   "mcp_list_tools",
   "mcp_call",
   "send_message",

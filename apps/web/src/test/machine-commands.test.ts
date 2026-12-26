@@ -40,7 +40,7 @@ describe("machineCommands", () => {
         pairingCode: "PAIR_1234",
       }),
     ).toBe(
-      "curl -fsSL https://shiguang.example.com/api/machine/install.sh | bash -s -- --code 'PAIR_1234'",
+      `(script=$(curl -fsSL https://shiguang.example.com/api/machine/install.sh) && printf '%s\\n' "$script" | bash -s -- --code 'PAIR_1234')`,
     );
 
     expect(
@@ -54,26 +54,71 @@ describe("machineCommands", () => {
     );
   });
 
+  it("limits identity and explicit replacement flags to the Linux installer", () => {
+    const opts = {
+      os: "linux",
+      origin: "https://example.org",
+      pairingCode: "PAIR",
+      installShPath: "/api/machine/install-linux.sh",
+    } as const;
+    expect(buildInstallCommand(opts)).toMatch(/--code 'PAIR' --user dedicated\)$/);
+    expect(buildInstallCommand({ ...opts, user: "current" })).toMatch(/--user current\)$/);
+    const ssh = buildSshPushCommand({ ...opts, target: "admin@host", user: "root", replace: true });
+    expect(ssh.ok && ssh.command).toContain("--user root --confirm-root --replace");
+    expect(ssh.ok && ssh.command).not.toContain("sudo");
+    expect(
+      buildInstallCommand({
+        ...opts,
+        user: "root",
+        replace: true,
+        installShPath: "/api/machine/install.sh",
+      }),
+    ).toMatch(/--code 'PAIR' --replace\)$/);
+    expect(() => buildInstallCommand({ ...opts, installShPath: "/untrusted" })).toThrow();
+    expect(() => buildInstallCommand({ ...opts, origin: "http://example.org" })).toThrow(/HTTPS/);
+    expect(buildInstallCommand({ ...opts, origin: "http://127.0.0.1:8787" })).toContain(
+      "http://127.0.0.1:8787/api/machine/install-linux.sh",
+    );
+  });
+
+  it("opts into independent modules only for a non-root Linux Go service", () => {
+    const options = {
+      origin: "https://example.org",
+      os: "linux",
+      pairingCode: "PAIR",
+      installShPath: "/api/machine/install-linux.sh",
+    } as const;
+    expect(buildInstallCommand({ ...options, browser: true })).toMatch(
+      /--user dedicated --browser\)$/,
+    );
+    expect(buildInstallCommand({ ...options, desktop: true })).toMatch(
+      /--user dedicated --desktop\)$/,
+    );
+    const both = { ...options, browser: true, desktop: true };
+    const ssh = buildSshPushCommand({ ...both, target: "admin@host", user: "current" });
+    expect(ssh.ok && ssh.command).toContain("--user current --browser --desktop");
+    expect(buildInstallCommand({ ...both, user: "root" })).toMatch(/--user root --confirm-root\)$/);
+    expect(buildInstallCommand({ ...both, installShPath: undefined })).not.toMatch(
+      /--browser|--desktop/,
+    );
+  });
+
   it("builds properly escaped SSH push commands with optional port", () => {
     const res = buildSshPushCommand({
       target: "root@1.2.3.4",
       origin: "https://shiguang.example.com",
       pairingCode: "CODE_ABC",
     });
-    expect(res).toEqual({
-      ok: true,
-      command: `ssh -- 'root@1.2.3.4' "curl -fsSL https://shiguang.example.com/api/machine/install.sh | bash -s -- --code 'CODE_ABC'"`,
-    });
+    expect(res.ok && res.command).toContain(`ssh -- 'root@1.2.3.4' "(script=\\$(curl -fsSL`);
+    expect(res.ok && res.command).toContain(`\\"\\$script\\" | bash -s -- --code 'CODE_ABC'`);
 
     const withPort = buildSshPushCommand({
       target: "ops@10.0.0.8:2222",
       origin: "https://shiguang.example.com",
       pairingCode: "CODE'XYZ",
     });
-    expect(withPort).toEqual({
-      ok: true,
-      command: `ssh -p 2222 -- 'ops@10.0.0.8' "curl -fsSL https://shiguang.example.com/api/machine/install.sh | bash -s -- --code 'CODE'\\\\''XYZ'"`,
-    });
+    expect(withPort.ok && withPort.command).toContain(`ssh -p 2222 -- 'ops@10.0.0.8'`);
+    expect(withPort.ok && withPort.command).toContain(`--code 'CODE'\\\\''XYZ'`);
 
     expect(
       buildSshPushCommand({

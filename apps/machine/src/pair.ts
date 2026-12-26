@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import { isIPv4 } from "node:net";
+import { hostname } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
@@ -69,7 +70,7 @@ async function exchange(ws: URL, code: string) {
     const response = await fetch(url.href, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pairing_code: code }),
+      body: JSON.stringify({ pairing_code: code, hostname: hostname() }),
       redirect: "error",
       signal: AbortSignal.timeout(15_000),
     });

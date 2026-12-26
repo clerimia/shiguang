@@ -26,6 +26,9 @@ export const machineCapabilityMethodSchema = z.enum([
   "process.cancel",
   "process.list",
   "browser",
+  "browser.view",
+  "view.release",
+  "maintenance",
   "desktop.open",
   "transfer.put",
 ]);
@@ -34,7 +37,7 @@ export type MachineRpcMethod = z.infer<typeof machineCapabilityMethodSchema>;
 export const machineNodeStatusSchema = z.enum(["offline", "online", "connecting", "error"]);
 export type MachineNodeStatus = z.infer<typeof machineNodeStatusSchema>;
 
-export const machineRoleSchema = z.enum(["primary", "companion"]);
+export const machineRoleSchema = z.enum(["primary", "server", "companion"]);
 export type MachineRole = z.infer<typeof machineRoleSchema>;
 
 export const machineTrustModeSchema = z.enum(["autonomous", "confirm_high_risk"]);
@@ -65,9 +68,8 @@ export const machineHelloSchema = z.object({
   platform: z.string().min(1).max(64),
   nodeVersion: z.string().min(1).max(64),
   workspace: z.string().min(1).max(1024),
-  capabilities: z
-    .array(machineCapabilityMethodSchema)
-    .default(["list", "read", "write", "exec", "stat", "read_artifact_bytes"]),
+  capabilities: z.array(machineCapabilityMethodSchema),
+  autoUpdate: z.boolean().optional(),
 });
 export type MachineHello = z.infer<typeof machineHelloSchema>;
 
@@ -178,6 +180,35 @@ export const machineBrowserResultSchema = z.object({
 });
 export type MachineBrowserResult = z.infer<typeof machineBrowserResultSchema>;
 
+const viewParams = z
+  .object({
+    viewId: rpcIdSchema,
+    spaceId: z.union([z.literal(1), z.literal(2)]),
+    mode: z.enum(["observe", "control"]),
+  })
+  .strict();
+const unitCoordinate = z.number().min(0).max(1);
+export const machineViewInputSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("click"), x: unitCoordinate, y: unitCoordinate }).strict(),
+  z
+    .object({
+      type: z.literal("key"),
+      key: z.enum([
+        "Backspace",
+        "Tab",
+        "Enter",
+        "Escape",
+        "Delete",
+        "ArrowUp",
+        "ArrowDown",
+        "ArrowLeft",
+        "ArrowRight",
+      ]),
+    })
+    .strict(),
+  z.object({ type: z.literal("text"), text: z.string().min(1).max(512) }).strict(),
+  z.object({ type: z.literal("scroll"), delta: z.number().int().min(-1000).max(1000) }).strict(),
+]);
 const processOwner = z.string().min(1).max(256);
 const processQuery = z
   .object({
@@ -230,7 +261,12 @@ const params = {
     owner: processOwner.optional(),
     userControl: z.boolean().optional(),
   }),
-  "desktop.open": z.object({ viewId: rpcIdSchema, spaceId: z.number().int().positive() }).strict(),
+  "desktop.open": viewParams,
+  "browser.view": viewParams,
+  "view.release": z.object({}).strict(),
+  maintenance: z
+    .object({ action: z.enum(["update", "uninstall", "enable_updates", "disable_updates"]) })
+    .strict(),
   "transfer.put": z
     .object({
       path: z.string().min(1).max(1024),
@@ -253,6 +289,9 @@ export const machineRpcRequestSchema = z.discriminatedUnion("method", [
   request("process.list", params["process.list"]),
   request("browser", params["browser"]),
   request("desktop.open", params["desktop.open"]),
+  request("browser.view", params["browser.view"]),
+  request("view.release", params["view.release"]),
+  request("maintenance", params.maintenance),
   request("transfer.put", params["transfer.put"]),
 ]);
 export type MachineRpcRequest = z.infer<typeof machineRpcRequestSchema>;
@@ -340,6 +379,9 @@ export const machineRpcResultSchemas = {
   "process.list": z.object({ items: z.array(processResult) }),
   browser: machineBrowserResultSchema,
   "desktop.open": z.object({ opened: z.literal(true) }),
+  "browser.view": z.object({ opened: z.literal(true) }),
+  "view.release": z.object({ released: z.literal(true) }),
+  maintenance: z.object({ accepted: z.literal(true) }),
   "transfer.put": z.object({
     path: z.string(),
     bytesWritten: z.number().int().nonnegative(),
@@ -392,6 +434,9 @@ export const machineRpcSuccessResponseSchema = z.discriminatedUnion("method", [
   response("process.list"),
   response("browser"),
   response("desktop.open"),
+  response("browser.view"),
+  response("view.release"),
+  response("maintenance"),
   response("transfer.put"),
 ]);
 export type MachineRpcSuccessResponse = z.infer<typeof machineRpcSuccessResponseSchema>;
