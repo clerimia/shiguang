@@ -1,4 +1,4 @@
-import type { StreamTag } from "@shiguang/shared";
+import type { Tag } from "@shiguang/shared";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, Pencil, Trash2, X } from "lucide-react";
 import { useState } from "react";
@@ -19,7 +19,7 @@ export function TagManageDialog({
   onTagRenamed,
 }: {
   open: boolean;
-  tags: StreamTag[];
+  tags: Tag[];
   onClose: () => void;
   onTagDeleted: (name: string) => void;
   onTagRenamed: (from: string, to: string) => void;
@@ -28,11 +28,10 @@ export function TagManageDialog({
   const { toast } = useToast();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
-  const [deleteTarget, setDeleteTarget] = useState<StreamTag | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Tag | null>(null);
 
   const rename = useMutation({
-    mutationFn: ({ tag, name }: { tag: StreamTag; name: string }) =>
-      api.updateStreamTag(tag.id, { name }),
+    mutationFn: ({ tag, name }: { tag: Tag; name: string }) => api.updateTag(tag.id, { name }),
     onSuccess: async (updated, vars) => {
       setEditingId(null);
       onTagRenamed(vars.tag.name, updated.name);
@@ -47,7 +46,7 @@ export function TagManageDialog({
   });
 
   const remove = useMutation({
-    mutationFn: (tag: StreamTag) => api.deleteStreamTag(tag.id),
+    mutationFn: (tag: Tag) => api.deleteTag(tag.id),
     onSuccess: async (_res, tag) => {
       setDeleteTarget(null);
       onTagDeleted(tag.name);
@@ -61,7 +60,7 @@ export function TagManageDialog({
     onError: (error) => toast(error instanceof Error ? error.message : "删除失败", "error"),
   });
 
-  const submitRename = (tag: StreamTag) => {
+  const submitRename = (tag: Tag) => {
     const clean = normalizeTagName(draftName);
     if (!clean || clean === tag.name) {
       setEditingId(null);

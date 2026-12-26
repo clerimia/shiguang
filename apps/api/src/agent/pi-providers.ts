@@ -31,11 +31,7 @@ import {
 import type { ModelRef } from "@earendil-works/pi-durable";
 import type { ModelTier, ThinkingLevel } from "@shiguang/shared";
 import type { Env } from "../env";
-import {
-  defaultModelsForProvider,
-  lookupPiModel,
-  modelSupportsTemperature,
-} from "./model-catalog";
+import { defaultModelsForProvider, lookupPiModel, modelSupportsTemperature } from "./model-catalog";
 import { modelNameFor } from "./profile";
 
 export const MOCK_PROVIDER_ID = "shiguang-mock";
@@ -875,7 +871,8 @@ export const buildAnthropicThinkingParams = (
   const budgetKey: "minimal" | "low" | "medium" | "high" =
     level === "xhigh" || level === "max" ? "high" : level;
   const rawBudget = DEFAULT_THINKING_BUDGETS[budgetKey];
-  const modelCap = model.maxTokens > 0 ? model.maxTokens : Math.max(maxTokens, rawBudget + MIN_ANSWER_TOKENS);
+  const modelCap =
+    model.maxTokens > 0 ? model.maxTokens : Math.max(maxTokens, rawBudget + MIN_ANSWER_TOKENS);
   const adjustedMax = Math.min(Math.max(maxTokens, rawBudget + MIN_ANSWER_TOKENS), modelCap);
   const clampedBudget = Math.min(rawBudget, Math.max(0, adjustedMax - MIN_ANSWER_TOKENS));
   if (clampedBudget < 1024) {
@@ -901,7 +898,11 @@ export const buildOpenAiReasoningEffort = (
 };
 
 export const createLightweightAnthropicProvider = (
-  options: { baseUrl?: string; modelIds?: readonly string[]; defaultThinkingLevel?: ThinkingLevel } = {},
+  options: {
+    baseUrl?: string;
+    modelIds?: readonly string[];
+    defaultThinkingLevel?: ThinkingLevel;
+  } = {},
 ): Provider<Api> => {
   const baseUrl = trimBase(options.baseUrl ?? "https://api.anthropic.com");
   const anthropicDefaults = defaultModelsForProvider("anthropic");
@@ -943,7 +944,8 @@ export const createLightweightAnthropicProvider = (
           const requestedThinking =
             (streamOptions as { reasoning?: ThinkingLevel } | undefined)?.reasoning ??
             options.defaultThinkingLevel;
-          const baseMaxTokens = streamOptions?.maxTokens ?? Math.min(requestModel.maxTokens, 16_384);
+          const baseMaxTokens =
+            streamOptions?.maxTokens ?? Math.min(requestModel.maxTokens, 16_384);
           const thinkingParams = buildAnthropicThinkingParams(
             requestModel,
             requestedThinking,
@@ -1132,7 +1134,11 @@ interface OpenAiResponsePayload {
  * without bundling the `openai` SDK or proxy-agent packages.
  */
 export const createLightweightOpenAiProvider = (
-  options: { baseUrl?: string; modelIds?: readonly string[]; defaultThinkingLevel?: ThinkingLevel } = {},
+  options: {
+    baseUrl?: string;
+    modelIds?: readonly string[];
+    defaultThinkingLevel?: ThinkingLevel;
+  } = {},
 ): Provider<Api> => {
   const baseUrl = trimBase(options.baseUrl ?? "https://api.openai.com/v1");
   const openAiDefaults = defaultModelsForProvider("openai");
@@ -1148,14 +1154,7 @@ export const createLightweightOpenAiProvider = (
       ...(options.modelIds ?? []),
     ],
     (id) =>
-      hydrateModel(
-        id,
-        "openai-completions",
-        OPENAI_LIGHT_PROVIDER_ID,
-        baseUrl,
-        "openai",
-        128_000,
-      ),
+      hydrateModel(id, "openai-completions", OPENAI_LIGHT_PROVIDER_ID, baseUrl, "openai", 128_000),
   );
 
   const streams: ProviderStreams = {
@@ -1179,7 +1178,8 @@ export const createLightweightOpenAiProvider = (
           const requestedThinking =
             (streamOptions as { reasoning?: ThinkingLevel } | undefined)?.reasoning ??
             options.defaultThinkingLevel;
-          const baseMaxTokens = streamOptions?.maxTokens ?? Math.min(requestModel.maxTokens, 16_384);
+          const baseMaxTokens =
+            streamOptions?.maxTokens ?? Math.min(requestModel.maxTokens, 16_384);
           const reasoningEffort =
             baseMaxTokens >= MIN_TOKENS_FOR_THINKING
               ? buildOpenAiReasoningEffort(requestModel, requestedThinking)

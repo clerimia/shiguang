@@ -24,7 +24,9 @@ it("deletes only the version shown before confirmation and refreshes in place on
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  });
   const key = ["memory", file.path];
   client.setQueryData(key, file);
   client.setQueryData(["memories"], { folders: [] });
@@ -33,7 +35,10 @@ it("deletes only the version shown before confirmation and refreshes in place on
     const url = String(input);
     if (options?.method === "DELETE") {
       deletes.push(url);
-      return Response.json({ error: { code: "VERSION_CONFLICT", message: "文件已更新" } }, { status: 409 });
+      return Response.json(
+        { error: { code: "VERSION_CONFLICT", message: "文件已更新" } },
+        { status: 409 },
+      );
     }
     if (url.startsWith("/api/memories/file?")) {
       return Response.json({ ...file, version: 3, content_md: "最新正文" });
@@ -56,12 +61,16 @@ it("deletes only the version shown before confirmation and refreshes in place on
       );
     });
     expect(container.textContent).toContain("旧正文");
-    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="删除文件"]')!.click());
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[aria-label="删除文件"]')!.click(),
+    );
     await act(async () => {
       client.setQueryData(key, { ...file, version: 2, content_md: "后台更新" });
     });
     await vi.waitFor(() => expect(container.textContent).toContain("后台更新"));
-    const confirm = [...container.querySelectorAll("button")].find((button) => button.textContent?.trim() === "删除");
+    const confirm = [...container.querySelectorAll("button")].find(
+      (button) => button.textContent?.trim() === "删除",
+    );
     await act(async () => confirm!.click());
     await vi.waitFor(() => expect(container.textContent).toContain("最新正文"));
     expect(deletes).toEqual(["/api/memories/file?path=topics%2Fnote.md&expected_version=1"]);

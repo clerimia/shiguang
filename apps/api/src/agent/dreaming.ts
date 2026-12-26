@@ -1,10 +1,9 @@
-import type { BriefingPayload, MemoryFileSummary, StreamEntry } from "@shiguang/shared";
+import type { BriefingPayload, MemoryFileSummary } from "@shiguang/shared";
 import { localDateKey } from "../lib/time";
 import { truncate } from "../lib/text";
 
-export interface DreamingPromptEntry {
+export interface DreamingMoment {
   id: string;
-  root_id: string | null;
   created_at: string;
   happened_at?: string;
   content: string;
@@ -15,7 +14,7 @@ export interface DreamingPromptEntry {
 
 export interface DreamingPromptInput {
   userDisplayName?: string | null;
-  newEntries: Array<DreamingPromptEntry | Pick<StreamEntry, "id" | "root_id" | "created_at" | "content">>;
+  newMoments: DreamingMoment[];
   taskConclusions: Array<{ taskId: string; runId: string; title: string; text: string }>;
   memoryFiles: MemoryFileSummary[];
   timezone: string;
@@ -68,20 +67,18 @@ export const sanitizeBriefingPayload = (
 export const buildDreamingUserPrompt = (input: DreamingPromptInput): string => {
   const dateLabel = localDateKey(input.timezone, input.now);
   const streamSection =
-    input.newEntries.length > 0
-      ? input.newEntries
+    input.newMoments.length > 0
+      ? input.newMoments
           .map((entry) => {
-            const rich = entry as DreamingPromptEntry;
-            const when = rich.happened_at || entry.created_at;
+            const when = entry.happened_at || entry.created_at;
             const meta: string[] = [entry.id];
-            if (entry.root_id) meta.push(`回复 ${entry.root_id}`);
-            if (rich.thread_title) meta.push(`线索：${rich.thread_title}`);
-            if (rich.tags && rich.tags.length > 0) {
-              meta.push(rich.tags.map((t) => `#${t}`).join(" "));
+            if (entry.thread_title) meta.push(`线索：${entry.thread_title}`);
+            if (entry.tags && entry.tags.length > 0) {
+              meta.push(entry.tags.map((t) => `#${t}`).join(" "));
             }
             const attach =
-              rich.attachment_summaries && rich.attachment_summaries.length > 0
-                ? ` 附件：${rich.attachment_summaries.join("；")}`
+              entry.attachment_summaries && entry.attachment_summaries.length > 0
+                ? ` 附件：${entry.attachment_summaries.join("；")}`
                 : "";
             return `- [${when}] (${meta.join(" · ")}) ${truncate(entry.content, 600)}${attach}`;
           })
@@ -111,7 +108,7 @@ export const buildDreamingUserPrompt = (input: DreamingPromptInput): string => {
   return `现在开始一次夜间 Dreaming 记忆整理（日期：${dateLabel}）。
 你从主对话分叉而来，可以直接参照近期对话背景，也可以调用工具自由多步查看与整理：
 
-1. 本次增量拾光（Stream）记录（只读事实源，严禁改写原文）：
+1. 本次增量拾光（Moment Stream）记录（只读事实源，严禁改写原文）：
 ${streamSection}
 
 2. 近期后台任务结论：

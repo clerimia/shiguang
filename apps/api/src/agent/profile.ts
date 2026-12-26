@@ -47,7 +47,7 @@ export const MACHINE_TOOL_NAMES = [
 
 export const TOOL_SETS: Record<ToolSet, string[]> = {
   channel_root: [
-    "stream_search",
+    "moment_search",
     "memory_list",
     "memory_read",
     "memory_write",
@@ -72,7 +72,7 @@ export const TOOL_SETS: Record<ToolSet, string[]> = {
     "report_result",
   ],
   task: [
-    "stream_search",
+    "moment_search",
     "memory_list",
     "memory_read",
     "memory_write",
@@ -96,7 +96,7 @@ export const TOOL_SETS: Record<ToolSet, string[]> = {
     "report_result",
   ],
   dreaming: [
-    "stream_search",
+    "moment_search",
     "memory_list",
     "memory_read",
     "memory_write",

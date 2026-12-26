@@ -5,36 +5,36 @@
   "compatibility_date": "2026-11-01",
   "compatibility_flags": ["nodejs_compat"],
   "observability": {
-    "enabled": true
+    "enabled": true,
   },
   "vars": {
     "AGENT_MODEL": "claude-sonnet-5-5",
     "BOT_NAME": "拾光",
-    "TIMEZONE": "Asia/Shanghai"
+    "TIMEZONE": "Asia/Shanghai",
   },
   "durable_objects": {
     "bindings": [
       {
         "name": "USER_HUB",
-        "class_name": "UserHub"
-      }
-    ]
+        "class_name": "UserHub",
+      },
+    ],
   },
   "migrations": [
     {
-      "tag": "v1",
-      "new_sqlite_classes": ["UserHub"]
-    }
+      "tag": "user-hub",
+      "new_sqlite_classes": ["UserHub"],
+    },
   ],
   "r2_buckets": [
     {
       "binding": "MEDIA",
-      "bucket_name": "shiguang-media"
-    }
+      "bucket_name": "shiguang-media",
+    },
   ],
   "assets": {
     "directory": "../web/dist",
     "binding": "ASSETS",
-    "not_found_handling": "single-page-application"
-  }
+    "not_found_handling": "single-page-application",
+  },
 }

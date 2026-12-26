@@ -1,4 +1,4 @@
-import type { StreamEntry } from "@shiguang/shared";
+import type { Moment } from "@shiguang/shared";
 import {
   Check,
   ExternalLink,
@@ -49,25 +49,24 @@ export function MomentCard({
   onRetryOffline,
   onDiscardOffline,
 }: {
-  entry: StreamEntry;
+  entry: Moment;
   isLastInFeed: boolean;
   isSelected: boolean;
   isOffline?: boolean;
   offlineError?: string;
-  onOpenDetail: (entry: StreamEntry) => void;
+  onOpenDetail: (entry: Moment) => void;
   onOpenThread: (threadId: string) => void;
   onTagClick: (tag: string) => void;
-  onHandoff: (entry: StreamEntry) => void;
-  onShare: (entry: StreamEntry) => void;
-  onTogglePin: (entry: StreamEntry) => void;
+  onHandoff: (entry: Moment) => void;
+  onShare: (entry: Moment) => void;
+  onTogglePin: (entry: Moment) => void;
   onRequestSelect: (id: string) => void;
-  onDelete: (entry: StreamEntry) => void;
+  onDelete: (entry: Moment) => void;
   onRetryOffline?: () => void;
   onDiscardOffline?: () => void;
 }) {
   const images = entry.attachments.filter((att) => att.kind === "image" && Boolean(att.url));
-  const legacyImage = images.length === 0 && entry.image_url ? entry.image_url : null;
-  const thumbUrl = mediaUrl(images[0]?.url ?? legacyImage);
+  const thumbUrl = mediaUrl(images[0]?.url);
   const extraImages = Math.max(0, images.length - 1);
 
   const files = entry.attachments.filter((att) => att.kind === "file");
@@ -83,7 +82,7 @@ export function MomentCard({
     <div className="relative flex gap-2.5">
       {/* Continuous vertical timeline rail */}
       <div className="relative flex w-3 shrink-0 flex-col items-center" aria-hidden="true">
-        <span className="w-[1.5px] h-4 bg-warm/30" />
+        <span className="h-4 w-[1.5px] bg-warm/30" />
         <span
           className={cn(
             "relative z-10 size-2.5 shrink-0 rounded-full ring-[3px] ring-white/60",
@@ -93,7 +92,7 @@ export function MomentCard({
         {!isLastInFeed && <span className="w-[1.5px] flex-1 bg-warm/30" />}
       </div>
 
-      {/* 3-column Chrono card (single-layer .today-card) */}
+      {/* 3-column Moment card (single-layer .today-card) */}
       <article
         onClick={isClickable ? () => onOpenDetail(entry) : undefined}
         className={cn(
@@ -111,9 +110,7 @@ export function MomentCard({
                 {formatTime(entry.happened_at)}
               </span>
 
-              {entry.pinned && (
-                <Pin size={11} className="shrink-0 text-warm" aria-label="已置顶" />
-              )}
+              {entry.pinned && <Pin size={11} className="shrink-0 text-warm" aria-label="已置顶" />}
 
               {isOffline && (
                 <span className="inline-flex items-center gap-1 rounded-full bg-warning-soft px-1.5 py-0.5 text-[11px] leading-none text-warning">
@@ -252,7 +249,7 @@ export function MomentCard({
                   <span className="size-1.5 shrink-0 rounded-full bg-warm" aria-hidden="true" />
                   <span className="truncate">
                     {entry.thread_title}
-                    {entry.thread_entry_count > 0 ? ` · ${entry.thread_entry_count}` : ""}
+                    {entry.thread_moment_count > 0 ? ` · ${entry.thread_moment_count}` : ""}
                   </span>
                 </button>
               )}

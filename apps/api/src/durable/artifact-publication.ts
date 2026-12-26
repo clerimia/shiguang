@@ -30,7 +30,10 @@ export async function publishArtifact(
   let r2Key: string | null = null;
 
   if (input.source_machine_path && contentText === null) {
-    const pulled = await readMachine({ path: input.source_machine_path, maxBytes: MACHINE_MAX_ARTIFACT_BYTES });
+    const pulled = await readMachine({
+      path: input.source_machine_path,
+      maxBytes: MACHINE_MAX_ARTIFACT_BYTES,
+    });
     mimeType ??= pulled.mimeType;
     const binary = atob(pulled.contentBase64);
     const bytes = new Uint8Array(binary.length);
@@ -59,25 +62,25 @@ export async function publishArtifact(
   let published;
   try {
     published = await publishArtifactRecord(
-    db,
-    {
-      artifactId,
-      title: input.title,
-      type: input.type,
-      mimeType,
-      language: input.language ?? null,
-      summary: input.summary ?? "",
-      contentText,
-      r2Key,
-      sizeBytes,
-      sha256,
-      changeNote: input.change_note ?? "",
-      taskId: input.taskId,
-      runId: input.runId,
-      sourceMachinePath: input.source_machine_path,
-    },
-    now,
-  );
+      db,
+      {
+        artifactId,
+        title: input.title,
+        type: input.type,
+        mimeType,
+        language: input.language ?? null,
+        summary: input.summary ?? "",
+        contentText,
+        r2Key,
+        sizeBytes,
+        sha256,
+        changeNote: input.change_note ?? "",
+        taskId: input.taskId,
+        runId: input.runId,
+        sourceMachinePath: input.source_machine_path,
+      },
+      now,
+    );
   } catch (error) {
     // A failed commit acknowledgement may still leave a durable revision.
     if (r2Key) {

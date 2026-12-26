@@ -1,20 +1,6 @@
-import type {
-  StreamAttachmentInput,
-  StreamTag,
-  StreamThreadSummary,
-} from "@shiguang/shared";
+import type { Tag, ThreadSummary } from "@shiguang/shared";
 import { useQueryClient } from "@tanstack/react-query";
-import {
-  Check,
-  ExternalLink,
-  FileText,
-  GitBranch,
-  Link2,
-  Mic,
-  Pin,
-  Plus,
-  X,
-} from "lucide-react";
+import { Check, ExternalLink, FileText, GitBranch, Link2, Mic, Pin, Plus, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { HappenedAtPicker } from "@/components/stream/HappenedAtPicker";
 import { VoiceRecorder } from "@/components/stream/VoiceRecorder";
@@ -34,31 +20,22 @@ import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import {
   combineLocalDateTime,
-  compressImageIfNeeded,
   extractDomain,
   extractHashtags,
   fileExtensionBadge,
   formatDurationMs,
-  isImageFile,
   isSafeHttpUrl,
   normalizeTagName,
   tagToneClass,
   toLocalDateInput,
   toLocalTimeInput,
 } from "@/lib/stream-helpers";
-import { enqueueOfflineCapture, isLikelyNetworkError } from "@/lib/stream-offline";
+import {
+  captureMoment,
+  uploadMomentAttachment,
+  type UploadedMomentAttachment,
+} from "@/lib/moment-capture";
 import { cn } from "@/lib/utils";
-
-interface UploadedDraftItem {
-  id: string;
-  kind: "image" | "audio" | "file";
-  r2_key: string;
-  url: string;
-  filename: string | null;
-  mime_type: string;
-  size_bytes: number;
-  duration_ms: number | null;
-}
 
 interface LinkDraftItem {
   id: string;
@@ -85,8 +62,8 @@ export function NewMomentSheet({
 }: {
   open: boolean;
   onClose: () => void;
-  availableTags: StreamTag[];
-  threads: StreamThreadSummary[];
+  availableTags: Tag[];
+  threads: ThreadSummary[];
   defaultThreadId?: string;
   initialFiles?: File[];
   initialContent?: string;
@@ -107,7 +84,7 @@ export function NewMomentSheet({
   const [threadId, setThreadId] = useState<string>(defaultThreadId ?? "");
   const [newThreadTitle, setNewThreadTitle] = useState("");
   const [newThreadOpen, setNewThreadOpen] = useState(false);
-  const [uploads, setUploads] = useState<UploadedDraftItem[]>([]);
+  const [uploads, setUploads] = useState<UploadedMomentAttachment[]>([]);
   const [links, setLinks] = useState<LinkDraftItem[]>([]);
   const [linkOpen, setLinkOpen] = useState(false);
   const [linkUrl, setLinkUrl] = useState("");
@@ -151,24 +128,8 @@ export function NewMomentSheet({
   const uploadFile = async (rawFile: File, durationMs?: number) => {
     setUploading(true);
     try {
-      const file = isImageFile(rawFile) ? await compressImageIfNeeded(rawFile) : rawFile;
-      const result = await api.uploadStreamMedia(
-        file,
-        durationMs !== undefined ? { duration_ms: durationMs } : undefined,
-      );
-      setUploads((current) => [
-        ...current,
-        {
-          id: crypto.randomUUID(),
-          kind: result.kind,
-          r2_key: result.r2_key,
-          url: result.url,
-          filename: result.filename ?? file.name,
-          mime_type: result.mime_type,
-          size_bytes: result.size_bytes,
-          duration_ms: result.duration_ms,
-        },
-      ]);
+      const result = await uploadMomentAttachment(rawFile, durationMs);
+      setUploads((current) => [...current, result]);
       if (result.kind === "audio") setVoiceOpen(false);
     } catch (error) {
       toast(error instanceof Error ? error.message : "上传失败", "error");
@@ -249,65 +210,26 @@ export function NewMomentSheet({
   const submit = async () => {
     if (!canSave) return;
     setSaving(true);
-    const happenedAt = combineLocalDateTime(dateStr, timeStr);
-    const clientEventId = crypto.randomUUID();
-    const trimmedContent = content.trim();
-    const trimmedNewThread = newThreadTitle.trim();
-
-    const attachments: StreamAttachmentInput[] = [
-      ...uploads.map((item) => ({
-        kind: item.kind,
-        r2_key: item.r2_key,
-        ...(item.filename ? { filename: item.filename } : {}),
-        mime_type: item.mime_type,
-        size_bytes: item.size_bytes,
-        ...(item.duration_ms !== null ? { duration_ms: item.duration_ms } : {}),
-      })),
-      ...links.map((item) => ({
-        kind: "link" as const,
-        url: item.url,
-        ...(item.title ? { title: item.title } : {}),
-      })),
-    ];
-
-    const offlineEligible = uploads.length === 0;
-    const queueOffline = async () => {
-      await enqueueOfflineCapture({
-        client_event_id: clientEventId,
-        happened_at: happenedAt,
-        created_at: new Date().toISOString(),
-        content: trimmedContent,
-        tags: allMergedTags,
-        pinned,
-        ...(threadId ? { thread_id: threadId } : {}),
-        ...(!threadId && trimmedNewThread ? { thread_title: trimmedNewThread } : {}),
-        links: links.map((item) => ({
-          url: item.url,
-          ...(item.title ? { title: item.title } : {}),
-        })),
-      });
-      toast("已暂存，联网后自动同步");
-      onQueuedOffline?.();
-      onClose();
-    };
-
     try {
-      if (typeof navigator !== "undefined" && navigator.onLine === false && offlineEligible) {
-        await queueOffline();
+      const outcome = await captureMoment(
+        {
+          content,
+          happened_at: combineLocalDateTime(dateStr, timeStr),
+          tags: allMergedTags,
+          pinned,
+          thread_id: threadId || undefined,
+          thread_title: newThreadTitle,
+          uploads,
+          links,
+        },
+        api.createMoment,
+      );
+      if (outcome === "queued") {
+        toast("已暂存，联网后自动同步");
+        onQueuedOffline?.();
+        onClose();
         return;
       }
-
-      await api.createStreamEntry({
-        ...(trimmedContent ? { content: trimmedContent } : {}),
-        ...(attachments.length > 0 ? { attachments } : {}),
-        ...(allMergedTags.length > 0 ? { tags: allMergedTags } : {}),
-        happened_at: happenedAt,
-        pinned,
-        ...(threadId ? { thread_id: threadId } : {}),
-        ...(!threadId && trimmedNewThread ? { thread_title: trimmedNewThread } : {}),
-        client_event_id: clientEventId,
-      });
-
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["stream"] }),
         queryClient.invalidateQueries({ queryKey: ["stream-threads"] }),
@@ -317,10 +239,6 @@ export function NewMomentSheet({
       onSaved?.();
       onClose();
     } catch (error) {
-      if (offlineEligible && isLikelyNetworkError(error)) {
-        await queueOffline();
-        return;
-      }
       toast(error instanceof Error ? error.message : "保存失败", "error");
     } finally {
       setSaving(false);
@@ -618,9 +536,7 @@ export function NewMomentSheet({
                     onClick={() => toggleTag(tag)}
                     className={cn(
                       "rounded-full px-2.5 py-1 text-xs transition-all",
-                      active
-                        ? "bg-primary font-medium text-primary-foreground"
-                        : tagToneClass(tag),
+                      active ? "bg-primary font-medium text-primary-foreground" : tagToneClass(tag),
                     )}
                   >
                     #{tag}

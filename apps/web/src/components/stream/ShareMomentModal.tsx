@@ -1,4 +1,4 @@
-import type { StreamAttachment, StreamEntry, StreamThreadDetail } from "@shiguang/shared";
+import type { MomentAttachment, Moment, ThreadDetail } from "@shiguang/shared";
 import {
   Check,
   Copy,
@@ -29,11 +29,11 @@ import { cn, dayKey, formatDate, formatTime } from "@/lib/utils";
 
 interface ShareAttachmentItem {
   id: string;
-  att: StreamAttachment;
+  att: MomentAttachment;
   label: string;
 }
 
-const attachmentIcon = (kind: StreamAttachment["kind"]) => {
+const attachmentIcon = (kind: MomentAttachment["kind"]) => {
   switch (kind) {
     case "image":
       return <ImageIcon size={13} className="shrink-0 text-info" aria-hidden="true" />;
@@ -54,8 +54,8 @@ export function ShareMomentModal({
   onClose,
 }: {
   open: boolean;
-  entry?: StreamEntry | null;
-  thread?: StreamThreadDetail | null;
+  entry?: Moment | null;
+  thread?: ThreadDetail | null;
   onClose: () => void;
 }) {
   const { toast } = useToast();
@@ -63,7 +63,7 @@ export function ShareMomentModal({
   const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
   const [printing, setPrinting] = useState(false);
 
-  const items = useMemo<StreamEntry[]>(() => {
+  const items = useMemo<Moment[]>(() => {
     if (thread) {
       return [...thread.items].sort(
         (a, b) => Date.parse(a.happened_at) - Date.parse(b.happened_at),
@@ -84,25 +84,6 @@ export function ShareMomentModal({
             att.title ||
             att.domain ||
             (att.kind === "image" ? "图片" : att.kind === "audio" ? "语音" : "附件"),
-        });
-      }
-      if (item.attachments.every((a) => a.kind !== "image") && item.image_url) {
-        out.push({
-          id: `legacy_${item.id}`,
-          att: {
-            id: `legacy_${item.id}`,
-            kind: "image",
-            url: item.image_url,
-            filename: "image.png",
-            mime_type: "image/png",
-            size_bytes: null,
-            duration_ms: null,
-            width: null,
-            height: null,
-            title: null,
-            domain: null,
-          },
-          label: "图片",
         });
       }
     }
@@ -144,14 +125,10 @@ export function ShareMomentModal({
     ? formatMomentDisplay(singleEntry.content, singleEntry.tags)
     : null;
   const primaryImage = singleEntry
-    ? mediaUrl(
-        singleEntry.attachments.find((att) => att.kind === "image" && att.url)?.url ??
-          singleEntry.image_url,
-      )
+    ? mediaUrl(singleEntry.attachments.find((att) => att.kind === "image" && att.url)?.url)
     : undefined;
 
-  const canSystemShare =
-    typeof navigator !== "undefined" && typeof navigator.share === "function";
+  const canSystemShare = typeof navigator !== "undefined" && typeof navigator.share === "function";
 
   const dateStamp = singleEntry
     ? dayKey(singleEntry.happened_at)
@@ -238,10 +215,7 @@ export function ShareMomentModal({
         title: thread?.thread.title || singleDisplay?.title || "拾光记录",
         text: shareText,
       };
-      if (
-        typeof navigator.canShare === "function" &&
-        navigator.canShare({ files: shareFiles })
-      ) {
+      if (typeof navigator.canShare === "function" && navigator.canShare({ files: shareFiles })) {
         await navigator.share({ ...payload, files: shareFiles });
       } else {
         await navigator.share(payload);
@@ -289,10 +263,7 @@ export function ShareMomentModal({
                       {item.tags.map((t) => (
                         <span
                           key={t}
-                          className={cn(
-                            "rounded-full px-2 py-0.5 text-xs",
-                            tagToneClass(t),
-                          )}
+                          className={cn("rounded-full px-2 py-0.5 text-xs", tagToneClass(t))}
                         >
                           #{normalizeTagName(t)}
                         </span>
@@ -312,9 +283,7 @@ export function ShareMomentModal({
       <Dialog open={open && items.length > 0} onOpenChange={(next) => !next && onClose()}>
         <DialogContent className="max-h-[90dvh] max-w-[460px] gap-4 overflow-y-auto bg-modal-surface p-5">
           <DialogHeader>
-            <DialogTitle className="text-[16px]">
-              {thread ? "分享线索" : "分享记录"}
-            </DialogTitle>
+            <DialogTitle className="text-[16px]">{thread ? "分享线索" : "分享记录"}</DialogTitle>
           </DialogHeader>
 
           {/* Moment / Thread Card Preview */}
@@ -465,7 +434,9 @@ export function ShareMomentModal({
                           href={href}
                           target="_blank"
                           rel="noreferrer"
-                          download={item.att.kind !== "link" ? (item.att.filename ?? true) : undefined}
+                          download={
+                            item.att.kind !== "link" ? (item.att.filename ?? true) : undefined
+                          }
                           aria-label={`下载 ${item.label}`}
                           className="flex size-6 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-secondary hover:text-heading"
                         >
@@ -498,7 +469,11 @@ export function ShareMomentModal({
               disabled={busyAction !== null}
               onClick={() => void handleCopyPng()}
             >
-              {busyAction === "copy-img" ? <Spinner className="size-3.5" /> : <ImageIcon size={14} />}
+              {busyAction === "copy-img" ? (
+                <Spinner className="size-3.5" />
+              ) : (
+                <ImageIcon size={14} />
+              )}
               复制卡片图
             </Button>
             <Button

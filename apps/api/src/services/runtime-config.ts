@@ -6,8 +6,8 @@ import type {
   ModelProvider,
   SearchCapability,
   SearchCapabilityUpdate,
-  StreamCaptureRotateResponse,
-  StreamCaptureSettings,
+  MomentCaptureRotateResponse,
+  MomentCaptureSettings,
   ThinkingLevel,
 } from "@shiguang/shared";
 import { toIso } from "@shiguang/shared";
@@ -54,81 +54,79 @@ export interface StoredFeishuConfig {
 const MODEL_KEY = "model_config";
 const SEARCH_KEY = "search_config";
 const FEISHU_KEY = "feishu_config";
-const STREAM_CAPTURE_KEY = "stream_capture_config";
+const MOMENT_CAPTURE_KEY = "moment_capture_config";
 
-export interface StoredStreamCaptureConfig {
+export interface StoredMomentCaptureConfig {
   token_enc?: string;
   token_preview?: string;
   updated_at?: number;
 }
 
-const STREAM_CAPTURE_ENDPOINT = "/api/stream/capture" as const;
+const MOMENT_CAPTURE_ENDPOINT = "/api/moments/capture" as const;
 
 const formatCaptureTokenPreview = (token: string): string =>
   token.length > 11 ? `sg_cap_****${token.slice(-4)}` : "****";
 
-export async function getStreamCaptureSettings(
-  db: SqliteExecutor,
-): Promise<StreamCaptureSettings> {
-  const { stored } = await readJsonConfig<StoredStreamCaptureConfig>(db, STREAM_CAPTURE_KEY);
+export async function getMomentCaptureSettings(db: SqliteExecutor): Promise<MomentCaptureSettings> {
+  const { stored } = await readJsonConfig<StoredMomentCaptureConfig>(db, MOMENT_CAPTURE_KEY);
   const enabled = Boolean(stored.token_enc);
   return {
     enabled,
     token_preview: enabled ? (stored.token_preview ?? "sg_cap_****") : null,
     updated_at: stored.updated_at ? toIso(stored.updated_at) : null,
-    endpoint_path: STREAM_CAPTURE_ENDPOINT,
+    endpoint_path: MOMENT_CAPTURE_ENDPOINT,
   };
 }
 
-export async function rotateStreamCaptureToken(
+export async function rotateMomentCaptureToken(
   db: SqliteExecutor,
   env: Env,
   now = Date.now(),
-): Promise<StreamCaptureRotateResponse> {
-  const { raw } = await readJsonConfig<StoredStreamCaptureConfig>(db, STREAM_CAPTURE_KEY);
+): Promise<MomentCaptureRotateResponse> {
+  const { raw } = await readJsonConfig<StoredMomentCaptureConfig>(db, MOMENT_CAPTURE_KEY);
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
   const token = `sg_cap_${hex}`;
   const tokenEnc = await encryptSecret(token, env.SESSION_SECRET ?? "");
   const preview = formatCaptureTokenPreview(token);
-  const next: StoredStreamCaptureConfig = {
+  const next: StoredMomentCaptureConfig = {
     token_enc: tokenEnc,
     token_preview: preview,
     updated_at: now,
   };
-  await saveJsonConfig(db, STREAM_CAPTURE_KEY, raw, next, true, now);
+  await saveJsonConfig(db, MOMENT_CAPTURE_KEY, raw, next, true, now);
   return {
     token,
     settings: {
       enabled: true,
       token_preview: preview,
       updated_at: toIso(now),
-      endpoint_path: STREAM_CAPTURE_ENDPOINT,
+      endpoint_path: MOMENT_CAPTURE_ENDPOINT,
     },
   };
 }
 
-export async function disableStreamCaptureToken(
+export async function disableMomentCaptureToken(
   db: SqliteExecutor,
   now = Date.now(),
-): Promise<StreamCaptureSettings> {
-  const { raw } = await readJsonConfig<StoredStreamCaptureConfig>(db, STREAM_CAPTURE_KEY);
-  await saveJsonConfig(db, STREAM_CAPTURE_KEY, raw, { updated_at: now }, false, now);
+): Promise<MomentCaptureSettings> {
+  const { raw } = await readJsonConfig<StoredMomentCaptureConfig>(db, MOMENT_CAPTURE_KEY);
+  await saveJsonConfig(db, MOMENT_CAPTURE_KEY, raw, { updated_at: now }, false, now);
   return {
     enabled: false,
     token_preview: null,
     updated_at: toIso(now),
-    endpoint_path: STREAM_CAPTURE_ENDPOINT,
+    endpoint_path: MOMENT_CAPTURE_ENDPOINT,
   };
 }
 
-export async function verifyStreamCaptureToken(
+export async function verifyMomentCaptureToken(
   db: SqliteExecutor,
   env: Env,
   candidate: string | undefined,
 ): Promise<boolean> {
   if (!candidate || !candidate.trim()) return false;
-  const { stored } = await readJsonConfig<StoredStreamCaptureConfig>(db, STREAM_CAPTURE_KEY);
+  const { stored } = await readJsonConfig<StoredMomentCaptureConfig>(db, MOMENT_CAPTURE_KEY);
   if (!stored.token_enc) return false;
   try {
     const expected = await decryptSecret(stored.token_enc, env.SESSION_SECRET ?? "");
@@ -325,10 +323,12 @@ export async function resolveRuntimeModel(
     LLM_BASE_URL: baseUrl,
     ANTHROPIC_API_KEY: active && anthropic ? secret.value : undefined,
     LLM_API_KEY: active && !anthropic ? secret.value : undefined,
-    AGENT_MODEL: !next.model && !tm?.deep && (anthropic || sameFamily) ? env.AGENT_MODEL : undefined,
+    AGENT_MODEL:
+      !next.model && !tm?.deep && (anthropic || sameFamily) ? env.AGENT_MODEL : undefined,
     LLM_MODEL: next.model || (sameFamily ? env.LLM_MODEL : undefined),
     LLM_MODEL_FAST: tm?.fast || next.model || (sameFamily ? env.LLM_MODEL_FAST : undefined),
-    LLM_MODEL_BALANCED: tm?.balanced || next.model || (sameFamily ? env.LLM_MODEL_BALANCED : undefined),
+    LLM_MODEL_BALANCED:
+      tm?.balanced || next.model || (sameFamily ? env.LLM_MODEL_BALANCED : undefined),
     LLM_MODEL_DEEP: tm?.deep || next.model || (sameFamily ? env.LLM_MODEL_DEEP : undefined),
     LLM_THINKING_LEVEL: next.thinking_level ?? undefined,
   };

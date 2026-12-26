@@ -104,7 +104,8 @@ export class TaskScheduler {
               dedupeKey,
               sessionKind: task.id === "sys_dreaming" ? "dreaming" : "task",
               status: "queued",
-              triggerType: task.source === "follow_up_timer" ? "follow_up_timer" : "routine_schedule",
+              triggerType:
+                task.source === "follow_up_timer" ? "follow_up_timer" : "routine_schedule",
               triggerSource: trigger.id,
               sourceChannel: trigger.target_channel,
               targetChannel: trigger.target_channel,

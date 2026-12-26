@@ -1,4 +1,4 @@
-export type HandoffItemKind = "stream" | "stream_thread" | "artifact";
+export type HandoffItemKind = "moment" | "thread" | "artifact";
 
 export interface PendingHandoffItem {
   id: string;
@@ -22,12 +22,7 @@ const isHandoffItem = (value: unknown): value is PendingHandoffItem => {
   if (!value || typeof value !== "object") return false;
   const item = value as { id?: unknown; kind?: unknown; preview?: unknown; version?: unknown };
   if (typeof item.id !== "string" || typeof item.preview !== "string") return false;
-  if (
-    item.kind !== undefined &&
-    item.kind !== "stream" &&
-    item.kind !== "stream_thread" &&
-    item.kind !== "artifact"
-  ) {
+  if (item.kind !== "moment" && item.kind !== "thread" && item.kind !== "artifact") {
     return false;
   }
   if (item.version !== undefined && typeof item.version !== "number") return false;
@@ -36,7 +31,7 @@ const isHandoffItem = (value: unknown): value is PendingHandoffItem => {
 
 const normalizeItem = (item: PendingHandoffItem): PendingHandoffItem => ({
   id: item.id,
-  kind: item.kind ?? "stream",
+  kind: item.kind,
   preview: item.preview,
   ...(item.version !== undefined ? { version: item.version } : {}),
 });

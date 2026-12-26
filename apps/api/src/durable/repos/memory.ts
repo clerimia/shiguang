@@ -11,7 +11,7 @@ import type {
 import { ftsPhrase, isFtsQueryUsable, newId, toIso } from "@shiguang/shared";
 import { badRequest, notFound } from "../../lib/errors";
 import { markdownTitle, truncate } from "../../lib/text";
-import { DEFAULT_SOUL_MD, migrateLegacyInstructionsToSoul } from "../schema";
+import { DEFAULT_SOUL_MD } from "../schema";
 import type { SqliteExecutor, SqliteValue } from "../sqlite";
 
 export interface MemoryRow {
@@ -41,14 +41,9 @@ interface ReferenceRow {
 export const PROFILE_PATH = "PROFILE.md";
 export const MEMORY_INDEX_PATH = "MEMORY.md";
 export const SOUL_PATH = "SOUL.md";
-/** @deprecated Legacy path migrated to SOUL.md. */
-export const INSTRUCTIONS_PATH = "instructions/instructions.md";
 
 export const isProtectedMemory = (path: string) =>
-  path === PROFILE_PATH ||
-  path === MEMORY_INDEX_PATH ||
-  path === SOUL_PATH ||
-  path === INSTRUCTIONS_PATH;
+  path === PROFILE_PATH || path === MEMORY_INDEX_PATH || path === SOUL_PATH;
 
 const SOURCE_PREFIX = "<!-- shiguang source:";
 
@@ -103,7 +98,12 @@ const upsertMemoryFts = async (
   content: string,
 ): Promise<void> => {
   await db.run(`DELETE FROM memory_fts WHERE path = ?`, path);
-  await db.run(`INSERT INTO memory_fts (path, title, content) VALUES (?, ?, ?)`, path, title, content);
+  await db.run(
+    `INSERT INTO memory_fts (path, title, content) VALUES (?, ?, ?)`,
+    path,
+    title,
+    content,
+  );
 };
 
 const removeMemoryFts = async (db: SqliteExecutor, path: string): Promise<void> => {
@@ -139,13 +139,12 @@ export const hasPersonalMemory = async (db: SqliteExecutor) =>
   Boolean(
     await db.get(
       `SELECT 1 FROM memory_files
-        WHERE updated_by != 'system' OR path NOT IN (?, ?, ?, ?) OR (path = ? AND trim(content_md) != '')
+        WHERE updated_by != 'system' OR path NOT IN (?, ?, ?) OR (path = ? AND trim(content_md) != '')
         UNION ALL SELECT 1 FROM memory_folders
         UNION ALL SELECT 1 FROM memory_revisions LIMIT 1`,
       PROFILE_PATH,
       MEMORY_INDEX_PATH,
       SOUL_PATH,
-      INSTRUCTIONS_PATH,
       PROFILE_PATH,
     ),
   );
@@ -258,9 +257,6 @@ export const getMemoryRow = async (db: SqliteExecutor, path: string): Promise<Me
 export const ensureSoulFile = async (db: SqliteExecutor, now: number): Promise<MemoryFile> => {
   const existing = await getMemoryFile(db, SOUL_PATH);
   if (existing) return existing;
-  await migrateLegacyInstructionsToSoul(db, now);
-  const migrated = await getMemoryFile(db, SOUL_PATH);
-  if (migrated) return migrated;
   await db.run(
     `INSERT OR IGNORE INTO memory_files (path, folder, title, content_md, version, updated_by, updated_at)
      VALUES (?, '', 'SOUL', ?, 1, 'system', ?)`,
@@ -452,11 +448,22 @@ export const writeMemoryFile = async (
   const missingBaseline =
     expected === null &&
     existing &&
-    (actor === "dreaming" || op.requireBaselineForExisting || (actor === "agent" && existing.updated_by === "user"));
+    (actor === "dreaming" ||
+      op.requireBaselineForExisting ||
+      (actor === "agent" && existing.updated_by === "user"));
   if (missingBaseline || (expected !== null && expected !== existing?.version)) {
-    return { status: "conflict", path, version: existing?.version ?? 0, expected_version: expected };
+    return {
+      status: "conflict",
+      path,
+      version: existing?.version ?? 0,
+      expected_version: expected,
+    };
   }
-  if (actor !== "user" && existing && stripAnnotation(existing.content_md) === stripAnnotation(op.content_md)) {
+  if (
+    actor !== "user" &&
+    existing &&
+    stripAnnotation(existing.content_md) === stripAnnotation(op.content_md)
+  ) {
     return { status: "unchanged", path, version: existing.version };
   }
   const version = await persistMemoryFile(db, existing, op, actor, sourceRunId, now);
@@ -486,7 +493,12 @@ export const deleteMemoryFile = async (
   const existing = await getMemoryRow(db, path);
   if (!existing) return { status: "missing", path };
   if (existing.version !== expectedVersion) {
-    return { status: "conflict", path, version: existing.version, expected_version: expectedVersion };
+    return {
+      status: "conflict",
+      path,
+      version: existing.version,
+      expected_version: expectedVersion,
+    };
   }
   const deleted = await db.runCounted(
     `DELETE FROM memory_files WHERE path = ? AND version = ?`,
@@ -496,7 +508,12 @@ export const deleteMemoryFile = async (
   if (!deleted) {
     const current = await getMemoryRow(db, path);
     if (!current) return { status: "missing", path };
-    return { status: "conflict", path, version: current.version, expected_version: expectedVersion };
+    return {
+      status: "conflict",
+      path,
+      version: current.version,
+      expected_version: expectedVersion,
+    };
   }
   await removeMemoryFts(db, path);
   await insertRevision(db, path, existing.content_md, null, sourceRunId, now);

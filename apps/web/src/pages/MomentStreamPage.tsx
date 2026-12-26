@@ -1,9 +1,9 @@
 import type {
-  StreamAttachmentKind,
-  StreamEntry,
-  StreamTag,
-  StreamThreadDetail,
-  StreamThreadSummary,
+  MomentAttachmentKind,
+  Moment,
+  Tag,
+  ThreadDetail,
+  ThreadSummary,
 } from "@shiguang/shared";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -12,7 +12,7 @@ import {
   Search,
   SlidersHorizontal,
   Sparkles,
-  Tag,
+  Tag as TagIcon,
   X,
 } from "lucide-react";
 import {
@@ -64,17 +64,14 @@ import {
   listOfflineCaptures,
   removeOfflineCapture,
   subscribeOfflineCaptures,
-  type OfflineStreamCapture,
+  type PendingMoment,
 } from "@/lib/stream-offline";
 import { cn, dayKey, firstLine } from "@/lib/utils";
 
 type ActivePill =
-  | { kind: "all" }
-  | { kind: "pinned" }
-  | { kind: "threads" }
-  | { kind: "tag"; name: string };
+  { kind: "all" } | { kind: "pinned" } | { kind: "threads" } | { kind: "tag"; name: string };
 
-const KIND_OPTIONS: Array<{ value: StreamAttachmentKind | "all"; label: string }> = [
+const KIND_OPTIONS: Array<{ value: MomentAttachmentKind | "all"; label: string }> = [
   { value: "all", label: "全部" },
   { value: "image", label: "图片" },
   { value: "audio", label: "语音" },
@@ -82,7 +79,7 @@ const KIND_OPTIONS: Array<{ value: StreamAttachmentKind | "all"; label: string }
   { value: "link", label: "链接" },
 ];
 
-const KIND_LABEL: Record<StreamAttachmentKind, string> = {
+const KIND_LABEL: Record<MomentAttachmentKind, string> = {
   image: "图片",
   audio: "语音",
   file: "文件",
@@ -97,22 +94,20 @@ const isTypingTarget = (target: EventTarget | null): boolean => {
   return Boolean(target.closest('[contenteditable="true"]'));
 };
 
-const offlineToEntry = (item: OfflineStreamCapture, threads: StreamThreadSummary[]): StreamEntry => {
+const offlineToEntry = (item: PendingMoment, threads: ThreadSummary[]): Moment => {
   const matchedThread = item.thread_id
     ? threads.find((thread) => thread.id === item.thread_id)
     : undefined;
   return {
     id: `offline_${item.client_event_id}`,
-    root_id: null,
     content: item.content,
-    image_url: null,
-    reply_count: 0,
     thread_id: item.thread_id ?? null,
     thread_title: matchedThread?.title ?? item.thread_title ?? null,
-    thread_entry_count: matchedThread?.entry_count ?? 0,
+    thread_moment_count: matchedThread?.moment_count ?? 0,
     attachments: item.links.map((link, idx) => ({
       id: `offline_link_${item.client_event_id}_${idx}`,
       kind: "link" as const,
+      r2_key: null,
       url: link.url,
       filename: null,
       mime_type: null,
@@ -138,8 +133,8 @@ const offlineToEntry = (item: OfflineStreamCapture, threads: StreamThreadSummary
   };
 };
 
-export const StreamPage = () => {
-  const { threadId: routeThreadId, rootId: routeRootId } = useParams();
+export const MomentStreamPage = () => {
+  const { threadId: activeThreadId, momentId } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -150,7 +145,7 @@ export const StreamPage = () => {
   const [search, setSearch] = useState("");
   const deferredSearch = useDeferredValue(search.trim());
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
-  const [kindFilter, setKindFilter] = useState<StreamAttachmentKind | "all">("all");
+  const [kindFilter, setKindFilter] = useState<MomentAttachmentKind | "all">("all");
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
   const [tagManageOpen, setTagManageOpen] = useState(false);
@@ -161,17 +156,18 @@ export const StreamPage = () => {
   const [newSheetThreadId, setNewSheetThreadId] = useState<string | undefined>(undefined);
   const [newSheetFiles, setNewSheetFiles] = useState<File[] | undefined>(undefined);
   const [newSheetContent, setNewSheetContent] = useState<string | undefined>(undefined);
-  const [newSheetLinks, setNewSheetLinks] = useState<Array<{ url: string; title?: string }> | undefined>(undefined);
-  const [detailEntry, setDetailEntry] = useState<StreamEntry | null>(null);
+  const [newSheetLinks, setNewSheetLinks] = useState<
+    Array<{ url: string; title?: string }> | undefined
+  >(undefined);
+  const [detailEntry, setDetailEntry] = useState<Moment | null>(null);
   const [shareTarget, setShareTarget] = useState<{
-    entry?: StreamEntry | null;
-    thread?: StreamThreadDetail | null;
+    entry?: Moment | null;
+    thread?: ThreadDetail | null;
   } | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<StreamEntry | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Moment | null>(null);
   const [draggingOver, setDraggingOver] = useState(false);
 
-  const [offlineItems, setOfflineItems] = useState<OfflineStreamCapture[]>([]);
-  const [legacyThreadId, setLegacyThreadId] = useState<string | null>(null);
+  const [offlineItems, setOfflineItems] = useState<PendingMoment[]>([]);
 
   const dateRange = useMemo(() => {
     if (!selectedDate) return null;
@@ -185,15 +181,15 @@ export const StreamPage = () => {
 
   const tagsQuery = useQuery({
     queryKey: ["stream-tags"],
-    queryFn: () => api.listStreamTags(),
+    queryFn: () => api.listTags(),
   });
   const threadsQuery = useQuery({
     queryKey: ["stream-threads"],
-    queryFn: () => api.listStreamThreads(),
+    queryFn: () => api.listThreads(),
   });
 
-  const tags = useMemo<StreamTag[]>(() => tagsQuery.data?.items ?? [], [tagsQuery.data]);
-  const threads = useMemo<StreamThreadSummary[]>(
+  const tags = useMemo<Tag[]>(() => tagsQuery.data?.items ?? [], [tagsQuery.data]);
+  const threads = useMemo<ThreadSummary[]>(
     () => threadsQuery.data?.items ?? [],
     [threadsQuery.data],
   );
@@ -202,7 +198,15 @@ export const StreamPage = () => {
   const pinnedOnly = pill.kind === "pinned" ? true : undefined;
 
   const feedQueryKey = useMemo(
-    () => ["stream", deferredSearch, selectedDate, kindFilter, activeTag ?? "", Boolean(pinnedOnly)] as const,
+    () =>
+      [
+        "stream",
+        deferredSearch,
+        selectedDate,
+        kindFilter,
+        activeTag ?? "",
+        Boolean(pinnedOnly),
+      ] as const,
     [deferredSearch, selectedDate, kindFilter, activeTag, pinnedOnly],
   );
 
@@ -210,7 +214,7 @@ export const StreamPage = () => {
     queryKey: feedQueryKey,
     enabled: pill.kind !== "threads",
     queryFn: ({ pageParam }) =>
-      api.listStream({
+      api.listMoments({
         ...(deferredSearch ? { q: deferredSearch } : {}),
         ...(activeTag ? { tag: activeTag } : {}),
         ...(pinnedOnly ? { pinned: true } : {}),
@@ -235,7 +239,7 @@ export const StreamPage = () => {
   }, []);
 
   const triggerFlush = useCallback(async () => {
-    const result = await flushOfflineCaptures((input) => api.createStreamEntry(input));
+    const result = await flushOfflineCaptures((input) => api.createMoment(input));
     await reloadOffline();
     if (result.flushed > 0) {
       await Promise.all([
@@ -285,33 +289,19 @@ export const StreamPage = () => {
     };
   }, [searchParams, setSearchParams]);
 
-  // Legacy /stream/:rootId compatibility
+  // A source link targets the Moment itself, even outside the loaded timeline.
+  const linkedMoment = useQuery({
+    queryKey: ["stream", "moment", momentId],
+    queryFn: () => api.getMoment(momentId!),
+    enabled: Boolean(momentId),
+    retry: false,
+  });
   useEffect(() => {
-    if (!routeRootId) {
-      setLegacyThreadId(null);
-      return;
+    if (momentId && linkedMoment.isError) {
+      toast("无法打开这条记录", "error");
+      navigate("/stream", { replace: true });
     }
-    let cancelled = false;
-    const existing = serverEntries.find((entry) => entry.id === routeRootId);
-    if (existing) {
-      if (existing.thread_id) setLegacyThreadId(existing.thread_id);
-      else setDetailEntry(existing);
-      return;
-    }
-    void api
-      .getStreamEntry(routeRootId)
-      .then((entry) => {
-        if (cancelled) return;
-        if (entry.thread_id) setLegacyThreadId(entry.thread_id);
-        else setDetailEntry(entry);
-      })
-      .catch(() => {
-        if (!cancelled) setLegacyThreadId(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [routeRootId, serverEntries]);
+  }, [momentId, linkedMoment.isError, navigate, toast]);
 
   // Keyboard shortcut: N opens New Moment sheet
   useEffect(() => {
@@ -368,7 +358,8 @@ export const StreamPage = () => {
             item.content.toLowerCase().includes(q) ||
             item.tags.some((t) => t.toLowerCase().includes(q)) ||
             item.links.some(
-              (l) => l.url.toLowerCase().includes(q) || (l.title?.toLowerCase().includes(q) ?? false),
+              (l) =>
+                l.url.toLowerCase().includes(q) || (l.title?.toLowerCase().includes(q) ?? false),
             );
           if (!hit) return false;
         }
@@ -378,7 +369,7 @@ export const StreamPage = () => {
   }, [offlineItems, serverEntries, pill, kindFilter, selectedDate, deferredSearch, threads]);
 
   const offlineMap = useMemo(() => {
-    const map = new Map<string, OfflineStreamCapture>();
+    const map = new Map<string, PendingMoment>();
     for (const pair of visibleOfflineEntries) {
       map.set(pair.entry.id, pair.item);
     }
@@ -386,10 +377,7 @@ export const StreamPage = () => {
   }, [visibleOfflineEntries]);
 
   const orderedEntries = useMemo(() => {
-    const combined = [
-      ...visibleOfflineEntries.map((pair) => pair.entry),
-      ...serverEntries,
-    ];
+    const combined = [...visibleOfflineEntries.map((pair) => pair.entry), ...serverEntries];
     return combined.sort((a, b) => Date.parse(b.happened_at) - Date.parse(a.happened_at));
   }, [visibleOfflineEntries, serverEntries]);
 
@@ -434,8 +422,7 @@ export const StreamPage = () => {
   };
 
   const togglePin = useMutation({
-    mutationFn: (entry: StreamEntry) =>
-      api.updateStreamEntry(entry.id, { pinned: !entry.pinned }),
+    mutationFn: (entry: Moment) => api.updateMoment(entry.id, { pinned: !entry.pinned }),
     onSuccess: async (updated) => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["stream"] }),
@@ -447,7 +434,7 @@ export const StreamPage = () => {
   });
 
   const remove = useMutation({
-    mutationFn: (id: string) => api.deleteStreamEntry(id),
+    mutationFn: (id: string) => api.deleteMoment(id),
     onSuccess: async (_data, id) => {
       setDeleteTarget(null);
       setSelectedIds((current) => current.filter((item) => item !== id));
@@ -489,7 +476,6 @@ export const StreamPage = () => {
     openNewMoment(undefined, files);
   };
 
-  const activeThreadId = routeThreadId ?? legacyThreadId ?? null;
   const hasFilters = Boolean(selectedDate || kindFilter !== "all");
 
   return (
@@ -511,7 +497,7 @@ export const StreamPage = () => {
         </div>
       )}
 
-      {/* Two-row clean Chrono header */}
+      {/* Moment Stream filters */}
       <header className="relative z-20 shrink-0 px-3 pt-2.5 pb-2 sm:px-4">
         <div className="single-col space-y-2.5">
           {/* Row 1: glass search pill + calendar + filter */}
@@ -650,7 +636,7 @@ export const StreamPage = () => {
                       setTagManageOpen(true);
                     }}
                   >
-                    <Tag size={13} /> 管理标签
+                    <TagIcon size={13} /> 管理标签
                   </Button>
                 </div>
               </PopoverContent>
@@ -755,7 +741,9 @@ export const StreamPage = () => {
         ref={scrollRef}
         className="scroll-pad-island min-h-0 flex-1 overflow-y-auto px-3 pt-1 sm:px-4"
       >
-        <div className={cn("single-col", groups.length >= 3 && pill.kind !== "threads" && "lg:pr-12")}>
+        <div
+          className={cn("single-col", groups.length >= 3 && pill.kind !== "threads" && "lg:pr-12")}
+        >
           {pill.kind === "threads" ? (
             <ThreadsListView
               threads={threads}
@@ -822,7 +810,7 @@ export const StreamPage = () => {
                                 queueHandoff([
                                   {
                                     id: target.id,
-                                    kind: "stream",
+                                    kind: "moment",
                                     preview: firstLine(entryPreviewText(target), 90),
                                   },
                                 ])
@@ -897,7 +885,7 @@ export const StreamPage = () => {
                   .filter((entry) => selectedSet.has(entry.id))
                   .map((entry) => ({
                     id: entry.id,
-                    kind: "stream" as const,
+                    kind: "moment" as const,
                     preview: firstLine(entryPreviewText(entry), 90),
                   })),
               )
@@ -942,18 +930,18 @@ export const StreamPage = () => {
       />
 
       <MomentDetailSheet
-        entry={detailEntry}
+        entry={momentId ? (linkedMoment.data ?? null) : detailEntry}
         availableTags={tags}
         threads={threads}
         onClose={() => {
           setDetailEntry(null);
-          if (routeRootId && !legacyThreadId) navigate("/stream", { replace: true });
+          if (momentId) navigate("/stream", { replace: true });
         }}
         onHandoff={(entry) =>
           queueHandoff([
             {
               id: entry.id,
-              kind: "stream",
+              kind: "moment",
               preview: firstLine(entryPreviewText(entry), 90),
             },
           ])
@@ -969,7 +957,6 @@ export const StreamPage = () => {
         <ThreadDrawer
           threadId={activeThreadId}
           onClose={() => {
-            setLegacyThreadId(null);
             navigate("/stream");
           }}
           onAppend={(id) => openNewMoment(id)}
@@ -977,7 +964,7 @@ export const StreamPage = () => {
             queueHandoff([
               {
                 id,
-                kind: "stream_thread",
+                kind: "thread",
                 preview: firstLine(title, 90),
               },
             ])

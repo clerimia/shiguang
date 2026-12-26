@@ -1,10 +1,10 @@
 import { lazy, useEffect } from "react";
-import { Navigate, Route, Routes, useParams, useSearchParams } from "react-router-dom";
+import { Navigate, Route, Routes, useSearchParams } from "react-router-dom";
 import { AppLayout } from "./components/Layout";
 import { emitChatDraft } from "./lib/handoff";
 import { ChatPage } from "./pages/ChatPage";
 import { LoginPage } from "./pages/LoginPage";
-import { StreamPage } from "./pages/StreamPage";
+import { MomentStreamPage } from "./pages/MomentStreamPage";
 
 const BriefingPage = lazy(async () => ({
   default: (await import("./pages/BriefingPage")).BriefingPage,
@@ -43,21 +43,14 @@ const RoutineSetupRedirect = () => {
   return <Navigate to="/chat?draft=1" replace />;
 };
 
-const LegacyCorridorRedirect = () => {
-  const { rootId } = useParams();
-  return <Navigate to={rootId ? `/stream/${encodeURIComponent(rootId)}` : "/stream"} replace />;
-};
-
 export const App = () => (
   <Routes>
     <Route path="/login" element={<LoginPage />} />
     <Route element={<AppLayout />}>
-      <Route path="/" element={<StreamPage />} />
-      <Route path="/stream" element={<StreamPage />} />
-      <Route path="/stream/threads/:threadId" element={<StreamPage />} />
-      <Route path="/stream/:rootId" element={<StreamPage />} />
-      <Route path="/corridor" element={<LegacyCorridorRedirect />} />
-      <Route path="/corridor/:rootId" element={<LegacyCorridorRedirect />} />
+      <Route path="/" element={<MomentStreamPage />} />
+      <Route path="/stream" element={<MomentStreamPage />} />
+      <Route path="/stream/threads/:threadId" element={<MomentStreamPage />} />
+      <Route path="/stream/moments/:momentId" element={<MomentStreamPage />} />
       <Route path="/briefing" element={<BriefingPage />} />
       <Route path="/artifacts" element={<ArtifactsPage />} />
       <Route path="/artifacts/:id" element={<ArtifactDetailPage />} />

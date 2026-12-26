@@ -43,7 +43,7 @@ export interface TaskRow {
   latest_conclusion_json: string | null;
   turn_id: string | null;
   origin_message_id: string | null;
-  source_stream_ids_json: string;
+  source_moment_ids_json: string;
   source_artifact_ids_json: string;
   completed_at: number | null;
   seen_at: number | null;
@@ -248,7 +248,7 @@ export const createTaskRow = async (
     nextRunAt?: number | null;
     turnId?: string | null;
     originMessageId?: string | null;
-    sourceStreamIds?: string[];
+    sourceMomentIds?: string[];
     sourceArtifactIds?: string[];
   },
   now: number,
@@ -268,15 +268,14 @@ export const createTaskRow = async (
       : input.kind === "routine" && scheduleStatus === "active"
         ? earliestRunAt(crons, new Date(now), tz)
         : null;
-  const status: TaskStatus =
-    input.status ?? (input.kind === "routine" ? "scheduled" : "queued");
+  const status: TaskStatus = input.status ?? (input.kind === "routine" ? "scheduled" : "queued");
 
   await db.run(
     `INSERT INTO tasks
       (id, kind, title, prompt, status, source, source_channel, origin_channel, target_channel,
        effort, is_system, expected_outputs_json, crons_json, times_json, timezone,
        schedule_status, once, next_run_at, latest_run_id, latest_conclusion_json,
-       turn_id, origin_message_id, source_stream_ids_json, source_artifact_ids_json,
+       turn_id, origin_message_id, source_moment_ids_json, source_artifact_ids_json,
        completed_at, seen_at, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
     id,
@@ -299,7 +298,7 @@ export const createTaskRow = async (
     nextRun,
     input.turnId ?? null,
     input.originMessageId ?? null,
-    JSON.stringify(input.sourceStreamIds ?? []),
+    JSON.stringify(input.sourceMomentIds ?? []),
     JSON.stringify(input.sourceArtifactIds ?? []),
     now,
     now,
@@ -375,7 +374,9 @@ export const updateTaskRow = async (
   const effort = patch.effort ?? normalizeEffort(existing.effort);
   const targetChannel = patch.target_channel ?? normalizeChannel(existing.target_channel);
   const scheduleStatus =
-    existing.kind === "routine" ? (patch.schedule_status ?? existing.schedule_status ?? "active") : null;
+    existing.kind === "routine"
+      ? (patch.schedule_status ?? existing.schedule_status ?? "active")
+      : null;
   const nextRun =
     existing.kind === "routine" && scheduleStatus === "active"
       ? crons.length > 0
@@ -423,10 +424,7 @@ export const deleteTaskRow = async (
   id: string,
   _now?: number,
 ): Promise<boolean> => {
-  const changed = await db.runCounted(
-    `DELETE FROM tasks WHERE id = ? AND is_system = 0`,
-    id,
-  );
+  const changed = await db.runCounted(`DELETE FROM tasks WHERE id = ? AND is_system = 0`, id);
   return changed > 0;
 };
 
@@ -474,10 +472,7 @@ export const hasActiveRunForTask = async (
   return Number(row?.count ?? 0) > 0;
 };
 
-export const listQueuedTaskRuns = async (
-  db: SqliteExecutor,
-  limit = 20,
-): Promise<TaskRunRow[]> =>
+export const listQueuedTaskRuns = async (db: SqliteExecutor, limit = 20): Promise<TaskRunRow[]> =>
   db.all<TaskRunRow>(
     `SELECT * FROM task_runs
       WHERE status = 'queued' AND session_kind IN ('task','dreaming')
@@ -520,7 +515,7 @@ export const ensureSystemTaskRow = async (
       (id, kind, title, prompt, status, source, source_channel, origin_channel, target_channel,
        effort, is_system, expected_outputs_json, crons_json, times_json, timezone,
        schedule_status, once, next_run_at, latest_run_id, latest_conclusion_json,
-       turn_id, origin_message_id, source_stream_ids_json, source_artifact_ids_json,
+       turn_id, origin_message_id, source_moment_ids_json, source_artifact_ids_json,
        completed_at, seen_at, created_at, updated_at)
      VALUES (?, 'one_off', ?, '', 'running', ?, ?, ?, ?, 'medium', ?, '[]', '[]', '[]', 'Asia/Shanghai',
        NULL, 0, NULL, NULL, NULL, NULL, NULL, '[]', '[]', NULL, NULL, ?, ?)`,

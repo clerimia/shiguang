@@ -1,10 +1,4 @@
-import type {
-  StreamAttachment,
-  StreamAttachmentInput,
-  StreamEntry,
-  StreamTag,
-  StreamThreadSummary,
-} from "@shiguang/shared";
+import type { MomentAttachment, Moment, Tag, ThreadSummary } from "@shiguang/shared";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   ExternalLink,
@@ -40,13 +34,12 @@ import {
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
 import { api, mediaUrl } from "@/lib/api";
+import { uploadMomentAttachment } from "@/lib/moment-capture";
 import {
   attachmentToInput,
   combineLocalDateTime,
-  compressImageIfNeeded,
   extractDomain,
   fileExtensionBadge,
-  isImageFile,
   isSafeHttpUrl,
   normalizeTagName,
   tagToneClass,
@@ -69,12 +62,12 @@ export function MomentDetailSheet({
   onOpenThread,
   onDeleted,
 }: {
-  entry: StreamEntry | null;
-  availableTags: StreamTag[];
-  threads: StreamThreadSummary[];
+  entry: Moment | null;
+  availableTags: Tag[];
+  threads: ThreadSummary[];
   onClose: () => void;
-  onHandoff: (entry: StreamEntry) => void;
-  onShare: (entry: StreamEntry) => void;
+  onHandoff: (entry: Moment) => void;
+  onShare: (entry: Moment) => void;
   onOpenThread: (threadId: string) => void;
   onDeleted?: (id: string) => void;
 }) {
@@ -89,7 +82,7 @@ export function MomentDetailSheet({
   const [threadId, setThreadId] = useState<string>("");
   const [tagDraft, setTagDraft] = useState("");
   const [tagInputOpen, setTagInputOpen] = useState(false);
-  const [attachments, setAttachments] = useState<StreamAttachment[]>([]);
+  const [attachments, setAttachments] = useState<MomentAttachment[]>([]);
   const [attachmentsDirty, setAttachmentsDirty] = useState(false);
   const [linkOpen, setLinkOpen] = useState(false);
   const [linkUrl, setLinkUrl] = useState("");
@@ -101,7 +94,6 @@ export function MomentDetailSheet({
 
   const imageRef = useRef<HTMLInputElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
-  const attachmentInputsRef = useRef<Map<string, StreamAttachmentInput>>(new Map());
 
   useEffect(() => {
     if (!entry) return;
@@ -120,12 +112,6 @@ export function MomentDetailSheet({
     setLinkTitle("");
     setVoiceOpen(false);
     setZoomUrl(null);
-    const map = new Map<string, StreamAttachmentInput>();
-    for (const att of entry.attachments) {
-      const input = attachmentToInput(att);
-      if (input) map.set(att.id, input);
-    }
-    attachmentInputsRef.current = map;
   }, [entry]);
 
   const chipTags = useMemo(() => {
@@ -137,36 +123,10 @@ export function MomentDetailSheet({
   const uploadFile = async (rawFile: File, durationMs?: number) => {
     setUploading(true);
     try {
-      const file = isImageFile(rawFile) ? await compressImageIfNeeded(rawFile) : rawFile;
-      const result = await api.uploadStreamMedia(
-        file,
-        durationMs !== undefined ? { duration_ms: durationMs } : undefined,
-      );
-      const id = `new_${crypto.randomUUID()}`;
-      const newAtt: StreamAttachment = {
-        id,
-        kind: result.kind,
-        url: result.url,
-        filename: result.filename ?? file.name,
-        mime_type: result.mime_type,
-        size_bytes: result.size_bytes,
-        duration_ms: result.duration_ms,
-        width: null,
-        height: null,
-        title: null,
-        domain: null,
-      };
-      attachmentInputsRef.current.set(id, {
-        kind: result.kind,
-        r2_key: result.r2_key,
-        ...(newAtt.filename ? { filename: newAtt.filename } : {}),
-        mime_type: result.mime_type,
-        size_bytes: result.size_bytes,
-        ...(result.duration_ms !== null ? { duration_ms: result.duration_ms } : {}),
-      });
+      const newAtt = await uploadMomentAttachment(rawFile, durationMs);
       setAttachments((current) => [...current, newAtt]);
       setAttachmentsDirty(true);
-      if (result.kind === "audio") setVoiceOpen(false);
+      if (newAtt.kind === "audio") setVoiceOpen(false);
     } catch (error) {
       toast(error instanceof Error ? error.message : "上传失败", "error");
     } finally {
@@ -183,9 +143,10 @@ export function MomentDetailSheet({
       return;
     }
     const id = `new_${crypto.randomUUID()}`;
-    const newAtt: StreamAttachment = {
+    const newAtt: MomentAttachment = {
       id,
       kind: "link",
+      r2_key: null,
       url: trimmed,
       filename: null,
       mime_type: null,
@@ -196,11 +157,6 @@ export function MomentDetailSheet({
       title: linkTitle.trim() || null,
       domain: extractDomain(trimmed),
     };
-    attachmentInputsRef.current.set(id, {
-      kind: "link",
-      url: trimmed,
-      ...(linkTitle.trim() ? { title: linkTitle.trim() } : {}),
-    });
     setAttachments((current) => [...current, newAtt]);
     setAttachmentsDirty(true);
     setLinkUrl("");
@@ -209,7 +165,6 @@ export function MomentDetailSheet({
   };
 
   const removeAttachment = (id: string) => {
-    attachmentInputsRef.current.delete(id);
     setAttachments((current) => current.filter((att) => att.id !== id));
     setAttachmentsDirty(true);
   };
@@ -218,13 +173,9 @@ export function MomentDetailSheet({
     mutationFn: async () => {
       if (!entry) return;
       const happenedAt = combineLocalDateTime(dateStr, timeStr);
-      const nextAttachments = attachmentsDirty
-        ? attachments
-            .map((att) => attachmentInputsRef.current.get(att.id) ?? attachmentToInput(att))
-            .filter((item): item is StreamAttachmentInput => item !== null)
-        : undefined;
+      const nextAttachments = attachmentsDirty ? attachments.map(attachmentToInput) : undefined;
 
-      return api.updateStreamEntry(entry.id, {
+      return api.updateMoment(entry.id, {
         content,
         happened_at: happenedAt,
         pinned,
@@ -247,7 +198,7 @@ export function MomentDetailSheet({
   });
 
   const remove = useMutation({
-    mutationFn: (id: string) => api.deleteStreamEntry(id),
+    mutationFn: (id: string) => api.deleteMoment(id),
     onSuccess: async (_data, id) => {
       setConfirmDelete(false);
       await Promise.all([
@@ -264,8 +215,6 @@ export function MomentDetailSheet({
   });
 
   const images = attachments.filter((att) => att.kind === "image" && Boolean(att.url));
-  const legacyImage =
-    !attachmentsDirty && images.length === 0 && entry?.image_url ? entry.image_url : null;
   const files = attachments.filter((att) => att.kind === "file");
   const links = attachments.filter((att) => att.kind === "link");
   const audios = attachments.filter((att) => att.kind === "audio" && Boolean(att.url));
@@ -287,7 +236,7 @@ export function MomentDetailSheet({
     setTagInputOpen(false);
   };
 
-  const hasContent = Boolean(content.trim() || attachments.length > 0 || legacyImage);
+  const hasContent = Boolean(content.trim() || attachments.length > 0);
 
   return (
     <>
@@ -355,7 +304,7 @@ export function MomentDetailSheet({
               />
 
               {/* Multi-image gallery */}
-              {(images.length > 0 || legacyImage) && (
+              {images.length > 0 && (
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                   {images.map((img) => {
                     const src = mediaUrl(img.url);
@@ -387,19 +336,6 @@ export function MomentDetailSheet({
                       </div>
                     );
                   })}
-                  {legacyImage && (
-                    <button
-                      type="button"
-                      onClick={() => setZoomUrl(mediaUrl(legacyImage) ?? null)}
-                      className="aspect-square overflow-hidden rounded-xl bg-muted"
-                    >
-                      <img
-                        src={mediaUrl(legacyImage)}
-                        alt="拾光图片"
-                        className="size-full object-cover"
-                      />
-                    </button>
-                  )}
                 </div>
               )}
 
@@ -696,11 +632,7 @@ export function MomentDetailSheet({
                   创建于 {formatDateTime(entry.created_at)}
                 </span>
                 <div className="flex items-center gap-2">
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => onShare(entry)}
-                  >
+                  <Button variant="secondary" size="sm" onClick={() => onShare(entry)}>
                     <Share2 size={13} /> 分享
                   </Button>
                   <Button

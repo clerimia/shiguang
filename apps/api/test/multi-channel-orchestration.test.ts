@@ -136,9 +136,7 @@ describe("RFC-0004 multi-channel orchestration & tool stripping", () => {
     );
 
     expect(webHistory.user_messages.map((m) => m.content)).toContain("只在 Web 出现的专属话题");
-    expect(webHistory.user_messages.map((m) => m.content)).not.toContain(
-      "只在飞书出现的私聊话题",
-    );
+    expect(webHistory.user_messages.map((m) => m.content)).not.toContain("只在飞书出现的私聊话题");
     expect(feishuHistory.user_messages.map((m) => m.content)).toContain("只在飞书出现的私聊话题");
     expect(feishuHistory.user_messages.map((m) => m.content)).not.toContain(
       "只在 Web 出现的专属话题",
@@ -178,7 +176,9 @@ describe("RFC-0004 multi-channel orchestration & tool stripping", () => {
     expect(created.target_channel).toBe("feishu");
     expect(created.effort).toBe("high");
 
-    const tasksList = await (await api(cookie, "/api/tasks")).json<{
+    const tasksList = await (
+      await api(cookie, "/api/tasks")
+    ).json<{
       tasks: Array<{ id: string }>;
     }>();
     expect(tasksList.tasks.map((t) => t.id)).toContain(created.id);
@@ -216,7 +216,9 @@ describe("RFC-0004 multi-channel orchestration & tool stripping", () => {
 
     // Wait for child task completion AND root callback reply.
     const detail = await pollUntil(async () => {
-      const d = taskDetailSchema.parse(await (await api(cookie, `/api/tasks/${created.id}`)).json());
+      const d = taskDetailSchema.parse(
+        await (await api(cookie, `/api/tasks/${created.id}`)).json(),
+      );
       return d.task.status === "done" ? d : null;
     });
     expect(detail.task.status).toBe("done");
@@ -236,9 +238,7 @@ describe("RFC-0004 multi-channel orchestration & tool stripping", () => {
     const webHistory = chatHistoryResponseSchema.parse(
       await (await api(cookie, "/api/chat/history?channel=web")).json(),
     );
-    expect(
-      webHistory.user_messages.some((m) => m.content.includes("后台任务回执")),
-    ).toBe(false);
+    expect(webHistory.user_messages.some((m) => m.content.includes("后台任务回执"))).toBe(false);
   });
 
   it("keeps question cards non-blocking in waiting state and supports done one-off reopen", async () => {
@@ -267,7 +267,9 @@ describe("RFC-0004 multi-channel orchestration & tool stripping", () => {
 
     // Task transitions to `waiting` (not `done`).
     const waitingDetail = await pollUntil(async () => {
-      const d = taskDetailSchema.parse(await (await api(cookie, `/api/tasks/${created.id}`)).json());
+      const d = taskDetailSchema.parse(
+        await (await api(cookie, `/api/tasks/${created.id}`)).json(),
+      );
       return d.task.status === "waiting" ? d : null;
     });
     expect(waitingDetail.task.status).toBe("waiting");
@@ -300,7 +302,9 @@ describe("RFC-0004 multi-channel orchestration & tool stripping", () => {
     expect(replyRes.status).toBe(202);
 
     const doneDetail = await pollUntil(async () => {
-      const d = taskDetailSchema.parse(await (await api(cookie, `/api/tasks/${created.id}`)).json());
+      const d = taskDetailSchema.parse(
+        await (await api(cookie, `/api/tasks/${created.id}`)).json(),
+      );
       return d.task.status === "done" ? d : null;
     });
     expect(doneDetail.task.status).toBe("done");
@@ -315,7 +319,9 @@ describe("RFC-0004 multi-channel orchestration & tool stripping", () => {
     expect(reopenRes.status).toBe(202);
 
     const reopenedDetail = await pollUntil(async () => {
-      const d = taskDetailSchema.parse(await (await api(cookie, `/api/tasks/${created.id}`)).json());
+      const d = taskDetailSchema.parse(
+        await (await api(cookie, `/api/tasks/${created.id}`)).json(),
+      );
       return d.task.status === "done" && d.user_messages.length >= 3 ? d : null;
     });
     expect(reopenedDetail.runs[0]!.id).toBe(firstRunId);

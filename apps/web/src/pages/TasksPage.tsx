@@ -265,7 +265,7 @@ export const TasksPage = ({ defaultTab = "activity" }: { defaultTab?: SubTab }) 
                 <button
                   type="button"
                   className={cn(
-                    "text-muted-foreground transition-colors hover:text-foreground tabular-nums",
+                    "text-muted-foreground tabular-nums transition-colors hover:text-foreground",
                     filter === "active" && "font-medium text-heading",
                   )}
                   onClick={() => setFilter("active")}
@@ -276,7 +276,7 @@ export const TasksPage = ({ defaultTab = "activity" }: { defaultTab?: SubTab }) 
                   <button
                     type="button"
                     className={cn(
-                      "inline-flex items-center gap-1.5 text-warning transition-colors tabular-nums",
+                      "inline-flex items-center gap-1.5 text-warning tabular-nums transition-colors",
                       filter === "waiting" && "font-medium",
                     )}
                     onClick={() => setFilter("waiting")}
@@ -377,7 +377,9 @@ export const TasksPage = ({ defaultTab = "activity" }: { defaultTab?: SubTab }) 
 
             {systemRoutines.length > 0 && (
               <section>
-                <h2 className="mb-2 pl-1 text-[12px] font-medium text-muted-foreground">系统节律</h2>
+                <h2 className="mb-2 pl-1 text-[12px] font-medium text-muted-foreground">
+                  系统节律
+                </h2>
                 <div className="divide-y divide-border overflow-hidden rounded-[20px] bg-white/85 shadow-lg">
                   {systemRoutines.map((routine) => (
                     <Link

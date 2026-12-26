@@ -1,20 +1,6 @@
 import type { Bootstrap } from "@shiguang/shared";
-import {
-  BookOpen,
-  CalendarDays,
-  Layers,
-  MessageCircle,
-  PanelRightClose,
-  Sun,
-} from "lucide-react";
-import {
-  Suspense,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ComponentType,
-} from "react";
+import { BookOpen, CalendarDays, Layers, MessageCircle, PanelRightClose, Sun } from "lucide-react";
+import { Suspense, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { Link, Navigate, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Resizable, ResizableHandle, ResizablePanel } from "@/components/ui/resizable";
@@ -24,7 +10,7 @@ import { RealtimeProvider } from "../lib/realtime";
 import { DESKTOP_MEDIA_QUERY, ShellActionsContext, type ShellActions } from "../lib/shell-actions";
 import { cn } from "../lib/utils";
 import { ChatPane } from "../pages/ChatPage";
-import { StreamPage } from "../pages/StreamPage";
+import { MomentStreamPage } from "../pages/MomentStreamPage";
 import { CompanionDialog } from "./CompanionDialog";
 import { LogoMark, Spinner } from "./ui";
 
@@ -187,7 +173,7 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
         </div>
       }
     >
-      {isDesktop && isChatRoute ? <StreamPage /> : <Outlet />}
+      {isDesktop && isChatRoute ? <MomentStreamPage /> : <Outlet />}
     </Suspense>
   );
 

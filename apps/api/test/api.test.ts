@@ -10,7 +10,7 @@ import {
   machineTokenRotateResponseSchema,
   memoryTreeSchema,
   settingsOverviewSchema,
-  streamEntrySchema,
+  momentSchema,
   taskDetailSchema,
   type OutboxMessage,
 } from "@shiguang/shared";
@@ -111,52 +111,74 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
     expect(revoked.status).toBe(401);
   });
 
-  it("handles Stream pure recording (zero AI), threads, edit, search, and delete", async () => {
+  it("keeps Moments independent through thread membership, edit, search and deletion without triggering AI", async () => {
     const cookie = await login();
-    const createdRes = await api(cookie, "/api/stream", {
+    const createdRes = await api(cookie, "/api/moments", {
       method: "POST",
-      body: { content: "今天在咖啡店想到一个新的产品构思" },
+      body: {
+        content: "今天在咖啡店想到一个新的产品构思",
+        thread_title: "产品构思",
+        happened_at: "2026-10-01T08:00:00Z",
+      },
     });
     expect(createdRes.status).toBe(201);
-    const entry = streamEntrySchema.parse(await createdRes.json());
-    expect(entry.reply_count).toBe(0);
+    const entry = momentSchema.parse(await createdRes.json());
+    expect(entry.thread_moment_count).toBe(1);
 
     // Pure recording must NOT trigger any AI run or outbox reply.
-    const history = chatHistoryResponseSchema.parse(await (await api(cookie, "/api/chat/history")).json());
+    const history = chatHistoryResponseSchema.parse(
+      await (await api(cookie, "/api/chat/history")).json(),
+    );
     expect(history.messages).toHaveLength(0);
 
-    const replyRes = await api(cookie, `/api/stream/${entry.id}/replies`, {
-      method: "POST",
-      body: { content: "补充：重点是低打扰和异步任务。" },
-    });
-    expect(replyRes.status).toBe(201);
+    const second = momentSchema.parse(
+      await (
+        await api(cookie, "/api/moments", {
+          method: "POST",
+          body: {
+            content: "补充：重点是低打扰和异步任务。",
+            thread_id: entry.thread_id,
+            happened_at: "2026-10-02T08:00:00Z",
+          },
+        })
+      ).json(),
+    );
+    const getThread = async () =>
+      (await api(cookie, `/api/moments/threads/${entry.thread_id}`)).json<{
+        items: Array<{ id: string }>;
+      }>();
+    expect((await getThread()).items.map((m) => m.id)).toEqual([entry.id, second.id]);
+    expect(
+      momentSchema.parse(await (await api(cookie, `/api/moments/${entry.id}`)).json())
+        .thread_moment_count,
+    ).toBe(2);
 
-    const thread = await (await api(cookie, `/api/stream/${entry.id}`)).json<{
-      root: { reply_count: number };
-      replies: Array<{ content: string }>;
-    }>();
-    expect(thread.root.reply_count).toBe(1);
-    expect(thread.replies[0]?.content).toContain("低打扰");
-
-    const searched = await (await api(cookie, "/api/stream?q=咖啡店")).json<{ items: Array<{ id: string }> }>();
+    const searched = await (
+      await api(cookie, "/api/moments?q=咖啡店")
+    ).json<{ items: Array<{ id: string }> }>();
     expect(searched.items.map((i) => i.id)).toContain(entry.id);
 
-    const patchRes = await api(cookie, `/api/stream/${entry.id}`, {
+    const patchRes = await api(cookie, `/api/moments/${entry.id}`, {
       method: "PATCH",
       body: { content: "更新后的产品构思" },
     });
     expect(patchRes.status).toBe(200);
-    expect(streamEntrySchema.parse(await patchRes.json()).content).toBe("更新后的产品构思");
+    expect(momentSchema.parse(await patchRes.json()).content).toBe("更新后的产品构思");
 
-    const delRes = await api(cookie, `/api/stream/${entry.id}`, { method: "DELETE" });
+    const delRes = await api(cookie, `/api/moments/${entry.id}`, { method: "DELETE" });
     expect(delRes.status).toBe(200);
-    // In the Chrono Thread model, replies are promoted to independent Moments in the same Thread.
-    const afterDel = await (await api(cookie, "/api/stream")).json<{ items: Array<{ id: string }> }>();
-    expect(afterDel.items.map((i) => i.id)).not.toContain(entry.id);
+    expect((await getThread()).items.map((m) => m.id)).toEqual([second.id]);
+    expect((await api(cookie, `/api/moments/${entry.id}`)).status).toBe(404);
+    const afterDel = await (
+      await api(cookie, "/api/moments")
+    ).json<{ items: Array<{ id: string }> }>();
+    expect(afterDel.items.map((i) => i.id)).toEqual([second.id]);
     for (const remaining of afterDel.items) {
-      expect((await api(cookie, `/api/stream/${remaining.id}`, { method: "DELETE" })).status).toBe(200);
+      expect((await api(cookie, `/api/moments/${remaining.id}`, { method: "DELETE" })).status).toBe(
+        200,
+      );
     }
-    const afterDelAll = await (await api(cookie, "/api/stream")).json<{ items: unknown[] }>();
+    const afterDelAll = await (await api(cookie, "/api/moments")).json<{ items: unknown[] }>();
     expect(afterDelAll.items).toHaveLength(0);
   });
 
@@ -173,7 +195,11 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
       },
     });
     expect(routineRes.status).toBe(201);
-    const routine = await routineRes.json<{ id: string; kind: string; schedule: { status: string } }>();
+    const routine = await routineRes.json<{
+      id: string;
+      kind: string;
+      schedule: { status: string };
+    }>();
     expect(routine.kind).toBe("routine");
     expect(routine.schedule.status).toBe("active");
 
@@ -251,7 +277,9 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
     });
     expect(outbox.parts.some((p) => p.type === "artifact" && p.title === "脚本产物")).toBe(true);
 
-    const search = await (await api(cookie, "/api/chat/search?q=脚本产物")).json<{ items: unknown[] }>();
+    const search = await (
+      await api(cookie, "/api/chat/search?q=脚本产物")
+    ).json<{ items: unknown[] }>();
     expect(search.items.length).toBeGreaterThan(0);
   });
 
@@ -344,9 +372,7 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
     const webHistory = chatHistoryResponseSchema.parse(
       await (await api(cookie, "/api/chat/history")).json(),
     );
-    expect(
-      webHistory.user_messages.some((m) => m.content === "来自飞书的测试消息"),
-    ).toBe(false);
+    expect(webHistory.user_messages.some((m) => m.content === "来自飞书的测试消息")).toBe(false);
 
     const feishuHistory = chatHistoryResponseSchema.parse(
       await (await api(cookie, "/api/chat/history?channel=feishu")).json(),
@@ -365,7 +391,8 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
     expect(tree.profile_path).toBe("PROFILE.md");
 
     expect(
-      (await api(cookie, "/api/memories/folders", { method: "POST", body: { name: "projects" } })).status,
+      (await api(cookie, "/api/memories/folders", { method: "POST", body: { name: "projects" } }))
+        .status,
     ).toBe(201);
 
     const save1 = await api(cookie, "/api/memories/file", {
@@ -389,13 +416,17 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
     });
     expect(conflict.status).toBe(409);
 
-    const memSearch = await (await api(cookie, "/api/memories/search?q=脑手分离")).json<{
+    const memSearch = await (
+      await api(cookie, "/api/memories/search?q=脑手分离")
+    ).json<{
       items: Array<{ path: string }>;
     }>();
     expect(memSearch.items.some((i) => i.path === "projects/shiguang.md")).toBe(true);
 
     // Internal channel_root anchors never leak; 4 protected system rhythm tasks are visible.
-    const initialTasks = await (await api(cookie, "/api/tasks")).json<{
+    const initialTasks = await (
+      await api(cookie, "/api/tasks")
+    ).json<{
       tasks: Array<{ id: string; is_system: boolean }>;
     }>();
     expect(initialTasks.tasks.map((t) => t.id).sort()).toEqual([
@@ -434,9 +465,7 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
     expect(diaryRes.status).toBe(201);
     const diaryRaw = await diaryRes.text();
     expect(diaryRaw).not.toContain("回廊");
-    const diary = companionDiarySchema.parse(
-      (JSON.parse(diaryRaw) as { diary: unknown }).diary,
-    );
+    const diary = companionDiarySchema.parse((JSON.parse(diaryRaw) as { diary: unknown }).diary);
     expect(diary.date).toBe("2026-12-23");
 
     const updatedDiary = await api(cookie, "/api/diaries/2026-12-23", {
@@ -444,7 +473,9 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
       body: { content_md: "修订后的日记正文" },
     });
     expect(updatedDiary.status).toBe(200);
-    expect(companionDiarySchema.parse(await updatedDiary.json()).content_md).toBe("修订后的日记正文");
+    expect(companionDiarySchema.parse(await updatedDiary.json()).content_md).toBe(
+      "修订后的日记正文",
+    );
 
     // Dreaming trigger + inspector overview
     const dreamRes = await api(cookie, "/api/inspector/dreaming/trigger", { method: "POST" });
@@ -485,21 +516,35 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
     const path = `/api/tasks/${(await task.json<{ id: string }>()).id}`;
     expect((await api(cookie, `${path}/run`, { method: "POST" })).status).toBe(202);
     const detail = async () => taskDetailSchema.parse(await (await api(cookie, path)).json());
-    const card = async () => (await detail()).messages.flatMap((m) => m.parts)
-      .find((part) => part.type === "approval_request");
+    const card = async () =>
+      (await detail()).messages
+        .flatMap((m) => m.parts)
+        .find((part) => part.type === "approval_request");
     const pending = await pollUntil(card);
     expect(pending.status).toBe("pending");
-    expect((await api(cookie, path, { method: "PATCH", body: { schedule_status: "paused" } })).status).toBe(200);
-    expect((await detail()).task).toMatchObject({ status: "waiting", schedule: { status: "paused" } });
-    expect(await (await api(cookie, `${path}/cancel`, { method: "POST" })).json()).toMatchObject({ ok: true });
+    expect(
+      (await api(cookie, path, { method: "PATCH", body: { schedule_status: "paused" } })).status,
+    ).toBe(200);
+    expect((await detail()).task).toMatchObject({
+      status: "waiting",
+      schedule: { status: "paused" },
+    });
+    expect(await (await api(cookie, `${path}/cancel`, { method: "POST" })).json()).toMatchObject({
+      ok: true,
+    });
     expect((await detail()).runs[0]?.status).toBe("cancelled");
     expect(await card()).toMatchObject({ approval_id: pending.approval_id, status: "rejected" });
     expect(await getHub(bindings).listApprovals("rejected")).toContainEqual(
       expect.objectContaining({ id: pending.approval_id, execution_result: null }),
     );
-    expect((await api(cookie, `/api/approvals/${pending.approval_id}/resolve`, {
-      method: "POST", body: { decision: "approve" },
-    })).status).toBe(409);
+    expect(
+      (
+        await api(cookie, `/api/approvals/${pending.approval_id}/resolve`, {
+          method: "POST",
+          body: { decision: "approve" },
+        })
+      ).status,
+    ).toBe(409);
     expect((await card())?.status).toBe("rejected");
   });
 
@@ -557,7 +602,7 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
       args: {
         server_id: mcp.id,
         tool_name: "delete_repo",
-        arguments_json: "{\"target\":\"old-cache\"}",
+        arguments_json: '{"target":"old-cache"}',
       },
       report: { kind: "success", summary: "审批流程完成", user_facing_message: "已处理审批。" },
     });
@@ -574,7 +619,9 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
 
     const pendingApproval = await pollUntil<{ id: string; tool_name: string; risk_level: string }>(
       async () => {
-        const res = await (await api(cookie, "/api/approvals?status=pending")).json<{
+        const res = await (
+          await api(cookie, "/api/approvals?status=pending")
+        ).json<{
           items: Array<{ id: string; tool_name: string; risk_level: string }>;
         }>();
         return res.items[0] ?? null;
@@ -607,14 +654,14 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
       (await api(cookie, `/api/settings/capabilities/mcp/${mcp.id}`, { method: "DELETE" })).status,
     ).toBe(200);
 
-    // Ensure DO sqlite has all v1 tables cleanly
+    // Verify the application schema in the running Durable Object.
     const tables = await runInDurableObject(hub, async (_instance, state) => {
       const cursor = state.storage.sql.exec(`SELECT name FROM sqlite_master WHERE type='table'`);
       return cursor.toArray().map((row) => String(row.name));
     });
     expect(tables).toContain("artifacts");
     expect(tables).toContain("artifact_revisions");
-    expect(tables).toContain("stream_entries");
+    expect(tables).toContain("moments");
     expect(tables).toContain("tasks");
     expect(tables).toContain("task_runs");
     expect(tables).toContain("task_triggers");
@@ -622,6 +669,14 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
     expect(tables).toContain("channel_events");
     expect(tables).toContain("mcp_servers");
     expect(tables).toContain("machine_nodes");
-    expect(tables).not.toContain("corridor_atoms");
+    expect(tables).toEqual(
+      expect.arrayContaining([
+        "threads",
+        "tags",
+        "moment_tags",
+        "moment_attachments",
+        "moment_fts",
+      ]),
+    );
   });
 });

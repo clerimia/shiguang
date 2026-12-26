@@ -1,11 +1,17 @@
-import type { StreamThreadSummary } from "@shiguang/shared";
+import type { ThreadSummary } from "@shiguang/shared";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { MoreVertical, Pencil, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { useToast } from "@/components/toast";
 import { ConfirmDialog, Spinner } from "@/components/ui";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -22,7 +28,7 @@ export function ThreadsListView({
   loading,
   onOpenThread,
 }: {
-  threads: StreamThreadSummary[];
+  threads: ThreadSummary[];
   query: string;
   loading: boolean;
   onOpenThread: (threadId: string) => void;
@@ -31,9 +37,9 @@ export function ThreadsListView({
   const { toast } = useToast();
   const [createOpen, setCreateOpen] = useState(false);
   const [createTitle, setCreateTitle] = useState("");
-  const [renameTarget, setRenameTarget] = useState<StreamThreadSummary | null>(null);
+  const [renameTarget, setRenameTarget] = useState<ThreadSummary | null>(null);
   const [renameTitle, setRenameTitle] = useState("");
-  const [deleteTarget, setDeleteTarget] = useState<StreamThreadSummary | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ThreadSummary | null>(null);
 
   const normalizedQuery = query.trim().toLowerCase();
   const filtered = threads.filter(
@@ -44,7 +50,7 @@ export function ThreadsListView({
   );
 
   const create = useMutation({
-    mutationFn: (title: string) => api.createStreamThread({ title }),
+    mutationFn: (title: string) => api.createThread({ title }),
     onSuccess: async (created) => {
       setCreateOpen(false);
       setCreateTitle("");
@@ -56,8 +62,7 @@ export function ThreadsListView({
   });
 
   const rename = useMutation({
-    mutationFn: ({ id, title }: { id: string; title: string }) =>
-      api.updateStreamThread(id, { title }),
+    mutationFn: ({ id, title }: { id: string; title: string }) => api.updateThread(id, { title }),
     onSuccess: async () => {
       setRenameTarget(null);
       await Promise.all([
@@ -71,7 +76,7 @@ export function ThreadsListView({
   });
 
   const remove = useMutation({
-    mutationFn: (id: string) => api.deleteStreamThread(id),
+    mutationFn: (id: string) => api.deleteThread(id),
     onSuccess: async () => {
       setDeleteTarget(null);
       await Promise.all([
@@ -119,14 +124,16 @@ export function ThreadsListView({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
                   <span className="size-2.5 shrink-0 rounded-full bg-warm" aria-hidden="true" />
-                  <span className="truncate text-[14px] font-medium text-heading">{thread.title}</span>
+                  <span className="truncate text-[14px] font-medium text-heading">
+                    {thread.title}
+                  </span>
                 </div>
                 <div
                   className="flex shrink-0 items-center gap-1"
                   onClick={(event) => event.stopPropagation()}
                 >
                   <span className="text-xs text-muted-foreground tabular-nums">
-                    {thread.entry_count} 条
+                    {thread.moment_count} 条
                     {thread.latest_happened_at
                       ? ` · ${formatShortMonthDay(thread.latest_happened_at)}`
                       : ""}
@@ -166,7 +173,9 @@ export function ThreadsListView({
                 </div>
               </div>
               {thread.latest_preview && (
-                <p className="mt-1 truncate text-xs text-muted-foreground">{thread.latest_preview}</p>
+                <p className="mt-1 truncate text-xs text-muted-foreground">
+                  {thread.latest_preview}
+                </p>
               )}
             </article>
           ))}
@@ -218,7 +227,12 @@ export function ThreadsListView({
             aria-label="新线索名称"
             onChange={(event) => setRenameTitle(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && renameTarget && renameTitle.trim() && !rename.isPending) {
+              if (
+                event.key === "Enter" &&
+                renameTarget &&
+                renameTitle.trim() &&
+                !rename.isPending
+              ) {
                 rename.mutate({ id: renameTarget.id, title: renameTitle.trim() });
               }
             }}

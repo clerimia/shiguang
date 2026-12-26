@@ -42,7 +42,7 @@ function SelectTrigger({
   return (
     <BaseSelectTrigger
       className={cn(
-        "inline-flex h-8 min-w-0 max-w-full overflow-hidden items-center justify-between gap-1.5 rounded-full border border-glass-border bg-white/80 px-3 text-[13px] font-medium text-heading shadow-soft backdrop-blur-md transition-colors outline-none hover:bg-white focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45",
+        "inline-flex h-8 max-w-full min-w-0 items-center justify-between gap-1.5 overflow-hidden rounded-full border border-glass-border bg-white/80 px-3 text-[13px] font-medium text-heading shadow-soft backdrop-blur-md transition-colors outline-none hover:bg-white focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45",
         className,
       )}
       {...props}
@@ -59,7 +59,7 @@ function SelectValue({
 }: Omit<React.ComponentProps<typeof BaseSelectValue>, "className"> & { className?: string }) {
   return (
     <BaseSelectValue
-      className={cn("min-w-0 flex-1 truncate whitespace-nowrap text-left", className)}
+      className={cn("min-w-0 flex-1 truncate text-left whitespace-nowrap", className)}
       {...props}
     />
   );
@@ -74,7 +74,7 @@ function SelectContent({
     <BaseSelectContent
       sideOffset={sideOffset}
       className={cn(
-        "pointer-events-auto z-30 min-w-[9rem] max-h-[var(--available-height,280px)] animate-fade overflow-y-auto rounded-xl border border-glass-border bg-popover p-1 text-foreground shadow-float backdrop-blur-md outline-none",
+        "pointer-events-auto z-30 max-h-[var(--available-height,280px)] min-w-[9rem] animate-fade overflow-y-auto rounded-xl border border-glass-border bg-popover p-1 text-foreground shadow-float backdrop-blur-md outline-none",
         className,
       )}
       {...props}

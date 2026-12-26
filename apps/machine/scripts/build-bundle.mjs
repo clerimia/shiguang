@@ -9,7 +9,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const machineRoot = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(machineRoot, "../..");
-const distDir = path.join(machineRoot, "dist");
+const testBuild = process.argv[2] === "--test-outdir";
+const distDir = testBuild ? path.resolve(process.argv[3]) : path.join(machineRoot, "dist");
 const bundleOutPath = path.join(distDir, "machine-daemon.mjs");
 const bundleShaOutPath = path.join(distDir, "machine-daemon.mjs.sha256");
 const generatedDir = path.join(repoRoot, "apps/api/src/generated");
@@ -138,6 +139,9 @@ async function main() {
 
   await fs.writeFile(bundleOutPath, bundleJs, "utf8");
   await fs.writeFile(bundleShaOutPath, `${sha256}  machine-daemon.mjs\n`, "utf8");
+
+  // Tests compare the fresh bundle against the checked-in Worker export.
+  if (testBuild) return;
 
   const installerSource = (
     await fs.readFile(path.join(machineRoot, "src/installer.ts"), "utf8")

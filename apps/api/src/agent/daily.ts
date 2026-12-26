@@ -2,7 +2,7 @@ import type {
   BriefingPeriod,
   BriefingSection,
   OutboxMessage,
-  StreamEntry,
+  Moment,
   Task,
   UserMessage,
 } from "@shiguang/shared";
@@ -22,7 +22,7 @@ export interface DailyBriefingInput {
   botName: string;
   focusAreas: string[];
   preference: string;
-  recentEntries: StreamEntry[];
+  recentMoments: Moment[];
   tasks: Task[];
   routines: Task[];
   memoryIndex: string;
@@ -41,7 +41,7 @@ export interface GeneratedBriefing {
 export interface CompanionDiaryInput {
   date: string;
   botName: string;
-  recentEntries: StreamEntry[];
+  recentMoments: Moment[];
   chatUserMessages: UserMessage[];
   chatOutboxMessages: OutboxMessage[];
   tasks: Task[];
@@ -134,32 +134,32 @@ const firstLineText = (value: string, max = 48): string => {
 const buildMockEveningBriefing = (input: DailyBriefingInput): GeneratedBriefing => {
   const sections: BriefingSection[] = [];
   const tz = input.timezone ?? "Asia/Shanghai";
-  const todayAtoms = input.recentEntries.filter((atom) => {
-    const ms = Date.parse(atom.created_at);
+  const todayMoments = input.recentMoments.filter((moment) => {
+    const ms = Date.parse(moment.created_at);
     return Number.isFinite(ms) && localDateKey(tz, ms) === input.date;
   });
-  const atoms = todayAtoms.length > 0 ? todayAtoms : input.recentEntries;
+  const moments = todayMoments.length > 0 ? todayMoments : input.recentMoments;
   const doneTasks = input.tasks.filter((t) => t.status === "done").slice(0, 3);
   const openTasks = input.tasks
     .filter((t) => t.status === "running" || t.status === "waiting" || t.status === "queued")
     .slice(0, 2);
 
-  if (atoms.length > 0) {
-    const atomItems = atoms.slice(0, 3).map((atom) => ({
-      title: firstLineText(atom.content || "图片记录", 44),
-      detail: atom.reply_count > 0 ? `${atom.reply_count} 条线索回复` : undefined,
+  if (moments.length > 0) {
+    const momentItems = moments.slice(0, 3).map((moment) => ({
+      title: firstLineText(moment.content || "图片记录", 44),
+      detail: moment.thread_title ? `线索：${moment.thread_title}` : undefined,
     }));
     sections.push({
       tag: "今日拾光",
       title:
-        todayAtoms.length > 0
-          ? `今天记下了 ${todayAtoms.length} 条片段`
-          : `近期沉淀了 ${atoms.length} 条想法`,
+        todayMoments.length > 0
+          ? `今天记下了 ${todayMoments.length} 条片段`
+          : `近期沉淀了 ${moments.length} 条想法`,
       summary: input.preference
         ? `按晚间偏好整理：${truncate(input.preference, 40)}`
         : "把今天留下的念头收拢一下，好安心收尾。",
-      items: atomItems,
-      suggested_prompt: `结合今天拾光里的记录（${atomItems.map((i) => i.title).join("；")}），帮我复盘一下今天的收获。`,
+      items: momentItems,
+      suggested_prompt: `结合今天拾光里的记录（${momentItems.map((i) => i.title).join("；")}），帮我复盘一下今天的收获。`,
     });
   }
 
@@ -167,7 +167,9 @@ const buildMockEveningBriefing = (input: DailyBriefingInput): GeneratedBriefing 
     const items = [
       ...doneTasks.map((task) => ({
         title: truncate(task.title, 48),
-        detail: task.latest_conclusion?.summary ? truncate(task.latest_conclusion.summary, 64) : "已完成",
+        detail: task.latest_conclusion?.summary
+          ? truncate(task.latest_conclusion.summary, 64)
+          : "已完成",
       })),
       ...openTasks.map((task) => ({
         title: truncate(task.title, 48),
@@ -243,7 +245,9 @@ const buildMockBriefing = (input: DailyBriefingInput): GeneratedBriefing => {
       })),
       ...recentDone.slice(0, 3 - Math.min(3, openTasks.length)).map((task) => ({
         title: truncate(task.title, 48),
-        detail: task.latest_conclusion?.summary ? truncate(task.latest_conclusion.summary, 64) : "已完成",
+        detail: task.latest_conclusion?.summary
+          ? truncate(task.latest_conclusion.summary, 64)
+          : "已完成",
       })),
     ];
     sections.push({
@@ -260,14 +264,14 @@ const buildMockBriefing = (input: DailyBriefingInput): GeneratedBriefing => {
     });
   }
 
-  if (input.recentEntries.length > 0) {
-    const recentItems = input.recentEntries.slice(0, 3).map((atom) => ({
-      title: firstLineText(atom.content || "图片记录", 44),
-      detail: atom.reply_count > 0 ? `${atom.reply_count} 条线索回复` : undefined,
+  if (input.recentMoments.length > 0) {
+    const recentItems = input.recentMoments.slice(0, 3).map((moment) => ({
+      title: firstLineText(moment.content || "图片记录", 44),
+      detail: moment.thread_title ? `线索：${moment.thread_title}` : undefined,
     }));
     sections.push({
       tag: "拾光脉络",
-      title: `最近记下了 ${input.recentEntries.length} 条片段`,
+      title: `最近记下了 ${input.recentMoments.length} 条片段`,
       items: recentItems,
       suggested_prompt: `围绕最近的拾光记录（${recentItems.map((i) => i.title).join("；")}），我们聊聊有哪些值得继续深挖？`,
     });
@@ -330,14 +334,14 @@ const buildMockBriefing = (input: DailyBriefingInput): GeneratedBriefing => {
 };
 
 const buildMockDiary = (input: CompanionDiaryInput): GeneratedDiary => {
-  const atoms = input.recentEntries;
+  const moments = input.recentMoments;
   const userMsgs = input.chatUserMessages;
   const tasks = input.tasks;
 
-  const firstAtom = atoms[0];
+  const firstMoment = moments[0];
   const firstMsg = userMsgs[0];
-  const title = firstAtom
-    ? firstLineText(firstAtom.content || "拾光留影", 22)
+  const title = firstMoment
+    ? firstLineText(firstMoment.content || "拾光留影", 22)
     : firstMsg
       ? firstLineText(firstMsg.content, 22)
       : tasks[0]
@@ -346,13 +350,13 @@ const buildMockDiary = (input: CompanionDiaryInput): GeneratedDiary => {
 
   const paragraphs: string[] = [];
 
-  if (atoms.length > 0) {
-    const snippets = atoms
+  if (moments.length > 0) {
+    const snippets = moments
       .slice(0, 3)
       .map((a) => `「${firstLineText(a.content || "图片记录", 32)}」`)
       .join("、");
     paragraphs.push(
-      `今天你在拾光记下了 ${atoms.length} 条片段，其中提到 ${snippets}。我把它们安静地收进了背景里，留待需要时再串成线索。`,
+      `今天你在拾光记下了 ${moments.length} 条片段，其中提到 ${snippets}。我把它们安静地收进了背景里，留待需要时再串成线索。`,
     );
   }
 
@@ -501,7 +505,7 @@ export const generateDailyBriefing = async (
       bot_name: input.botName,
       focus_areas: input.focusAreas,
       preference: input.preference,
-      recent_stream: input.recentEntries.slice(0, 20).map((a) => ({
+      recent_moments: input.recentMoments.slice(0, 20).map((a) => ({
         happened_at: a.happened_at,
         created_at: a.created_at,
         content: truncate(a.content, 400),
@@ -551,7 +555,7 @@ export const generateCompanionDiary = async (
     const payload = {
       date: input.date,
       bot_name: input.botName,
-      stream: input.recentEntries.slice(0, 25).map((a) => ({
+      moments: input.recentMoments.slice(0, 25).map((a) => ({
         happened_at: a.happened_at,
         created_at: a.created_at,
         content: truncate(a.content, 500),

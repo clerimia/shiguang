@@ -42,7 +42,8 @@ const makeDetail = (task: Task): TaskDetail => ({
       id: "run_1",
       task_id: task.id,
       conversation_id: 1,
-      status: task.status === "done" ? "done" : task.status === "cancelled" ? "cancelled" : "running",
+      status:
+        task.status === "done" ? "done" : task.status === "cancelled" ? "cancelled" : "running",
       trigger_type: "background_task",
       trigger_source: "chat",
       source_channel: "web",

@@ -1,4 +1,4 @@
-import { Hono, type Context } from "hono";
+import { Hono } from "hono";
 import {
   botUpdateSchema,
   capabilityTestSchema,
@@ -43,7 +43,7 @@ const generalUpdateSchema = z
   })
   .strict();
 
-const instructionsSaveSchema = z.object({
+const soulSaveSchema = z.object({
   content_md: z.string().max(100_000),
   expected_version: z.number().int().nonnegative(),
 });
@@ -76,7 +76,9 @@ settingsRoutes.get("/usage", async (c) => {
 });
 
 /* Group 3: Capabilities & Connectors */
-settingsRoutes.get("/capabilities", async (c) => c.json(await getHub(c.env).getCapabilitiesConfig()));
+settingsRoutes.get("/capabilities", async (c) =>
+  c.json(await getHub(c.env).getCapabilitiesConfig()),
+);
 settingsRoutes.put("/capabilities/search", async (c) => {
   const input = await readJson(c, searchCapabilityUpdateSchema);
   return c.json(await getHub(c.env).saveSearchCapability(input));
@@ -85,7 +87,9 @@ settingsRoutes.put("/capabilities/feishu", async (c) => {
   const input = await readJson(c, feishuConfigUpdateSchema);
   return c.json(await getHub(c.env).saveFeishuConfig(input));
 });
-settingsRoutes.get("/capabilities/mcp", async (c) => c.json({ items: await getHub(c.env).listMcpServers() }));
+settingsRoutes.get("/capabilities/mcp", async (c) =>
+  c.json({ items: await getHub(c.env).listMcpServers() }),
+);
 settingsRoutes.post("/capabilities/mcp", async (c) => {
   const input = await readJson(c, mcpServerCreateSchema);
   return c.json(await getHub(c.env).createMcpServer(input), 201);
@@ -100,14 +104,18 @@ settingsRoutes.delete("/capabilities/mcp/:id", async (c) => {
   const ok = await getHub(c.env).deleteMcpServer(c.req.param("id"));
   return c.json({ ok });
 });
-settingsRoutes.get("/capabilities/skills", async (c) => c.json({ items: await getHub(c.env).listSkillItems() }));
+settingsRoutes.get("/capabilities/skills", async (c) =>
+  c.json({ items: await getHub(c.env).listSkillItems() }),
+);
 settingsRoutes.patch("/capabilities/skills/:id", async (c) => {
   const input = await readJson(c, skillUpdateSchema);
   const updated = await getHub(c.env).updateSkillEnabled(c.req.param("id"), input.enabled);
   if (!updated) throw notFound("Skill 不存在");
   return c.json(updated);
 });
-settingsRoutes.get("/capabilities/machines", async (c) => c.json({ items: await getHub(c.env).listMachineNodes() }));
+settingsRoutes.get("/capabilities/machines", async (c) =>
+  c.json({ items: await getHub(c.env).listMachineNodes() }),
+);
 settingsRoutes.post("/capabilities/machines", async (c) => {
   const input = await readJson(c, machineRegisterSchema);
   return c.json(await getHub(c.env).registerMachine(input), 201);
@@ -125,7 +133,9 @@ settingsRoutes.delete("/capabilities/machines/:id", async (c) =>
 settingsRoutes.post("/capabilities/machines/:id/rotate-token", async (c) =>
   c.json(await getHub(c.env).rotateMachineTokenForNode(c.req.param("id"))),
 );
-settingsRoutes.get("/capabilities/machine", async (c) => c.json({ machine: await getHub(c.env).getMachineNode() }));
+settingsRoutes.get("/capabilities/machine", async (c) =>
+  c.json({ machine: await getHub(c.env).getMachineNode() }),
+);
 settingsRoutes.patch("/capabilities/machine", async (c) => {
   const input = await readJson(c, machineNodeUpdateSchema);
   return c.json({ machine: await getHub(c.env).updateMachineNode(input) });
@@ -138,24 +148,24 @@ settingsRoutes.post("/capabilities/test", async (c) => {
   return c.json(await getHub(c.env).testCapability(input));
 });
 
-/* Stream Write-Only Capture Webhook Settings */
-settingsRoutes.get("/stream-capture", async (c) => {
-  return c.json(await getHub(c.env).getStreamCaptureSettings());
+/* Moment Write-Only Capture Webhook Settings */
+settingsRoutes.get("/moment-capture", async (c) => {
+  return c.json(await getHub(c.env).getMomentCaptureSettings());
 });
-settingsRoutes.post("/stream-capture/rotate", async (c) => {
-  return c.json(await getHub(c.env).rotateStreamCaptureToken());
+settingsRoutes.post("/moment-capture/rotate", async (c) => {
+  return c.json(await getHub(c.env).rotateMomentCaptureToken());
 });
-settingsRoutes.delete("/stream-capture", async (c) => {
-  return c.json(await getHub(c.env).disableStreamCaptureToken());
+settingsRoutes.delete("/moment-capture", async (c) => {
+  return c.json(await getHub(c.env).disableMomentCaptureToken());
 });
 
-/* SOUL.md (personality & preferences) — /instructions kept as backward-compat alias */
-const handleGetSoul = async (c: Context<AppEnv>) => {
+/* SOUL.md (personality & preferences) */
+settingsRoutes.get("/soul", async (c) => {
   const file = await getHub(c.env).getSoulFile();
   return c.json(file);
-};
-const handlePutSoul = async (c: Context<AppEnv>) => {
-  const body = await readJson(c, instructionsSaveSchema);
+});
+settingsRoutes.put("/soul", async (c) => {
+  const body = await readJson(c, soulSaveSchema);
   await getHub(c.env).getSoulFile();
   const result = await getHub(c.env).saveMemory({
     path: SOUL_PATH,
@@ -169,11 +179,7 @@ const handlePutSoul = async (c: Context<AppEnv>) => {
     );
   }
   return c.json({ file: result.file });
-};
-settingsRoutes.get("/soul", handleGetSoul);
-settingsRoutes.put("/soul", handlePutSoul);
-settingsRoutes.get("/instructions", handleGetSoul);
-settingsRoutes.put("/instructions", handlePutSoul);
+});
 
 /* Group 4: General */
 settingsRoutes.get("/general", async (c) => c.json(await getHub(c.env).getGeneralSettings()));

@@ -122,10 +122,7 @@ export const publishArtifactRecord = (
     const id = input.artifactId ?? newId("art");
     const mimeType = input.mimeType?.trim() || defaultMimeForType(input.type);
     const existing = input.artifactId
-      ? await tx.get<ArtifactRow>(
-          `SELECT * FROM artifacts WHERE id = ? AND deleted_at IS NULL`,
-          id,
-        )
+      ? await tx.get<ArtifactRow>(`SELECT * FROM artifacts WHERE id = ? AND deleted_at IS NULL`, id)
       : undefined;
     const version = existing ? Number(existing.current_version) + 1 : 1;
     const taskId = input.taskId ?? existing?.task_id ?? null;
@@ -201,7 +198,10 @@ export const publishArtifactRecord = (
     return { artifact: mapSummary(artifact), revision: mapRevision(revision), isNew: !existing };
   });
 
-export const isArtifactObjectReferenced = async (db: SqliteExecutor, key: string): Promise<boolean> =>
+export const isArtifactObjectReferenced = async (
+  db: SqliteExecutor,
+  key: string,
+): Promise<boolean> =>
   Boolean(await db.get(`SELECT 1 FROM artifact_revisions WHERE r2_key = ? LIMIT 1`, key));
 
 export const listArtifacts = async (

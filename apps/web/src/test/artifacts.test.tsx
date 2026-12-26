@@ -117,18 +117,26 @@ describe("Artifacts pages", () => {
 
   it("refreshes list, detail and open Chat preview without invalidating historical revisions", async () => {
     let socket: WebSocket;
-    vi.stubGlobal("WebSocket", class {
-      constructor() { socket = this as unknown as WebSocket; }
-      close() {}
-    });
+    vi.stubGlobal(
+      "WebSocket",
+      class {
+        constructor() {
+          socket = this as unknown as WebSocket;
+        }
+        close() {}
+      },
+    );
     const id = detailFixture.artifact.id;
     const history = ["artifact", id, "version", 1];
     queryClient.setQueryData(history, detailFixture.current_revision);
     let latest = detailFixture;
-    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (input) => {
-      if (String(input) === `/api/artifacts/${id}`) return jsonResponse(latest);
-      return jsonResponse({ items: [latest.artifact], next_cursor: null });
-    }));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input) => {
+        if (String(input) === `/api/artifacts/${id}`) return jsonResponse(latest);
+        return jsonResponse({ items: [latest.artifact], next_cursor: null });
+      }),
+    );
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
@@ -136,34 +144,67 @@ describe("Artifacts pages", () => {
             <MemoryRouter initialEntries={[`/artifacts/${id}`]}>
               <ToastProvider>
                 <ArtifactsPage />
-                <Routes><Route path="/artifacts/:id" element={<ArtifactDetailPage />} /></Routes>
-                <MessageView message={{
-                  id: "out", target_channel: "chat", channel: "web", notified: true,
-                  dispatch_status: "sent", created_at: now,
-                  lineage: { turn_id: "turn", trigger_type: "user_message", trigger_source: "chat",
-                    origin_message_id: null, source_channel: "web", is_final: true },
-                  parts: [{ type: "artifact", artifact_id: id, artifact_type: "data", title: "旧版本", version: 1 }],
-                }} />
+                <Routes>
+                  <Route path="/artifacts/:id" element={<ArtifactDetailPage />} />
+                </Routes>
+                <MessageView
+                  message={{
+                    id: "out",
+                    target_channel: "chat",
+                    channel: "web",
+                    notified: true,
+                    dispatch_status: "sent",
+                    created_at: now,
+                    lineage: {
+                      turn_id: "turn",
+                      trigger_type: "user_message",
+                      trigger_source: "chat",
+                      origin_message_id: null,
+                      source_channel: "web",
+                      is_final: true,
+                    },
+                    parts: [
+                      {
+                        type: "artifact",
+                        artifact_id: id,
+                        artifact_type: "data",
+                        title: "旧版本",
+                        version: 1,
+                      },
+                    ],
+                  }}
+                />
               </ToastProvider>
             </MemoryRouter>
           </RealtimeProvider>
         </QueryClientProvider>,
       );
     });
-    await vi.waitFor(() => expect(container.querySelector("table")?.textContent).toContain("tokyo"));
-    const preview = [...container.querySelectorAll("button")].find((button) => button.textContent === "预览");
+    await vi.waitFor(() =>
+      expect(container.querySelector("table")?.textContent).toContain("tokyo"),
+    );
+    const preview = [...container.querySelectorAll("button")].find(
+      (button) => button.textContent === "预览",
+    );
     await act(async () => preview!.click());
     await vi.waitFor(() => expect(container.querySelector("pre")?.textContent).toContain("tokyo"));
-    const revision = { ...detailFixture.current_revision, version: 2, id: "rev_2", content_text: "region,p95_ms\nosaka,18" };
+    const revision = {
+      ...detailFixture.current_revision,
+      version: 2,
+      id: "rev_2",
+      content_text: "region,p95_ms\nosaka,18",
+    };
     latest = {
       artifact: { ...detailFixture.artifact, current_version: 2, title: "新版统计" },
       current_revision: revision,
       revisions: [revision, ...detailFixture.revisions],
     };
     await act(async () => {
-      socket.onmessage!(new MessageEvent("message", {
-        data: JSON.stringify({ type: "artifact.published", artifact: latest.artifact }),
-      }));
+      socket.onmessage!(
+        new MessageEvent("message", {
+          data: JSON.stringify({ type: "artifact.published", artifact: latest.artifact }),
+        }),
+      );
     });
     await vi.waitFor(() => {
       expect(container.querySelector("table")?.textContent).toContain("osaka");
@@ -307,7 +348,12 @@ describe("Artifacts pages", () => {
       if (url === "/api/artifacts/art_doc1/versions/1") {
         return jsonResponse({
           artifact: v2Detail.artifact,
-          revision: { ...v2Detail.current_revision, id: "rev_1", version: 1, content_text: "# 第一版内容" },
+          revision: {
+            ...v2Detail.current_revision,
+            id: "rev_1",
+            version: 1,
+            content_text: "# 第一版内容",
+          },
         });
       }
       return jsonResponse({}, 404);
@@ -334,7 +380,11 @@ describe("Artifacts pages", () => {
     await act(async () => trigger.click());
 
     await vi.waitFor(() =>
-      expect([...document.querySelectorAll('[role="option"]')].some((el) => el.textContent?.includes("v1"))).toBe(true),
+      expect(
+        [...document.querySelectorAll('[role="option"]')].some((el) =>
+          el.textContent?.includes("v1"),
+        ),
+      ).toBe(true),
     );
     const v1Option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((el) =>
       el.textContent?.includes("v1"),

@@ -1,12 +1,12 @@
 /* global self, URL, indexedDB, Response */
 
-const SHARE_DB_NAME = "shiguang_share_target_v1";
+const SHARE_DB_NAME = "shiguang_share_target";
 const SHARE_STORE_NAME = "incoming";
 const SHARE_RECORD_KEY = "latest";
 
 function storeSharePayload(payload) {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(SHARE_DB_NAME, 1);
+    const req = indexedDB.open(SHARE_DB_NAME);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(SHARE_STORE_NAME)) {

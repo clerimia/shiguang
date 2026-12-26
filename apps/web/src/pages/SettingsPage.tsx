@@ -167,7 +167,7 @@ export function SettingsPage() {
           <TabsContent
             key={section}
             value={section}
-            className="no-scrollbar min-w-0 max-w-[648px] flex-1 overflow-y-auto"
+            className="no-scrollbar max-w-[648px] min-w-0 flex-1 overflow-y-auto"
           >
             {panel}
           </TabsContent>

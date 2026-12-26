@@ -74,7 +74,13 @@ const overviewFixture: SettingsOverview = {
     },
     profile: { model_tier: null, cost_tier: null },
     usage: {
-      today: { input_tokens: 0, output_tokens: 0, total_tokens: 0, calls: 0, unclassified_tokens: 0 },
+      today: {
+        input_tokens: 0,
+        output_tokens: 0,
+        total_tokens: 0,
+        calls: 0,
+        unclassified_tokens: 0,
+      },
       last_7_days: {
         input_tokens: 0,
         output_tokens: 0,
@@ -321,16 +327,20 @@ describe("Single-user 5-group SettingsPage", () => {
     await vi.waitFor(() =>
       expect(calls.some((c) => c.url === "/api/settings/general" && c.method === "PUT")).toBe(true),
     );
-    expect(calls.find((c) => c.url === "/api/settings/general" && c.method === "PUT")?.body).toEqual(
-      {
-        owner_display_name: "阿明",
-        bot_name: "小光",
-      },
-    );
+    expect(
+      calls.find((c) => c.url === "/api/settings/general" && c.method === "PUT")?.body,
+    ).toEqual({
+      owner_display_name: "阿明",
+      bot_name: "小光",
+    });
 
-    const textarea = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="SOUL.md"]')!;
+    const textarea = container.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="SOUL.md"]',
+    )!;
     await setInputValue(textarea, "更简洁、直接。");
-    const saveBtn = container.querySelector<HTMLButtonElement>('button[aria-label="保存 SOUL.md"]')!;
+    const saveBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="保存 SOUL.md"]',
+    )!;
     await act(async () => saveBtn.click());
 
     await vi.waitFor(() =>
@@ -434,8 +444,8 @@ describe("Single-user 5-group SettingsPage", () => {
 
     await renderSettings("/settings?section=model");
 
-    await vi.waitFor(() => expect(container.textContent).toContain("端点与密钥"));
-    expect(container.textContent).toContain("思考强度");
+    await vi.waitFor(() => expect(container.textContent).toContain("思考强度"));
+    expect(container.textContent).toContain("端点与密钥");
     expect(container.textContent).not.toContain("模型档");
     expect(container.textContent).not.toContain("成本档");
     expect(container.textContent).not.toContain("服务状态");
@@ -452,7 +462,9 @@ describe("Single-user 5-group SettingsPage", () => {
     expect(thinkingGroup.textContent).not.toContain("极高");
 
     // Discover models and switch to non-reasoning model
-    const discoverBtn = container.querySelector<HTMLButtonElement>('button[aria-label="拉取模型"]')!;
+    const discoverBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="拉取模型"]',
+    )!;
     await act(async () => discoverBtn.click());
     await vi.waitFor(() => expect(container.textContent).toContain("2 个模型"));
 
@@ -478,7 +490,9 @@ describe("Single-user 5-group SettingsPage", () => {
     );
     expect(container.querySelector('button[aria-label="保存高级路由"]')).toBeNull();
 
-    const fastInput = container.querySelector<HTMLInputElement>('input[aria-label="日常对话模型"]')!;
+    const fastInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="日常对话模型"]',
+    )!;
     await setInputValue(fastInput, "claude-haiku-4-5");
     const saveRoutingBtn = container.querySelector<HTMLButtonElement>(
       'button[aria-label="保存高级路由"]',
@@ -487,13 +501,9 @@ describe("Single-user 5-group SettingsPage", () => {
     await act(async () => saveRoutingBtn.click());
 
     await vi.waitFor(() =>
-      expect(
-        calls.some((c) => c.url === "/api/settings/model" && c.method === "PUT"),
-      ).toBe(true),
+      expect(calls.some((c) => c.url === "/api/settings/model" && c.method === "PUT")).toBe(true),
     );
-    expect(
-      calls.find((c) => c.url === "/api/settings/model" && c.method === "PUT")?.body,
-    ).toEqual({
+    expect(calls.find((c) => c.url === "/api/settings/model" && c.method === "PUT")?.body).toEqual({
       tier_models: { fast: "claude-haiku-4-5", balanced: "", deep: "" },
     });
   });
@@ -556,12 +566,16 @@ describe("Single-user 5-group SettingsPage", () => {
       expect(document.body.querySelector('input[aria-label="设备名称"]')).toBeTruthy(),
     );
 
-    const nameInput = document.body.querySelector<HTMLInputElement>('input[aria-label="设备名称"]')!;
+    const nameInput = document.body.querySelector<HTMLInputElement>(
+      'input[aria-label="设备名称"]',
+    )!;
     const sshInput = document.body.querySelector<HTMLInputElement>('input[aria-label="SSH 目标"]')!;
     await setInputValue(nameInput, "mini-pc");
     await setInputValue(sshInput, "root@host; rm -rf /");
 
-    await vi.waitFor(() => expect(document.body.textContent).toContain("格式应为 user@host 或 host"));
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain("格式应为 user@host 或 host"),
+    );
     const nextBtn = [...document.body.querySelectorAll<HTMLButtonElement>("button")].find(
       (btn) => btn.textContent?.trim() === "下一步",
     )!;

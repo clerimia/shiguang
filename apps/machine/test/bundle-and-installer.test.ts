@@ -6,15 +6,29 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { buildInstallPs1, buildInstallSh } from "../src/installer.js";
 
 const execFileAsync = promisify(execFile);
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const machineRoot = path.resolve(testDir, "..");
-const bundlePath = path.join(machineRoot, "dist/machine-daemon.mjs");
-const bundleShaPath = path.join(machineRoot, "dist/machine-daemon.mjs.sha256");
 const generatedPath = path.resolve(machineRoot, "../api/src/generated/machine-bundle.ts");
+let bundleDir: string;
+let bundlePath: string;
+let bundleShaPath: string;
+
+beforeAll(async () => {
+  bundleDir = await fs.mkdtemp(path.join(os.tmpdir(), "shiguang-test-build-"));
+  bundlePath = path.join(bundleDir, "machine-daemon.mjs");
+  bundleShaPath = `${bundlePath}.sha256`;
+  await execFileAsync(process.execPath, ["scripts/build-bundle.mjs", "--test-outdir", bundleDir], {
+    cwd: machineRoot,
+  });
+});
+
+afterAll(async () => {
+  if (bundleDir) await fs.rm(bundleDir, { recursive: true, force: true });
+});
 
 const SAMPLE_CODE = "pairing-code-bundle-test-1234567890";
 const SAMPLE_TOKEN = "sgm_bundle_test_token_1234567890";

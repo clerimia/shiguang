@@ -30,7 +30,9 @@ import type { Env } from "../src/env";
 const NOW = Date.parse("2026-12-18T04:00:00.000Z");
 const result = { kind: "success", summary: "本次已完成" } as const;
 
-const withRoutine = (check: (db: SqliteDatabase, taskId: string, triggerId: string) => Promise<void>) => {
+const withRoutine = (
+  check: (db: SqliteDatabase, taskId: string, triggerId: string) => Promise<void>,
+) => {
   const hub = (env as unknown as Env).USER_HUB;
   return runInDurableObject(hub.get(hub.newUniqueId()), async (instance, state) => {
     await instance.bootstrap();
@@ -77,7 +79,12 @@ describe("Task projection from the latest Run (RFC-0004)", () => {
         next_run_at: null,
       });
 
-      await updateTriggerRow(db, triggerId, { triggerKind: "once", enabled: true, fireAt: NOW + 3000 }, NOW + 3);
+      await updateTriggerRow(
+        db,
+        triggerId,
+        { triggerKind: "once", enabled: true, fireAt: NOW + 3000 },
+        NOW + 3,
+      );
       await advanceTriggerAfterFire(db, triggerId, null, NOW + 4, true);
       await syncTaskScheduleSummary(db, taskId, NOW + 4);
       expect(await getTaskRow(db, taskId)).toMatchObject({
@@ -121,7 +128,11 @@ describe("Task projection from the latest Run (RFC-0004)", () => {
 
   it("does not overwrite latest active Run status when a duplicate trigger Run is skipped", () =>
     withRoutine(async (db, taskId, triggerId) => {
-      const active = await createTaskRunRow(db, { taskId, sessionKind: "task", status: "running" }, NOW);
+      const active = await createTaskRunRow(
+        db,
+        { taskId, sessionKind: "task", status: "running" },
+        NOW,
+      );
       const { inserted, run: skipped } = await enqueueTaskRunIdempotent(
         db,
         { taskId, triggerId, dedupeKey: `trg:${triggerId}:dup`, status: "queued" },

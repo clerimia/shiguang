@@ -13,7 +13,7 @@ import { mediaRoutes } from "./routes/media";
 import { memoryRoutes } from "./routes/memories";
 import { pushRoutes } from "./routes/push";
 import { settingsRoutes } from "./routes/settings";
-import { streamRoutes } from "./routes/stream";
+import { momentRoutes } from "./routes/moments";
 import { taskRoutes } from "./routes/tasks";
 import type { AppEnv } from "./types";
 
@@ -24,7 +24,7 @@ app.use("/api/*", requireAuth);
 app.use("/ws", requireAuth);
 
 app.route("/", authRoutes);
-app.route("/", streamRoutes);
+app.route("/", momentRoutes);
 app.route("/", artifactRoutes);
 app.route("/", dailyRoutes);
 app.route("/", chatRoutes);

@@ -309,16 +309,16 @@ function SoulCard() {
   );
 }
 
-function StreamCaptureCard() {
+function MomentCaptureCard() {
   const { toast } = useToast();
   const client = useQueryClient();
-  const queryKey = ["settings", "stream-capture"] as const;
-  const query = useQuery({ queryKey, queryFn: api.streamCaptureSettings });
+  const queryKey = ["settings", "moment-capture"] as const;
+  const query = useQuery({ queryKey, queryFn: api.momentCaptureSettings });
   const [plaintextToken, setPlaintextToken] = useState<string | null>(null);
   const [confirmDisable, setConfirmDisable] = useState(false);
 
   const rotate = useMutation({
-    mutationFn: () => api.rotateStreamCaptureToken(),
+    mutationFn: () => api.rotateMomentCaptureToken(),
     onSuccess: (res) => {
       setPlaintextToken(res.token);
       client.setQueryData(queryKey, res.settings);
@@ -328,7 +328,7 @@ function StreamCaptureCard() {
   });
 
   const disable = useMutation({
-    mutationFn: () => api.disableStreamCapture(),
+    mutationFn: () => api.disableMomentCapture(),
     onSuccess: (settings) => {
       setConfirmDisable(false);
       setPlaintextToken(null);
@@ -339,7 +339,7 @@ function StreamCaptureCard() {
   });
 
   const origin = typeof window !== "undefined" ? window.location.origin : "https://your-host";
-  const endpoint = `${origin}${query.data?.endpoint_path ?? "/api/stream/capture"}`;
+  const endpoint = `${origin}${query.data?.endpoint_path ?? "/api/moments/capture"}`;
   const curlSnippet = `# JSON 文字 / 链接
 curl -X POST "${endpoint}" \\
   -H "Authorization: Bearer ${plaintextToken ?? "<TOKEN>"}" \\
@@ -363,14 +363,10 @@ curl -X POST "${endpoint}" \\
   };
 
   return (
-    <div id="stream-capture" tabIndex={-1}>
+    <div id="moment-capture" tabIndex={-1}>
       <SectionTitle title="拾光外部速记">
         {query.data &&
-          (query.data.enabled ? (
-            <Status tone="success">已启用</Status>
-          ) : (
-            <Status>未启用</Status>
-          ))}
+          (query.data.enabled ? <Status tone="success">已启用</Status> : <Status>未启用</Status>)}
       </SectionTitle>
       <Card>
         {query.isPending ? (
@@ -480,7 +476,7 @@ export function GeneralSettings({ bootstrap }: { bootstrap: Bootstrap }) {
           <Profile bootstrap={bootstrap} />
         </Card>
       </div>
-      <StreamCaptureCard />
+      <MomentCaptureCard />
       <SoulCard />
       <Notifications />
       <div>

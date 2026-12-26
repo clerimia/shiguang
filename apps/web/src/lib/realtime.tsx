@@ -110,7 +110,7 @@ export const RealtimeProvider = ({ children }: { children: ReactNode }) => {
         void queryClient.invalidateQueries({ queryKey: ["settings", "overview"] });
         return;
       }
-      if (frame.type === "stream.updated") {
+      if (frame.type === "moments.updated") {
         void queryClient.invalidateQueries({ queryKey: ["stream"] });
         void queryClient.invalidateQueries({ queryKey: ["stream-threads"] });
         void queryClient.invalidateQueries({ queryKey: ["stream-tags"] });

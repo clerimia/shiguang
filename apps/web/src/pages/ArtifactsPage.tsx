@@ -6,13 +6,7 @@ import { Link } from "react-router-dom";
 import { RadioChipGroup } from "@/components/ui/radio-group";
 import { EmptyState, Spinner } from "../components/ui";
 import { api } from "../lib/api";
-import {
-  artifactTypeDotClass,
-  artifactTypeLabel,
-  cn,
-  formatBytes,
-  timeAgo,
-} from "../lib/utils";
+import { artifactTypeDotClass, artifactTypeLabel, cn, formatBytes, timeAgo } from "../lib/utils";
 
 type FilterValue = "all" | ArtifactType;
 
@@ -144,7 +138,10 @@ export const ArtifactsPage = () => {
                   <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
                     <span
                       aria-hidden="true"
-                      className={cn("size-1.5 shrink-0 rounded-full", artifactTypeDotClass(item.type))}
+                      className={cn(
+                        "size-1.5 shrink-0 rounded-full",
+                        artifactTypeDotClass(item.type),
+                      )}
                     />
                     <span>{artifactTypeLabel(item.type)}</span>
                     <span className="font-mono tabular-nums">v{item.current_version}</span>

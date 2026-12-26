@@ -13,10 +13,11 @@ import {
 } from "../src/durable/repos/tasks";
 import {
   createTriggerRow,
+  getChannelRoot,
   getTriggerRow,
   listTriggersForTask,
 } from "../src/durable/repos/triggers";
-import { migrate, SCHEMA_VERSION } from "../src/durable/schema";
+import { initializeSchema, seedDatabase } from "../src/durable/schema";
 import { MAX_CONCURRENT_TASK_RUNS, TaskScheduler } from "../src/durable/task-scheduler";
 import { getHub } from "../src/durable/user-hub";
 import type { Env } from "../src/env";
@@ -391,139 +392,91 @@ describe("RFC-0004 TaskScheduler (Timer -> Inbox -> Scheduler)", () => {
     });
   });
 
-  it("migrates legacy v2 DB (timers, crons_json, outbox chat, main_chat) re-entrantly to v3", async () => {
+  it("seeds four rhythms once and preserves schedules and channel data on reinitialization", async () => {
     const stub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
-    await runInDurableObject(stub, async (_instance, state) => {
+    await runInDurableObject(stub, async (instance, state) => {
+      await instance.bootstrap();
       const db = new DurableObjectSqliteDatabase(state.storage);
-      // Clear tables created by UserHub constructor so we can simulate a v2 database.
-      for (const table of [
-        "task_triggers",
-        "channel_roots",
-        "task_runs",
-        "timers",
-        "tasks",
-        "outbox",
-        "bot_profile",
-        "schema_migrations",
-        "machine_pairings",
-        "machine_nodes",
-        "artifact_revisions",
-        "artifacts",
-      ]) {
-        await db.exec(`DROP TABLE IF EXISTS ${table}`);
-      }
-      // Simulate a v2 database right before calling migrate().
-      await db.exec(
-        `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)`,
-      );
-      await db.exec(`INSERT INTO schema_migrations (version, applied_at) VALUES (2, 1000)`);
-      await db.exec(`CREATE TABLE bot_profile (
-        id INTEGER PRIMARY KEY CHECK (id = 1), name TEXT NOT NULL DEFAULT '',
-        avatar_url TEXT, owner_display_name TEXT NOT NULL DEFAULT '我',
-        font_scale TEXT NOT NULL DEFAULT 'normal', focus_areas_json TEXT NOT NULL DEFAULT '[]',
-        quiet_mode INTEGER NOT NULL DEFAULT 1, briefing_time TEXT NOT NULL DEFAULT '07:30',
-        evening_briefing_time TEXT NOT NULL DEFAULT '21:00', timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
-        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-      )`);
-      await db.exec(
-        `INSERT INTO bot_profile (id, created_at, updated_at) VALUES (1, 1000, 1000)`,
-      );
-      await db.exec(`CREATE TABLE tasks (
-        id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL, prompt TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'queued', source TEXT NOT NULL DEFAULT 'user_request',
-        source_channel TEXT NOT NULL DEFAULT 'web', crons_json TEXT NOT NULL DEFAULT '[]',
-        times_json TEXT NOT NULL DEFAULT '[]', timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
-        schedule_status TEXT, once INTEGER NOT NULL DEFAULT 0, next_run_at INTEGER,
-        latest_run_id TEXT, latest_conclusion_json TEXT, turn_id TEXT, origin_message_id TEXT,
-        source_stream_ids_json TEXT NOT NULL DEFAULT '[]',
-        source_artifact_ids_json TEXT NOT NULL DEFAULT '[]',
-        completed_at INTEGER, seen_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-      )`);
-      await db.exec(`CREATE TABLE task_runs (
-        id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-        session_kind TEXT NOT NULL CHECK (session_kind IN ('main_chat','task','routine_setup','dreaming')),
-        conversation_id INTEGER, status TEXT NOT NULL CHECK (status IN ('queued','running','waiting','done','failed','cancelled')),
-        trigger_type TEXT NOT NULL DEFAULT 'system', trigger_source TEXT NOT NULL DEFAULT 'manual',
-        source_channel TEXT NOT NULL DEFAULT 'web', turn_id TEXT, origin_message_id TEXT,
-        conclusion_json TEXT, started_at INTEGER NOT NULL, completed_at INTEGER,
-        seen_at INTEGER, updated_at INTEGER NOT NULL
-      )`);
-      await db.exec(`CREATE TABLE timers (
-        id TEXT PRIMARY KEY, kind TEXT NOT NULL, task_id TEXT, run_id TEXT,
-        due_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', note TEXT,
-        payload_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-      )`);
-      await db.exec(`CREATE TABLE outbox (
-        id TEXT PRIMARY KEY, target_channel TEXT NOT NULL, channel TEXT NOT NULL DEFAULT 'web',
-        parts_json TEXT NOT NULL DEFAULT '[]', turn_id TEXT NOT NULL,
-        trigger_type TEXT NOT NULL DEFAULT 'system', trigger_source TEXT NOT NULL DEFAULT 'system',
-        origin_message_id TEXT, is_final INTEGER NOT NULL DEFAULT 1, notified INTEGER NOT NULL DEFAULT 0,
-        dispatch_status TEXT NOT NULL DEFAULT 'pending', run_answer_id TEXT, created_at INTEGER NOT NULL
-      )`);
-      await db.exec(`CREATE TABLE machine_nodes (id TEXT PRIMARY KEY)`);
-      await db.exec(`CREATE TABLE artifacts (id TEXT PRIMARY KEY)`);
-      await db.exec(`CREATE TABLE artifact_revisions (id TEXT PRIMARY KEY)`);
-
-      await db.run(
-        `INSERT INTO tasks (id, kind, title, prompt, status, source, source_channel, crons_json, schedule_status, created_at, updated_at)
-         VALUES ('rtn_legacy', 'routine', '旧周期', 'run', 'scheduled', 'routine_schedule', 'feishu', '["0 9 * * *"]', 'active', 1000, 1000)`,
-      );
-      await db.run(
-        `INSERT INTO task_runs (id, task_id, session_kind, status, source_channel, started_at, updated_at)
-         VALUES ('run_main', 'rtn_legacy', 'main_chat', 'running', 'web', 1000, 1000),
-                ('run_setup', 'rtn_legacy', 'routine_setup', 'done', 'web', 1001, 1001)`,
-      );
-      await db.run(
-        `INSERT INTO timers (id, kind, due_at, status, note, created_at, updated_at)
-         VALUES ('tm_legacy', 'follow_up', ?, 'pending', '回访客户', 1000, 1000)`,
-        BASE_NOW + 60_000,
-      );
-      await db.run(
-        `INSERT INTO outbox (id, target_channel, channel, parts_json, turn_id, notified, created_at)
-         VALUES ('o_web', 'chat', 'web', '[]', 't1', 1, 1000),
-                ('o_fs', 'chat', 'feishu', '[]', 't2', 1, 1001)`,
-      );
-
-      await migrate(db);
-      // Re-running migrate is a safe no-op.
-      await migrate(db);
-
-      const ver = await db.get<{ version: number }>(
-        `SELECT MAX(version) AS version FROM schema_migrations`,
-      );
-      expect(ver?.version).toBe(SCHEMA_VERSION);
-
-      const migratedMain = await getTaskRunRow(db, "run_main");
-      expect(migratedMain?.session_kind).toBe("channel_root");
-      expect(await getTaskRunRow(db, "run_setup")).toBeNull();
-
-      const outboxWeb = await db.get<{ target_channel: string }>(
-        `SELECT target_channel FROM outbox WHERE id = 'o_web'`,
-      );
-      const outboxFs = await db.get<{ target_channel: string }>(
-        `SELECT target_channel FROM outbox WHERE id = 'o_fs'`,
-      );
-      expect(outboxWeb?.target_channel).toBe("chat:web");
-      expect(outboxFs?.target_channel).toBe("chat:feishu");
-
-      const rtnTriggers = await listTriggersForTask(db, "rtn_legacy");
-      expect(rtnTriggers).toHaveLength(1);
-      expect(rtnTriggers[0]?.cron_expr).toBe("0 9 * * *");
-      expect(rtnTriggers[0]?.target_channel).toBe("feishu");
-
-      const tmTrigger = await getTriggerRow(db, "trg_mig_tm_legacy");
-      expect(tmTrigger?.trigger_kind).toBe("once");
-      expect(tmTrigger?.enabled).toBe(1);
-
-      const sysTasks = await db.all<{ id: string }>(
-        `SELECT id FROM tasks WHERE is_system = 1 ORDER BY id`,
-      );
-      expect(sysTasks.map((r) => r.id)).toEqual([
+      const rhythms = () =>
+        db.all<{ id: string; updated_at: number; enabled: number }>(
+          `SELECT t.id, t.updated_at, g.enabled, g.next_fire_at
+           FROM tasks t LEFT JOIN task_triggers g ON g.task_id = t.id
+          WHERE t.is_system = 1 AND t.kind = 'routine' ORDER BY t.id`,
+        );
+      const initial = await rhythms();
+      expect(initial.map((r) => r.id)).toEqual([
         "sys_companion_diary",
         "sys_dreaming",
         "sys_evening_briefing",
         "sys_morning_briefing",
       ]);
+      expect(initial.every((r) => r.enabled === 1)).toBe(true);
+      await db.run(
+        `UPDATE task_triggers SET enabled = 0, next_fire_at = NULL WHERE task_id = 'sys_dreaming'`,
+      );
+      const paused = await rhythms();
+
+      const routine = await createTaskRow(
+        db,
+        {
+          kind: "routine",
+          title: "巡检",
+          prompt: "巡检",
+          sourceChannel: "feishu",
+          crons: ["0 9 * * *"],
+        },
+        BASE_NOW,
+      );
+      await createTriggerRow(
+        db,
+        {
+          taskId: routine.id,
+          triggerKind: "cron",
+          cronExpr: "0 9 * * *",
+          targetChannel: "feishu",
+        },
+        BASE_NOW,
+      );
+      const reminder = await createTaskRow(
+        db,
+        {
+          kind: "one_off",
+          title: "回访",
+          prompt: "回访客户",
+          status: "scheduled",
+        },
+        BASE_NOW,
+      );
+      const once = await createTriggerRow(
+        db,
+        {
+          taskId: reminder.id,
+          triggerKind: "once",
+          fireAt: BASE_NOW + 60_000,
+        },
+        BASE_NOW,
+      );
+      const root = await getChannelRoot(db, "web");
+      expect(root).not.toBeNull();
+      await db.run(
+        `INSERT INTO outbox (id, target_channel, channel, turn_id, notified, created_at)
+         VALUES ('o_web', 'chat:web', 'web', 't1', 1, 1000),
+                ('o_fs', 'chat:feishu', 'feishu', 't2', 1, 1001)`,
+      );
+
+      await initializeSchema(db);
+      await seedDatabase(db, Date.now() + 60_000);
+
+      expect(await rhythms()).toEqual(paused);
+      expect(await getChannelRoot(db, "web")).toEqual(root);
+      expect((await getTaskRunRow(db, root!.run_id))?.session_kind).toBe("channel_root");
+      expect(
+        await db.all(`SELECT target_channel FROM outbox WHERE id IN ('o_web','o_fs') ORDER BY id`),
+      ).toEqual([{ target_channel: "chat:feishu" }, { target_channel: "chat:web" }]);
+      expect(await listTriggersForTask(db, routine.id)).toMatchObject([
+        { cron_expr: "0 9 * * *", target_channel: "feishu" },
+      ]);
+      expect(await getTriggerRow(db, once.id)).toMatchObject({ trigger_kind: "once", enabled: 1 });
     });
   });
 });

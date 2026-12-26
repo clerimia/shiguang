@@ -39,9 +39,7 @@ chatRoutes.post("/api/chat/send", async (c) => {
 
 chatRoutes.get("/api/chat/search", async (c) => {
   const query = readQuery(c, searchQuerySchema);
-  return c.json(
-    await getHub(c.env).searchChat(query.q, query.limit ?? 20, query.channel ?? "web"),
-  );
+  return c.json(await getHub(c.env).searchChat(query.q, query.limit ?? 20, query.channel ?? "web"));
 });
 
 chatRoutes.get("/api/approvals", async (c) => {

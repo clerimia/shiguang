@@ -56,7 +56,11 @@ describe("Machine pairing", () => {
     workspace = path.join(root, "workspace");
     credentialsFile = path.join(root, "state", "machine-credentials.json");
     fetchMock = vi.fn().mockResolvedValue(
-      response({ node_id: "node-test", token: "sgm_token_for_test_123456", ws_path: "/api/machine/ws" }),
+      response({
+        node_id: "node-test",
+        token: "sgm_token_for_test_123456",
+        ws_path: "/api/machine/ws",
+      }),
     );
     vi.stubGlobal("fetch", fetchMock);
   });
@@ -111,7 +115,11 @@ describe("Machine pairing", () => {
   });
 
   it("requires an explicit replace flag for an existing credential file", async () => {
-    const original = JSON.stringify({ node_id: "old", token: "sgm_old_token_123456", ws_url: WS_URL });
+    const original = JSON.stringify({
+      node_id: "old",
+      token: "sgm_old_token_123456",
+      ws_url: WS_URL,
+    });
     await writePrivateCredentials(credentialsFile, original);
 
     await expect(pairMachine(env(), { input: input() })).rejects.toThrow(

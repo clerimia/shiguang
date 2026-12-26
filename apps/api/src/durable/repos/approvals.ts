@@ -106,10 +106,7 @@ export const listApprovals = async (
         status,
         limit,
       )
-    : await db.all<ApprovalRow>(
-        `SELECT * FROM approvals ORDER BY created_at DESC LIMIT ?`,
-        limit,
-      );
+    : await db.all<ApprovalRow>(`SELECT * FROM approvals ORDER BY created_at DESC LIMIT ?`, limit);
   return rows.map(mapApproval);
 };
 
@@ -122,18 +119,19 @@ export const settleApproval = (
   status: ApprovalDecision,
   now: number,
   editedParams?: Record<string, string>,
-) => db.transaction(async (tx) => {
-  const changed = await tx.runCounted(
-    `UPDATE approvals SET status = ?, edited_params_json = ?, resolved_at = ?
+) =>
+  db.transaction(async (tx) => {
+    const changed = await tx.runCounted(
+      `UPDATE approvals SET status = ?, edited_params_json = ?, resolved_at = ?
       WHERE id = ? AND status = 'pending'`,
-    status,
-    editedParams ? JSON.stringify(editedParams) : null,
-    now,
-    id,
-  );
-  if (changed) await updateApprovalPart(tx, id, status);
-  return { changed: changed > 0, approval: await getApprovalRow(tx, id) };
-});
+      status,
+      editedParams ? JSON.stringify(editedParams) : null,
+      now,
+      id,
+    );
+    if (changed) await updateApprovalPart(tx, id, status);
+    return { changed: changed > 0, approval: await getApprovalRow(tx, id) };
+  });
 
 export const recordApprovalExecution = async (
   db: SqliteExecutor,

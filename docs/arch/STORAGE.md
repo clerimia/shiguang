@@ -1,13 +1,13 @@
 # RFC-0001：五处隔离存储域、Vault、Agent 工作区与产出物生命周期
 
-| 字段 | 值 |
-| :--- | :--- |
-| **RFC 编号** | `RFC-0001` |
-| **状态** | Accepted |
-| **覆盖范围** | `apps/api/src/durable`、`apps/api/src/agent`、`packages/shared` |
-| **所属总架构** | [RFC-0000 总体架构](../ARCHITECTURE.md) |
-| **关联 RFC** | [RFC-0002 工具面与安全门禁](TOOLS.md) · [RFC-0003 Machine 多设备协议](MACHINE.md) · [RFC-0004 任务编排与调度](TASKS.md) |
-| **更新日期** | `2026-12-25` |
+| 字段           | 值                                                                                                                      |
+| :------------- | :---------------------------------------------------------------------------------------------------------------------- |
+| **RFC 编号**   | `RFC-0001`                                                                                                              |
+| **状态**       | Accepted                                                                                                                |
+| **覆盖范围**   | `apps/api/src/durable`、`apps/api/src/agent`、`packages/shared`                                                         |
+| **所属总架构** | [RFC-0000 总体架构](../ARCHITECTURE.md)                                                                                 |
+| **关联 RFC**   | [RFC-0002 工具面与安全门禁](TOOLS.md) · [RFC-0003 Machine 多设备协议](MACHINE.md) · [RFC-0004 任务编排与调度](TASKS.md) |
+| **更新日期**   | `2026-12-25`                                                                                                            |
 
 > 本文关键词 **必须（MUST）**、**禁止（MUST NOT）**、**应该（SHOULD）**、**可选（MAY）** 遵循 RFC 2119 语义。
 
@@ -15,7 +15,7 @@
 
 ## 1. 摘要（Summary）
 
-本 RFC 定义拾光在纯单人自部署（1 个主人、1 个 `UserHub DO` SQLite、1 个 R2 媒体前缀）下的**五处严格隔离存储域**：`Stream`、`Memory`、`Vault`、`Agent Workspace` 与 `Artifacts`。同时规定敏感资料加密隔离红线、双形态内部工作区、不可变版本交付协议、30KB 工具输出溢写以及长会话压缩期 `Artifact Index` 契约。
+本 RFC 定义拾光在纯单人自部署（1 个主人、1 个 `UserHub DO` SQLite、1 个 R2 媒体前缀）下的**五处严格隔离存储域**：`Moment Stream`、`Memory`、`Vault`、`Agent Workspace` 与 `Artifacts`。同时规定敏感资料加密隔离红线、双形态内部工作区、不可变版本交付协议、30KB 工具输出溢写以及长会话压缩期 `Artifact Index` 契约。
 
 ---
 
@@ -51,13 +51,13 @@
 
 ### 4.1 五处隔离存储域矩阵
 
-| 存储域 | 物理落点 | 访问与写入权限 | 生命周期与职责 |
-| :--- | :--- | :--- | :--- |
-| **`Stream`（第 1 层原始轨迹）** | DO SQLite `stream_entries` / `stream_threads` / `stream_attachments` / `stream_tags` / `stream_entry_tags` + R2 `stream/` | 用户录入/编辑/删除（含 `happened_at` 与 `client_event_id` 幂等）；Bot **仅限只读**检索或按用户引用读取 | 只追加不篡改（Bot 侧），第一事实源，录入绝不触发 AI |
-| **`Memory`（第 2/3 层长期记忆）** | DO SQLite `memory_files` / `memory_revisions` | 用户与 Bot 共读共写（乐观锁 + 修订历史） | 长期保留，面向 Bot 理解用户的背景知识；非交付物、非临时中转 |
-| **`Vault`（敏感资料库）** | DO SQLite 加密表（HKDF + AES-256-GCM） | 仅经延迟工具 `vault_read` / `vault_save` 受控取用 | 长期加密保存，归属个人资料/安全设置，不新增顶层核心概念 |
-| **`Agent Workspace`（内部工作区）** | ① 云端 R2 `agent/` 前缀（带 TTL）<br>② Home VPS 持久磁盘工作台 | 仅 Bot 内部使用，**禁止**暴露在用户 `Artifacts` 列表 | ① 云端/MCP 超限输出溢写与任务暂存（到期自动清理）<br>② 持久工具链、仓库、缓存、脚本与命令溢写 |
-| **`Artifacts`（正式交付台）** | DO SQLite 元数据/轻文本 + R2 `artifacts/` | 用户为主消费者；**普通写/改/删工具无权触碰** | 长期保留、不可变版本链（`v1 → v2`），仅经 `publish_artifact` 原子发布 |
+| 存储域                                 | 物理落点                                                                                                       | 访问与写入权限                                                                                         | 生命周期与职责                                                                                |
+| :------------------------------------- | :------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------- |
+| **`Moment Stream`（第 1 层原始轨迹）** | DO SQLite `moments` / `threads` / `moment_attachments` / `tags` / `moment_tags` / `moment_fts` + R2 `moments/` | 用户录入/编辑/删除（含 `happened_at` 与 `client_event_id` 幂等）；Bot **仅限只读**检索或按用户引用读取 | 只追加不篡改（Bot 侧），第一事实源，录入绝不触发 AI                                           |
+| **`Memory`（第 2/3 层长期记忆）**      | DO SQLite `memory_files` / `memory_revisions`                                                                  | 用户与 Bot 共读共写（乐观锁 + 修订历史）                                                               | 长期保留，面向 Bot 理解用户的背景知识；非交付物、非临时中转                                   |
+| **`Vault`（敏感资料库）**              | DO SQLite 加密表（HKDF + AES-256-GCM）                                                                         | 仅经延迟工具 `vault_read` / `vault_save` 受控取用                                                      | 长期加密保存，归属个人资料/安全设置，不新增顶层核心概念                                       |
+| **`Agent Workspace`（内部工作区）**    | ① 云端 R2 `agent/` 前缀（带 TTL）<br>② Home VPS 持久磁盘工作台                                                 | 仅 Bot 内部使用，**禁止**暴露在用户 `Artifacts` 列表                                                   | ① 云端/MCP 超限输出溢写与任务暂存（到期自动清理）<br>② 持久工具链、仓库、缓存、脚本与命令溢写 |
+| **`Artifacts`（正式交付台）**          | DO SQLite 元数据/轻文本 + R2 `artifacts/`                                                                      | 用户为主消费者；**普通写/改/删工具无权触碰**                                                           | 长期保留、不可变版本链（`v1 → v2`），仅经 `publish_artifact` 原子发布                         |
 
 **归属判据**：
 
@@ -65,12 +65,12 @@
 
 ### 4.2 三层 `Memory` 与 `Dreaming` 写入不变量
 
-1. **第 1 层（不可变原始轨迹）**：`Stream` 与历史交互轨迹为第一事实源，Bot 与 Dreaming **禁止**篡改。
-2. **第 2 层（主题文本记忆）**：按目录组织的纯文本/Markdown 文件，支持用户浏览、编辑、删除与外部文件导入（`MD / TXT / DOCX / PDF / 图片`，原件存 R2 并异步整理）。受保护文件包括 `PROFILE.md`（用户档案）与 `SOUL.md`（人格文件，归属设置「通用」，兼容旧 `/api/settings/instructions` 别名）。
+1. **第 1 层（对 Bot 只读的原始轨迹）**：`Moment Stream` 与历史交互轨迹为第一事实源，Bot 与 Dreaming **禁止**篡改。
+2. **第 2 层（主题文本记忆）**：按目录组织的纯文本/Markdown 文件，支持用户浏览、编辑、删除与外部文件导入（`MD / TXT / DOCX / PDF / 图片`，原件存 R2 并异步整理）。受保护文件包括 `PROFILE.md`（用户档案）与 `SOUL.md`（人格文件，归属设置「通用」）。
    - 所有写入**必须**携带乐观锁版本号；版本不匹配时**必须**返回 `409` 并提供最新内容，禁止静默覆盖。
    - 每次写入**必须**记录修订历史与 Diff。
 3. **第 3 层（轻量常驻索引）**：`MEMORY.md` 仅作轻量索引地图随会话注入，引导 Bot 按需读取第 2 层详情。
-4. **Dreaming 离线整理**：与在线增量写入**共用同一套第 2 层目录**；空闲/夜间按水位线增量回顾 `Stream` 与近期 `Task` 结论，原地去重、合并冲突、刷新 `MEMORY.md` 并温和更新 `PROFILE.md`，**禁止**修改 `Stream` 原文与 `SOUL.md`，遇到用户近期手工修订**禁止**静默覆盖。
+4. **Dreaming 离线整理**：与在线增量写入**共用同一套第 2 层目录**；空闲/夜间按水位线增量回顾新 `Moment` 与近期 `Task` 结论，原地去重、合并冲突、刷新 `MEMORY.md` 并温和更新 `PROFILE.md`，**禁止**修改 `Moment` 原文与 `SOUL.md`，遇到用户近期手工修订**禁止**静默覆盖。
 
 ### 4.3 `Vault` 独立加密敏感资料库
 
@@ -134,13 +134,13 @@
 
 ### 与 Today 存储模型的对照取舍
 
-| 维度 | Today（多租户 SaaS） | 拾光（单人自部署） | 取舍依据 |
-| :--- | :--- | :--- | :--- |
-| **正式交付** | `storage://user/`（`fileId` + `versionId`） | `Artifacts`（DO SQLite + R2 `artifacts/`） | 同构：普通写/改/删不可碰交付区，只经显式原子发布生成不可变版本 |
-| **内部工作区** | `storage://agent/` + 临时 `sandbox://` | R2 `agent/`（TTL 溢写/暂存）+ Home VPS 持久工作台 | 拾光的 Home VPS 是长期持有的持久算力资源，不是用完即毁的临时沙箱 |
-| **长期记忆** | `/memories` | 三层类文件系统 `Memory` + Dreaming | 延续单人可读可改体验，与交付物和 `Vault` 严格隔离 |
-| **敏感资料** | 独立 `Vault` | DO SQLite 加密 `Vault` | 防止证件/抬头污染普通记忆、草稿区或泄露至执行机 |
-| **跨机直传** | `TodayCopy` 跨区搬运 | 砍掉 `transfer.put` 直传协议 | 单人场景低频且维护成本高；需持久化固化成果统一走 `publish_artifact` |
+| 维度           | Today（多租户 SaaS）                        | 拾光（单人自部署）                                | 取舍依据                                                            |
+| :------------- | :------------------------------------------ | :------------------------------------------------ | :------------------------------------------------------------------ |
+| **正式交付**   | `storage://user/`（`fileId` + `versionId`） | `Artifacts`（DO SQLite + R2 `artifacts/`）        | 同构：普通写/改/删不可碰交付区，只经显式原子发布生成不可变版本      |
+| **内部工作区** | `storage://agent/` + 临时 `sandbox://`      | R2 `agent/`（TTL 溢写/暂存）+ Home VPS 持久工作台 | 拾光的 Home VPS 是长期持有的持久算力资源，不是用完即毁的临时沙箱    |
+| **长期记忆**   | `/memories`                                 | 三层类文件系统 `Memory` + Dreaming                | 延续单人可读可改体验，与交付物和 `Vault` 严格隔离                   |
+| **敏感资料**   | 独立 `Vault`                                | DO SQLite 加密 `Vault`                            | 防止证件/抬头污染普通记忆、草稿区或泄露至执行机                     |
+| **跨机直传**   | `TodayCopy` 跨区搬运                        | 砍掉 `transfer.put` 直传协议                      | 单人场景低频且维护成本高；需持久化固化成果统一走 `publish_artifact` |
 
 ---
 
@@ -149,7 +149,7 @@
 ### 验收清单
 
 - [ ] 五处存储域物理落点与权限边界互不越权；`Agent Workspace` 文件不出现在用户 `Artifacts` 列表。
-- [ ] `Memory` 并发写入版本不匹配返回 `409`，修订历史完整；Dreaming 不篡改 `Stream` 与 `SOUL.md`。
+- [ ] `Memory` 并发写入版本不匹配返回 `409`，修订历史完整；Dreaming 不篡改 `Moment` 与 `SOUL.md`。
 - [ ] `Vault` 加密持久化，不写入普通记忆、草稿区、产出物或执行机环境。
 - [ ] `publish_artifact` 生成不可变版本（`v1 → v2`）、记录 `source_machine_id` / `source_machine_path` / `sha256`；事务失败时回滚清理孤儿 R2 对象；移除源设备后历史修订仍可下载。
 - [ ] `read_artifact` 传入错误 `expected_sha256` 时明确校验失败。

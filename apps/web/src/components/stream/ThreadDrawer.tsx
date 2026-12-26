@@ -1,4 +1,4 @@
-import type { StreamEntry, StreamThreadDetail } from "@shiguang/shared";
+import type { Moment, ThreadDetail } from "@shiguang/shared";
 import { useQuery } from "@tanstack/react-query";
 import { ExternalLink, FileText, Plus, Share2, Sparkles, X } from "lucide-react";
 import { VoicePlayer } from "@/components/stream/VoicePlayer";
@@ -27,12 +27,12 @@ export function ThreadDrawer({
   onClose: () => void;
   onAppend: (threadId: string) => void;
   onHandoffThread: (threadId: string, title: string, preview: string) => void;
-  onShareThread: (detail: StreamThreadDetail) => void;
-  onOpenMoment: (entry: StreamEntry) => void;
+  onShareThread: (detail: ThreadDetail) => void;
+  onOpenMoment: (entry: Moment) => void;
 }) {
   const detail = useQuery({
     queryKey: ["stream-thread", threadId],
-    queryFn: () => api.streamThreadDetail(threadId),
+    queryFn: () => api.threadDetail(threadId),
   });
 
   const sortedItems = [...(detail.data?.items ?? [])].sort(
@@ -91,8 +91,6 @@ export function ThreadDrawer({
               {sortedItems.map((entry, idx) => {
                 const isLast = idx === sortedItems.length - 1;
                 const images = entry.attachments.filter((att) => att.kind === "image" && att.url);
-                const legacyImage =
-                  images.length === 0 && entry.image_url ? entry.image_url : null;
                 const files = entry.attachments.filter((att) => att.kind === "file");
                 const links = entry.attachments.filter((att) => att.kind === "link");
                 const audios = entry.attachments.filter((att) => att.kind === "audio" && att.url);
@@ -126,7 +124,7 @@ export function ThreadDrawer({
                         </p>
                       )}
 
-                      {(images.length > 0 || legacyImage) && (
+                      {images.length > 0 && (
                         <div className="mt-2 flex flex-wrap gap-1.5">
                           {images.map((img) => {
                             const src = mediaUrl(img.url);
@@ -140,13 +138,6 @@ export function ThreadDrawer({
                               />
                             );
                           })}
-                          {legacyImage && (
-                            <img
-                              src={mediaUrl(legacyImage)}
-                              alt="图片"
-                              className="size-16 rounded-xl object-cover"
-                            />
-                          )}
                         </div>
                       )}
 
@@ -191,7 +182,10 @@ export function ThreadDrawer({
                                 onClick={(event) => event.stopPropagation()}
                                 className="inline-flex max-w-full items-center gap-1.5 rounded-xl bg-muted px-2.5 py-1 text-xs"
                               >
-                                <ExternalLink size={12} className="shrink-0 text-muted-foreground" />
+                                <ExternalLink
+                                  size={12}
+                                  className="shrink-0 text-muted-foreground"
+                                />
                                 <span className="truncate text-heading">{label}</span>
                               </a>
                             ) : null;
@@ -225,7 +219,10 @@ export function ThreadDrawer({
                             return (
                               <span
                                 key={tag}
-                                className={cn("rounded-full px-2 py-0.5 text-[11px]", tagToneClass(tag))}
+                                className={cn(
+                                  "rounded-full px-2 py-0.5 text-[11px]",
+                                  tagToneClass(tag),
+                                )}
                               >
                                 #{tag}
                               </span>
@@ -242,12 +239,7 @@ export function ThreadDrawer({
         </div>
 
         <div className="flex shrink-0 items-center gap-2 border-t border-border px-5 py-3.5">
-          <Button
-            variant="default"
-            size="sm"
-            className="flex-1"
-            onClick={() => onAppend(threadId)}
-          >
+          <Button variant="default" size="sm" className="flex-1" onClick={() => onAppend(threadId)}>
             <Plus size={14} /> 追记到这条线索
           </Button>
           {detail.data && (

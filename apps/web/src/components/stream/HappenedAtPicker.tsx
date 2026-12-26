@@ -30,11 +30,11 @@ function TimeScrollColumns({
   const minuteListRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const activeHour = hourListRef.current?.querySelector<HTMLButtonElement>('[data-selected="true"]');
+    const activeHour =
+      hourListRef.current?.querySelector<HTMLButtonElement>('[data-selected="true"]');
     activeHour?.scrollIntoView({ block: "center" });
-    const activeMinute = minuteListRef.current?.querySelector<HTMLButtonElement>(
-      '[data-selected="true"]',
-    );
+    const activeMinute =
+      minuteListRef.current?.querySelector<HTMLButtonElement>('[data-selected="true"]');
     activeMinute?.scrollIntoView({ block: "center" });
   }, []);
 

@@ -41,10 +41,7 @@ export function canNotify() {
   return document.visibilityState !== "visible" && notificationStatus().permission === "granted";
 }
 
-export async function notifyMessage(
-  message: OutboxMessage,
-  preferences: NotificationPreferences,
-) {
+export async function notifyMessage(message: OutboxMessage, preferences: NotificationPreferences) {
   if (!canNotify()) return false;
   const payload = notificationFor(message, preferences);
   if (!payload) return false;

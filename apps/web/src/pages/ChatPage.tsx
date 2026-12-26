@@ -45,7 +45,7 @@ import { cn, formatTime, groupByDay } from "../lib/utils";
 
 const TRIGGER_LABEL: Record<TriggerType, string> = {
   user_message: "",
-  stream_handoff: "拾光引用",
+  moment_handoff: "拾光引用",
   background_task: "后台任务",
   routine_schedule: "定时任务",
   follow_up_timer: "定时触发",
@@ -193,19 +193,19 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
     mutationFn: async ({
       content,
       tempId,
-      streamIds,
+      momentIds,
       threadIds,
       artifactIds,
     }: {
       content: string;
       tempId: string;
-      streamIds: string[];
+      momentIds: string[];
       threadIds: string[];
       artifactIds: string[];
     }) => {
       const result = await api.sendChat({
         ...(content ? { text: content } : {}),
-        ...(streamIds.length > 0 ? { handoff_stream_ids: streamIds } : {}),
+        ...(momentIds.length > 0 ? { handoff_moment_ids: momentIds } : {}),
         ...(threadIds.length > 0 ? { handoff_thread_ids: threadIds } : {}),
         ...(artifactIds.length > 0 ? { artifact_ids: artifactIds } : {}),
         channel: "web",
@@ -213,14 +213,14 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
       });
       return { result, tempId };
     },
-    onMutate: ({ content, tempId, streamIds, threadIds, artifactIds }) => {
+    onMutate: ({ content, tempId, momentIds, threadIds, artifactIds }) => {
       const display =
         content ||
         (artifactIds.length > 0
           ? `想和你聊聊这 ${artifactIds.length} 份产出物。`
           : threadIds.length > 0
             ? `想和你聊聊这 ${threadIds.length} 条线索。`
-            : `想和你聊聊这 ${streamIds.length} 条记录。`);
+            : `想和你聊聊这 ${momentIds.length} 条记录。`);
       setOptimistic((current) => [
         ...current,
         {
@@ -285,15 +285,13 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
 
   const submit = () => {
     const content = text.trim();
-    const streamIds = handoffItems.filter((item) => item.kind === "stream").map((item) => item.id);
-    const threadIds = handoffItems
-      .filter((item) => item.kind === "stream_thread")
-      .map((item) => item.id);
+    const momentIds = handoffItems.filter((item) => item.kind === "moment").map((item) => item.id);
+    const threadIds = handoffItems.filter((item) => item.kind === "thread").map((item) => item.id);
     const artifactIds = handoffItems
       .filter((item) => item.kind === "artifact")
       .map((item) => item.id);
     if (
-      (!content && streamIds.length === 0 && threadIds.length === 0 && artifactIds.length === 0) ||
+      (!content && momentIds.length === 0 && threadIds.length === 0 && artifactIds.length === 0) ||
       send.isPending
     ) {
       return;
@@ -301,7 +299,7 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
     send.mutate({
       content,
       tempId: `temp_${crypto.randomUUID()}`,
-      streamIds,
+      momentIds,
       threadIds,
       artifactIds,
     });
@@ -525,7 +523,7 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
                 const label =
                   item.kind === "artifact"
                     ? `${item.preview || "产出物"}${item.version ? ` v${item.version}` : ""}`
-                    : item.kind === "stream_thread"
+                    : item.kind === "thread"
                       ? `线索 · ${item.preview || "未命名"}`
                       : item.preview || "拾光记录";
                 return (
