@@ -1536,10 +1536,12 @@ export const machineInstallationSchema = machineInstallationStatusSchema.extend(
   install_sh_path: z.enum(["/api/machine/install-linux.sh", "/api/machine/install.sh"]),
 });
 export type MachineInstallation = z.infer<typeof machineInstallationSchema>;
-export const machinePatchSchema = machineRegisterSchema.partial().extend({
-  enabled: z.boolean().optional(),
-  is_default: z.literal(true).optional(),
-});
+export const machinePatchSchema = machineRegisterSchema
+  .partial()
+  .extend({
+    enabled: z.boolean().optional(),
+  })
+  .strict();
 export type MachinePatch = z.infer<typeof machinePatchSchema>;
 
 export const machineMaintenanceSchema = z

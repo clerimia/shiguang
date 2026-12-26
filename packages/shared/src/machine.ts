@@ -164,7 +164,7 @@ export const machineBrowserSchema = z
       "resume",
       "close",
     ]),
-    spaceId: z.number().int().positive().optional(),
+    spaceId: z.union([z.literal(1), z.literal(2)]).optional(),
     name: z.string().trim().min(1).max(120).optional(),
     url: z.string().max(4096).optional(),
     ref: z.string().max(256).optional(),
@@ -187,6 +187,7 @@ const viewParams = z
     mode: z.enum(["observe", "control"]),
   })
   .strict();
+const desktopOpenParams = viewParams.extend({ spaceId: z.literal(1) });
 const unitCoordinate = z.number().min(0).max(1);
 export const machineViewInputSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("click"), x: unitCoordinate, y: unitCoordinate }).strict(),
@@ -261,7 +262,7 @@ const params = {
     owner: processOwner.optional(),
     userControl: z.boolean().optional(),
   }),
-  "desktop.open": viewParams,
+  "desktop.open": desktopOpenParams,
   "browser.view": viewParams,
   "view.release": z.object({}).strict(),
   maintenance: z

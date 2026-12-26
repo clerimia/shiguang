@@ -185,6 +185,7 @@ import {
   listApprovals as listApprovalRows,
   listPendingApprovals,
   listPendingApprovalsForSession,
+  mapApproval,
   nextPendingApprovalExpiryAt,
   recordApprovalExecution,
   settleApproval,
@@ -1680,6 +1681,12 @@ export class UserHub extends DurableObject<Env> {
       input.edited_params && Object.keys(input.edited_params).length > 0
         ? input.edited_params
         : undefined;
+    if (edited) {
+      const editableKeys = new Set(mapApproval(approval).editable_fields.map((field) => field.key));
+      if (Object.keys(edited).some((key) => !editableKeys.has(key))) {
+        throw badRequest("审批参数包含不可编辑字段");
+      }
+    }
 
     await this.syncAlarm(true);
     const signalResult = await this.harness.signal(

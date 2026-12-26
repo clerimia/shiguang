@@ -43,4 +43,27 @@ describe("Linux Machine protocol", () => {
       false,
     );
   });
+  it("matches Go visual RPC space constraints", () => {
+    const browser = (spaceId?: number) =>
+      machineRpcRequestSchema.safeParse({
+        type: "rpc_request",
+        id: "browser_test",
+        method: "browser",
+        params: { action: "list", ...(spaceId === undefined ? {} : { spaceId }) },
+      }).success;
+    expect(browser()).toBe(true);
+    expect(browser(1)).toBe(true);
+    expect(browser(2)).toBe(true);
+    expect(browser(3)).toBe(false);
+
+    const desktop = (spaceId: number) =>
+      machineRpcRequestSchema.safeParse({
+        type: "rpc_request",
+        id: "desktop_test",
+        method: "desktop.open",
+        params: { viewId: "view_test", spaceId, mode: "observe" },
+      }).success;
+    expect(desktop(1)).toBe(true);
+    expect(desktop(2)).toBe(false);
+  });
 });

@@ -68,7 +68,8 @@ code=''
 confirm_root=no
 replace=no
 paired=no
-tmp='' bin_stage='' unit_stage=''
+tmp='' bin_stage='' unit_stage='' rollback_stage=''
+rollback_had_install=no
 rollback=no
 
 fail() { printf '%s\n' "$1" >&2; exit 1; }
@@ -89,15 +90,50 @@ as_service() {
     "$@"
   fi
 }
+backup_installation() {
+  rollback_units=()
+  rollback_stage=$(mktemp -d "$tmp/rollback.XXXXXXXXXX")
+  : >"$rollback_stage/present"
+  local i path label
+  for i in "${"${!rollback_paths[@]}"}"; do
+    path=${"${rollback_paths[$i]}"}
+    label=${"${rollback_labels[$i]}"}
+    if [[ -e $path ]]; then
+      cp -p -- "$path" "$rollback_stage/$label"
+      printf '%s\n' "$label" >>"$rollback_stage/present"
+    fi
+  done
+  rollback_had_install=no
+  if [[ -e $bin || -e $unit ]]; then rollback_had_install=yes; fi
+}
+restore_installation() {
+  local i path label
+  for i in "${"${!rollback_paths[@]}"}"; do
+    path=${"${rollback_paths[$i]}"}
+    label=${"${rollback_labels[$i]}"}
+    if grep -Fxq "$label" "$rollback_stage/present"; then
+      cp -p -- "$rollback_stage/$label" "$path"
+    else
+      rm -f -- "$path"
+    fi
+  done
+}
 cleanup() {
   local result=$?
   set +e
   if [[ $rollback == yes ]]; then
     printf '%s\n' 'Activation failed; restoring the previous release.' >&2
-    ctl stop "$service"
-    mv -fT "$bin_stage/previous" "$bin" &&
-      { [[ -z $unit_stage ]] || mv -fT "$unit_stage/previous" "$unit"; } &&
-      ctl daemon-reload && ctl start "$service" || {
+    if [[ $rollback_had_install == yes ]]; then
+      ctl stop "$service" || :
+    else
+      local activated
+      for activated in "${"${rollback_units[@]}"}"; do
+        ctl stop "$activated" || :
+        ctl disable "$activated" || :
+      done
+    fi
+    restore_installation && ctl daemon-reload &&
+      { [[ $rollback_had_install != yes ]] || ctl start "$service"; } || {
         printf 'Manual recovery required: %s %s\n' "$bin_stage" "$unit_stage" >&2
         bin_stage='' unit_stage=''
       }
@@ -170,6 +206,8 @@ layout() {
     [[ ! -L $file && ( ! -e $file || ( -f $file && -O $file && $(stat -c %a "$file") =~ ^[0-7][0145][0145]$ ) ) ]] ||
       fail "Unsafe installation file: $file"
   done
+  rollback_paths=("$bin" "$unit" "$helper" "$unit_dir/$watch.path" "$unit_dir/$watch.service" "$features")
+  rollback_labels=(bin unit helper path maintain features)
   if [[ -f $data/identity ]]; then
     [[ $(<"$data/identity") == "$mode" ]] || fail 'The existing installation uses a different account.'
   else
@@ -309,8 +347,9 @@ write_maintenance() {
   {
     printf '%s\n' 'set -euo pipefail' 'umask 077' 'export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C'
     declare -p mode name account origin prefix data state workspace credentials bin bin_dir unit unit_dir service watch requests helper
-    declare -f fail progress ctl as_service cleanup owned_dir check_account download verify_release check_version uninstall maintain
-    printf '%s\n' 'code= paired=no tmp= bin_stage= unit_stage= rollback=no marker=' 'maintain'
+    declare -f fail progress ctl as_service backup_installation restore_installation cleanup owned_dir check_account download verify_release check_version uninstall maintain
+    declare -p rollback_paths rollback_labels
+    printf '%s\n' 'code= paired=no tmp= bin_stage= unit_stage= rollback_stage= rollback_had_install=no rollback=no marker=' 'maintain'
   } >"$tmp/helper"
   install -m 0600 "$tmp/helper" "$helper"
   cat >"$unit_stage/path" <<UNIT
@@ -324,7 +363,10 @@ UNIT
   cat >"$unit_stage/maintain" <<UNIT
 [Service]
 Type=oneshot
-ExecStart=/bin/bash $helper
+ExecStart=/bin/bash --noprofile --norc $helper
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
 UNIT
   install -m 0644 "$unit_stage/path" "$unit_dir/$watch.path"
   install -m 0644 "$unit_stage/maintain" "$unit_dir/$watch.service"
@@ -363,9 +405,9 @@ maintain() {
     release=$prefix$version
     verify_release
     check_version
-    ln "$bin" "$bin_stage/previous"
-    mv -fT "$bin_stage/new" "$bin"
+    backup_installation
     rollback=yes
+    mv -fT "$bin_stage/new" "$bin"
     ctl restart "$service"
     sleep 2
     ctl is-active --quiet "$service" || fail 'Machine service is not running.'
@@ -402,20 +444,20 @@ activate() {
       *) fail 'Wait for idle and use --action stop before changing the running installation.' ;;
     esac
   fi
+  backup_installation
+  rollback=yes
   pair
   if (( ${"${#flags[@]}"} )); then printf '\n%s\n' "${"${flags[@]}"}" >>"$features"; fi
   write_maintenance
   if [[ $change == yes ]]; then
-    if [[ -f $bin && -f $unit ]]; then
-      ln "$bin" "$bin_stage/previous"
-      ln "$unit" "$unit_stage/previous"
-      rollback=yes
-    fi
     mv -fT "$bin_stage/new" "$bin"
     mv -fT "$unit_stage/new" "$unit"
   fi
   ctl daemon-reload
+  # Record each attempt before enable, which can leave links behind even on failure.
+  rollback_units+=("$watch.path")
   ctl enable --now "$watch.path"
+  rollback_units+=("$service")
   ctl enable "$service"
   # Explicit replacement revokes the previous token; only then restart to reload it.
   if [[ $replace == yes ]]; then ctl restart "$service"; else ctl start "$service"; fi

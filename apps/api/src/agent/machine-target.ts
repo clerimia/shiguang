@@ -55,6 +55,7 @@ export function taskBrowser(nodes: MachineNode[], homeId: string | null, args: u
     throw new Error("仅 fill 需要提供 text。");
   }
   const node = taskMachine(nodes, homeId, node_id, "browser");
+  if (action === "handoff") taskMachine(nodes, homeId, node.id, "view.release");
   // Only fixed metadata may enter the approval card or the persisted gate.
   const approval =
     node.trust_mode === "autonomous" || action === "list" || action === "snapshot"

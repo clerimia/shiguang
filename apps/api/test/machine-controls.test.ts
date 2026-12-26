@@ -39,7 +39,9 @@ const next = (ws: WebSocket) =>
   new Promise<string | ArrayBuffer>((resolve) =>
     ws.addEventListener("message", (e) => resolve(e.data), { once: true }),
   );
-async function fixture() {
+async function fixture(
+  capabilities = ["maintenance", "browser", "browser.view", "desktop.open", "view.release"],
+) {
   const session = machineInstallationSchema.parse(
     await (await post(`${base}/installations`, { role: "server" })).json(),
   );
@@ -62,7 +64,7 @@ async function fixture() {
       nodeVersion: "v1.0.0",
       workspace: "/w",
       protocolVersion: 2,
-      capabilities: ["maintenance", "browser", "browser.view", "desktop.open", "view.release"],
+      capabilities,
       autoUpdate: true,
     }),
   );
@@ -138,6 +140,34 @@ describe("Owner-only machine controls", () => {
     expect(await (await result).json()).toEqual({ text: "ready" });
     ctrl.close();
   });
+  it.each([
+    { action: "handoff", release: false, status: 400 },
+    { action: "snapshot", release: false, status: 200 },
+    { action: "handoff", release: true, status: 200 },
+  ])(
+    "checks browser $action with view.release=$release before dispatch",
+    async ({ action, release, status }) => {
+      const capabilities = ["maintenance", "browser", release ? "view.release" : "browser.view"];
+      const { path, ctrl, reply } = await fixture(capabilities);
+      const calls: MachineRpcRequest[] = [];
+      ctrl.addEventListener("message", ({ data }) => {
+        const msg = machineRpcRequestSchema.parse(JSON.parse(String(data)));
+        calls.push(msg);
+        reply(msg, { text: "ready" });
+      });
+      const res = await post(path + "/browser", { action });
+      ctrl.close();
+      expect(res.status).toBe(status);
+      if (status === 400) {
+        expect(calls).toEqual([]);
+        expect(await res.json()).toMatchObject({
+          error: { code: "BAD_REQUEST", message: expect.stringContaining("view.release") },
+        });
+      } else {
+        expect(calls).toMatchObject([{ method: "browser", params: { action } }]);
+      }
+    },
+  );
   it.each(["logout", "disconnect", "bad-input", "bad-image"])(
     "closes both view endpoints on %s",
     async (reason) => {

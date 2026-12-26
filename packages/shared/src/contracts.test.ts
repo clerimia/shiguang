@@ -1048,6 +1048,7 @@ describe("shared contracts (single-user v1)", () => {
         trust_mode: "confirm_high_risk",
       }).success,
     ).toBe(true);
+    expect(shared.machinePatchSchema.safeParse({ is_default: true }).success).toBe(false);
 
     const now = new Date().toISOString();
     const node = shared.machineNodeSchema.parse({
@@ -1066,9 +1067,11 @@ describe("shared contracts (single-user v1)", () => {
       last_heartbeat_at: null,
       created_at: now,
       updated_at: now,
+      is_default: true,
     });
     expect(node.role).toBe("companion");
     expect(node.trust_mode).toBe("confirm_high_risk");
+    expect(node.is_default).toBe(true);
 
     const pairing = shared.machinePairingSchema.parse({
       node,

@@ -237,14 +237,20 @@ touch reject
 reject --user current --code "$code"
 [[ ! -f active && ! -f redemptions ]]
 rm reject progress
+unit=$HOME/.config/systemd/user/shiguang-machine.service
+watch=$HOME/.config/systemd/user/shiguang-machine-maintenance
+: > calls
 touch unhealthy
 reject --user current --code "$code"
 [[ $(<out) == *'Credentials retained'* ]]
+for failed_unit in shiguang-machine.service shiguang-machine-maintenance.path; do
+  [[ $(<calls) == *"--user stop $failed_unit"*"--user disable $failed_unit"* ]]
+done
+[[ ! -e active && ! -e $unit && ! -e $watch.path && ! -e $watch.service ]]
 rm unhealthy
 run --user current --action repair
 run --user current --action doctor
 [[ $(<progress) == "{\"pairing_code\":\"$code\",\"stage\":\"checking\"}{\"pairing_code\":\"$code\",\"stage\":\"downloading\"}{\"pairing_code\":\"$code\",\"stage\":\"verifying\"}" ]]
-unit=$HOME/.config/systemd/user/shiguang-machine.service
 bin=$HOME/.local/bin/shiguang-machine
 data=$HOME/.local/share/shiguang-machine
 [[ $(<"$unit") == *"ExecStart=$bin run --state-dir $data/state --workspace $data/workspace"* ]]
@@ -271,6 +277,25 @@ rm unhealthy
 run --user current --action stop
 run --user current --action update
 cmp cli "$bin"
+cp "$bin" rollback-bin
+cp "$unit" rollback-unit
+cp "$data/maintenance.sh" rollback-helper
+cp "$watch.path" rollback-path
+cp "$watch.service" rollback-maintain
+printf 'OLD_FEATURE=1\n' > "$data/features.env"
+cp "$data/features.env" rollback-features
+run --user current --action stop
+touch unhealthy
+reject --user current --code "$code" --browser
+cmp rollback-bin "$bin"
+cmp rollback-unit "$unit"
+cmp rollback-helper "$data/maintenance.sh"
+cmp rollback-path "$watch.path"
+cmp rollback-maintain "$watch.service"
+cmp rollback-features "$data/features.env"
+[[ -f $data/state/credentials.json && -f $data/workspace/keep ]]
+[[ $(<out) == *'restoring the previous release'* ]]
+rm unhealthy
 touch "$data/state/keep"
 run --user current --action uninstall
 [[ ! -e $unit && ! -e $bin && -e $data/workspace/keep && -f $data/state/keep && ! -e $data/state/credentials.json ]]
@@ -299,7 +324,7 @@ watch=$box/system/units/shiguang-machine-maintenance
 [[ $(<"$data/features.env") == *SHIGUANG_BROWSER=1*SHIGUANG_DESKTOP=1* && $(stat -c %a "$data/visual") == 700 ]]
 [[ $(<"$unit") == *"ReadWritePaths=$data/workspace $data/maintenance $data/visual"* ]]
 [[ $(<"$watch.path") == *"PathExists=$data/maintenance/update"*"PathExists=$data/maintenance/uninstall"* ]]
-[[ $(<"$watch.service") == *"ExecStart=/bin/bash $data/maintenance.sh"* && $(<"$watch.service") != *EnvironmentFile* ]]
+[[ $(<"$watch.service") == *"ExecStart=/bin/bash --noprofile --norc $data/maintenance.sh"* && $(<"$watch.service") == *NoNewPrivileges=true* && $(<"$watch.service") == *PrivateTmp=true* && $(<"$watch.service") == *UMask=0077* && $(<"$watch.service") != *EnvironmentFile* ]]
 [[ $(stat -c %a "$data/maintenance.sh") == 600 && $(<"$data/maintenance.sh") != *"$code"* ]]
 [[ $(<calls) == *'enable --now shiguang-machine-maintenance.path'* ]]
 touch "$data/workspace/keep" "$data/maintenance/disabled"

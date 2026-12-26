@@ -297,7 +297,6 @@ export const patchMachine = (
     const row = await readNode(tx, id);
     if (patch.name) await checkName(tx, patch.name, id);
     const enabled = patch.enabled ?? Boolean(row.enabled);
-    if (patch.is_default !== undefined) throw badRequest("请通过角色切换专属电脑");
     const currentRole = row.role ?? "companion";
     const nextRole = patch.role ?? currentRole;
     const changed = nextRole !== currentRole;

@@ -30,7 +30,10 @@ it("only offers the non-replayable browser tool to tasks with online machines", 
   );
 });
 
-async function browserMachine(role: "server" | "primary") {
+async function browserMachine(
+  role: "server" | "primary",
+  capabilities = ["browser", "browser.view", "view.release"],
+) {
   await reset();
   const bindings = env as unknown as Env;
   const cookie = `${SESSION_COOKIE}=${await issueSessionToken(bindings.SESSION_SECRET!, 1)}`;
@@ -99,7 +102,7 @@ async function browserMachine(role: "server" | "primary") {
       platform: "linux",
       nodeVersion: "dev",
       workspace: "/workspace",
-      capabilities: ["browser"],
+      capabilities,
     }),
   );
   const hub = getHub(bindings);
@@ -189,6 +192,25 @@ it("identifies the device and directs the user to release it after handoff, list
     { action: "list", spaceId: 1 },
     { action: "snapshot", spaceId: 1 },
   ]);
+});
+
+it("rejects browser handoff when view.release is unavailable", async () => {
+  const { node_id, hub, calls } = await browserMachine("primary", ["browser", "browser.view"]);
+  const host: Pick<ShiguangHost, "machineNodes" | "machineBrowser"> = {
+    machineNodes: () => hub.listMachineNodes(),
+    machineBrowser: async (id, input) =>
+      machineBrowserResultSchema.parse(await hub.callMachineRpc("browser", input, 35_000, id)),
+  };
+  const tools = createShiguangExtension(host as ShiguangHost).tools!;
+  const tool = toolsForSet("task", tools).find((t) => t.name === "machine_browser")!;
+  const api = {
+    memo: async () => undefined,
+    snapshot: async () => ({ kind: "task", homeId: node_id }),
+  } as unknown as ToolExecutionApi;
+
+  const result = await tool.execute({ action: "handoff" }, api, BACKGROUND_CONTEXT);
+  expect(result).toMatchObject({ isError: true });
+  expect(calls).toEqual([]);
 });
 
 it("runs browser changes on the pinned autonomous Home without adding control fields", async () => {

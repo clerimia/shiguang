@@ -165,6 +165,13 @@ export class MachineRuntime {
     const id = newId("rpc");
     const request = machineRpcRequestSchema.safeParse({ type: "rpc_request", id, method, params });
     if (!request.success) throw badRequest(`电脑操作参数无效：${method}`);
+    if (
+      request.data.method === "browser" &&
+      request.data.params.action === "handoff" &&
+      !methods.includes("view.release")
+    ) {
+      throw badRequest("电脑不支持 view.release");
+    }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
