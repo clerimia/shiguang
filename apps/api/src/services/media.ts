@@ -1,3 +1,12 @@
+import type { SafeBitmapMime } from "@shiguang/shared";
+
+export {
+  isSafeBitmapMime,
+  normalizeMime,
+  SAFE_BITMAP_MIMES,
+  type SafeBitmapMime,
+} from "@shiguang/shared";
+
 export const MOMENT_MEDIA_KEY_PATTERN =
   /^moments\/owner\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:png|jpg|webp|gif|webm|m4a|mp3|ogg|wav|pdf|txt|md|csv|json|zip|docx|xlsx|pptx|doc|xls|ppt)$/;
 
@@ -6,14 +15,8 @@ const MOMENT_INLINE_EXT_PATTERN = /\.(?:png|jpg|webp|gif|webm|m4a|mp3|ogg|wav)$/
 export const IMPORT_KEY_PATTERN =
   /^media\/owner\/imports\/[0-9a-f-]{36}\.(?:md|txt|pdf|docx|png|jpe?g|webp|gif)$/;
 
-export const AVATAR_KEY_PATTERN = /^avatars\/owner\/[0-9a-f-]{36}\.(?:png|jpg|webp)$/;
-
-export const SAFE_BITMAP_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
-export type SafeBitmapMime = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
-
-export function normalizeMime(rawMimeType: string): string {
-  return (rawMimeType.split(";")[0] ?? "").trim().toLowerCase();
-}
+export const AVATAR_KEY_PATTERN =
+  /^avatars\/owner\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:png|jpg|webp)$/;
 
 export function detectSafeBitmapMime(bytes: Uint8Array): SafeBitmapMime | null {
   if (

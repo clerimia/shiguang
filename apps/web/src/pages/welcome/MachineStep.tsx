@@ -1,5 +1,5 @@
 import type { MachineInstallation, MachineInstallationStatus, MachineNode } from "@shiguang/shared";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRight } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ConfirmDialog, Modal, Spinner } from "@/components/ui";
@@ -27,6 +27,12 @@ const STAGE_LABELS: Record<MachineInstallationStatus["stage"], string> = {
   expired: "配对码已过期",
 };
 
+const awaitingPairing = (stage?: MachineInstallationStatus["stage"]) =>
+  stage === "waiting" ||
+  stage === "checking" ||
+  stage === "downloading" ||
+  stage === "verifying";
+
 function ResumedInstallationModal({
   id,
   onClose,
@@ -41,19 +47,22 @@ function ResumedInstallationModal({
   onVerified: () => void;
 }) {
   const client = useQueryClient();
+  const [atExpiry, setAtExpiry] = useState(false);
+
   const poll = useQuery({
-    queryKey: ["welcome-machine-installation", id],
+    // A request started before expiry cannot settle the final pairing check.
+    queryKey: ["welcome-machine-installation", id, atExpiry],
+    placeholderData: keepPreviousData,
     queryFn: ({ signal }) => api.machineInstallationStatus(id, signal),
     refetchInterval: ({ state }) => {
-      const stage = state.data?.stage;
-      if (!stage) return 2000;
-      return stage === "waiting" ||
-        stage === "checking" ||
-        stage === "downloading" ||
-        stage === "verifying" ||
-        stage === "paired"
-        ? 2000
-        : false;
+      const data = state.data;
+      if (!data) return 2000;
+      if (data.stage === "paired") return 2000;
+      if (awaitingPairing(data.stage)) {
+        const deadline = Date.parse(data.expires_at);
+        return Number.isFinite(deadline) && state.dataUpdatedAt + 2000 < deadline ? 2000 : false;
+      }
+      return false;
     },
     retry: false,
     gcTime: 0,
@@ -63,11 +72,26 @@ function ResumedInstallationModal({
   const status = poll.data;
   const nodeId = status?.stage === "online" ? status.node_id : null;
 
+  useEffect(() => {
+    if (!status || !awaitingPairing(status.stage) || atExpiry) return;
+    const deadline = Date.parse(status.expires_at);
+    if (!Number.isFinite(deadline)) return;
+    const delay = deadline - Date.now();
+    if (delay <= 0) {
+      setAtExpiry(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setAtExpiry(true), delay);
+    return () => window.clearTimeout(timer);
+  }, [status, atExpiry]);
+
   const verify = useQuery({
     queryKey: ["welcome-machine-verify", nodeId],
     enabled: Boolean(nodeId),
-    queryFn: ({ signal }) =>
-      api.testCapability({ capability: "machine", node_id: nodeId! }, signal),
+    queryFn: ({ signal }) => {
+      if (!nodeId) throw new Error("缺少节点 ID");
+      return api.testCapability({ capability: "machine", node_id: nodeId }, signal);
+    },
     retry: false,
     gcTime: 0,
     staleTime: Infinity,

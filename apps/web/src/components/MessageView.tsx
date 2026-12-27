@@ -1,4 +1,4 @@
-import type { ArtifactRevision, MessagePart, OutboxMessage } from "@shiguang/shared";
+import { isSafeBitmapMime, type ArtifactRevision, type MessagePart, type OutboxMessage } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUp,
@@ -32,11 +32,6 @@ import {
 import { Markdown } from "./Markdown";
 import { useToast } from "./toast";
 import { Spinner, StatusPill } from "./ui";
-
-const SAFE_BITMAP_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
-
-const isSafeBitmapMime = (mime: string): boolean =>
-  SAFE_BITMAP_MIMES.has((mime.split(";", 1)[0] ?? "").trim().toLowerCase());
 
 const TextPart = ({ part }: { part: Extract<MessagePart, { type: "text" }> }) => {
   const location = useLocation();

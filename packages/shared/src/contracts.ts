@@ -2077,7 +2077,7 @@ export const apiErrorSchema = z.object({
   error: z.object({
     code: z.string(),
     message: z.string(),
-    reason: z.string().optional(),
+    reason: modelUnavailableReasonSchema.optional(),
     retry_after: z.number().int().nonnegative().optional(),
   }),
 });

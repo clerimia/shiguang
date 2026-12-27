@@ -148,9 +148,7 @@ export function ModelStep({ onReady }: { onReady: () => void }) {
     },
     onError: (err) => {
       if (err instanceof ApiRequestError) {
-        setFeedback(
-          formatFailure(err.reason as ModelUnavailableReason | undefined, err, err.retry_after),
-        );
+        setFeedback(formatFailure(err.reason, err, err.retry_after));
       } else {
         setFeedback(formatFailure(undefined, err));
       }

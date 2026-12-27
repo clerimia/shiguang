@@ -1,4 +1,4 @@
-import type { BriefingPeriod, ModelUnavailableReason } from "@shiguang/shared";
+import type { BriefingPeriod } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CalendarDays, Moon, SlidersHorizontal, Sun } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -139,10 +139,11 @@ export const BriefingPage = () => {
       ? query.error
       : null;
 
-  const modelUnavailableReason = (modelUnavailableError?.reason ??
+  const modelUnavailableReason =
+    modelUnavailableError?.reason ??
     (modelQuery.data && modelQuery.data.availability !== "ready"
       ? modelQuery.data.reason
-      : undefined)) as ModelUnavailableReason | undefined;
+      : undefined);
 
   const showModelRecovery =
     Boolean(modelUnavailableError) ||

@@ -9,10 +9,13 @@ import {
   hasActiveRunForTask,
   listQueuedTaskRuns,
   markTaskRunSkipped,
+  parseArtifactRefs,
+  parseStringList,
   recordRunConclusion,
   skipAllQueuedModelRuns,
   updateTaskRunStatus,
   type TaskRow,
+  type TaskRunExecutionContext,
   type TaskRunRow,
 } from "./repos/tasks";
 import {
@@ -121,6 +124,31 @@ const foldAllQueuedTriggerRuns = async (db: SqliteDatabase, now: number): Promis
   return total;
 };
 
+const freezeScheduledExecutionContext = async (
+  tx: SqliteExecutor,
+  task: TaskRow,
+): Promise<TaskRunExecutionContext | undefined> => {
+  const sourceRefs = parseArtifactRefs(task.source_artifact_refs_json);
+  if (sourceRefs.length === 0) return undefined;
+  const authorizedMachineIds = parseStringList(task.authorized_machine_ids_json);
+  const observedHeads: Record<string, number> = {};
+  for (const ref of sourceRefs) {
+    if (ref.artifact_id in observedHeads) continue;
+    const row = await tx.get<{ current_version: number }>(
+      `SELECT current_version FROM artifacts WHERE id = ? AND deleted_at IS NULL`,
+      ref.artifact_id,
+    );
+    if (row) {
+      observedHeads[ref.artifact_id] = Number(row.current_version);
+    }
+  }
+  return {
+    source_artifact_refs: sourceRefs,
+    ...(authorizedMachineIds.length > 0 ? { authorized_machine_ids: authorizedMachineIds } : {}),
+    ...(Object.keys(observedHeads).length > 0 ? { observed_heads: observedHeads } : {}),
+  };
+};
+
 /**
  * Logical 3-layer decoupled scheduler inside UserHub DO (RFC-0004):
  * - Timer (`tickTriggers`): idempotent due-trigger enqueue + misfire collapse, zero LLM wait.
@@ -176,6 +204,8 @@ export class TaskScheduler {
         const skipReason = isManualFix ? gate.reason : isMisfireExpired ? "misfire" : null;
 
         await db.transaction(async (tx) => {
+          const executionContext =
+            status === "queued" ? await freezeScheduledExecutionContext(tx, task) : undefined;
           const { inserted } = await enqueueTaskRunIdempotent(
             tx,
             {
@@ -183,6 +213,7 @@ export class TaskScheduler {
               triggerId: trigger.id,
               dedupeKey,
               sessionKind: task.id === "sys_dreaming" ? "dreaming" : "task",
+              ...(executionContext ? { executionContext } : {}),
               status,
               triggerType:
                 task.source === "follow_up_timer" ? "follow_up_timer" : "routine_schedule",
@@ -234,6 +265,8 @@ export class TaskScheduler {
       const dedupeKey = `trigger:${trigger.id}:${window.latestDue}`;
 
       await db.transaction(async (tx) => {
+        const executionContext =
+          status === "queued" ? await freezeScheduledExecutionContext(tx, task) : undefined;
         const { inserted } = await enqueueTaskRunIdempotent(
           tx,
           {
@@ -241,6 +274,7 @@ export class TaskScheduler {
             triggerId: trigger.id,
             dedupeKey,
             sessionKind: task.id === "sys_dreaming" ? "dreaming" : "task",
+            ...(executionContext ? { executionContext } : {}),
             status,
             triggerType: task.id === "sys_dreaming" ? "dreaming" : "routine_schedule",
             triggerSource: trigger.id,

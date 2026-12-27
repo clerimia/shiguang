@@ -273,7 +273,7 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
     },
     onError: (error, variables) => {
       setOptimistic((current) => current.filter((item) => item.id !== variables.tempId));
-      setText(variables.content);
+      setText((current) => (current.trim() ? current : variables.content));
       const message = error instanceof Error ? error.message : "发送失败";
       setSendError({
         message,

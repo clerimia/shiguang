@@ -58,6 +58,7 @@ import type {
   MemoryTree,
   ModelConfig,
   ModelConfigUpdate,
+  ModelUnavailableReason,
   ModelDiscoverRequest,
   ModelDiscoverResponse,
   ModelProbeResponse,
@@ -102,7 +103,7 @@ export class ApiRequestError extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
-    readonly reason?: string,
+    readonly reason?: ModelUnavailableReason,
     readonly retry_after?: number,
   ) {
     super(message);
@@ -162,7 +163,7 @@ const request = async <T>(path: string, options: RequestOptions = {}): Promise<T
               error?: {
                 code?: string;
                 message?: string;
-                reason?: string;
+                reason?: ModelUnavailableReason;
                 retry_after?: number;
               };
             }

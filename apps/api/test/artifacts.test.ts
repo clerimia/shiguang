@@ -17,6 +17,7 @@ import {
   publishArtifactRecord,
   readArtifact,
   safeDownloadMime,
+  scanOrphanArtifactObjects,
 } from "../src/durable/repos/artifacts";
 import { initializeSchema } from "../src/durable/schema";
 import type { SqliteDatabase } from "../src/durable/sqlite";
@@ -584,4 +585,136 @@ describe("RFC-0008 artifacts repository and publication", () => {
       expect(() => parseStrictVersion(bad)).toThrow();
     }
   });
+
+  it("scans and deletes only aged unreferenced artifacts/ orphan objects in R2", () =>
+    withSqliteDb(async (db) => {
+      const now = 2_000_000;
+      const published = await publishArtifact(makeDeps(db, { now }), {
+        title: "referenced",
+        type: "file",
+        source_machine_path: "keep.bin",
+      });
+      const referencedKey = published.revision.r2_key!;
+      const recentOrphanKey = "artifacts/orphan-recent/1/blob";
+      const agedOrphanKey = "artifacts/orphan-aged/1/blob";
+      const unrelatedKey = "moments/owner/keep.png";
+
+      const listObjects = [
+        { key: referencedKey, uploaded: new Date(now - 60 * 60_000) },
+        { key: recentOrphanKey, uploaded: new Date(now - 5 * 60_000) },
+        { key: agedOrphanKey, uploaded: new Date(now - 15 * 60_000) },
+      ];
+      media.store.set(recentOrphanKey, {
+        bytes: new Uint8Array([1]),
+        contentType: "application/octet-stream",
+      });
+      media.store.set(agedOrphanKey, {
+        bytes: new Uint8Array([2]),
+        contentType: "application/octet-stream",
+      });
+      media.store.set(unrelatedKey, {
+        bytes: new Uint8Array([3]),
+        contentType: "image/png",
+      });
+
+      const listMock = vi.fn(async (options?: R2ListOptions) => {
+        expect(options?.prefix).toBe("artifacts/");
+        return {
+          objects: listObjects as unknown as R2Object[],
+          truncated: false,
+          delimitedPrefixes: [],
+        } as R2Objects;
+      });
+
+      const result = await scanOrphanArtifactObjects(
+        db,
+        { list: listMock, delete: media.delete },
+        now,
+      );
+
+      expect(result).toEqual({ scanned: 3, deleted: 1, skippedRecent: 1 });
+      expect(media.store.has(referencedKey)).toBe(true);
+      expect(media.store.has(recentOrphanKey)).toBe(true);
+      expect(media.store.has(agedOrphanKey)).toBe(false);
+      expect(media.store.has(unrelatedKey)).toBe(true);
+      expect(media.delete).toHaveBeenCalledTimes(1);
+      expect(media.delete).toHaveBeenCalledWith(agedOrphanKey);
+    }));
+
+  it("paginates same-millisecond artifacts without skipping via composite cursor", () =>
+    withSqliteDb(async (db) => {
+      const sameTs = 1_700_000_000_000;
+      const ids = ["art_c", "art_b", "art_a"];
+      for (const id of ids) {
+        await publishArtifactRecord(
+          db,
+          {
+            newArtifactId: id,
+            title: `item-${id}`,
+            type: "document",
+            contentText: id,
+            sizeBytes: id.length,
+          },
+          sameTs,
+        );
+      }
+
+      const seen: string[] = [];
+      let cursor: string | undefined;
+      for (let i = 0; i < 4; i++) {
+        const page = await listArtifacts(db, { limit: 1, cursor });
+        seen.push(...page.items.map((item) => item.id));
+        if (!page.next_cursor) break;
+        expect(page.next_cursor).toContain("|");
+        cursor = page.next_cursor;
+      }
+
+      expect(seen).toEqual(["art_c", "art_b", "art_a"]);
+
+      // Legacy plain ISO cursor remains supported as a fallback.
+      const fallbackPage = await listArtifacts(db, {
+        cursor: new Date(sameTs + 1).toISOString(),
+        limit: 10,
+      });
+      expect(fallbackPage.items.map((item) => item.id)).toEqual(["art_c", "art_b", "art_a"]);
+    }));
+
+  it("filters listArtifacts by task_id across all revisions, not just head", () =>
+    withSqliteDb(async (db) => {
+      const t0 = 1_700_000_000_000;
+      const created = await publishArtifactRecord(
+        db,
+        {
+          newArtifactId: "art_multi_task",
+          title: "v1",
+          type: "document",
+          contentText: "first",
+          sizeBytes: 5,
+          taskId: "task_alpha",
+        },
+        t0,
+      );
+      await publishArtifactRecord(
+        db,
+        {
+          artifactId: created.artifact.id,
+          baseVersion: 1,
+          expectedCurrentVersion: 1,
+          title: "v2",
+          type: "document",
+          contentText: "second",
+          sizeBytes: 6,
+          taskId: "task_beta",
+        },
+        t0 + 1000,
+      );
+
+      const alphaItems = await listArtifacts(db, { taskId: "task_alpha" });
+      const betaItems = await listArtifacts(db, { taskId: "task_beta" });
+      const otherItems = await listArtifacts(db, { taskId: "task_gamma" });
+
+      expect(alphaItems.items.map((i) => i.id)).toEqual(["art_multi_task"]);
+      expect(betaItems.items.map((i) => i.id)).toEqual(["art_multi_task"]);
+      expect(otherItems.items).toEqual([]);
+    }));
 });

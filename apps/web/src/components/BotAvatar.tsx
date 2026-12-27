@@ -28,8 +28,6 @@ const WARM_PRESETS: readonly AvatarPresetId[] = [
   "warm-6",
 ];
 
-const AVATAR_PRESET_GROUPS: readonly (readonly AvatarPresetId[])[] = [SKY_PRESETS, WARM_PRESETS];
-
 const AVATAR_PRESET_LABELS: Record<AvatarPresetId, string> = {
   "sky-1": "山间",
   "sky-2": "海湾",
@@ -299,7 +297,7 @@ export function BotAvatarPicker({
   const inputRef = useRef<HTMLInputElement>(null);
   const [group, setGroup] = useState<0 | 1>(() => avatarGroupIndexFor(value));
   const [error, setError] = useState("");
-  const currentPresets = AVATAR_PRESET_GROUPS[group]!;
+  const currentPresets: readonly AvatarPresetId[] = group === 1 ? WARM_PRESETS : SKY_PRESETS;
 
   useEffect(() => {
     if (value.kind === "preset") {
@@ -325,7 +323,8 @@ export function BotAvatarPicker({
     const pool = currentPresets.filter(
       (presetId) => !(value.kind === "preset" && value.id === presetId),
     );
-    const chosen = pool[Math.floor(Math.random() * pool.length)] ?? currentPresets[0]!;
+    const fallback: AvatarPresetId = currentPresets[0] ?? "sky-1";
+    const chosen: AvatarPresetId = pool[Math.floor(Math.random() * pool.length)] ?? fallback;
     setError("");
     onChange({ kind: "preset", id: chosen }, null);
   };

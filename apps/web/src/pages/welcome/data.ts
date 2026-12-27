@@ -1,4 +1,28 @@
-import type { MemoryFile } from "@shiguang/shared";
+import {
+  buildInitialProfileMd,
+  DEFAULT_PROFILE_MD,
+  escapeProfilePlainText,
+  isSeedProfileMd,
+  MAX_PROFILE_INTEREST_LENGTH,
+  MAX_PROFILE_INTERESTS,
+  normalizeProfileInterestItem,
+  normalizeProfileNewlines,
+  parseProfileMd,
+  PROFILE_SECTION_INTERESTS,
+  PROFILE_SECTION_INTRO,
+  PROFILE_SECTION_OBSERVATIONS,
+  PROFILE_TITLE,
+  ProfileMdParseError,
+  type MemoryFile,
+} from "@shiguang/shared";
+
+export {
+  escapeProfilePlainText,
+  PROFILE_SECTION_INTERESTS,
+  PROFILE_SECTION_INTRO,
+  PROFILE_SECTION_OBSERVATIONS,
+  PROFILE_TITLE,
+};
 
 export const BOT_NAME_POOL = [
   "拾光",
@@ -34,32 +58,20 @@ export const BASE_TOPICS = Object.keys(TOPIC_GRAPH);
 
 export const MAX_NAME_LENGTH = 40;
 export const MAX_BIO_LENGTH = 320;
-export const MAX_INTERESTS = 8;
-export const MAX_INTEREST_LENGTH = 40;
+export const MAX_INTERESTS = MAX_PROFILE_INTERESTS;
+export const MAX_INTEREST_LENGTH = MAX_PROFILE_INTEREST_LENGTH;
 
-export const PROFILE_TITLE = "我对你的了解";
-export const PROFILE_SECTION_INTRO = "自我介绍";
-export const PROFILE_SECTION_INTERESTS = "明确兴趣";
-export const PROFILE_SECTION_OBSERVATIONS = "Bot 观察";
-const SOURCE_PREFIX = "<!-- shiguang source:";
-
-export const DEFAULT_PROFILE_SEED_MD = `# ${PROFILE_TITLE}\n\n## ${PROFILE_SECTION_INTRO}\n\n## ${PROFILE_SECTION_INTERESTS}\n\n## ${PROFILE_SECTION_OBSERVATIONS}\n`;
+export const DEFAULT_PROFILE_SEED_MD = DEFAULT_PROFILE_MD;
 
 export const INSTALLATION_STORAGE_KEY = "shiguang.welcome.installation_id";
 const SAFE_INSTALLATION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 export function normalizeNewlines(value: string): string {
-  return value.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
+  return normalizeProfileNewlines(value);
 }
 
 export function normalizeInterest(raw: string): string {
-  return raw
-    .replaceAll("\0", "")
-    .replace(/[\r\n\t]+/g, " ")
-    .replace(/\s{2,}/g, " ")
-    .trim()
-    .slice(0, MAX_INTEREST_LENGTH)
-    .trim();
+  return normalizeProfileInterestItem(raw).slice(0, MAX_INTEREST_LENGTH).trim();
 }
 
 export function dedupeInterests(list: readonly string[]): string[] {
@@ -81,46 +93,17 @@ export function randomItemExcluding(pool: readonly string[], current: string): s
   return source[Math.floor(Math.random() * source.length)] ?? current;
 }
 
-export function escapeProfilePlainText(text: string): string {
-  const sanitized = normalizeNewlines(text)
-    .replaceAll("\0", "")
-    .replaceAll("<!--", "&lt;!--")
-    .replaceAll("-->", "--&gt;");
-
-  return sanitized
-    .split("\n")
-    .map((line) => {
-      if (/^ {0,3}#/.test(line)) return line.replace(/^( {0,3})#/, "$1\\#");
-      if (/^ {0,3}(?:```|~~~)/.test(line)) return line.replace(/^( {0,3})(```|~~~)/, "$1\\$2");
-      if (/^ {0,3}>/.test(line)) return line.replace(/^( {0,3})>/, "$1\\>");
-      if (/^ {0,3}[-*+](?:\s|$)/.test(line)) return line.replace(/^( {0,3})([-*+])/, "$1\\$2");
-      if (/^ {0,3}\d+[.)](?:\s|$)/.test(line)) return line.replace(/^( {0,3}\d+)([.)])/, "$1\\$2");
-      if (/^ {0,3}(?:===+|---+)\s*$/.test(line)) return line.replace(/^( {0,3})([=-])/, "$1\\$2");
-      return line;
-    })
-    .join("\n");
-}
-
 export function buildProfileDraftMd(input: {
   bio?: string | null;
   interests?: readonly string[] | null;
 }): string {
-  const intro = escapeProfilePlainText(input.bio ?? "").trim();
-  const interests = dedupeInterests(input.interests ?? []);
-  const interestLines = interests.map(
-    (item) => `- ${escapeProfilePlainText(item).replace(/[\r\n]+/g, " ")}`,
-  );
-  const introBlock = intro ? `\n${intro}\n` : "\n";
-  const interestsBlock = interestLines.length > 0 ? `\n${interestLines.join("\n")}\n` : "\n";
-  return `# ${PROFILE_TITLE}\n\n## ${PROFILE_SECTION_INTRO}\n${introBlock}\n## ${PROFILE_SECTION_INTERESTS}\n${interestsBlock}\n## ${PROFILE_SECTION_OBSERVATIONS}\n`;
+  return buildInitialProfileMd(input);
 }
 
 export function isUntouchedSeedProfile(file?: MemoryFile | null): boolean {
   if (!file) return false;
   return (
-    file.version === 1 &&
-    file.updated_by === "system" &&
-    normalizeNewlines(file.content_md) === DEFAULT_PROFILE_SEED_MD
+    file.version === 1 && file.updated_by === "system" && isSeedProfileMd(file.content_md)
   );
 }
 
@@ -137,112 +120,20 @@ interface ParsedDraftError {
 }
 
 export function parseProfileDraftMd(content: string): ParsedDraftResult | ParsedDraftError {
-  const lines = normalizeNewlines(content).split("\n");
-  let fence: { char: "`" | "~"; length: number } | null = null;
-  let current: "introduction" | "interests" | "observations" | null = null;
-  let sawTitle = false;
-  const seenHeadings = new Set<string>();
-  const seenCanonical = new Set<string>();
-  const buckets = {
-    introduction: [] as string[],
-    interests: [] as string[],
-    observations: [] as string[],
-  };
-
-  for (const line of lines) {
-    if (fence) {
-      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
-      if (close && close[1]![0] === fence.char && close[1]!.length >= fence.length) {
-        fence = null;
-      }
-      if (current) buckets[current].push(line);
-      continue;
+  try {
+    const parsed = parseProfileMd(content, { strictStructure: true });
+    return {
+      ok: true,
+      introduction: parsed.introduction,
+      interests: parsed.interests,
+      observations: parsed.observations,
+    };
+  } catch (error) {
+    if (error instanceof ProfileMdParseError) {
+      return { ok: false, error: error.message };
     }
-    if (line.trimStart().startsWith(SOURCE_PREFIX)) continue;
-
-    const open = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-    if (open) {
-      const run = open[1]!;
-      const ch = run[0] as "`" | "~";
-      if (!(ch === "`" && line.slice(open[0].length).includes("`"))) {
-        fence = { char: ch, length: run.length };
-        if (current) buckets[current].push(line);
-        continue;
-      }
-    }
-
-    const h1 = /^ {0,3}#(?!#)(?:\s+(.*?))?(?:\s+#+)?[ \t]*$/.exec(line);
-    if (h1) {
-      const text = (h1[1] ?? "").trim();
-      if (text === PROFILE_TITLE) {
-        if (sawTitle) return { ok: false, error: `包含重复标题：# ${PROFILE_TITLE}` };
-        sawTitle = true;
-      }
-      current = null;
-      continue;
-    }
-
-    const h2 = /^ {0,3}##(?!#)(?:\s+(.*?))?(?:\s+#+)?[ \t]*$/.exec(line);
-    if (h2) {
-      const text = (h2[1] ?? "").trim();
-      if (!text) return { ok: false, error: "包含空的二级标题" };
-      if (seenHeadings.has(text)) return { ok: false, error: `包含重复章节：## ${text}` };
-      seenHeadings.add(text);
-      if (text === PROFILE_SECTION_INTRO) {
-        current = "introduction";
-        seenCanonical.add(current);
-      } else if (text === PROFILE_SECTION_INTERESTS) {
-        current = "interests";
-        seenCanonical.add(current);
-      } else if (text === PROFILE_SECTION_OBSERVATIONS) {
-        current = "observations";
-        seenCanonical.add(current);
-      } else {
-        current = null;
-      }
-      continue;
-    }
-
-    if (current) buckets[current].push(line);
+    throw error;
   }
-
-  for (const key of ["introduction", "interests", "observations"] as const) {
-    if (!seenCanonical.has(key)) {
-      const heading =
-        key === "introduction"
-          ? PROFILE_SECTION_INTRO
-          : key === "interests"
-            ? PROFILE_SECTION_INTERESTS
-            : PROFILE_SECTION_OBSERVATIONS;
-      return { ok: false, error: `缺少必要章节：## ${heading}` };
-    }
-  }
-
-  const interests: string[] = [];
-  const seenInterests = new Set<string>();
-  for (const line of buckets.interests) {
-    if (!line.trim()) continue;
-    const match = /^- (.+)$/.exec(line);
-    if (!match) return { ok: false, error: "「明确兴趣」仅支持 `- 条目` 列表" };
-    const item = match[1]!.trim();
-    if (!item) return { ok: false, error: "「明确兴趣」存在空条目" };
-    if (item.length > MAX_INTEREST_LENGTH) {
-      return { ok: false, error: `「明确兴趣」每项不能超过 ${MAX_INTEREST_LENGTH} 字` };
-    }
-    if (seenInterests.has(item)) continue;
-    seenInterests.add(item);
-    interests.push(item);
-    if (interests.length > MAX_INTERESTS) {
-      return { ok: false, error: `「明确兴趣」最多 ${MAX_INTERESTS} 项` };
-    }
-  }
-
-  return {
-    ok: true,
-    introduction: buckets.introduction.join("\n").trim(),
-    interests,
-    observations: buckets.observations.join("\n").trim(),
-  };
 }
 
 export function readStoredInstallationId(): string | null {

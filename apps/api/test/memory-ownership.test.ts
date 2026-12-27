@@ -709,6 +709,14 @@ not a list line
     ).toBe(false);
     // Cannot add an extra heading after observations
     expect(validateAgentProfileUpdate(prev, `${validAppend}\n## 隐藏章节\n内容\n`).ok).toBe(false);
+    // H1 heading also terminates the observations section and cannot be altered or appended
+    const prevWithH1 = `${prev}\n# 附录\n保留内容\n`;
+    const appendBeforeH1 = `${validAppend}\n# 附录\n保留内容\n`;
+    expect(validateAgentProfileUpdate(prevWithH1, appendBeforeH1)).toEqual({ ok: true });
+    expect(
+      validateAgentProfileUpdate(prevWithH1, `${validAppend}\n# 附录\n被篡改内容\n`).ok,
+    ).toBe(false);
+    expect(validateAgentProfileUpdate(prev, `${validAppend}\n# 新一级标题\n内容\n`).ok).toBe(false);
   });
 
   it("enforces the 1500-char prompt summary budget while preserving ALL explicit interests", async () => {

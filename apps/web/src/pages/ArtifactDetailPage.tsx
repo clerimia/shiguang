@@ -1,4 +1,4 @@
-import type { ArtifactRevision } from "@shiguang/shared";
+import { isSafeBitmapMime, type ArtifactRevision } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronLeft,
@@ -40,12 +40,8 @@ import { mergePendingHandoff, readPendingHandoff, writePendingHandoff } from "..
 import { DESKTOP_MEDIA_QUERY } from "../lib/shell-actions";
 import { artifactTypeDotClass, artifactTypeLabel, cn, formatBytes, timeAgo } from "../lib/utils";
 
-const SAFE_BITMAP_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
-
-const normalizeMime = (mime: string): string => (mime.split(";", 1)[0] ?? "").trim().toLowerCase();
-
 const isSafeBitmap = (type: string, mime: string): boolean =>
-  type === "file" && SAFE_BITMAP_MIMES.has(normalizeMime(mime));
+  type === "file" && isSafeBitmapMime(mime);
 
 const parsePinnedVersion = (
   search: string,
@@ -345,7 +341,10 @@ export const ArtifactDetailPage = () => {
 
   const versionQuery = useQuery({
     queryKey: ["artifact", id, "version", pinnedVersion],
-    queryFn: () => api.artifactVersion(id, pinnedVersion!),
+    queryFn: () => {
+      if (pinnedVersion === null) throw new Error("缺少版本号");
+      return api.artifactVersion(id, pinnedVersion);
+    },
     enabled: Boolean(id && versionState.mode === "pinned" && pinnedVersion !== null),
     staleTime: Infinity,
   });
@@ -401,7 +400,7 @@ export const ArtifactDetailPage = () => {
     );
   }
 
-  if (detail.isError || (!isPinned && !detail.data?.current_revision)) {
+  if (!isPinned && (detail.isError || !detail.data?.current_revision)) {
     return (
       <div className="h-full overflow-y-auto px-4 py-20 text-center md:px-5">
         <h1 className="text-lg font-medium text-heading">交付不存在</h1>

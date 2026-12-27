@@ -11,6 +11,7 @@ import {
   machinePatchSchema,
   mcpServerCreateSchema,
   mcpServerUpdateSchema,
+  memoryContentMdSchema,
   modelConfigUpdateSchema,
   modelDiscoverRequestSchema,
   modelDiscoverResponseSchema,
@@ -47,7 +48,7 @@ const generalUpdateSchema = z
   .strict();
 
 const soulSaveSchema = z.object({
-  content_md: z.string().max(100_000),
+  content_md: memoryContentMdSchema,
   expected_version: z.number().int().nonnegative(),
 });
 

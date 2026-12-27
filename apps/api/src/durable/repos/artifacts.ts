@@ -8,9 +8,14 @@ import type {
   ArtifactSummary,
   ArtifactType,
 } from "@shiguang/shared";
-import { dedupeArtifactRefs, newId, toIso } from "@shiguang/shared";
+import {
+  dedupeArtifactRefs,
+  newId,
+  normalizeMime,
+  SAFE_BITMAP_MIMES,
+  toIso,
+} from "@shiguang/shared";
 import { ApiError, badRequest, notFound } from "../../lib/errors";
-import { normalizeMime, SAFE_BITMAP_MIMES } from "../../services/media";
 import type { SqliteDatabase, SqliteExecutor, SqliteValue } from "../sqlite";
 
 interface ArtifactRow {
@@ -251,8 +256,8 @@ export const publishArtifactRecord = (
     let version: number;
     let baseVersion: number | null;
 
-    if (isRevision) {
-      id = input.artifactId!;
+    if (input.artifactId !== undefined) {
+      id = input.artifactId;
       if (
         input.baseVersion === undefined ||
         input.baseVersion === null ||
@@ -388,11 +393,14 @@ export const publishArtifactRecord = (
       now,
     );
 
-    const artifact = (await tx.get<ArtifactRow>(`SELECT * FROM artifacts WHERE id = ?`, id))!;
-    const revision = (await tx.get<ArtifactRevisionRow>(
+    const artifact = await tx.get<ArtifactRow>(`SELECT * FROM artifacts WHERE id = ?`, id);
+    const revision = await tx.get<ArtifactRevisionRow>(
       `SELECT * FROM artifact_revisions WHERE id = ?`,
       revId,
-    ))!;
+    );
+    if (!artifact || !revision) {
+      throw new Error("Failed to reload published artifact revision");
+    }
     return { artifact: mapSummary(artifact), revision: mapRevision(revision), isNew: !isRevision };
   });
 
@@ -455,7 +463,9 @@ export const listArtifacts = async (
     }
   }
   if (filter.taskId) {
-    clauses.push("task_id = ?");
+    clauses.push(
+      "EXISTS (SELECT 1 FROM artifact_revisions r WHERE r.artifact_id = artifacts.id AND r.task_id = ?)",
+    );
     params.push(filter.taskId);
   }
   if (filter.q?.trim()) {
@@ -463,10 +473,22 @@ export const listArtifacts = async (
     clauses.push("(title LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\')");
     params.push(like, like);
   }
-  const cursorMs = filter.cursor ? Date.parse(filter.cursor) : NaN;
-  if (!Number.isNaN(cursorMs)) {
-    clauses.push("updated_at < ?");
-    params.push(cursorMs);
+  if (filter.cursor) {
+    const sep = filter.cursor.indexOf("|");
+    if (sep !== -1) {
+      const cursorMs = Date.parse(filter.cursor.slice(0, sep));
+      const cursorId = filter.cursor.slice(sep + 1);
+      if (!Number.isNaN(cursorMs) && cursorId.length > 0) {
+        clauses.push("(updated_at < ? OR (updated_at = ? AND id < ?))");
+        params.push(cursorMs, cursorMs, cursorId);
+      }
+    } else {
+      const cursorMs = Date.parse(filter.cursor);
+      if (!Number.isNaN(cursorMs)) {
+        clauses.push("updated_at < ?");
+        params.push(cursorMs);
+      }
+    }
   }
   params.push(limit + 1);
   const rows = await db.all<ArtifactRow>(
@@ -474,8 +496,8 @@ export const listArtifacts = async (
     ...params,
   );
   const page = rows.slice(0, limit);
-  const nextCursor =
-    rows.length > limit && page.length > 0 ? toIso(page[page.length - 1]!.updated_at) : null;
+  const lastItem = rows.length > limit ? page[page.length - 1] : undefined;
+  const nextCursor = lastItem ? `${new Date(lastItem.updated_at).toISOString()}|${lastItem.id}` : null;
   return { items: page.map(mapSummary), next_cursor: nextCursor };
 };
 
@@ -669,6 +691,48 @@ export const gcDeletedArtifacts = async (
   }
 
   return { deletedArtifacts, deletedObjects, deletedRevisions, failedArtifacts };
+};
+
+export interface OrphanArtifactScanResult {
+  scanned: number;
+  deleted: number;
+  skippedRecent: number;
+}
+
+/**
+ * Scan R2 keys under `artifacts/` for unreferenced orphans older than `graceMs`.
+ * Protects in-flight or recent uploads by skipping objects uploaded after `now - graceMs`,
+ * and re-checks SQLite references immediately before deletion.
+ */
+export const scanOrphanArtifactObjects = async (
+  db: SqliteExecutor,
+  media: Pick<R2Bucket, "list" | "delete">,
+  now: number,
+  options: { graceMs?: number; limit?: number } = {},
+): Promise<OrphanArtifactScanResult> => {
+  const graceMs = options.graceMs ?? DELETED_ARTIFACT_GC_GRACE_MS;
+  const limit = Math.min(Math.max(Math.trunc(options.limit ?? 100), 1), 1000);
+  const cutoff = now - graceMs;
+  const listed = await media.list({ prefix: "artifacts/", limit });
+
+  let scanned = 0;
+  let deleted = 0;
+  let skippedRecent = 0;
+
+  for (const obj of listed.objects) {
+    scanned += 1;
+    if (obj.uploaded.getTime() > cutoff) {
+      skippedRecent += 1;
+      continue;
+    }
+    if (await isArtifactObjectReferenced(db, obj.key)) {
+      continue;
+    }
+    await media.delete(obj.key);
+    deleted += 1;
+  }
+
+  return { scanned, deleted, skippedRecent };
 };
 
 export const listArtifactRevisionsForTask = async (

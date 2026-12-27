@@ -9,8 +9,10 @@ import {
   getTaskRunRow,
   listTaskRunRows,
   listTasks,
+  parseExecutionContext,
   updateTaskRunStatus,
 } from "../src/durable/repos/tasks";
+import { publishArtifactRecord } from "../src/durable/repos/artifacts";
 import {
   createTriggerRow,
   getChannelRoot,
@@ -542,6 +544,88 @@ describe("RFC-0004 TaskScheduler (Timer -> Inbox -> Scheduler)", () => {
         skip_reason: "auth_failed",
       });
       expect(started).toHaveLength(0);
+    });
+  });
+
+  it("freezes observed_heads, source_artifact_refs, and authorized_machine_ids at enqueue for scheduled routines", async () => {
+    const stub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
+    await runInDurableObject(stub, async (instance, state) => {
+      await instance.bootstrap();
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      let now = BASE_NOW;
+
+      const v1 = await publishArtifactRecord(
+        db,
+        {
+          title: "spec",
+          type: "document",
+          contentText: "v1 body",
+          sizeBytes: 7,
+        },
+        now,
+      );
+
+      const task = await createTaskRow(
+        db,
+        {
+          kind: "routine",
+          title: "定期审阅",
+          prompt: "review",
+          crons: ["0 * * * *"],
+          sourceArtifactRefs: [{ artifact_id: v1.artifact.id, version: 1 }],
+          authorizedMachineIds: ["node_alpha"],
+        },
+        now,
+      );
+      await createTriggerRow(
+        db,
+        {
+          taskId: task.id,
+          triggerKind: "cron",
+          cronExpr: "0 * * * *",
+          timezone: "UTC",
+          misfireGraceMs: 30 * 60_000,
+          nextFireAt: now + 60_000,
+        },
+        now,
+      );
+
+      let dequeuedCtx: ReturnType<typeof parseExecutionContext> | null = null;
+      const scheduler = new TaskScheduler({
+        db,
+        now: () => now,
+        isModelBlocked: async () => false,
+        executeTaskRun: async (run) => {
+          dequeuedCtx = parseExecutionContext(run.execution_context_json);
+        },
+        cancelActiveRunsForTask: async () => undefined,
+      });
+
+      // Enqueue while artifact head is v1.
+      now += 65_000;
+      expect(await scheduler.tickTriggers()).toMatchObject({ enqueued: 1 });
+
+      // Publish v2 BEFORE drainQueue runs.
+      await publishArtifactRecord(
+        db,
+        {
+          artifactId: v1.artifact.id,
+          baseVersion: 1,
+          expectedCurrentVersion: 1,
+          title: "spec",
+          type: "document",
+          contentText: "v2 body",
+          sizeBytes: 7,
+        },
+        now + 1000,
+      );
+
+      expect(await scheduler.drainQueue()).toMatchObject({ started: 1 });
+      expect(dequeuedCtx).toEqual({
+        source_artifact_refs: [{ artifact_id: v1.artifact.id, version: 1 }],
+        authorized_machine_ids: ["node_alpha"],
+        observed_heads: { [v1.artifact.id]: 1 },
+      });
     });
   });
 });
