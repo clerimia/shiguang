@@ -101,7 +101,6 @@ export const TOOL_SETS: Record<ToolSet, string[]> = {
     "memory_write",
     "memory_delete",
     "list_artifacts",
-    "publish_briefing",
     "report_result",
   ],
 };
