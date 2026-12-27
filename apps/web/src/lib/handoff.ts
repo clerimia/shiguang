@@ -25,7 +25,12 @@ const isHandoffItem = (value: unknown): value is PendingHandoffItem => {
   if (item.kind !== "moment" && item.kind !== "thread" && item.kind !== "artifact") {
     return false;
   }
-  if (item.version !== undefined && typeof item.version !== "number") return false;
+  if (
+    item.version !== undefined &&
+    (typeof item.version !== "number" || !Number.isSafeInteger(item.version) || item.version < 1)
+  ) {
+    return false;
+  }
   return true;
 };
 
@@ -36,7 +41,10 @@ const normalizeItem = (item: PendingHandoffItem): PendingHandoffItem => ({
   ...(item.version !== undefined ? { version: item.version } : {}),
 });
 
-const itemKey = (item: PendingHandoffItem): string => `${item.kind}:${item.id}`;
+export const handoffItemKey = (item: PendingHandoffItem): string =>
+  item.kind === "artifact"
+    ? `${item.kind}:${item.id}@${item.version ?? ""}`
+    : `${item.kind}:${item.id}`;
 
 export const readPendingHandoff = (): PendingHandoffItem[] => {
   try {
@@ -69,11 +77,11 @@ export const mergePendingHandoff = (
   current: PendingHandoffItem[],
   next: PendingHandoffItem[],
 ): PendingHandoffItem[] => {
-  const seen = new Set(current.map((item) => itemKey(normalizeItem(item))));
+  const seen = new Set(current.map((item) => handoffItemKey(normalizeItem(item))));
   const merged = current.map(normalizeItem);
   for (const raw of next) {
     const item = normalizeItem(raw);
-    const key = itemKey(item);
+    const key = handoffItemKey(item);
     if (seen.has(key)) continue;
     seen.add(key);
     merged.push(item);

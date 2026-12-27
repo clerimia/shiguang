@@ -20,7 +20,7 @@ const momentItem = (id: string): PendingHandoffItem => ({
 const artifactItem = (id: string, version = 1): PendingHandoffItem => ({
   id,
   kind: "artifact",
-  preview: `artifact ${id}`,
+  preview: `artifact ${id} v${version}`,
   version,
 });
 
@@ -46,12 +46,14 @@ describe("pending handoff", () => {
     expect(readPendingHandoff()).toEqual([]);
   });
 
-  it("merges without duplicates across same kind+id while keeping distinct kinds", () => {
+  it("dedupes artifacts by id and version so v1 and v2 can both be quoted", () => {
     const merged = mergePendingHandoff(
       [momentItem("shared"), artifactItem("doc1", 1)],
       [
         { id: "shared", kind: "moment", preview: "dup" },
         threadItem("shared"),
+        artifactItem("doc1", 1),
+        artifactItem("doc1", 2),
         artifactItem("shared", 3),
         momentItem("b"),
       ],
@@ -60,6 +62,7 @@ describe("pending handoff", () => {
       momentItem("shared"),
       artifactItem("doc1", 1),
       threadItem("shared"),
+      artifactItem("doc1", 2),
       artifactItem("shared", 3),
       momentItem("b"),
     ]);
@@ -73,11 +76,20 @@ describe("pending handoff", () => {
     expect(merged).toHaveLength(20);
   });
 
-  it("ignores malformed storage values", () => {
+  it("ignores malformed storage values and invalid artifact versions", () => {
     sessionStorage.setItem("shiguang:pending-handoff", "not-json");
     expect(readPendingHandoff()).toEqual([]);
-    sessionStorage.setItem("shiguang:pending-handoff", JSON.stringify([{ id: 1 }]));
-    expect(readPendingHandoff()).toEqual([]);
+    sessionStorage.setItem(
+      "shiguang:pending-handoff",
+      JSON.stringify([
+        { id: 1 },
+        { id: "bad0", kind: "artifact", preview: "bad", version: 0 },
+        { id: "badneg", kind: "artifact", preview: "bad", version: -1 },
+        { id: "badfloat", kind: "artifact", preview: "bad", version: 1.5 },
+        artifactItem("ok", 2),
+      ]),
+    );
+    expect(readPendingHandoff()).toEqual([artifactItem("ok", 2)]);
   });
 
   it("notifies handoff and draft subscribers", () => {

@@ -1,4 +1,9 @@
-import type { TriggerType, UserMessage } from "@shiguang/shared";
+import {
+  dedupeArtifactRefs,
+  type ArtifactRef,
+  type TriggerType,
+  type UserMessage,
+} from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDown,
@@ -14,7 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -26,13 +31,14 @@ import { Textarea } from "@/components/ui/textarea";
 import { MessageView } from "../components/MessageView";
 import { useToast } from "../components/toast";
 import { LogoMark, Spinner } from "../components/ui";
-import { api } from "../lib/api";
+import { api, ApiRequestError } from "../lib/api";
 import { useBootstrap } from "../lib/auth";
 import { buildChatTimeline, type TimelineItem } from "../lib/chat-timeline";
 import {
   clearPendingHandoff,
   consumeChatDraft,
   emitChatDraft,
+  handoffItemKey,
   readPendingHandoff,
   subscribeChatDraft,
   subscribePendingHandoff,
@@ -52,6 +58,22 @@ const TRIGGER_LABEL: Record<TriggerType, string> = {
   dreaming: "夜间整理",
   system: "系统",
 };
+
+const MODEL_UNAVAILABLE_REASONS = new Set([
+  "not_configured",
+  "auth_failed",
+  "invalid_model",
+  "insufficient_balance",
+  "daily_limit",
+  "rate_limited",
+  "unavailable",
+]);
+
+const isModelUnavailableError = (error: unknown): boolean =>
+  error instanceof ApiRequestError &&
+  (error.code === "MODEL_UNAVAILABLE" ||
+    error.status === 503 ||
+    Boolean(error.reason && MODEL_UNAVAILABLE_REASONS.has(error.reason)));
 
 const matchesMessageQuery = (item: TimelineItem, query: string): boolean => {
   if (!query) return true;
@@ -123,6 +145,10 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
   );
   const [optimistic, setOptimistic] = useState<UserMessage[]>([]);
   const [showJump, setShowJump] = useState(false);
+  const [sendError, setSendError] = useState<{
+    message: string;
+    isModelUnavailable: boolean;
+  } | null>(null);
   const stickRef = useRef(true);
   const initialScrollRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -195,29 +221,30 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
       tempId,
       momentIds,
       threadIds,
-      artifactIds,
+      artifactRefs,
     }: {
       content: string;
       tempId: string;
       momentIds: string[];
       threadIds: string[];
-      artifactIds: string[];
+      artifactRefs: ArtifactRef[];
     }) => {
       const result = await api.sendChat({
         ...(content ? { text: content } : {}),
         ...(momentIds.length > 0 ? { handoff_moment_ids: momentIds } : {}),
         ...(threadIds.length > 0 ? { handoff_thread_ids: threadIds } : {}),
-        ...(artifactIds.length > 0 ? { artifact_ids: artifactIds } : {}),
+        ...(artifactRefs.length > 0 ? { artifact_refs: artifactRefs } : {}),
         channel: "web",
         client_event_id: crypto.randomUUID(),
       });
       return { result, tempId };
     },
-    onMutate: ({ content, tempId, momentIds, threadIds, artifactIds }) => {
+    onMutate: ({ content, tempId, momentIds, threadIds, artifactRefs }) => {
+      setSendError(null);
       const display =
         content ||
-        (artifactIds.length > 0
-          ? `想和你聊聊这 ${artifactIds.length} 份产出物。`
+        (artifactRefs.length > 0
+          ? `想和你聊聊这 ${artifactRefs.length} 份交付。`
           : threadIds.length > 0
             ? `想和你聊聊这 ${threadIds.length} 条线索。`
             : `想和你聊聊这 ${momentIds.length} 条记录。`);
@@ -235,6 +262,7 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
       stickRef.current = true;
     },
     onSuccess: async (_data, variables) => {
+      setSendError(null);
       setText("");
       setHandoffItems([]);
       clearPendingHandoff();
@@ -245,7 +273,12 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
     onError: (error, variables) => {
       setOptimistic((current) => current.filter((item) => item.id !== variables.tempId));
       setText(variables.content);
-      toast(error instanceof Error ? error.message : "发送失败", "error");
+      const message = error instanceof Error ? error.message : "发送失败";
+      setSendError({
+        message,
+        isModelUnavailable: isModelUnavailableError(error),
+      });
+      toast(message, "error");
     },
   });
 
@@ -287,11 +320,28 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
     const content = text.trim();
     const momentIds = handoffItems.filter((item) => item.kind === "moment").map((item) => item.id);
     const threadIds = handoffItems.filter((item) => item.kind === "thread").map((item) => item.id);
-    const artifactIds = handoffItems
-      .filter((item) => item.kind === "artifact")
-      .map((item) => item.id);
+    const rawArtifacts = handoffItems.filter((item) => item.kind === "artifact");
     if (
-      (!content && momentIds.length === 0 && threadIds.length === 0 && artifactIds.length === 0) ||
+      rawArtifacts.some(
+        (item) =>
+          typeof item.version !== "number" ||
+          !Number.isSafeInteger(item.version) ||
+          item.version < 1,
+      )
+    ) {
+      const message = "交付引用缺少版本号，请重新选择";
+      setSendError({ message, isModelUnavailable: false });
+      toast(message, "error");
+      return;
+    }
+    const artifactRefs = dedupeArtifactRefs(
+      rawArtifacts.map((item) => ({
+        artifact_id: item.id,
+        version: item.version!,
+      })),
+    );
+    if (
+      (!content && momentIds.length === 0 && threadIds.length === 0 && artifactRefs.length === 0) ||
       send.isPending
     ) {
       return;
@@ -301,7 +351,7 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
       tempId: `temp_${crypto.randomUUID()}`,
       momentIds,
       threadIds,
-      artifactIds,
+      artifactRefs,
     });
   };
 
@@ -312,9 +362,8 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
   };
 
   const removeHandoffItem = (target: PendingHandoffItem) => {
-    const next = handoffItems.filter(
-      (item) => !(item.kind === target.kind && item.id === target.id),
-    );
+    const targetKey = handoffItemKey(target);
+    const next = handoffItems.filter((item) => handoffItemKey(item) !== targetKey);
     setHandoffItems(next);
     if (next.length === 0) clearPendingHandoff();
     else writePendingHandoff(next);
@@ -332,7 +381,7 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
             {!shell?.isDesktop && (
               <button
                 type="button"
-                aria-label="产出物"
+                aria-label="交付"
                 onClick={() => navigate("/artifacts")}
                 className="flex size-9 items-center justify-center rounded-full border border-glass-border bg-white/80 text-foreground shadow-soft backdrop-blur-md transition-colors hover:bg-white"
               >
@@ -516,19 +565,45 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
             </Button>
           )}
 
+          {sendError && (
+            <div
+              role="alert"
+              className="floating-island pointer-events-auto mb-2 flex items-center gap-2 rounded-2xl px-3 py-2 text-[12px] text-destructive"
+            >
+              <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-destructive" />
+              <span className="min-w-0 flex-1 truncate">{sendError.message}</span>
+              {sendError.isModelUnavailable && (
+                <Link
+                  to="/settings?section=model"
+                  className="shrink-0 font-medium text-info hover:underline"
+                >
+                  前往模型设置
+                </Link>
+              )}
+              <button
+                type="button"
+                aria-label="关闭错误提示"
+                onClick={() => setSendError(null)}
+                className="flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-secondary hover:text-heading"
+              >
+                <X size={11} />
+              </button>
+            </div>
+          )}
+
           {handoffItems.length > 0 && (
             <div className="floating-island pointer-events-auto mb-2 flex flex-wrap items-center gap-1.5 rounded-2xl px-3 py-2">
               <span className="h-4 w-0.5 shrink-0 rounded-full bg-warm" aria-hidden="true" />
               {handoffItems.map((item) => {
                 const label =
                   item.kind === "artifact"
-                    ? `${item.preview || "产出物"}${item.version ? ` v${item.version}` : ""}`
+                    ? `${item.preview || "交付"}${item.version ? ` v${item.version}` : ""}`
                     : item.kind === "thread"
                       ? `线索 · ${item.preview || "未命名"}`
                       : item.preview || "拾光记录";
                 return (
                   <span
-                    key={`${item.kind}:${item.id}`}
+                    key={handoffItemKey(item)}
                     className="inline-flex max-w-[220px] items-center gap-1 rounded-full bg-secondary/80 px-2.5 py-1 text-xs text-heading"
                   >
                     <span className="truncate">{label}</span>
@@ -604,7 +679,7 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
                     navigate("/artifacts");
                   }}
                 >
-                  <Layers /> 查看产出物
+                  <Layers /> 查看交付
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
