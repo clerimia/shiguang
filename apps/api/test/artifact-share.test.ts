@@ -1,8 +1,9 @@
-import { readFileSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
+import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
+import { env as testEnv, runInDurableObject } from "cloudflare:test";
 import { Hono } from "hono";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+// @ts-expect-error Vite ?raw import for static HTML shell inside Miniflare
+import previewShellHtml from "../../web/public/artifact-preview.html?raw";
 import {
   createArtifactShare,
   deleteArtifact,
@@ -14,7 +15,7 @@ import {
   updateArtifactShare,
 } from "../src/durable/repos/artifacts";
 import { initializeSchema } from "../src/durable/schema";
-import type { SqliteDatabase, SqliteExecutor, SqliteValue } from "../src/durable/sqlite";
+import type { SqliteDatabase } from "../src/durable/sqlite";
 import type { Env } from "../src/env";
 import { errorResponse } from "../src/lib/errors";
 import { sha256Hex } from "../src/lib/secrets";
@@ -32,9 +33,13 @@ const hubMock = {
   getArtifactVersion: vi.fn(),
 };
 
-vi.mock("../src/durable/user-hub", () => ({
-  getHub: () => hubMock,
-}));
+vi.mock("../src/durable/user-hub", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    getHub: () => hubMock,
+  };
+});
 
 import { requireOwnerCookieSameOrigin } from "../src/http/middleware";
 import { artifactRoutes } from "../src/http/routes/artifacts";
@@ -46,48 +51,15 @@ const PNG_BYTES = new Uint8Array([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
 ]);
 
-function createSqliteDb(): SqliteDatabase {
-  const raw = new DatabaseSync(":memory:");
-  raw.exec("PRAGMA foreign_keys = ON;");
-  let inTx = false;
-  const execAdapter: SqliteExecutor = {
-    async exec(sql: string) {
-      raw.exec(sql);
-    },
-    async get<T>(sql: string, ...params: SqliteValue[]): Promise<T | undefined> {
-      return raw.prepare(sql).get(...params) as T | undefined;
-    },
-    async all<T>(sql: string, ...params: SqliteValue[]): Promise<T[]> {
-      return raw.prepare(sql).all(...params) as T[];
-    },
-    async run(sql: string, ...params: SqliteValue[]) {
-      raw.prepare(sql).run(...params);
-    },
-    async runCounted(sql: string, ...params: SqliteValue[]) {
-      return Number(raw.prepare(sql).run(...params).changes);
-    },
-  };
-  return {
-    ...execAdapter,
-    async close() {
-      raw.close();
-    },
-    async transaction<T>(fn: (tx: SqliteExecutor) => Promise<T>): Promise<T> {
-      if (inTx) return fn(execAdapter);
-      inTx = true;
-      raw.exec("BEGIN IMMEDIATE;");
-      try {
-        const result = await fn(execAdapter);
-        raw.exec("COMMIT;");
-        return result;
-      } catch (err) {
-        raw.exec("ROLLBACK;");
-        throw err;
-      } finally {
-        inTx = false;
-      }
-    },
-  };
+async function withSqliteDb(fn: (db: SqliteDatabase) => Promise<void>): Promise<void> {
+  const bindings = testEnv as unknown as Env;
+  const stub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
+  await runInDurableObject(stub, async (_instance, state) => {
+    const db = new DurableObjectSqliteDatabase(state.storage);
+    await db.exec("PRAGMA foreign_keys = ON;");
+    await initializeSchema(db);
+    await fn(db);
+  });
 }
 
 function createFakeEnv(
@@ -119,141 +91,138 @@ function createFakeEnv(
 }
 
 describe("RFC-0008 public artifact shares", () => {
-  let db: SqliteDatabase;
-
-  beforeEach(async () => {
+  beforeEach(() => {
     vi.clearAllMocks();
     hubMock.currentSessionVersion.mockResolvedValue(1);
-    db = createSqliteDb();
-    await initializeSchema(db);
   });
 
-  it("blocks stale POST resurrection after revoke, rotates binding_id on update, and revokes on delete", async () => {
-    const v1 = await publishArtifactRecord(
-      db,
-      {
-        title: "初稿",
-        type: "web",
-        contentText: "<h1>v1</h1>",
-        sizeBytes: 11,
-        summary: "内部摘要",
-        taskId: "task_secret",
-        runId: "run_secret",
-        sourceMachineId: "mach_secret",
-        sourceMachinePath: "/secret/index.html",
-      },
-      100,
-    );
-    const id = v1.artifact.id;
-    await publishArtifactRecord(
-      db,
-      {
-        artifactId: id,
-        baseVersion: 1,
-        expectedCurrentVersion: 1,
+  it("blocks stale POST resurrection after revoke, rotates binding_id on update, and revokes on delete", () =>
+    withSqliteDb(async (db) => {
+      const v1 = await publishArtifactRecord(
+        db,
+        {
+          title: "初稿",
+          type: "web",
+          contentText: "<h1>v1</h1>",
+          sizeBytes: 11,
+          summary: "内部摘要",
+          taskId: "task_secret",
+          runId: "run_secret",
+          sourceMachineId: "mach_secret",
+          sourceMachinePath: "/secret/index.html",
+        },
+        100,
+      );
+      const id = v1.artifact.id;
+      await publishArtifactRecord(
+        db,
+        {
+          artifactId: id,
+          baseVersion: 1,
+          expectedCurrentVersion: 1,
+          title: "二稿",
+          type: "web",
+          contentText: "<h1>v2</h1>",
+          sizeBytes: 11,
+        },
+        200,
+      );
+
+      expect(await getArtifactShareState(db, id)).toEqual({ share_epoch: 0, share: null });
+
+      const created = await createArtifactShare(
+        db,
+        { artifactId: id, version: 1, expectedShareEpoch: 0, tokenHash: "hash_one" },
+        300,
+      );
+      expect(created.share_epoch).toBe(1);
+      expect(created.share?.version).toBe(1);
+
+      // Duplicate create with stale epoch fails.
+      await expect(
+        createArtifactShare(
+          db,
+          { artifactId: id, version: 1, expectedShareEpoch: 0, tokenHash: "hash_dup" },
+          301,
+        ),
+      ).rejects.toMatchObject({ status: 409, code: "SHARE_CONFLICT" });
+
+      // Revoke with mismatched binding fails.
+      await expect(
+        deleteArtifactShare(db, { artifactId: id, bindingId: "wrong_bind" }, 302),
+      ).rejects.toMatchObject({ status: 409, code: "SHARE_CONFLICT" });
+
+      const revoked = await deleteArtifactShare(
+        db,
+        { artifactId: id, bindingId: created.share!.binding_id },
+        303,
+      );
+      expect(revoked).toEqual({ share_epoch: 2, share: null });
+
+      // Delayed POST arriving after revoke with old epoch MUST fail (no resurrection).
+      await expect(
+        createArtifactShare(
+          db,
+          { artifactId: id, version: 1, expectedShareEpoch: 0, tokenHash: "hash_stale" },
+          304,
+        ),
+      ).rejects.toMatchObject({ status: 409, code: "SHARE_CONFLICT" });
+      expect(await resolvePublicArtifactShare(db, "hash_one")).toBeNull();
+      expect(await resolvePublicArtifactShare(db, "hash_stale")).toBeNull();
+
+      // Fresh re-share succeeds with incremented epoch and strict allowlist projection.
+      const recreated = await createArtifactShare(
+        db,
+        { artifactId: id, version: 1, expectedShareEpoch: 2, tokenHash: "hash_two" },
+        305,
+      );
+      expect(recreated.share_epoch).toBe(3);
+      const projected = await resolvePublicArtifactShare(db, "hash_two");
+      expect(Object.keys(projected!).sort()).toEqual([
+        "binding_id",
+        "content_text",
+        "is_safe_image",
+        "language",
+        "mime_type",
+        "r2_key",
+        "size_bytes",
+        "title",
+        "type",
+        "version",
+      ]);
+      expect(projected).toMatchObject({ title: "初稿", version: 1, content_text: "<h1>v1</h1>" });
+
+      // Updating rotates binding_id while keeping token_hash.
+      const updated = await updateArtifactShare(
+        db,
+        { artifactId: id, version: 2, bindingId: recreated.share!.binding_id },
+        306,
+      );
+      expect(updated.share_epoch).toBe(4);
+      expect(updated.share!.version).toBe(2);
+      expect(updated.share!.binding_id).not.toBe(recreated.share!.binding_id);
+
+      // Old binding cannot update or delete.
+      await expect(
+        updateArtifactShare(
+          db,
+          { artifactId: id, version: 1, bindingId: recreated.share!.binding_id },
+          307,
+        ),
+      ).rejects.toMatchObject({ status: 409, code: "SHARE_CONFLICT" });
+
+      const projectedV2 = await resolvePublicArtifactShare(db, "hash_two");
+      expect(projectedV2).toMatchObject({
         title: "二稿",
-        type: "web",
-        contentText: "<h1>v2</h1>",
-        sizeBytes: 11,
-      },
-      200,
-    );
+        version: 2,
+        binding_id: updated.share!.binding_id,
+      });
 
-    expect(await getArtifactShareState(db, id)).toEqual({ share_epoch: 0, share: null });
-
-    const created = await createArtifactShare(
-      db,
-      { artifactId: id, version: 1, expectedShareEpoch: 0, tokenHash: "hash_one" },
-      300,
-    );
-    expect(created.share_epoch).toBe(1);
-    expect(created.share?.version).toBe(1);
-
-    // Duplicate create with stale epoch fails.
-    await expect(
-      createArtifactShare(
-        db,
-        { artifactId: id, version: 1, expectedShareEpoch: 0, tokenHash: "hash_dup" },
-        301,
-      ),
-    ).rejects.toMatchObject({ status: 409, code: "SHARE_CONFLICT" });
-
-    // Revoke with mismatched binding fails.
-    await expect(
-      deleteArtifactShare(db, { artifactId: id, bindingId: "wrong_bind" }, 302),
-    ).rejects.toMatchObject({ status: 409, code: "SHARE_CONFLICT" });
-
-    const revoked = await deleteArtifactShare(
-      db,
-      { artifactId: id, bindingId: created.share!.binding_id },
-      303,
-    );
-    expect(revoked).toEqual({ share_epoch: 2, share: null });
-
-    // Delayed POST arriving after revoke with old epoch MUST fail (no resurrection).
-    await expect(
-      createArtifactShare(
-        db,
-        { artifactId: id, version: 1, expectedShareEpoch: 0, tokenHash: "hash_stale" },
-        304,
-      ),
-    ).rejects.toMatchObject({ status: 409, code: "SHARE_CONFLICT" });
-    expect(await resolvePublicArtifactShare(db, "hash_one")).toBeNull();
-    expect(await resolvePublicArtifactShare(db, "hash_stale")).toBeNull();
-
-    // Fresh re-share succeeds with incremented epoch and strict allowlist projection.
-    const recreated = await createArtifactShare(
-      db,
-      { artifactId: id, version: 1, expectedShareEpoch: 2, tokenHash: "hash_two" },
-      305,
-    );
-    expect(recreated.share_epoch).toBe(3);
-    const projected = await resolvePublicArtifactShare(db, "hash_two");
-    expect(Object.keys(projected!).sort()).toEqual([
-      "binding_id",
-      "content_text",
-      "is_safe_image",
-      "language",
-      "mime_type",
-      "r2_key",
-      "size_bytes",
-      "title",
-      "type",
-      "version",
-    ]);
-    expect(projected).toMatchObject({ title: "初稿", version: 1, content_text: "<h1>v1</h1>" });
-
-    // Updating rotates binding_id while keeping token_hash.
-    const updated = await updateArtifactShare(
-      db,
-      { artifactId: id, version: 2, bindingId: recreated.share!.binding_id },
-      306,
-    );
-    expect(updated.share_epoch).toBe(4);
-    expect(updated.share!.version).toBe(2);
-    expect(updated.share!.binding_id).not.toBe(recreated.share!.binding_id);
-
-    // Old binding cannot update or delete.
-    await expect(
-      updateArtifactShare(
-        db,
-        { artifactId: id, version: 1, bindingId: recreated.share!.binding_id },
-        307,
-      ),
-    ).rejects.toMatchObject({ status: 409, code: "SHARE_CONFLICT" });
-
-    const projectedV2 = await resolvePublicArtifactShare(db, "hash_two");
-    expect(projectedV2).toMatchObject({
-      title: "二稿",
-      version: 2,
-      binding_id: updated.share!.binding_id,
-    });
-
-    // Soft-deleting artifact revokes share immediately in same transaction.
-    expect(await deleteArtifact(db, id, 400)).toBe(true);
-    expect(await resolvePublicArtifactShare(db, "hash_two")).toBeNull();
-    expect(await getArtifactShareState(db, id)).toBeNull();
-  });
+      // Soft-deleting artifact revokes share immediately in same transaction.
+      expect(await deleteArtifact(db, id, 400)).toBe(true);
+      expect(await resolvePublicArtifactShare(db, "hash_two")).toBeNull();
+      expect(await getArtifactShareState(db, id)).toBeNull();
+    }));
 
   it("enforces owner Cookie + same-origin CSRF checks and blocks /api/media/artifacts/*", async () => {
     const app = new Hono<AppEnv>();
@@ -504,29 +473,31 @@ describe("RFC-0008 public artifact shares", () => {
     }
 
     // Download uses revision title/mime and forces octet-stream for web HTML.
-    const artRow = await publishArtifactRecord(
-      db,
-      { title: "旧标题", type: "web", contentText: "<h1>hi</h1>", sizeBytes: 11 },
-      10,
-    );
-    await publishArtifactRecord(
-      db,
-      {
-        artifactId: artRow.artifact.id,
-        baseVersion: 1,
-        expectedCurrentVersion: 1,
-        title: "新标题",
-        type: "document",
-        contentText: "# new",
-        sizeBytes: 5,
-      },
-      20,
-    );
-    hubMock.getArtifactVersion.mockResolvedValueOnce(
-      await getArtifactRevision(db, artRow.artifact.id, 1),
-    );
+    let artId = "";
+    await withSqliteDb(async (db) => {
+      const artRow = await publishArtifactRecord(
+        db,
+        { title: "旧标题", type: "web", contentText: "<h1>hi</h1>", sizeBytes: 11 },
+        10,
+      );
+      artId = artRow.artifact.id;
+      await publishArtifactRecord(
+        db,
+        {
+          artifactId: artId,
+          baseVersion: 1,
+          expectedCurrentVersion: 1,
+          title: "新标题",
+          type: "document",
+          contentText: "# new",
+          sizeBytes: 5,
+        },
+        20,
+      );
+      hubMock.getArtifactVersion.mockResolvedValueOnce(await getArtifactRevision(db, artId, 1));
+    });
     const dlRes = await app.request(
-      `https://app.example/api/artifacts/${artRow.artifact.id}/versions/1/download`,
+      `https://app.example/api/artifacts/${artId}/versions/1/download`,
       undefined,
       env,
     );
@@ -629,10 +600,7 @@ describe("RFC-0008 public artifact shares", () => {
   });
 
   it("ships a strict double-sandbox preview shell", () => {
-    const shell = readFileSync(
-      fileURLToPath(new URL("../../web/public/artifact-preview.html", import.meta.url)),
-      "utf8",
-    );
+    const shell = previewShellHtml as string;
     expect(shell).toContain("new URL(window.location.href).origin");
     expect(shell).toContain("event.source !== window.parent");
     expect(shell).toContain('data.type !== "shiguang:artifact-preview"');

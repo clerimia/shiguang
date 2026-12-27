@@ -24,10 +24,11 @@ import {
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type {
   ArtifactDetail,
+  ArtifactRef,
+  ArtifactRevision,
   ArtifactSummary,
   ArtifactType,
   Bot,
-  BriefingPayload,
   Channel,
   CostTier,
   EditableField,
@@ -43,6 +44,7 @@ import type {
   MessageLineage,
   MessagePart,
   ModelTier,
+  OnboardingStatus,
   OutboxMessage,
   ProductionKind,
   RiskLevel,
@@ -64,17 +66,23 @@ import type {
   TriggerKind,
   TriggerType,
 } from "@shiguang/shared";
-import { newId } from "@shiguang/shared";
+import { dedupeArtifactRefs, newId } from "@shiguang/shared";
 import type { ModelGuard } from "../durable/model-guard";
 import type { ApprovalDecision, ApprovalRow } from "../durable/repos/approvals";
 import type { DreamingProgress } from "../durable/repos/dreaming";
 import type { MemoryDeleteOutcome } from "../durable/repos/memory";
 import { isProtectedMemory, MEMORY_INDEX_PATH } from "../durable/repos/memory";
+import type { ProfileSummary } from "../durable/repos/profile-md";
+import type { ExecutionScope } from "../durable/repos/tasks";
 import { isValidCron, nextRunAt } from "../lib/cron";
 import { safeMemoryPath, truncate } from "../lib/text";
-import { localDateKey } from "../lib/time";
-import { browserActions, machineApproval, taskBrowser, taskMachine } from "./machine-target";
-import { sanitizeBriefingPayload } from "./dreaming";
+import {
+  browserActions,
+  machineApproval,
+  taskBrowser,
+  taskMachine,
+  type MachineAuthScope,
+} from "./machine-target";
 import { rejectPayload } from "./pi-providers";
 import { COST_BUDGETS, MACHINE_TOOL_NAMES, TOOL_SETS } from "./profile";
 import {
@@ -96,7 +104,7 @@ export interface ShiguangUserInputData {
   trigger_source: string;
   origin_message_id: string | null;
   source_moment_ids: string[];
-  source_artifact_ids: string[];
+  source_artifact_refs: ArtifactRef[];
   created_at: number;
   [key: string]: JsonValue;
 }
@@ -110,7 +118,7 @@ export interface ShiguangTaskCallbackData {
   status: TaskRunStatus;
   summary: string;
   user_facing_message: string | null;
-  published_artifact_ids: string[];
+  published_artifact_refs: ArtifactRef[];
   origin_channel: Channel;
   target_channel: Channel;
   is_scheduled: boolean;
@@ -123,6 +131,8 @@ export const AnchorEntry = defineEntry<{ created_at: number }>("shiguang.anchor"
 
 export interface ShiguangSessionMeta extends JsonObject {
   homeId: string | null;
+  authorizedMachineIds: string[];
+  executionScope: ExecutionScope;
   sessionId: string;
   taskId: string;
   runId: string;
@@ -141,7 +151,8 @@ export interface ShiguangSessionMeta extends JsonObject {
   triggerSource: string;
   originMessageId: string | null;
   sourceMomentIds: string[];
-  sourceArtifactIds: string[];
+  sourceArtifactRefs: ArtifactRef[];
+  observedArtifactHeads: Record<string, number>;
   dreamingProgress: DreamingProgress | null;
   routineTaskId: string | null;
   importPath: string | null;
@@ -160,6 +171,8 @@ export const ShiguangSessionMetaDoc = defineDoc<ShiguangSessionMeta>({
   fork: "initial",
   initial: () => ({
     homeId: null,
+    authorizedMachineIds: [],
+    executionScope: "standard",
     sessionId: "main",
     taskId: "main",
     runId: "main",
@@ -178,7 +191,8 @@ export const ShiguangSessionMetaDoc = defineDoc<ShiguangSessionMeta>({
     triggerSource: "chat",
     originMessageId: null,
     sourceMomentIds: [],
-    sourceArtifactIds: [],
+    sourceArtifactRefs: [],
+    observedArtifactHeads: {},
     dreamingProgress: null,
     routineTaskId: null,
     importPath: null,
@@ -202,10 +216,9 @@ export interface ShiguangRunBuffer extends JsonObject {
   startedAt: number;
   parts: JsonValue[];
   conclusion: BufferedConclusion | null;
-  briefing: JsonValue | null;
   memoryVersions: Record<string, number>;
   modifiedMemoryPaths: string[];
-  publishedArtifactIds: string[];
+  publishedArtifactRefs: ArtifactRef[];
 }
 
 export const ShiguangRunBufferDoc = defineDoc<ShiguangRunBuffer>({
@@ -219,10 +232,9 @@ export const ShiguangRunBufferDoc = defineDoc<ShiguangRunBuffer>({
     startedAt: 0,
     parts: [],
     conclusion: null,
-    briefing: null,
     memoryVersions: {},
     modifiedMemoryPaths: [],
-    publishedArtifactIds: [],
+    publishedArtifactRefs: [],
   }),
   checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 8,
 });
@@ -248,6 +260,7 @@ export const ApprovalSignal = defineSignal({
 export interface ShiguangHost {
   readImportImage(key: string): Promise<{ type: string; data: string }>;
   guard: Pick<ModelGuard, "check" | "observe" | "text">;
+  checkModelReady?: () => Promise<void>;
   now?: () => number;
   readRunInputs?: (
     conversationId: ConversationId,
@@ -255,9 +268,12 @@ export interface ShiguangHost {
     lastEntryId: number | undefined,
   ) => Promise<ShiguangUserInputData[]>;
   getBot(): Promise<Bot>;
-  getSystemMemory(
-    sessionId: string,
-  ): Promise<{ instructions: string; memoryIndex: string; userDisplayName?: string | null }>;
+  getSystemMemory(sessionId: string): Promise<{
+    instructions: string;
+    memoryIndex: string;
+    profileSummary?: ProfileSummary;
+    userDisplayName?: string | null;
+  }>;
   getActiveTasks(callerChannel?: Channel): Promise<ActiveTaskSummary[]>;
   getUnacknowledgedCompletedTasks(channel: Channel, limit?: number): Promise<ActiveTaskSummary[]>;
   getCapabilitiesSummary(): Promise<{
@@ -280,9 +296,10 @@ export interface ShiguangHost {
     contentMd: string;
     title?: string;
     expectedVersion?: number;
-    actor: "agent" | "dreaming";
+    actor: "agent" | "dreaming" | "memory_import";
     sourceRunId: string;
     requireBaselineForExisting?: boolean;
+    onboardingStatus?: OnboardingStatus;
   }): Promise<MemoryWriteOutcome>;
   deleteMemoryFile(input: {
     path: string;
@@ -294,6 +311,8 @@ export interface ShiguangHost {
   /* Artifacts */
   publishArtifact(input: {
     artifactId?: string;
+    baseVersion?: number;
+    expectedCurrentVersion?: number;
     title: string;
     type: ArtifactType;
     mimeType?: string;
@@ -302,17 +321,22 @@ export interface ShiguangHost {
     contentText?: string;
     sourceMachineId?: string;
     sourceMachinePath?: string;
+    machineScope?: MachineAuthScope;
     changeNote?: string;
     taskId?: string | null;
     runId?: string | null;
-  }): Promise<{ artifact: ArtifactSummary; isNew: boolean }>;
+  }): Promise<{ artifact: ArtifactSummary; revision: ArtifactRevision; isNew: boolean }>;
   listArtifacts(filter: {
     type?: ArtifactType;
     taskId?: string;
     q?: string;
     limit?: number;
   }): Promise<ArtifactSummary[]>;
-  readArtifact(id: string, version?: number): Promise<ArtifactDetail | null>;
+  readArtifact(
+    id: string,
+    version?: number,
+    expectedSha256?: string,
+  ): Promise<ArtifactDetail | null>;
 
   /* VPS Machine */
   machineNodes(): Promise<MachineNode[]>;
@@ -365,7 +389,7 @@ export interface ShiguangHost {
     originChannel: Channel;
     targetChannel?: Channel;
     expectedOutputs?: string[];
-    priorArtifactIds?: string[];
+    priorArtifactRefs?: ArtifactRef[];
     turnId: string | null;
     originMessageId: string | null;
   }): Promise<{ task: Task; runId: string; status: TaskRunStatus }>;
@@ -379,7 +403,7 @@ export interface ShiguangHost {
       message: string;
       strategy?: TaskUpdateStrategy;
       callerChannel: Channel;
-      priorArtifactIds?: string[];
+      priorArtifactRefs?: ArtifactRef[];
     },
   ): Promise<{
     ok: boolean;
@@ -465,7 +489,7 @@ export interface ShiguangHost {
     title: string;
     status: TaskRunStatus;
     conclusion: RunConclusion;
-    publishedArtifactIds: string[];
+    publishedArtifactRefs: ArtifactRef[];
     originChannel: Channel;
     targetChannel: Channel;
     isScheduled: boolean;
@@ -526,7 +550,6 @@ export interface ShiguangHost {
     productionKind: ProductionKind | null;
     now: number;
   }): Promise<void>;
-  saveBriefingFromDreaming(briefing: BriefingPayload, now: number): Promise<void>;
   confirmDreamingBatch(batch: DreamingProgress, now: number): Promise<void>;
   notifyDreamingCompleted(runId: string): Promise<void>;
 }
@@ -606,10 +629,9 @@ const resetBufferForRun = (buf: ShiguangRunBuffer, runKey: string, now: number):
   buf.startedAt = now;
   buf.parts = [];
   buf.conclusion = null;
-  buf.briefing = null;
   buf.memoryVersions = {};
   buf.modifiedMemoryPaths = [];
-  buf.publishedArtifactIds = [];
+  buf.publishedArtifactRefs = [];
 };
 
 const mutateRunBuffer = async (
@@ -732,16 +754,30 @@ const readMeta = async (
   (await read.snapshot(ShiguangSessionMetaDoc, read.conversationId, context)) ??
   ShiguangSessionMetaDoc.definition.initial();
 
+const machineScopeOf = (meta: ShiguangSessionMeta): MachineAuthScope => ({
+  homeId: meta.homeId,
+  authorizedMachineIds: meta.authorizedMachineIds ?? [],
+});
+
 const resolveLineageFromInputs = (
   meta: ShiguangSessionMeta,
   inputs: ShiguangUserInputData[],
   isFinal: boolean,
-): { lineage: MessageLineage; sourceMomentIds: string[]; batchedCount: number } => {
+): {
+  lineage: MessageLineage;
+  sourceMomentIds: string[];
+  sourceArtifactRefs: ArtifactRef[];
+  batchedCount: number;
+} => {
   const last = inputs.at(-1);
   const sourceMomentIds =
     inputs.length > 0
       ? [...new Set(inputs.flatMap((item) => item.source_moment_ids ?? []))]
       : [...(meta.sourceMomentIds ?? [])];
+  const sourceArtifactRefs =
+    inputs.length > 0
+      ? dedupeArtifactRefs(inputs.flatMap((item) => item.source_artifact_refs ?? []))
+      : dedupeArtifactRefs(meta.sourceArtifactRefs ?? []);
   const sourceChannel: Channel = last?.channel ?? meta.sourceChannel ?? "web";
   return {
     lineage: {
@@ -753,6 +789,7 @@ const resolveLineageFromInputs = (
       is_final: isFinal,
     },
     sourceMomentIds,
+    sourceArtifactRefs,
     batchedCount: Math.max(1, inputs.length),
   };
 };
@@ -843,9 +880,17 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
         contentMd: args.content_md,
         ...(args.title?.trim() ? { title: args.title.trim() } : {}),
         ...(expectedVersion !== undefined ? { expectedVersion } : {}),
-        actor: meta.kind === "dreaming" ? "dreaming" : "agent",
+        actor:
+          meta.executionScope === "memory_import" || Boolean(meta.importPath)
+            ? "memory_import"
+            : meta.kind === "dreaming"
+              ? "dreaming"
+              : "agent",
         sourceRunId: meta.runId || meta.sessionId,
-        requireBaselineForExisting: meta.kind === "dreaming" || Boolean(meta.importPath),
+        requireBaselineForExisting:
+          meta.kind === "dreaming" ||
+          meta.executionScope === "memory_import" ||
+          Boolean(meta.importPath),
       });
 
       if (outcome.status === "written") {
@@ -946,34 +991,58 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
   const publishArtifactTool = defineTool({
     name: "publish_artifact",
     description:
-      "显式原子发布一个产出物（Artifact）。支持直接传入 content_text，或传入 source_machine_path 从已连接的个人 VPS 工作区拉取快照固化。若传入 artifact_id 则生成新版本（v2, v3...）。",
+      "显式原子发布一个交付（Artifact）。支持直接传入 content_text，或传入 source_machine_path 从已授权个人 VPS 工作区拉取快照固化（严格二选一）。修订已有交付时必须同时传入 artifact_id、base_version 与 expected_current_version；遇 409 版本冲突禁止静默改基线或自动重试。",
     parameters: obj({
-      artifact_id: opt(str({ description: "修订已有产出物时传入其 ID" })),
-      title: str({ description: "产出物标题" }),
-      type: str({ description: "document | code | data | file" }),
+      artifact_id: opt(str({ description: "修订已有交付时传入其 ID" })),
+      base_version: opt(int({ minimum: 1, description: "修订时的创作基线版本号（修订必填）" })),
+      expected_current_version: opt(
+        int({ minimum: 1, description: "开始续改时观察到的当前头版本号（修订必填）" }),
+      ),
+      title: str({ description: "交付标题" }),
+      type: str({ description: "document | code | data | file | web" }),
       mime_type: opt(str()),
       language: opt(str()),
-      summary: opt(str({ description: "一句话产出摘要" })),
+      summary: opt(str({ description: "一句话交付摘要" })),
       content_text: opt(
-        str({ description: "文本/代码/JSON 正文（与 source_machine_path 二选一）" }),
+        str({
+          description: "文本/代码/JSON/单文件 HTML 正文（与 source_machine_path 严格二选一）",
+        }),
       ),
-      source_machine_id: opt(str({ description: "来源设备 ID，省略时仅使用本次任务的专属电脑" })),
+      source_machine_id: opt(
+        str({ description: "已授权来源设备 ID，省略时仅使用本次任务的专属电脑" }),
+      ),
       source_machine_path: opt(str({ description: "个人 VPS 工作区相对路径，拉取其内容并发布" })),
       change_note: opt(str({ description: "版本变更说明" })),
     }),
     execute: async (args, api, context) => {
       const type = args.type.trim() as ArtifactType;
-      if (!["document", "code", "data", "file"].includes(type)) {
-        return textResult("type 必须是 document、code、data 或 file。", true);
+      if (!["document", "code", "data", "file", "web"].includes(type)) {
+        return textResult("type 必须是 document、code、data、file 或 web。", true);
       }
-      if (args.content_text === undefined && !args.source_machine_path?.trim()) {
-        return textResult("必须提供 content_text 或 source_machine_path。", true);
+      const hasContentText = args.content_text !== undefined;
+      const sourcePath = args.source_machine_path?.trim();
+      const hasSourcePath = Boolean(sourcePath);
+      if (hasContentText === hasSourcePath) {
+        return textResult("content_text 与 source_machine_path 必须且只能提供其一。", true);
       }
-      const meta = await readMeta(api, context);
-      if (meta.kind === "channel_root") {
-        if (args.source_machine_path?.trim()) {
+      const artifactId = args.artifact_id?.trim() || undefined;
+      if (artifactId) {
+        if (args.base_version === undefined || args.expected_current_version === undefined) {
           return textResult(
-            "主对话不直接从 VPS 拉取产出物；请调用 task_start 创建后台任务，由后台工作台读取设备文件并发布。",
+            "修订已有交付时必须同时提供 base_version 与 expected_current_version。",
+            true,
+          );
+        }
+      } else if (args.base_version !== undefined || args.expected_current_version !== undefined) {
+        return textResult("新建交付不得提供 base_version 或 expected_current_version。", true);
+      }
+
+      const meta = await readMeta(api, context);
+      const scope = machineScopeOf(meta);
+      if (meta.kind === "channel_root") {
+        if (hasSourcePath) {
+          return textResult(
+            "主对话不直接从 VPS 拉取交付；请调用 task_start 创建后台任务，由后台工作台读取设备文件并发布。",
             true,
           );
         }
@@ -984,62 +1053,82 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
           );
         }
       }
-      const source =
-        args.source_machine_path?.trim() && args.content_text === undefined
-          ? taskMachine(
-              await host.machineNodes(),
-              meta.homeId,
-              args.source_machine_id,
-              "read_artifact_bytes",
-            )
-          : null;
-      const { artifact, isNew } = await host.publishArtifact({
-        ...(args.artifact_id?.trim() ? { artifactId: args.artifact_id.trim() } : {}),
-        title: args.title.trim(),
-        type,
-        ...(args.mime_type?.trim() ? { mimeType: args.mime_type.trim() } : {}),
-        ...(args.language !== undefined ? { language: args.language } : {}),
-        ...(args.summary?.trim() ? { summary: args.summary.trim() } : {}),
-        ...(args.content_text !== undefined ? { contentText: args.content_text } : {}),
-        ...(source && args.source_machine_path
-          ? { sourceMachineId: source.id, sourceMachinePath: args.source_machine_path.trim() }
-          : {}),
-        ...(args.change_note?.trim() ? { changeNote: args.change_note.trim() } : {}),
-        taskId: meta.kind === "task" ? meta.taskId : null,
-        runId: meta.runId || null,
-      });
+      try {
+        const source =
+          hasSourcePath && !hasContentText
+            ? taskMachine(
+                await host.machineNodes(),
+                scope,
+                args.source_machine_id,
+                "read_artifact_bytes",
+              )
+            : null;
+        const { revision, isNew } = await host.publishArtifact({
+          ...(artifactId ? { artifactId } : {}),
+          ...(args.base_version !== undefined ? { baseVersion: args.base_version } : {}),
+          ...(args.expected_current_version !== undefined
+            ? { expectedCurrentVersion: args.expected_current_version }
+            : {}),
+          title: args.title.trim(),
+          type,
+          ...(args.mime_type?.trim() ? { mimeType: args.mime_type.trim() } : {}),
+          ...(args.language !== undefined ? { language: args.language } : {}),
+          ...(args.summary?.trim() ? { summary: args.summary.trim() } : {}),
+          ...(args.content_text !== undefined ? { contentText: args.content_text } : {}),
+          ...(source && sourcePath
+            ? { sourceMachineId: source.id, sourceMachinePath: sourcePath }
+            : {}),
+          machineScope: scope,
+          ...(args.change_note?.trim() ? { changeNote: args.change_note.trim() } : {}),
+          taskId: meta.kind === "task" ? meta.taskId : null,
+          runId: meta.runId || null,
+        });
 
-      await mutateRunBuffer(api, context, (buf) => {
-        if (!buf.publishedArtifactIds.includes(artifact.id)) {
-          buf.publishedArtifactIds = [...buf.publishedArtifactIds, artifact.id];
+        await mutateRunBuffer(api, context, (buf) => {
+          buf.publishedArtifactRefs = dedupeArtifactRefs([
+            ...(buf.publishedArtifactRefs ?? []),
+            { artifact_id: revision.artifact_id, version: revision.version },
+          ]);
+          buf.parts = [
+            ...buf.parts,
+            copyJson({
+              type: "artifact",
+              artifact_id: revision.artifact_id,
+              title: revision.title,
+              artifact_type: revision.type,
+              version: revision.version,
+              summary: revision.summary,
+              mime_type: revision.mime_type,
+              size_bytes: revision.size_bytes,
+              task_id: revision.task_id,
+            }),
+          ];
+        });
+        return textResult(
+          `已${isNew ? "发布" : "更新"}交付「${revision.title}」（id=${revision.artifact_id}, v${revision.version}）。`,
+        );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const frozenHead = artifactId ? meta.observedArtifactHeads?.[artifactId] : undefined;
+        const code = (err as { code?: unknown } | null)?.code;
+        if (code === "VERSION_CONFLICT") {
+          const hint =
+            frozenHead !== undefined
+              ? `（本次运行冻结的预期头为 v${frozenHead}；禁止静默改基线或自动重试，请重新核对后再决定）`
+              : "（禁止静默改基线或自动重试）";
+          return textResult(`发布交付冲突：${message}${hint}`, true);
         }
-        buf.parts = [
-          ...buf.parts,
-          copyJson({
-            type: "artifact",
-            artifact_id: artifact.id,
-            title: artifact.title,
-            artifact_type: artifact.type,
-            version: artifact.current_version,
-            summary: artifact.summary,
-            mime_type: artifact.mime_type,
-            size_bytes: artifact.size_bytes,
-            task_id: artifact.task_id,
-          }),
-        ];
-      });
-      return textResult(
-        `已${isNew ? "发布" : "更新"}产出物「${artifact.title}」（id=${artifact.id}, v${artifact.current_version}）。`,
-      );
+        return textResult(`发布交付失败：${message}`, true);
+      }
     },
   });
 
   const listArtifactsTool = defineTool({
     name: "list_artifacts",
-    description: "列出已发布的产出物（Artifacts）。",
+    description: "列出已发布的交付（Artifacts）。",
     replay: "safe",
     parameters: obj({
-      type: opt(str({ description: "按类型过滤：document | code | data | file" })),
+      type: opt(str({ description: "按类型过滤：document | code | data | file | web" })),
       q: opt(str({ description: "按标题或摘要检索" })),
       limit: opt(int({ minimum: 1, maximum: 50 })),
     }),
@@ -1049,7 +1138,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
         ...(args.q ? { q: args.q } : {}),
         limit: args.limit ?? 15,
       });
-      if (items.length === 0) return textResult("当前没有匹配的产出物。");
+      if (items.length === 0) return textResult("当前没有匹配的交付。");
       return textResult(
         items
           .map(
@@ -1063,24 +1152,36 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
 
   const readArtifactTool = defineTool({
     name: "read_artifact",
-    description: "读取某个产出物的元信息与文本内容（支持指定版本号）。",
+    description: "读取某个交付的元信息与文本内容（支持指定版本号与预期 SHA-256 校验）。",
     replay: "safe",
     parameters: obj({
       artifact_id: str(),
       version: opt(int({ minimum: 1 })),
+      expected_sha256: opt(str({ description: "可选：预期 SHA-256 摘要，不匹配时报错" })),
     }),
     execute: async (args) => {
-      const detail = await host.readArtifact(args.artifact_id.trim(), args.version);
-      if (!detail) return textResult(`产出物不存在：${args.artifact_id}`, true);
-      const rev = detail.current_revision;
-      if (rev.content_text !== null) {
+      try {
+        const detail = await host.readArtifact(
+          args.artifact_id.trim(),
+          args.version,
+          args.expected_sha256?.trim() || undefined,
+        );
+        if (!detail) return textResult(`交付不存在：${args.artifact_id}`, true);
+        const rev = detail.current_revision;
+        if (rev.content_text !== null) {
+          return textResult(
+            `# ${rev.title} (v${rev.version})\n\n${truncate(rev.content_text, 14_000)}`,
+          );
+        }
         return textResult(
-          `# ${detail.artifact.title} (v${rev.version})\n\n${truncate(rev.content_text, 14_000)}`,
+          `交付「${rev.title}」(v${rev.version}) 为二进制文件 (${rev.mime_type}, ${rev.size_bytes} bytes)，下载路径：${rev.download_url}`,
+        );
+      } catch (err) {
+        return textResult(
+          `读取交付失败：${err instanceof Error ? err.message : String(err)}`,
+          true,
         );
       }
-      return textResult(
-        `产出物「${detail.artifact.title}」(v${rev.version}) 为二进制文件 (${rev.mime_type}, ${rev.size_bytes} bytes)，下载路径：${rev.download_url}`,
-      );
     },
   });
 
@@ -1126,7 +1227,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       try {
         const node = taskMachine(
           await host.machineNodes(),
-          (await readMeta(api, context)).homeId,
+          machineScopeOf(await readMeta(api, context)),
           args.node_id,
           "list",
         );
@@ -1167,7 +1268,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       try {
         const node = taskMachine(
           await host.machineNodes(),
-          (await readMeta(api, context)).homeId,
+          machineScopeOf(await readMeta(api, context)),
           args.node_id,
           "read",
         );
@@ -1206,7 +1307,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       try {
         const node = taskMachine(
           await host.machineNodes(),
-          (await readMeta(api, context)).homeId,
+          machineScopeOf(await readMeta(api, context)),
           args.node_id,
           "write",
         );
@@ -1249,7 +1350,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       try {
         const node = taskMachine(
           await host.machineNodes(),
-          (await readMeta(api, context)).homeId,
+          machineScopeOf(await readMeta(api, context)),
           args.node_id,
           "exec",
         );
@@ -1312,7 +1413,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       try {
         const { node, input, approval } = taskBrowser(
           await host.machineNodes(),
-          (await readMeta(api, context)).homeId,
+          machineScopeOf(await readMeta(api, context)),
           args,
         );
         label = `${node.name} (${node.id})\n`;
@@ -1432,7 +1533,15 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       prompt: str({ description: "完整且自包含的任务指令与必要背景" }),
       effort: opt(str({ description: "执行档位：low | medium | high（默认 medium）" })),
       expected_outputs: opt(arr(str({ description: "预期交付物说明" }))),
-      prior_artifact_ids: opt(arr(str({ description: "需参考的既有产出物 ID" }))),
+      prior_artifact_refs: opt(
+        arr(
+          obj({
+            artifact_id: str({ description: "既有交付 ID" }),
+            version: int({ minimum: 1, description: "精确版本号" }),
+          }),
+          { description: "需参考的既有交付精确版本引用" },
+        ),
+      ),
     }),
     execute: async (args, api, context) => {
       const title = args.title.trim();
@@ -1454,18 +1563,29 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
         : [];
       const { lineage } = resolveLineageFromInputs(meta, inputs, false);
       const originChannel = meta.targetChannel ?? lineage.source_channel;
+      const priorArtifactRefs = args.prior_artifact_refs
+        ? dedupeArtifactRefs(args.prior_artifact_refs)
+        : undefined;
 
-      const started = await host.startTask({
-        title,
-        prompt,
-        effort,
-        originChannel,
-        targetChannel: originChannel,
-        ...(args.expected_outputs ? { expectedOutputs: args.expected_outputs } : {}),
-        ...(args.prior_artifact_ids ? { priorArtifactIds: args.prior_artifact_ids } : {}),
-        turnId: lineage.turn_id,
-        originMessageId: lineage.origin_message_id,
-      });
+      let started;
+      try {
+        started = await host.startTask({
+          title,
+          prompt,
+          effort,
+          originChannel,
+          targetChannel: originChannel,
+          ...(args.expected_outputs ? { expectedOutputs: args.expected_outputs } : {}),
+          ...(priorArtifactRefs ? { priorArtifactRefs } : {}),
+          turnId: lineage.turn_id,
+          originMessageId: lineage.origin_message_id,
+        });
+      } catch (err) {
+        return textResult(
+          `创建任务失败：${err instanceof Error ? err.message : String(err)}`,
+          true,
+        );
+      }
 
       await mutateRunBuffer(api, context, (buf) => {
         buf.parts = [
@@ -1543,7 +1663,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       }
       if (artifacts.length > 0) {
         lines.push(
-          `- 关联产出物：${artifacts.map((a) => `${a.title}(${a.id}, v${a.current_version})`).join("、")}`,
+          `- 关联交付：${artifacts.map((a) => `${a.title}(${a.artifact_id}, v${a.version})`).join("、")}`,
         );
       }
       if (runs.length > 0) {
@@ -1576,7 +1696,15 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       task_id: str({ description: "目标任务 ID" }),
       message: str({ description: "纠偏、追加或续聊内容" }),
       strategy: opt(str({ description: "steer（默认，软纠偏）| enqueue（完成后追加）" })),
-      prior_artifact_ids: opt(arr(str({ description: "附带参考的产出物 ID" }))),
+      prior_artifact_refs: opt(
+        arr(
+          obj({
+            artifact_id: str({ description: "既有交付 ID" }),
+            version: int({ minimum: 1, description: "精确版本号" }),
+          }),
+          { description: "附带参考的交付精确版本引用" },
+        ),
+      ),
     }),
     execute: async (args, api, context) => {
       const taskId = args.task_id.trim();
@@ -1588,12 +1716,22 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       }
       const strategy: TaskUpdateStrategy = rawStrategy === "enqueue" ? "enqueue" : "steer";
       const meta = await readMeta(api, context);
-      const res = await host.updateTask(taskId, {
-        message,
-        strategy,
-        callerChannel: meta.targetChannel ?? meta.sourceChannel,
-        ...(args.prior_artifact_ids ? { priorArtifactIds: args.prior_artifact_ids } : {}),
-      });
+      let res;
+      try {
+        res = await host.updateTask(taskId, {
+          message,
+          strategy,
+          callerChannel: meta.targetChannel ?? meta.sourceChannel,
+          ...(args.prior_artifact_refs
+            ? { priorArtifactRefs: dedupeArtifactRefs(args.prior_artifact_refs) }
+            : {}),
+        });
+      } catch (err) {
+        return textResult(
+          `更新任务失败：${err instanceof Error ? err.message : String(err)}`,
+          true,
+        );
+      }
       if (!res.ok) return textResult(res.note, true);
       return textResult(
         `已向任务 ${taskId} 提交指令（方式=${res.mode}，当前状态=${res.status ?? "unknown"}）：${res.note}（注意：尚未执行完成，请勿提前宣称已完成）。`,
@@ -1902,10 +2040,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       const inputs = host.readRunInputs
         ? await host.readRunInputs(api.conversationId, live?.run?.first, undefined)
         : [];
-      const sourceMomentIds =
-        inputs.length > 0
-          ? [...new Set(inputs.flatMap((item) => item.source_moment_ids ?? []))]
-          : [...(meta.sourceMomentIds ?? [])];
+      const { sourceMomentIds, sourceArtifactRefs } = resolveLineageFromInputs(meta, inputs, false);
       await mutateRunBuffer(api, context, (buf) => {
         buf.parts = [
           ...buf.parts,
@@ -1913,37 +2048,11 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
             type: "text",
             text: markdown,
             ...(sourceMomentIds.length > 0 ? { source_moment_ids: sourceMomentIds } : {}),
+            ...(sourceArtifactRefs.length > 0 ? { source_artifact_refs: sourceArtifactRefs } : {}),
           }),
         ];
       });
       return textResult("已并入本次产出。");
-    },
-  });
-
-  const publishBriefingTool = defineTool({
-    name: "publish_briefing",
-    description: "在夜间 Dreaming 期间发布今日晨间简报。",
-    parameters: obj({
-      date: opt(str()),
-      highlights: arr(str()),
-      pending_reminders: opt(arr(obj({ title: str(), suggested_prompt: str() }))),
-    }),
-    execute: async (args, api, context) => {
-      const meta = await readMeta(api, context);
-      const fallbackDate = localDateKey(meta.timezone, api.now());
-      const sanitized = sanitizeBriefingPayload(
-        {
-          ...(args.date ? { date: args.date } : {}),
-          highlights: args.highlights,
-          pending_reminders: args.pending_reminders ?? [],
-        },
-        fallbackDate,
-      );
-      if (!sanitized) return textResult("简报内容为空。", true);
-      await mutateRunBuffer(api, context, (buf) => {
-        buf.briefing = copyJson(sanitized);
-      });
-      return textResult(`已暂存 ${sanitized.date} 的晨间简报。`);
     },
   });
 
@@ -2032,15 +2141,16 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
         { snapshot: input.read.snapshot.bind(input.read), conversationId: input.conversationId },
         context,
       );
-      const [{ memoryIndex }, activeTasks, recentCompletedTasks, caps, live] = await Promise.all([
-        host.getSystemMemory(meta.runId || meta.sessionId),
-        host.getActiveTasks(meta.targetChannel),
-        meta.kind === "channel_root"
-          ? host.getUnacknowledgedCompletedTasks(meta.targetChannel, 8)
-          : Promise.resolve([]),
-        host.getCapabilitiesSummary(),
-        input.read.snapshot(LiveDoc, input.conversationId, context),
-      ]);
+      const [{ memoryIndex, profileSummary }, activeTasks, recentCompletedTasks, caps, live] =
+        await Promise.all([
+          host.getSystemMemory(meta.runId || meta.sessionId),
+          host.getActiveTasks(meta.targetChannel),
+          meta.kind === "channel_root"
+            ? host.getUnacknowledgedCompletedTasks(meta.targetChannel, 8)
+            : Promise.resolve([]),
+          host.getCapabilitiesSummary(),
+          input.read.snapshot(LiveDoc, input.conversationId, context),
+        ]);
       const runInputs =
         host.readRunInputs && live?.run?.first !== undefined
           ? await host.readRunInputs(input.conversationId, live.run.first, undefined)
@@ -2048,6 +2158,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       const formattedTriggers = formatTriggerLines(runInputs);
       return buildContextPromptSection({
         memoryIndex,
+        ...(profileSummary ? { profileSummary } : {}),
         activeTasks,
         recentCompletedTasks,
         enabledSkills: caps.enabledSkills,
@@ -2119,13 +2230,14 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       const machineGate = async () => {
         const args = call.arguments as JsonObject;
         const meta = await readMeta(api, context);
+        const scope = machineScopeOf(meta);
         if (call.name === "machine_browser") {
-          return taskBrowser(await host.machineNodes(), meta.homeId, args).approval;
+          return taskBrowser(await host.machineNodes(), scope, args).approval;
         }
         const method = call.name === "machine_exec" ? "exec" : "write";
         const node = taskMachine(
           await host.machineNodes(),
-          meta.homeId,
+          scope,
           typeof args.node_id === "string" ? args.node_id : undefined,
           method,
         );
@@ -2299,6 +2411,9 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       let meta;
       try {
         meta = await readMeta(api, context);
+        if (host.checkModelReady) {
+          await host.checkModelReady();
+        }
         await host.guard.check(meta.kind === "channel_root");
       } catch (error) {
         return rejectPayload(error);
@@ -2306,10 +2421,12 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
       const maxOutputTokens = COST_BUDGETS[meta.profileCostTier].maxOutputTokens;
       let record = payload as Record<string, unknown>;
-      if (typeof meta.importPath === "string") {
+      if (meta.executionScope === "memory_import" || typeof meta.importPath === "string") {
         const live = await api.snapshot(LiveDoc, api.conversationId, context);
         const { inputs } = await readActiveRunInputs(api, live?.run?.first, undefined, context);
-        const importing = inputs.some((item) => item.trigger_source === "memory_import");
+        const importing =
+          meta.executionScope === "memory_import" ||
+          inputs.some((item) => item.trigger_source === "memory_import");
         if (importing && !Array.isArray(record.messages)) {
           return {
             payload: {
@@ -2364,6 +2481,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       const {
         lineage,
         sourceMomentIds,
+        sourceArtifactRefs,
         batchedCount: inputCount,
       } = resolveLineageFromInputs(meta, inputs, true);
       const batchedCount = Math.max(inputCount, inputs.length + callbacks.length);
@@ -2392,28 +2510,9 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       const durationMs = Math.max(0, now - startedAt);
       const traceId = `run_${Number(api.conversationId)}_${Number(run.first)}`;
       const runAnswerId = `${Number(api.conversationId)}:${Number(run.answer)}`;
+      const publishedArtifactRefs = dedupeArtifactRefs(activeBuf?.publishedArtifactRefs ?? []);
 
       if (meta.kind === "dreaming") {
-        const briefing = activeBuf?.briefing as BriefingPayload | null | undefined;
-        if (briefing) {
-          await host.saveBriefingFromDreaming(briefing, now);
-          await host.postOutboxMessage({
-            channel: `chat:${meta.targetChannel}`,
-            sourceChannel: meta.targetChannel,
-            parts: [copyJson({ type: "briefing", ...briefing }) as MessagePart],
-            notified: true,
-            isFinal: true,
-            lineage: {
-              turn_id: meta.turnId ?? newId("turn"),
-              trigger_type: "dreaming",
-              trigger_source: meta.triggerSource,
-              origin_message_id: null,
-              source_channel: meta.targetChannel,
-              is_final: true,
-            },
-            runAnswerId,
-          });
-        }
         await host.saveTaskConclusion(meta.runId, conclusion, now);
         await host.updateRunStatus(meta.runId, "done", now);
         await host.recordRunTrace({
@@ -2426,7 +2525,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
           stepsCount: assistantSteps,
           durationMs,
           tokensUsed,
-          outcome: briefing ? "sent" : "silent",
+          outcome: "silent",
           productionKind: conclusion.kind,
           now,
         });
@@ -2440,7 +2539,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
           title: meta.title,
           status: "done",
           conclusion,
-          publishedArtifactIds: activeBuf?.publishedArtifactIds ?? [],
+          publishedArtifactRefs,
           originChannel: meta.sourceChannel,
           targetChannel: meta.targetChannel,
           isScheduled: true,
@@ -2460,6 +2559,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
             type: "text",
             text: userFacing,
             ...(sourceMomentIds.length > 0 ? { source_moment_ids: sourceMomentIds } : {}),
+            ...(sourceArtifactRefs.length > 0 ? { source_artifact_refs: sourceArtifactRefs } : {}),
           }) as MessagePart,
         );
       }
@@ -2500,7 +2600,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
             title: meta.title,
             status: "waiting",
             conclusion,
-            publishedArtifactIds: activeBuf?.publishedArtifactIds ?? [],
+            publishedArtifactRefs,
             originChannel: meta.sourceChannel,
             targetChannel: meta.targetChannel,
             isScheduled: meta.isScheduled,
@@ -2517,7 +2617,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
             title: meta.title,
             status: "done",
             conclusion,
-            publishedArtifactIds: activeBuf?.publishedArtifactIds ?? [],
+            publishedArtifactRefs,
             originChannel: meta.sourceChannel,
             targetChannel: meta.targetChannel,
             isScheduled: meta.isScheduled,
@@ -2594,7 +2694,6 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       mcpListToolsTool,
       mcpCallToolDef,
       sendMessageTool,
-      publishBriefingTool,
       reportResultTool,
     ],
     sections: [coreSection, contextSection],
@@ -2627,7 +2726,6 @@ export const ALL_SHIGUANG_TOOL_NAMES = [
   "mcp_list_tools",
   "mcp_call",
   "send_message",
-  "publish_briefing",
   "report_result",
 ] as const;
 

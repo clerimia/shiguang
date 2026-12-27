@@ -26,7 +26,12 @@ export type ExecutionScope = "standard" | "memory_import";
 export interface TaskRunExecutionContext {
   note_path?: string;
   r2_key?: string;
+  import_image_key?: string | null;
+  folder?: string;
+  automatic?: boolean;
+  home_id?: string | null;
   source_artifact_refs?: ArtifactRef[];
+  observed_heads?: Record<string, number>;
   authorized_machine_ids?: string[];
 }
 
@@ -158,6 +163,19 @@ export const parseArtifactRefs = (raw: string | null | undefined): ArtifactRef[]
   return dedupeArtifactRefs(valid);
 };
 
+const parseObservedHeads = (raw: unknown): Record<string, number> | undefined => {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim();
+    if (!key) continue;
+    if (typeof v === "number" && Number.isSafeInteger(v) && v > 0) {
+      out[key] = v;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+};
+
 export const parseExecutionContext = (raw: string | null | undefined): TaskRunExecutionContext => {
   const parsed = parseJson<unknown>(raw ?? null, {});
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
@@ -169,10 +187,32 @@ export const parseExecutionContext = (raw: string | null | undefined): TaskRunEx
   if (typeof record.r2_key === "string" && record.r2_key.trim()) {
     ctx.r2_key = record.r2_key;
   }
+  if ("import_image_key" in record) {
+    if (record.import_image_key === null) {
+      ctx.import_image_key = null;
+    } else if (typeof record.import_image_key === "string" && record.import_image_key.trim()) {
+      ctx.import_image_key = record.import_image_key;
+    }
+  }
+  if (typeof record.folder === "string" && record.folder.trim()) {
+    ctx.folder = record.folder;
+  }
+  if (typeof record.automatic === "boolean") {
+    ctx.automatic = record.automatic;
+  }
+  if ("home_id" in record) {
+    if (record.home_id === null) {
+      ctx.home_id = null;
+    } else if (typeof record.home_id === "string" && record.home_id.trim()) {
+      ctx.home_id = record.home_id;
+    }
+  }
   if (Array.isArray(record.source_artifact_refs)) {
     const refs = parseArtifactRefs(JSON.stringify(record.source_artifact_refs));
     if (refs.length > 0) ctx.source_artifact_refs = refs;
   }
+  const heads = parseObservedHeads(record.observed_heads);
+  if (heads) ctx.observed_heads = heads;
   if (Array.isArray(record.authorized_machine_ids)) {
     const ids = parseStringList(JSON.stringify(record.authorized_machine_ids));
     if (ids.length > 0) ctx.authorized_machine_ids = ids;
@@ -191,9 +231,27 @@ const normalizeExecutionContext = (
   if (typeof ctx.r2_key === "string" && ctx.r2_key.trim()) {
     normalized.r2_key = ctx.r2_key.trim();
   }
+  if (ctx.import_image_key === null) {
+    normalized.import_image_key = null;
+  } else if (typeof ctx.import_image_key === "string" && ctx.import_image_key.trim()) {
+    normalized.import_image_key = ctx.import_image_key.trim();
+  }
+  if (typeof ctx.folder === "string" && ctx.folder.trim()) {
+    normalized.folder = ctx.folder.trim();
+  }
+  if (typeof ctx.automatic === "boolean") {
+    normalized.automatic = ctx.automatic;
+  }
+  if (ctx.home_id === null) {
+    normalized.home_id = null;
+  } else if (typeof ctx.home_id === "string" && ctx.home_id.trim()) {
+    normalized.home_id = ctx.home_id.trim();
+  }
   if (ctx.source_artifact_refs && ctx.source_artifact_refs.length > 0) {
     normalized.source_artifact_refs = dedupeArtifactRefs(ctx.source_artifact_refs);
   }
+  const heads = parseObservedHeads(ctx.observed_heads);
+  if (heads) normalized.observed_heads = heads;
   if (ctx.authorized_machine_ids && ctx.authorized_machine_ids.length > 0) {
     normalized.authorized_machine_ids = parseStringList(JSON.stringify(ctx.authorized_machine_ids));
   }

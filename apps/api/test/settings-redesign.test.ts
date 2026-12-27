@@ -124,8 +124,7 @@ describe("Settings redesign backend", () => {
       bot: {
         name: "拾光",
         avatar_url: null,
-        focus_areas: [],
-        quiet_mode: true,
+        avatar: null,
         briefing_time: "07:30",
         evening_briefing_time: "21:00",
         timezone: "Asia/Shanghai",

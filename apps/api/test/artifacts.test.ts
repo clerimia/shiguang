@@ -1,4 +1,5 @@
-import { DatabaseSync } from "node:sqlite";
+import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
+import { env, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   MAX_TEXT_ARTIFACT_BYTES,
@@ -18,13 +19,9 @@ import {
   safeDownloadMime,
 } from "../src/durable/repos/artifacts";
 import { initializeSchema } from "../src/durable/schema";
-import type { SqliteDatabase, SqliteExecutor, SqliteValue } from "../src/durable/sqlite";
+import type { SqliteDatabase } from "../src/durable/sqlite";
+import type { Env } from "../src/env";
 import { sha256Hex } from "../src/lib/secrets";
-
-vi.mock("../src/durable/user-hub", () => ({
-  getHub: () => ({}),
-}));
-
 import { parseStrictVersion } from "../src/http/routes/artifacts";
 
 const PNG_BYTES = new Uint8Array([
@@ -42,53 +39,15 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function createSqliteDb(): { db: SqliteDatabase; raw: DatabaseSync } {
-  const raw = new DatabaseSync(":memory:");
-  raw.exec("PRAGMA foreign_keys = ON;");
-  let inTx = false;
-
-  const execAdapter: SqliteExecutor = {
-    async exec(sql: string) {
-      raw.exec(sql);
-    },
-    async get<T>(sql: string, ...params: SqliteValue[]): Promise<T | undefined> {
-      return raw.prepare(sql).get(...params) as T | undefined;
-    },
-    async all<T>(sql: string, ...params: SqliteValue[]): Promise<T[]> {
-      return raw.prepare(sql).all(...params) as T[];
-    },
-    async run(sql: string, ...params: SqliteValue[]) {
-      raw.prepare(sql).run(...params);
-    },
-    async runCounted(sql: string, ...params: SqliteValue[]) {
-      const info = raw.prepare(sql).run(...params);
-      return Number(info.changes);
-    },
-  };
-
-  const db: SqliteDatabase = {
-    ...execAdapter,
-    async close() {
-      raw.close();
-    },
-    async transaction<T>(fn: (tx: SqliteExecutor) => Promise<T>): Promise<T> {
-      if (inTx) return fn(execAdapter);
-      inTx = true;
-      raw.exec("BEGIN IMMEDIATE;");
-      try {
-        const result = await fn(execAdapter);
-        raw.exec("COMMIT;");
-        return result;
-      } catch (err) {
-        raw.exec("ROLLBACK;");
-        throw err;
-      } finally {
-        inTx = false;
-      }
-    },
-  };
-
-  return { db, raw };
+async function withSqliteDb(fn: (db: SqliteDatabase) => Promise<void>): Promise<void> {
+  const bindings = env as unknown as Env;
+  const stub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
+  await runInDurableObject(stub, async (_instance, state) => {
+    const db = new DurableObjectSqliteDatabase(state.storage);
+    await db.exec("PRAGMA foreign_keys = ON;");
+    await initializeSchema(db);
+    await fn(db);
+  });
 }
 
 function createMemoryR2() {
@@ -126,16 +85,14 @@ function createMemoryR2() {
 }
 
 describe("RFC-0008 artifacts repository and publication", () => {
-  let db: SqliteDatabase;
   let media: ReturnType<typeof createMemoryR2>;
 
-  beforeEach(async () => {
-    ({ db } = createSqliteDb());
-    await initializeSchema(db);
+  beforeEach(() => {
     media = createMemoryR2();
   });
 
   const makeDeps = (
+    db: SqliteDatabase,
     overrides: Partial<Parameters<typeof publishArtifact>[0]> = {},
   ): Parameters<typeof publishArtifact>[0] => ({
     db,
@@ -156,447 +113,457 @@ describe("RFC-0008 artifacts repository and publication", () => {
     ...overrides,
   });
 
-  it("creates v1 web artifacts with text/html default, share_epoch 0, and null base_version", async () => {
-    const deps = makeDeps();
-    const res = await publishArtifact(deps, {
-      title: "交互图",
-      type: "web",
-      content_text: "<!doctype html><h1>Hi</h1>",
-      summary: "首版",
-      taskId: "task_1",
-      runId: "run_1",
-    });
+  it("creates v1 web artifacts with text/html default, share_epoch 0, and null base_version", () =>
+    withSqliteDb(async (db) => {
+      const deps = makeDeps(db);
+      const res = await publishArtifact(deps, {
+        title: "交互图",
+        type: "web",
+        content_text: "<!doctype html><h1>Hi</h1>",
+        summary: "首版",
+        taskId: "task_1",
+        runId: "run_1",
+      });
 
-    expect(res.isNew).toBe(true);
-    expect(res.artifact.type).toBe("web");
-    expect(res.artifact.mime_type).toBe("text/html");
-    expect(res.artifact.current_version).toBe(1);
-    expect(res.revision.base_version).toBeNull();
-    expect(res.revision.title).toBe("交互图");
-    expect(res.revision.type).toBe("web");
-    expect(res.revision.summary).toBe("首版");
+      expect(res.isNew).toBe(true);
+      expect(res.artifact.type).toBe("web");
+      expect(res.artifact.mime_type).toBe("text/html");
+      expect(res.artifact.current_version).toBe(1);
+      expect(res.revision.base_version).toBeNull();
+      expect(res.revision.title).toBe("交互图");
+      expect(res.revision.type).toBe("web");
+      expect(res.revision.summary).toBe("首版");
 
-    const row = await db.get<{ share_epoch: number }>(
-      `SELECT share_epoch FROM artifacts WHERE id = ?`,
-      res.artifact.id,
-    );
-    expect(Number(row?.share_epoch)).toBe(0);
-    expect(deps.broadcast).toHaveBeenCalledTimes(1);
-  });
+      const row = await db.get<{ share_epoch: number }>(
+        `SELECT share_epoch FROM artifacts WHERE id = ?`,
+        res.artifact.id,
+      );
+      expect(Number(row?.share_epoch)).toBe(0);
+      expect(deps.broadcast).toHaveBeenCalledTimes(1);
+    }));
 
-  it("preserves per-revision metadata and never inherits previous provenance", async () => {
-    const deps = makeDeps({ now: 100 });
-    const v1 = await publishArtifact(deps, {
-      title: "一版文档",
-      type: "document",
-      language: "markdown",
-      summary: "一版摘要",
-      source_machine_id: "mach_1",
-      source_machine_path: "/work/a.md",
-      taskId: "task_1",
-      runId: "run_1",
-    });
-
-    const v2 = await publishArtifact(makeDeps({ now: 200 }), {
-      artifact_id: v1.artifact.id,
-      base_version: 1,
-      expected_current_version: 1,
-      title: "二版网页",
-      type: "web",
-      content_text: "<h1>v2</h1>",
-      taskId: null,
-      runId: "run_2",
-    });
-
-    const v3 = await publishArtifact(makeDeps({ now: 300 }), {
-      artifact_id: v1.artifact.id,
-      base_version: 1,
-      expected_current_version: 2,
-      title: "三版基于一版",
-      type: "document",
-      content_text: "# v3",
-      taskId: "task_3",
-      runId: "run_3",
-    });
-
-    expect(v2.revision.version).toBe(2);
-    expect(v2.revision.base_version).toBe(1);
-    expect(v2.revision.task_id).toBeNull();
-    expect(v2.revision.run_id).toBe("run_2");
-    expect(v2.revision.source_machine_id).toBeNull();
-    expect(v2.revision.source_machine_path).toBeNull();
-    expect(v2.revision.language).toBeNull();
-    expect(v2.revision.summary).toBe("");
-
-    expect(v3.revision.version).toBe(3);
-    expect(v3.revision.base_version).toBe(1);
-
-    const readV1 = await getArtifactRevision(db, v1.artifact.id, 1);
-    expect(readV1?.revision).toMatchObject({
-      version: 1,
-      title: "一版文档",
-      type: "document",
-      language: "markdown",
-      summary: "一版摘要",
-      base_version: null,
-      task_id: "task_1",
-      run_id: "run_1",
-      source_machine_id: "mach_1",
-      source_machine_path: "/work/a.md",
-    });
-
-    // Task query reads artifact_revisions directly so task_1 still sees v1.
-    const t1Outputs = await listArtifactRevisionsForTask(db, "task_1");
-    expect(t1Outputs.map((r) => `${r.artifact_id}@v${r.version}`)).toEqual([
-      `${v1.artifact.id}@v1`,
-    ]);
-    expect(await listArtifactRefsForRun(db, "run_3")).toEqual([
-      { artifact_id: v1.artifact.id, version: 3 },
-    ]);
-  });
-
-  it("rejects stale expected_current_version with 409, missing IDs/baselines with 404, and bad XOR/version args with 400", async () => {
-    const deps = makeDeps();
-    const v1 = await publishArtifact(deps, {
-      title: "v1",
-      type: "document",
-      content_text: "one",
-    });
-    await publishArtifact(deps, {
-      artifact_id: v1.artifact.id,
-      base_version: 1,
-      expected_current_version: 1,
-      title: "v2",
-      type: "document",
-      content_text: "two",
-    });
-
-    // Concurrent revisions observing head=2 from base=1: only one succeeds.
-    const attempts = await Promise.allSettled([
-      publishArtifact(deps, {
-        artifact_id: v1.artifact.id,
-        base_version: 1,
-        expected_current_version: 2,
-        title: "race-a",
+  it("preserves per-revision metadata and never inherits previous provenance", () =>
+    withSqliteDb(async (db) => {
+      const deps = makeDeps(db, { now: 100 });
+      const v1 = await publishArtifact(deps, {
+        title: "一版文档",
         type: "document",
-        content_text: "a",
-      }),
-      publishArtifact(deps, {
-        artifact_id: v1.artifact.id,
-        base_version: 1,
-        expected_current_version: 2,
-        title: "race-b",
-        type: "document",
-        content_text: "b",
-      }),
-    ]);
-    expect(attempts.filter((r) => r.status === "fulfilled")).toHaveLength(1);
-    const rejected = attempts.find((r) => r.status === "rejected") as PromiseRejectedResult;
-    expect(rejected.reason).toMatchObject({ status: 409, code: "VERSION_CONFLICT" });
-    expect(String(rejected.reason.message)).toContain("v3");
+        language: "markdown",
+        summary: "一版摘要",
+        source_machine_id: "mach_1",
+        source_machine_path: "/work/a.md",
+        taskId: "task_1",
+        runId: "run_1",
+      });
 
-    await expect(
-      publishArtifact(deps, {
-        artifact_id: "art_missing",
+      const v2 = await publishArtifact(makeDeps(db, { now: 200 }), {
+        artifact_id: v1.artifact.id,
         base_version: 1,
         expected_current_version: 1,
-        title: "nope",
-        type: "document",
-        content_text: "x",
-      }),
-    ).rejects.toMatchObject({ status: 404, code: "NOT_FOUND" });
+        title: "二版网页",
+        type: "web",
+        content_text: "<h1>v2</h1>",
+        taskId: null,
+        runId: "run_2",
+      });
 
-    await expect(
-      publishArtifact(deps, {
-        artifact_id: v1.artifact.id,
-        base_version: 99,
-        expected_current_version: 3,
-        title: "bad-base",
-        type: "document",
-        content_text: "x",
-      }),
-    ).rejects.toMatchObject({ status: 404, code: "BASE_VERSION_NOT_FOUND" });
-
-    await deleteArtifact(db, v1.artifact.id, 999);
-    await expect(
-      publishArtifact(deps, {
+      const v3 = await publishArtifact(makeDeps(db, { now: 300 }), {
         artifact_id: v1.artifact.id,
         base_version: 1,
-        expected_current_version: 3,
-        title: "after-delete",
+        expected_current_version: 2,
+        title: "三版基于一版",
         type: "document",
-        content_text: "x",
-      }),
-    ).rejects.toMatchObject({ status: 404, code: "NOT_FOUND" });
+        content_text: "# v3",
+        taskId: "task_3",
+        runId: "run_3",
+      });
 
-    // Strict XOR
-    await expect(
-      publishArtifact(deps, {
-        title: "both",
+      expect(v2.revision.version).toBe(2);
+      expect(v2.revision.base_version).toBe(1);
+      expect(v2.revision.task_id).toBeNull();
+      expect(v2.revision.run_id).toBe("run_2");
+      expect(v2.revision.source_machine_id).toBeNull();
+      expect(v2.revision.source_machine_path).toBeNull();
+      expect(v2.revision.language).toBeNull();
+      expect(v2.revision.summary).toBe("");
+
+      expect(v3.revision.version).toBe(3);
+      expect(v3.revision.base_version).toBe(1);
+
+      const readV1 = await getArtifactRevision(db, v1.artifact.id, 1);
+      expect(readV1?.revision).toMatchObject({
+        version: 1,
+        title: "一版文档",
         type: "document",
-        content_text: "x",
-        source_machine_path: "/x.md",
-      }),
-    ).rejects.toMatchObject({ status: 400 });
+        language: "markdown",
+        summary: "一版摘要",
+        base_version: null,
+        task_id: "task_1",
+        run_id: "run_1",
+        source_machine_id: "mach_1",
+        source_machine_path: "/work/a.md",
+      });
 
-    await expect(
-      publishArtifact(deps, {
-        title: "neither",
+      // Task query reads artifact_revisions directly so task_1 still sees v1.
+      const t1Outputs = await listArtifactRevisionsForTask(db, "task_1");
+      expect(t1Outputs.map((r) => `${r.artifact_id}@v${r.version}`)).toEqual([
+        `${v1.artifact.id}@v1`,
+      ]);
+      expect(await listArtifactRefsForRun(db, "run_3")).toEqual([
+        { artifact_id: v1.artifact.id, version: 3 },
+      ]);
+    }));
+
+  it("rejects stale expected_current_version with 409, missing IDs/baselines with 404, and bad XOR/version args with 400", () =>
+    withSqliteDb(async (db) => {
+      const deps = makeDeps(db);
+      const v1 = await publishArtifact(deps, {
+        title: "v1",
         type: "document",
-      }),
-    ).rejects.toMatchObject({ status: 400 });
-
-    // Creation must not include base_version / expected_current_version
-    await expect(
-      publishArtifactRecord(
-        db,
-        {
-          baseVersion: 1,
-          title: "bad-create",
-          type: "document",
-          contentText: "x",
-          sizeBytes: 1,
-        },
-        1,
-      ),
-    ).rejects.toMatchObject({ status: 400 });
-  });
-
-  it("enforces 1 MiB UTF-8 byte limit for text/web without truncation", async () => {
-    // 400,000 Chinese characters = 1,200,000 UTF-8 bytes (> 1 MiB, even though JS length < 1M).
-    const oversize = "中".repeat(400_000);
-    expect(new TextEncoder().encode(oversize).byteLength).toBeGreaterThan(MAX_TEXT_ARTIFACT_BYTES);
-    await expect(
-      publishArtifact(makeDeps(), {
-        title: "太大",
-        type: "web",
-        content_text: oversize,
-      }),
-    ).rejects.toMatchObject({ status: 400, code: "ARTIFACT_TOO_LARGE" });
-  });
-
-  it("validates magic bytes for file images and classifies categories before pagination", async () => {
-    const readMachine = vi.fn(async ({ path }: { path: string }) => {
-      const map: Record<string, { bytes: Uint8Array; mime: string }> = {
-        "real.png": { bytes: PNG_BYTES, mime: "application/octet-stream" },
-        "real.jpg": { bytes: JPEG_BYTES, mime: "image/jpeg" },
-        "real.gif": { bytes: GIF_BYTES, mime: "image/gif" },
-        "real.webp": { bytes: WEBP_BYTES, mime: "image/webp" },
-        "fake-svg.png": {
-          bytes: new TextEncoder().encode("<svg onload=alert(1)></svg>"),
-          mime: "image/png",
-        },
-        "fake-html.png": {
-          bytes: new TextEncoder().encode("<!doctype html><script>alert(1)</script>"),
-          mime: "text/html",
-        },
-      };
-      const entry = map[path]!;
-      return {
-        path,
-        filename: path,
-        mimeType: entry.mime,
-        sizeBytes: entry.bytes.byteLength,
-        contentBase64: toBase64(entry.bytes),
-        sha256: await sha256Hex(entry.bytes),
-      };
-    });
-
-    const png = await publishArtifact(makeDeps({ readMachine, now: 100 }), {
-      title: "png",
-      type: "file",
-      source_machine_path: "real.png",
-    });
-    const jpg = await publishArtifact(makeDeps({ readMachine, now: 200 }), {
-      title: "jpg",
-      type: "file",
-      source_machine_path: "real.jpg",
-    });
-    const gif = await publishArtifact(makeDeps({ readMachine, now: 300 }), {
-      title: "gif",
-      type: "file",
-      source_machine_path: "real.gif",
-    });
-    const webp = await publishArtifact(makeDeps({ readMachine, now: 400 }), {
-      title: "webp",
-      type: "file",
-      source_machine_path: "real.webp",
-    });
-    const forgedSvg = await publishArtifact(makeDeps({ readMachine, now: 500 }), {
-      title: "forged-svg",
-      type: "file",
-      mime_type: "image/png",
-      source_machine_path: "fake-svg.png",
-    });
-    const forgedHtml = await publishArtifact(makeDeps({ readMachine, now: 600 }), {
-      title: "forged-html",
-      type: "file",
-      mime_type: "text/html",
-      source_machine_path: "fake-html.png",
-    });
-    const forgedInline = await publishArtifact(makeDeps({ readMachine, now: 700 }), {
-      title: "forged-inline",
-      type: "file",
-      mime_type: "image/png",
-      content_text: "<svg></svg>",
-    });
-    await publishArtifact(makeDeps({ readMachine, now: 800 }), {
-      title: "doc",
-      type: "document",
-      content_text: "# hi",
-    });
-    await publishArtifact(makeDeps({ readMachine, now: 900 }), {
-      title: "code",
-      type: "code",
-      content_text: "const x = 1;",
-    });
-    await publishArtifact(makeDeps({ readMachine, now: 1000 }), {
-      title: "data",
-      type: "data",
-      content_text: "{}",
-    });
-    await publishArtifact(makeDeps({ readMachine, now: 1100 }), {
-      title: "page",
-      type: "web",
-      content_text: "<p>ok</p>",
-    });
-
-    expect(png.artifact.mime_type).toBe("image/png");
-    expect(jpg.artifact.mime_type).toBe("image/jpeg");
-    expect(gif.artifact.mime_type).toBe("image/gif");
-    expect(webp.artifact.mime_type).toBe("image/webp");
-    expect(forgedSvg.artifact.mime_type).toBe("application/octet-stream");
-    expect(forgedHtml.artifact.mime_type).toBe("application/octet-stream");
-    expect(forgedHtml.artifact.type).toBe("file");
-    expect(forgedInline.artifact.mime_type).toBe("application/octet-stream");
-    expect(sanitizeFileArtifactMime("image/svg+xml", new TextEncoder().encode("<svg/>"))).toBe(
-      "application/octet-stream",
-    );
-
-    const images = await listArtifacts(db, { category: "image", limit: 2 });
-    expect(images.items.map((a) => a.title)).toEqual(["webp", "gif"]);
-    expect(images.next_cursor).not.toBeNull();
-    const imagesPage2 = await listArtifacts(db, {
-      category: "image",
-      limit: 2,
-      cursor: images.next_cursor!,
-    });
-    expect(imagesPage2.items.map((a) => a.title)).toEqual(["jpg", "png"]);
-    expect(imagesPage2.next_cursor).toBeNull();
-
-    const files = await listArtifacts(db, { category: "file", limit: 20 });
-    expect(files.items.map((a) => a.title).sort()).toEqual([
-      "code",
-      "forged-html",
-      "forged-inline",
-      "forged-svg",
-    ]);
-
-    expect((await listArtifacts(db, { category: "web" })).items.map((a) => a.title)).toEqual([
-      "page",
-    ]);
-    expect((await listArtifacts(db, { category: "document" })).items.map((a) => a.title)).toEqual([
-      "doc",
-    ]);
-    expect((await listArtifacts(db, { category: "data" })).items.map((a) => a.title)).toEqual([
-      "data",
-    ]);
-
-    await expect(listArtifacts(db, { type: "web", category: "web" })).rejects.toMatchObject({
-      status: 400,
-    });
-  });
-
-  it("checks expectedSha256 on getArtifactRevision and readArtifact", async () => {
-    const res = await publishArtifact(makeDeps(), {
-      title: "sha",
-      type: "document",
-      content_text: "hello",
-    });
-    const ok = await getArtifactRevision(db, res.artifact.id, 1, res.revision.sha256);
-    expect(ok?.revision.sha256).toBe(res.revision.sha256);
-
-    await expect(getArtifactRevision(db, res.artifact.id, 1, "0".repeat(64))).rejects.toMatchObject(
-      { status: 409, code: "SHA256_MISMATCH" },
-    );
-    await expect(
-      readArtifact(db, res.artifact.id, undefined, "f".repeat(64)),
-    ).rejects.toMatchObject({ status: 409, code: "SHA256_MISMATCH" });
-  });
-
-  it("cleans up unreferenced R2 object on SQLite failure and keeps it when broadcast fails", async () => {
-    const deps = makeDeps();
-    const first = await publishArtifact(deps, {
-      title: "v1",
-      type: "file",
-      source_machine_path: "a.bin",
-    });
-    const before = await getArtifactDetail(db, first.artifact.id);
-    await db.exec("CREATE UNIQUE INDEX one_rev_only ON artifact_revisions(artifact_id)");
-    await expect(
-      publishArtifact(deps, {
-        artifact_id: first.artifact.id,
+        content_text: "one",
+      });
+      await publishArtifact(deps, {
+        artifact_id: v1.artifact.id,
         base_version: 1,
         expected_current_version: 1,
         title: "v2",
+        type: "document",
+        content_text: "two",
+      });
+
+      // Concurrent revisions observing head=2 from base=1: only one succeeds.
+      const attempts = await Promise.allSettled([
+        publishArtifact(deps, {
+          artifact_id: v1.artifact.id,
+          base_version: 1,
+          expected_current_version: 2,
+          title: "race-a",
+          type: "document",
+          content_text: "a",
+        }),
+        publishArtifact(deps, {
+          artifact_id: v1.artifact.id,
+          base_version: 1,
+          expected_current_version: 2,
+          title: "race-b",
+          type: "document",
+          content_text: "b",
+        }),
+      ]);
+      expect(attempts.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      const rejected = attempts.find((r) => r.status === "rejected") as PromiseRejectedResult;
+      expect(rejected.reason).toMatchObject({ status: 409, code: "VERSION_CONFLICT" });
+      expect(String(rejected.reason.message)).toContain("v3");
+
+      await expect(
+        publishArtifact(deps, {
+          artifact_id: "art_missing",
+          base_version: 1,
+          expected_current_version: 1,
+          title: "nope",
+          type: "document",
+          content_text: "x",
+        }),
+      ).rejects.toMatchObject({ status: 404, code: "NOT_FOUND" });
+
+      await expect(
+        publishArtifact(deps, {
+          artifact_id: v1.artifact.id,
+          base_version: 99,
+          expected_current_version: 3,
+          title: "bad-base",
+          type: "document",
+          content_text: "x",
+        }),
+      ).rejects.toMatchObject({ status: 404, code: "BASE_VERSION_NOT_FOUND" });
+
+      await deleteArtifact(db, v1.artifact.id, 999);
+      await expect(
+        publishArtifact(deps, {
+          artifact_id: v1.artifact.id,
+          base_version: 1,
+          expected_current_version: 3,
+          title: "after-delete",
+          type: "document",
+          content_text: "x",
+        }),
+      ).rejects.toMatchObject({ status: 404, code: "NOT_FOUND" });
+
+      // Strict XOR
+      await expect(
+        publishArtifact(deps, {
+          title: "both",
+          type: "document",
+          content_text: "x",
+          source_machine_path: "/x.md",
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+
+      await expect(
+        publishArtifact(deps, {
+          title: "neither",
+          type: "document",
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+
+      // Creation must not include base_version / expected_current_version
+      await expect(
+        publishArtifactRecord(
+          db,
+          {
+            baseVersion: 1,
+            title: "bad-create",
+            type: "document",
+            contentText: "x",
+            sizeBytes: 1,
+          },
+          1,
+        ),
+      ).rejects.toMatchObject({ status: 400 });
+    }));
+
+  it("enforces 1 MiB UTF-8 byte limit for text/web without truncation", () =>
+    withSqliteDb(async (db) => {
+      // 400,000 Chinese characters = 1,200,000 UTF-8 bytes (> 1 MiB, even though JS length < 1M).
+      const oversize = "中".repeat(400_000);
+      expect(new TextEncoder().encode(oversize).byteLength).toBeGreaterThan(
+        MAX_TEXT_ARTIFACT_BYTES,
+      );
+      await expect(
+        publishArtifact(makeDeps(db), {
+          title: "太大",
+          type: "web",
+          content_text: oversize,
+        }),
+      ).rejects.toMatchObject({ status: 400, code: "ARTIFACT_TOO_LARGE" });
+    }));
+
+  it("validates magic bytes for file images and classifies categories before pagination", () =>
+    withSqliteDb(async (db) => {
+      const readMachine = vi.fn(async ({ path }: { path: string }) => {
+        const map: Record<string, { bytes: Uint8Array; mime: string }> = {
+          "real.png": { bytes: PNG_BYTES, mime: "application/octet-stream" },
+          "real.jpg": { bytes: JPEG_BYTES, mime: "image/jpeg" },
+          "real.gif": { bytes: GIF_BYTES, mime: "image/gif" },
+          "real.webp": { bytes: WEBP_BYTES, mime: "image/webp" },
+          "fake-svg.png": {
+            bytes: new TextEncoder().encode("<svg onload=alert(1)></svg>"),
+            mime: "image/png",
+          },
+          "fake-html.png": {
+            bytes: new TextEncoder().encode("<!doctype html><script>alert(1)</script>"),
+            mime: "text/html",
+          },
+        };
+        const entry = map[path]!;
+        return {
+          path,
+          filename: path,
+          mimeType: entry.mime,
+          sizeBytes: entry.bytes.byteLength,
+          contentBase64: toBase64(entry.bytes),
+          sha256: await sha256Hex(entry.bytes),
+        };
+      });
+
+      const png = await publishArtifact(makeDeps(db, { readMachine, now: 100 }), {
+        title: "png",
         type: "file",
-        source_machine_path: "b.bin",
-      }),
-    ).rejects.toThrow();
-    expect(await getArtifactDetail(db, first.artifact.id)).toEqual(before);
-    expect([...media.store.keys()]).toEqual([first.revision.r2_key]);
+        source_machine_path: "real.png",
+      });
+      const jpg = await publishArtifact(makeDeps(db, { readMachine, now: 200 }), {
+        title: "jpg",
+        type: "file",
+        source_machine_path: "real.jpg",
+      });
+      const gif = await publishArtifact(makeDeps(db, { readMachine, now: 300 }), {
+        title: "gif",
+        type: "file",
+        source_machine_path: "real.gif",
+      });
+      const webp = await publishArtifact(makeDeps(db, { readMachine, now: 400 }), {
+        title: "webp",
+        type: "file",
+        source_machine_path: "real.webp",
+      });
+      const forgedSvg = await publishArtifact(makeDeps(db, { readMachine, now: 500 }), {
+        title: "forged-svg",
+        type: "file",
+        mime_type: "image/png",
+        source_machine_path: "fake-svg.png",
+      });
+      const forgedHtml = await publishArtifact(makeDeps(db, { readMachine, now: 600 }), {
+        title: "forged-html",
+        type: "file",
+        mime_type: "text/html",
+        source_machine_path: "fake-html.png",
+      });
+      const forgedInline = await publishArtifact(makeDeps(db, { readMachine, now: 700 }), {
+        title: "forged-inline",
+        type: "file",
+        mime_type: "image/png",
+        content_text: "<svg></svg>",
+      });
+      await publishArtifact(makeDeps(db, { readMachine, now: 800 }), {
+        title: "doc",
+        type: "document",
+        content_text: "# hi",
+      });
+      await publishArtifact(makeDeps(db, { readMachine, now: 900 }), {
+        title: "code",
+        type: "code",
+        content_text: "const x = 1;",
+      });
+      await publishArtifact(makeDeps(db, { readMachine, now: 1000 }), {
+        title: "data",
+        type: "data",
+        content_text: "{}",
+      });
+      await publishArtifact(makeDeps(db, { readMachine, now: 1100 }), {
+        title: "page",
+        type: "web",
+        content_text: "<p>ok</p>",
+      });
+
+      expect(png.artifact.mime_type).toBe("image/png");
+      expect(jpg.artifact.mime_type).toBe("image/jpeg");
+      expect(gif.artifact.mime_type).toBe("image/gif");
+      expect(webp.artifact.mime_type).toBe("image/webp");
+      expect(forgedSvg.artifact.mime_type).toBe("application/octet-stream");
+      expect(forgedHtml.artifact.mime_type).toBe("application/octet-stream");
+      expect(forgedHtml.artifact.type).toBe("file");
+      expect(forgedInline.artifact.mime_type).toBe("application/octet-stream");
+      expect(sanitizeFileArtifactMime("image/svg+xml", new TextEncoder().encode("<svg/>"))).toBe(
+        "application/octet-stream",
+      );
+
+      const images = await listArtifacts(db, { category: "image", limit: 2 });
+      expect(images.items.map((a) => a.title)).toEqual(["webp", "gif"]);
+      expect(images.next_cursor).not.toBeNull();
+      const imagesPage2 = await listArtifacts(db, {
+        category: "image",
+        limit: 2,
+        cursor: images.next_cursor!,
+      });
+      expect(imagesPage2.items.map((a) => a.title)).toEqual(["jpg", "png"]);
+      expect(imagesPage2.next_cursor).toBeNull();
+
+      const files = await listArtifacts(db, { category: "file", limit: 20 });
+      expect(files.items.map((a) => a.title).sort()).toEqual([
+        "code",
+        "forged-html",
+        "forged-inline",
+        "forged-svg",
+      ]);
+
+      expect((await listArtifacts(db, { category: "web" })).items.map((a) => a.title)).toEqual([
+        "page",
+      ]);
+      expect((await listArtifacts(db, { category: "document" })).items.map((a) => a.title)).toEqual(
+        ["doc"],
+      );
+      expect((await listArtifacts(db, { category: "data" })).items.map((a) => a.title)).toEqual([
+        "data",
+      ]);
+
+      await expect(listArtifacts(db, { type: "web", category: "web" })).rejects.toMatchObject({
+        status: 400,
+      });
+    }));
+
+  it("checks expectedSha256 on getArtifactRevision and readArtifact", () =>
+    withSqliteDb(async (db) => {
+      const res = await publishArtifact(makeDeps(db), {
+        title: "sha",
+        type: "document",
+        content_text: "hello",
+      });
+      const ok = await getArtifactRevision(db, res.artifact.id, 1, res.revision.sha256);
+      expect(ok?.revision.sha256).toBe(res.revision.sha256);
+
+      await expect(
+        getArtifactRevision(db, res.artifact.id, 1, "0".repeat(64)),
+      ).rejects.toMatchObject({ status: 409, code: "SHA256_MISMATCH" });
+      await expect(
+        readArtifact(db, res.artifact.id, undefined, "f".repeat(64)),
+      ).rejects.toMatchObject({ status: 409, code: "SHA256_MISMATCH" });
+    }));
+
+  it("cleans up unreferenced R2 object on SQLite failure and keeps it when broadcast fails", async () => {
+    await withSqliteDb(async (db) => {
+      const deps = makeDeps(db);
+      const first = await publishArtifact(deps, {
+        title: "v1",
+        type: "file",
+        source_machine_path: "a.bin",
+      });
+      const before = await getArtifactDetail(db, first.artifact.id);
+      await db.exec("CREATE UNIQUE INDEX one_rev_only ON artifact_revisions(artifact_id)");
+      await expect(
+        publishArtifact(deps, {
+          artifact_id: first.artifact.id,
+          base_version: 1,
+          expected_current_version: 1,
+          title: "v2",
+          type: "file",
+          source_machine_path: "b.bin",
+        }),
+      ).rejects.toThrow();
+      expect(await getArtifactDetail(db, first.artifact.id)).toEqual(before);
+      expect([...media.store.keys()]).toEqual([first.revision.r2_key]);
+    });
 
     // Broadcast failure must not roll back or reject a committed publication.
-    const db2 = createSqliteDb();
-    await initializeSchema(db2.db);
-    const committed = await publishArtifact(
-      makeDeps({
-        db: db2.db,
-        broadcast: vi.fn(async () => {
-          throw new Error("ws down");
+    await withSqliteDb(async (db2) => {
+      const committed = await publishArtifact(
+        makeDeps(db2, {
+          broadcast: vi.fn(async () => {
+            throw new Error("ws down");
+          }),
         }),
-      }),
-      { title: "ok", type: "document", content_text: "saved" },
-    );
-    expect(await getArtifactDetail(db2.db, committed.artifact.id)).not.toBeNull();
+        { title: "ok", type: "document", content_text: "saved" },
+      );
+      expect(await getArtifactDetail(db2, committed.artifact.id)).not.toBeNull();
+    });
   });
 
-  it("reclaims deleted artifact objects after 10 minutes and retains revisions on R2 error", async () => {
-    const t0 = 1_000_000;
-    const a = await publishArtifact(makeDeps({ now: t0 }), {
-      title: "del-me",
-      type: "file",
-      source_machine_path: "a.bin",
-    });
-    const key = a.revision.r2_key!;
-    expect(media.store.has(key)).toBe(true);
+  it("reclaims deleted artifact objects after 10 minutes and retains revisions on R2 error", () =>
+    withSqliteDb(async (db) => {
+      const t0 = 1_000_000;
+      const a = await publishArtifact(makeDeps(db, { now: t0 }), {
+        title: "del-me",
+        type: "file",
+        source_machine_path: "a.bin",
+      });
+      const key = a.revision.r2_key!;
+      expect(media.store.has(key)).toBe(true);
 
-    await deleteArtifact(db, a.artifact.id, t0);
-    // Too recent (< 10 min)
-    const early = await gcDeletedArtifacts(db, media, t0 + 9 * 60_000);
-    expect(early.deletedArtifacts).toBe(0);
-    expect(media.store.has(key)).toBe(true);
+      await deleteArtifact(db, a.artifact.id, t0);
+      // Too recent (< 10 min)
+      const early = await gcDeletedArtifacts(db, media, t0 + 9 * 60_000);
+      expect(early.deletedArtifacts).toBe(0);
+      expect(media.store.has(key)).toBe(true);
 
-    // Simulate R2 failure -> revisions kept for retry
-    media.delete.mockRejectedValueOnce(new Error("r2 transient"));
-    const failedRun = await gcDeletedArtifacts(db, media, t0 + 11 * 60_000);
-    expect(failedRun.failedArtifacts).toBe(1);
-    const stillThere = await db.get<{ count: number }>(
-      `SELECT COUNT(*) AS count FROM artifact_revisions WHERE artifact_id = ?`,
-      a.artifact.id,
-    );
-    expect(Number(stillThere?.count)).toBe(1);
+      // Simulate R2 failure -> revisions kept for retry
+      media.delete.mockRejectedValueOnce(new Error("r2 transient"));
+      const failedRun = await gcDeletedArtifacts(db, media, t0 + 11 * 60_000);
+      expect(failedRun.failedArtifacts).toBe(1);
+      const stillThere = await db.get<{ count: number }>(
+        `SELECT COUNT(*) AS count FROM artifact_revisions WHERE artifact_id = ?`,
+        a.artifact.id,
+      );
+      expect(Number(stillThere?.count)).toBe(1);
 
-    // Retry succeeds and deletes object + revision row
-    const okRun = await gcDeletedArtifacts(db, media, t0 + 12 * 60_000);
-    expect(okRun).toEqual({
-      deletedArtifacts: 1,
-      deletedObjects: 1,
-      deletedRevisions: 1,
-      failedArtifacts: 0,
-    });
-    expect(media.store.has(key)).toBe(false);
-  });
+      // Retry succeeds and deletes object + revision row
+      const okRun = await gcDeletedArtifacts(db, media, t0 + 12 * 60_000);
+      expect(okRun).toEqual({
+        deletedArtifacts: 1,
+        deletedObjects: 1,
+        deletedRevisions: 1,
+        failedArtifacts: 0,
+      });
+      expect(media.store.has(key)).toBe(false);
+    }));
 
   it("forces safeDownloadMime to octet-stream for active content and parses versions strictly", () => {
     expect(safeDownloadMime("text/html", false)).toBe("application/octet-stream");

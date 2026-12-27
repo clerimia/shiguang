@@ -62,6 +62,7 @@ it.each(["trust", "disconnect"])(
     const task = await request("/api/tasks", {
       kind: "one_off",
       title: "检查权限",
+      authorized_machine_ids: [node_id],
       prompt: `[mock]${JSON.stringify(directive)}`,
     });
     expect(task.status).toBe(201);
@@ -178,6 +179,7 @@ async function approvalMachine(method: "exec" | "write") {
   const task = await request("/api/tasks", {
     kind: "one_off",
     title: "审批测试",
+    authorized_machine_ids: [node_id],
     prompt: `[mock]${JSON.stringify(directive)}`,
   });
   expect(task.status).toBe(201);

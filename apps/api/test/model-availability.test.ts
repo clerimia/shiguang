@@ -1,5 +1,6 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { DatabaseSync } from "node:sqlite";
+import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
+import { env as testEnv, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import {
   DailyGenerationError,
@@ -36,7 +37,7 @@ import {
   updateTaskRow,
 } from "../src/durable/repos/tasks";
 import { createTriggerRow, getTriggerRow } from "../src/durable/repos/triggers";
-import type { SqliteDatabase, SqliteExecutor, SqliteValue } from "../src/durable/sqlite";
+import type { SqliteDatabase } from "../src/durable/sqlite";
 import { TaskScheduler, type ModelGate } from "../src/durable/task-scheduler";
 import type { Env } from "../src/env";
 import { testModelConfig } from "../src/services/connection-test";
@@ -49,67 +50,16 @@ import {
 const NOW = Date.parse("2026-12-27T04:00:00.000Z");
 const TEST_SECRET = "test-session-secret-please-change-0123456789";
 
-function createNodeSqliteDb(): { db: SqliteDatabase; raw: DatabaseSync } {
-  const raw = new DatabaseSync(":memory:");
-  raw.exec("PRAGMA foreign_keys = ON;");
-
-  const exec: SqliteExecutor = {
-    async exec(sql: string) {
-      raw.exec(sql);
-    },
-    async run(sql: string, ...params: SqliteValue[]) {
-      raw.prepare(sql).run(...params);
-    },
-    async runCounted(sql: string, ...params: SqliteValue[]) {
-      const info = raw.prepare(sql).run(...params);
-      return Number(info.changes);
-    },
-    async get<T>(sql: string, ...params: SqliteValue[]) {
-      return (raw.prepare(sql).get(...params) as T | undefined) ?? undefined;
-    },
-    async all<T>(sql: string, ...params: SqliteValue[]) {
-      return raw.prepare(sql).all(...params) as T[];
-    },
-  };
-
-  let txChain: Promise<unknown> = Promise.resolve();
-  let savepointSeq = 0;
-
-  const db: SqliteDatabase = {
-    ...exec,
-    async close() {
-      raw.close();
-    },
-    async transaction<T>(fn: (tx: SqliteExecutor) => Promise<T>): Promise<T> {
-      const runTx = async () => {
-        const sp = `sp_${++savepointSeq}`;
-        raw.exec(`SAVEPOINT ${sp}`);
-        try {
-          const out = await fn(exec);
-          raw.exec(`RELEASE SAVEPOINT ${sp}`);
-          return out;
-        } catch (err) {
-          raw.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
-          raw.exec(`RELEASE SAVEPOINT ${sp}`);
-          throw err;
-        }
-      };
-      const next = txChain.then(runTx, runTx);
-      txChain = next.then(
-        () => undefined,
-        () => undefined,
-      );
-      return next;
-    },
-  };
-  return { db, raw };
-}
-
-async function setupDb(): Promise<SqliteDatabase> {
-  const { db } = createNodeSqliteDb();
-  await initializeSchema(db);
-  await seedDatabase(db, NOW);
-  return db;
+async function withDb(fn: (db: SqliteDatabase) => Promise<void>): Promise<void> {
+  const bindings = testEnv as unknown as Env;
+  const stub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
+  await runInDurableObject(stub, async (_instance, state) => {
+    const db = new DurableObjectSqliteDatabase(state.storage);
+    await db.exec("PRAGMA foreign_keys = ON;");
+    await initializeSchema(db);
+    await seedDatabase(db, NOW);
+    await fn(db);
+  });
 }
 
 const makeEnv = (overrides: Partial<Env> = {}): Env =>
@@ -155,185 +105,194 @@ const makeBriefingInput = (): DailyBriefingInput => ({
 });
 
 describe("Strict real-model enforcement", () => {
-  it("forbids mock selection and fallback when ALLOW_MOCK_LLM is unset", async () => {
-    const db = await setupDb();
-    const prodEnv = makeEnv();
-    expect(isMockAllowed(prodEnv)).toBe(false);
-    expect(isMockEnv({ LLM_PROVIDER: "mock" })).toBe(false);
-    expect(isMockEnv({})).toBe(false);
+  it("forbids mock selection and fallback when ALLOW_MOCK_LLM is unset", () =>
+    withDb(async (db) => {
+      const prodEnv = makeEnv();
+      expect(isMockAllowed(prodEnv)).toBe(false);
+      expect(isMockEnv({ LLM_PROVIDER: "mock" })).toBe(false);
+      expect(isMockEnv({})).toBe(false);
 
-    expect(() => resolveModelRef({}, "balanced")).toThrow(ModelError);
-    try {
-      resolveModelRef({ LLM_PROVIDER: "mock" }, "balanced");
-    } catch (err) {
-      expect(err).toBeInstanceOf(ModelError);
-      expect((err as ModelError).reason).toBe("not_configured");
-    }
+      expect(() => resolveModelRef({}, "balanced")).toThrow(ModelError);
+      try {
+        resolveModelRef({ LLM_PROVIDER: "mock" }, "balanced");
+      } catch (err) {
+        expect(err).toBeInstanceOf(ModelError);
+        expect((err as ModelError).reason).toBe("not_configured");
+      }
 
-    const models = createShiguangModels({});
-    expect(models.getModel(MOCK_PROVIDER_ID, MOCK_MODEL_ID)).toBeUndefined();
+      const models = createShiguangModels({});
+      expect(models.getModel(MOCK_PROVIDER_ID, MOCK_MODEL_ID)).toBeUndefined();
 
-    const resolved = await resolveRuntimeModel(db, prodEnv);
-    expect(resolved.provider).not.toBe("mock");
-    expect(resolved.modelEnv.LLM_PROVIDER).not.toBe("mock");
-    expect(resolved.view.availability).toBe("unconfigured");
-    expect(resolved.view.reason).toBe("not_configured");
+      const resolved = await resolveRuntimeModel(db, prodEnv);
+      expect(resolved.provider).not.toBe("mock");
+      expect(resolved.modelEnv.LLM_PROVIDER).not.toBe("mock");
+      expect(resolved.view.availability).toBe("unconfigured");
+      expect(resolved.view.reason).toBe("not_configured");
 
-    await expect(resolveRuntimeModel(db, prodEnv, { provider: "mock" })).rejects.toMatchObject({
-      status: 400,
-      code: "MOCK_MODEL_FORBIDDEN",
-    });
+      await expect(resolveRuntimeModel(db, prodEnv, { provider: "mock" })).rejects.toMatchObject({
+        status: 400,
+        code: "MOCK_MODEL_FORBIDDEN",
+      });
 
-    const mockTest = await testModelConfig(db, prodEnv, { provider: "mock" });
-    expect(mockTest.ok).toBe(false);
-    expect(mockTest.reason).toBe("not_configured");
-  });
+      const mockTest = await testModelConfig(db, prodEnv, { provider: "mock" });
+      expect(mockTest.ok).toBe(false);
+      expect(mockTest.reason).toBe("not_configured");
+    }));
 
-  it("allows mock only when ALLOW_MOCK_LLM === 'true'", async () => {
-    const db = await setupDb();
-    const devEnv = makeEnv({ ALLOW_MOCK_LLM: "true", LLM_PROVIDER: "mock" });
-    expect(isMockAllowed(devEnv)).toBe(true);
-    expect(isMockEnv({ ALLOW_MOCK_LLM: "true", LLM_PROVIDER: "mock" })).toBe(true);
-    expect(resolveModelRef({ ALLOW_MOCK_LLM: "true" }, "balanced")).toEqual({
-      provider: MOCK_PROVIDER_ID,
-      modelId: MOCK_MODEL_ID,
-    });
-    expect(
-      createShiguangModels({ ALLOW_MOCK_LLM: "true" }).getModel(MOCK_PROVIDER_ID, MOCK_MODEL_ID),
-    ).toBeDefined();
-    const resolved = await resolveRuntimeModel(db, devEnv);
-    expect(resolved.provider).toBe("mock");
-    expect(resolved.view.availability).toBe("ready");
-  });
+  it("allows mock only when ALLOW_MOCK_LLM === 'true'", () =>
+    withDb(async (db) => {
+      const devEnv = makeEnv({ ALLOW_MOCK_LLM: "true", LLM_PROVIDER: "mock" });
+      expect(isMockAllowed(devEnv)).toBe(true);
+      expect(isMockEnv({ ALLOW_MOCK_LLM: "true", LLM_PROVIDER: "mock" })).toBe(true);
+      expect(resolveModelRef({ ALLOW_MOCK_LLM: "true" }, "balanced")).toEqual({
+        provider: MOCK_PROVIDER_ID,
+        modelId: MOCK_MODEL_ID,
+      });
+      expect(
+        createShiguangModels({ ALLOW_MOCK_LLM: "true" }).getModel(MOCK_PROVIDER_ID, MOCK_MODEL_ID),
+      ).toBeDefined();
+      const resolved = await resolveRuntimeModel(db, devEnv);
+      expect(resolved.provider).toBe("mock");
+      expect(resolved.view.availability).toBe("ready");
+    }));
 });
 
 describe("Verification fingerprinting and draft test isolation", () => {
-  it("tracks fingerprint, invalidates on config change, and isolates draft tests", async () => {
-    const db = await setupDb();
-    const env = makeEnv();
+  it("tracks fingerprint, invalidates on config change, and isolates draft tests", () =>
+    withDb(async (db) => {
+      const env = makeEnv();
 
-    // Save real OpenAI config -> unverified initially.
-    const saved = await resolveRuntimeModel(
-      db,
-      env,
-      { provider: "openai", api_key: "sk-good-key-123456", model: "gpt-4o-mini" },
-      true,
-      NOW,
-    );
-    expect(saved.view.availability).toBe("unverified");
+      // Save real OpenAI config -> unverified initially.
+      const saved = await resolveRuntimeModel(
+        db,
+        env,
+        { provider: "openai", api_key: "sk-good-key-123456", model: "gpt-4o-mini" },
+        true,
+        NOW,
+      );
+      expect(saved.view.availability).toBe("unverified");
 
-    // Draft test with failing key does NOT mutate saved state.
-    const draftFail = await testModelConfig(
-      db,
-      env,
-      { api_key: "sk-bad-draft-999999" },
-      {
-        fetchImpl: async () =>
-          new Response(
-            JSON.stringify({
-              error: { code: "invalid_api_key", message: "Incorrect API key sk-bad-draft-999999" },
-            }),
-            { status: 401, headers: { "content-type": "application/json" } },
-          ),
-      },
-    );
-    expect(draftFail.ok).toBe(false);
-    expect(draftFail.reason).toBe("auth_failed");
-    expect(draftFail.error).not.toContain("sk-bad-draft-999999");
-
-    const afterDraftFail = await resolveRuntimeModel(db, env);
-    expect(afterDraftFail.view.availability).toBe("unverified");
-    expect(afterDraftFail.view.reason).toBeUndefined();
-
-    // Test matching saved config -> marks ready and invokes clearOutage hook.
-    let cleared = 0;
-    const okTest = await testModelConfig(
-      db,
-      env,
-      {},
-      {
-        now: NOW + 1000,
-        onVerified: async () => {
-          cleared++;
+      // Draft test with failing key does NOT mutate saved state.
+      const draftFail = await testModelConfig(
+        db,
+        env,
+        { api_key: "sk-bad-draft-999999" },
+        {
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({
+                error: {
+                  code: "invalid_api_key",
+                  message: "Incorrect API key sk-bad-draft-999999",
+                },
+              }),
+              { status: 401, headers: { "content-type": "application/json" } },
+            ),
         },
-        fetchImpl: async () =>
-          new Response(
-            JSON.stringify({
-              id: "chatcmpl_1",
-              model: "gpt-4o-mini",
-              choices: [{ finish_reason: "stop", message: { content: "1" } }],
-              usage: { prompt_tokens: 1, completion_tokens: 1 },
-            }),
-            { status: 200, headers: { "content-type": "application/json" } },
-          ),
-      },
-    );
-    expect(okTest.ok).toBe(true);
-    expect(cleared).toBe(1);
+      );
+      expect(draftFail.ok).toBe(false);
+      expect(draftFail.reason).toBe("auth_failed");
+      expect(draftFail.error).not.toContain("sk-bad-draft-999999");
 
-    const ready = await resolveRuntimeModel(db, env);
-    expect(ready.view.availability).toBe("ready");
-    expect(
-      await clearModelOutageOnVerifiedSave(ready.view, async () => {
-        cleared++;
-      }),
-    ).toBe(true);
-    expect(cleared).toBe(2);
+      const afterDraftFail = await resolveRuntimeModel(db, env);
+      expect(afterDraftFail.view.availability).toBe("unverified");
+      expect(afterDraftFail.view.reason).toBeUndefined();
 
-    // Draft test overriding model does NOT overwrite saved ready state.
-    const draftSuccess = await testModelConfig(
-      db,
-      env,
-      { model: "gpt-4.1" },
-      {
-        fetchImpl: async () =>
-          new Response(
-            JSON.stringify({
-              error: { code: "model_not_found", message: "model gpt-4.1 not found" },
-            }),
-            { status: 404, headers: { "content-type": "application/json" } },
-          ),
-      },
-    );
-    expect(draftSuccess.ok).toBe(false);
-    expect(draftSuccess.reason).toBe("invalid_model");
-    expect((await resolveRuntimeModel(db, env)).view.availability).toBe("ready");
+      // Test matching saved config -> marks ready and invokes clearOutage hook.
+      let cleared = 0;
+      const okTest = await testModelConfig(
+        db,
+        env,
+        {},
+        {
+          now: NOW + 1000,
+          onVerified: async () => {
+            cleared++;
+          },
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({
+                id: "chatcmpl_1",
+                model: "gpt-4o-mini",
+                choices: [{ finish_reason: "stop", message: { content: "1" } }],
+                usage: { prompt_tokens: 1, completion_tokens: 1 },
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            ),
+        },
+      );
+      expect(okTest.ok).toBe(true);
+      expect(cleared).toBe(1);
 
-    // Changing budget or thinking_level preserves verification.
-    const budgetUpdated = await resolveRuntimeModel(
-      db,
-      env,
-      { daily_token_budget: 50_000, thinking_level: "low" },
-      true,
-      NOW + 2000,
-    );
-    expect(budgetUpdated.view.availability).toBe("ready");
+      const ready = await resolveRuntimeModel(db, env);
+      expect(ready.view.availability).toBe("ready");
+      expect(
+        await clearModelOutageOnVerifiedSave(ready.view, async () => {
+          cleared++;
+        }),
+      ).toBe(true);
+      expect(cleared).toBe(2);
 
-    // Changing model invalidates verification.
-    const modelChanged = await resolveRuntimeModel(db, env, { model: "gpt-4o" }, true, NOW + 3000);
-    expect(modelChanged.view.availability).toBe("unverified");
+      // Draft test overriding model does NOT overwrite saved ready state.
+      const draftSuccess = await testModelConfig(
+        db,
+        env,
+        { model: "gpt-4.1" },
+        {
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({
+                error: { code: "model_not_found", message: "model gpt-4.1 not found" },
+              }),
+              { status: 404, headers: { "content-type": "application/json" } },
+            ),
+        },
+      );
+      expect(draftSuccess.ok).toBe(false);
+      expect(draftSuccess.reason).toBe("invalid_model");
+      expect((await resolveRuntimeModel(db, env)).view.availability).toBe("ready");
 
-    // Explicit recordModelVerification respects guardState overlay when queried.
-    const rec = await recordModelVerification(
-      db,
-      env,
-      {},
-      { ok: false, reason: "rate_limited", retry_after: 45 },
-      NOW + 4000,
-    );
-    expect(rec.persisted).toBe(true);
-    const blockedView = await resolveRuntimeModel(db, env, {}, false, NOW + 4000);
-    expect(blockedView.view.availability).toBe("blocked");
-    expect(blockedView.view.reason).toBe("rate_limited");
-    expect(blockedView.view.retry_after).toBe(45);
+      // Changing budget or thinking_level preserves verification.
+      const budgetUpdated = await resolveRuntimeModel(
+        db,
+        env,
+        { daily_token_budget: 50_000, thinking_level: "low" },
+        true,
+        NOW + 2000,
+      );
+      expect(budgetUpdated.view.availability).toBe("ready");
 
-    const dailyView = await resolveRuntimeModel(db, env, {}, false, NOW + 4000, {
-      held: false,
-      dailyExhausted: true,
-    });
-    expect(dailyView.view.availability).toBe("blocked");
-    expect(dailyView.view.reason).toBe("daily_limit");
-  });
+      // Changing model invalidates verification.
+      const modelChanged = await resolveRuntimeModel(
+        db,
+        env,
+        { model: "gpt-4o" },
+        true,
+        NOW + 3000,
+      );
+      expect(modelChanged.view.availability).toBe("unverified");
+
+      // Explicit recordModelVerification respects guardState overlay when queried.
+      const rec = await recordModelVerification(
+        db,
+        env,
+        {},
+        { ok: false, reason: "rate_limited", retry_after: 45 },
+        NOW + 4000,
+      );
+      expect(rec.persisted).toBe(true);
+      const blockedView = await resolveRuntimeModel(db, env, {}, false, NOW + 4000);
+      expect(blockedView.view.availability).toBe("blocked");
+      expect(blockedView.view.reason).toBe("rate_limited");
+      expect(blockedView.view.retry_after).toBe(45);
+
+      const dailyView = await resolveRuntimeModel(db, env, {}, false, NOW + 4000, {
+        held: false,
+        dailyExhausted: true,
+      });
+      expect(dailyView.view.availability).toBe("blocked");
+      expect(dailyView.view.reason).toBe("daily_limit");
+    }));
 });
 
 describe("Structured error classification & Retry-After parsing", () => {
@@ -451,312 +410,312 @@ describe("daily.ts strict generation", () => {
 });
 
 describe("ModelGuard manual-fix vs transient outage semantics", () => {
-  it("does not schedule alarm probes for manual-fix errors and clears via clearOutage()", async () => {
-    const db = await setupDb();
-    let probes = 0;
-    const guard = new ModelGuard(db, {
-      now: () => NOW,
-      timezone: "Asia/Shanghai",
-      notify: async () => undefined,
-      recovered: async () => undefined,
-      complete: async () => {
-        probes++;
-        return makeMessage("stop");
-      },
-    });
+  it("does not schedule alarm probes for manual-fix errors and clears via clearOutage()", () =>
+    withDb(async (db) => {
+      let probes = 0;
+      const guard = new ModelGuard(db, {
+        now: () => NOW,
+        timezone: "Asia/Shanghai",
+        notify: async () => undefined,
+        recovered: async () => undefined,
+        complete: async () => {
+          probes++;
+          return makeMessage("stop");
+        },
+      });
 
-    await guard.observe(makeMessage("error", "billing"), "chat", {
-      reason: "insufficient_balance",
-    });
-    expect(await guard.isHeld()).toBe(true);
-    expect(await guard.nextProbe()).toBeUndefined();
-    expect(await guard.getStatus()).toEqual({
-      held: true,
-      dailyExhausted: false,
-      reason: "insufficient_balance",
-    });
-    expect(await guard.probe("alarm")).toBe("cooldown");
-    expect(probes).toBe(0);
+      await guard.observe(makeMessage("error", "billing"), "chat", {
+        reason: "insufficient_balance",
+      });
+      expect(await guard.isHeld()).toBe(true);
+      expect(await guard.nextProbe()).toBeUndefined();
+      expect(await guard.getStatus()).toEqual({
+        held: true,
+        dailyExhausted: false,
+        reason: "insufficient_balance",
+      });
+      expect(await guard.probe("alarm")).toBe("cooldown");
+      expect(probes).toBe(0);
 
-    // Daily budget remains enforced after clearOutage().
-    await setSetting(db, "daily_token_limit", 1, NOW);
-    await guard.clearOutage();
-    expect(await guard.getStatus()).toEqual({
-      held: false,
-      dailyExhausted: true,
-      reason: "daily_limit",
-    });
-  });
+      // Daily budget remains enforced after clearOutage().
+      await setSetting(db, "daily_token_limit", 1, NOW);
+      await guard.clearOutage();
+      expect(await guard.getStatus()).toEqual({
+        held: false,
+        dailyExhausted: true,
+        reason: "daily_limit",
+      });
+    }));
 
-  it("tracks rate_limited retryAfterMs without holding and clears on recovery", async () => {
-    const db = await setupDb();
-    let now = NOW;
-    const guard = new ModelGuard(db, {
-      now: () => now,
-      timezone: "Asia/Shanghai",
-      notify: async () => undefined,
-      recovered: async () => undefined,
-      complete: async () => makeMessage("stop"),
-    });
+  it("tracks rate_limited retryAfterMs without holding and clears on recovery", () =>
+    withDb(async (db) => {
+      let now = NOW;
+      const guard = new ModelGuard(db, {
+        now: () => now,
+        timezone: "Asia/Shanghai",
+        notify: async () => undefined,
+        recovered: async () => undefined,
+        complete: async () => makeMessage("stop"),
+      });
 
-    await guard.observe(makeMessage("error", "rate limit"), "chat", {
-      reason: "rate_limited",
-      retryAfterSec: 30,
-    });
-    expect(await guard.isHeld()).toBe(false);
-    expect(await guard.getStatus()).toEqual({
-      held: false,
-      dailyExhausted: false,
-      reason: "rate_limited",
-      retryAfterMs: 30_000,
-    });
-    now += 31_000;
-    expect(await guard.getStatus()).toEqual({ held: false, dailyExhausted: false });
-  });
+      await guard.observe(makeMessage("error", "rate limit"), "chat", {
+        reason: "rate_limited",
+        retryAfterSec: 30,
+      });
+      expect(await guard.isHeld()).toBe(false);
+      expect(await guard.getStatus()).toEqual({
+        held: false,
+        dailyExhausted: false,
+        reason: "rate_limited",
+        retryAfterMs: 30_000,
+      });
+      now += 31_000;
+      expect(await guard.getStatus()).toEqual({ held: false, dailyExhausted: false });
+    }));
 });
 
 describe("TaskScheduler gating, folding, recovery & Wave 1 task repos", () => {
-  it("skips manual_fix triggers without backlog and terminates queued runs via skipQueuedModelRuns", async () => {
-    const db = await setupDb();
-    const now = Date.parse("2026-12-27T01:00:00.000Z");
-    let gate: ModelGate = { status: "manual_fix", reason: "not_configured" };
-    const started: string[] = [];
+  it("skips manual_fix triggers without backlog and terminates queued runs via skipQueuedModelRuns", () =>
+    withDb(async (db) => {
+      const now = Date.parse("2026-12-27T01:00:00.000Z");
+      let gate: ModelGate = { status: "manual_fix", reason: "not_configured" };
+      const started: string[] = [];
 
-    const cronTask = await createTaskRow(
-      db,
-      {
-        kind: "routine",
-        title: "巡检",
-        prompt: "p",
-        crons: ["0 * * * *"],
-        sourceArtifactRefs: [{ artifact_id: "art_1", version: 2 }],
-        executionScope: "memory_import",
-        authorizedMachineIds: ["mac_a", "mac_a"],
-      },
-      now,
-    );
-    expect(parseArtifactRefs(cronTask.source_artifact_refs_json)).toEqual([
-      { artifact_id: "art_1", version: 2 },
-    ]);
-    expect(cronTask.execution_scope).toBe("memory_import");
-    expect(JSON.parse(cronTask.authorized_machine_ids_json)).toEqual(["mac_a"]);
-
-    const updated = await updateTaskRow(
-      db,
-      cronTask.id,
-      { authorized_machine_ids: ["mac_b"] },
-      now + 10,
-    );
-    expect(updated?.id).toBe(cronTask.id);
-    expect(JSON.parse((await getTaskRow(db, cronTask.id))!.authorized_machine_ids_json)).toEqual([
-      "mac_b",
-    ]);
-
-    const cronTrigger = await createTriggerRow(
-      db,
-      {
-        taskId: cronTask.id,
-        triggerKind: "cron",
-        cronExpr: "0 * * * *",
-        timezone: "UTC",
-        nextFireAt: now,
-      },
-      now,
-    );
-    const onceTask = await createTaskRow(
-      db,
-      { kind: "one_off", title: "一次提醒", prompt: "r", status: "scheduled" },
-      now,
-    );
-    const onceTrigger = await createTriggerRow(
-      db,
-      { taskId: onceTask.id, triggerKind: "once", fireAt: now, timezone: "UTC" },
-      now,
-    );
-
-    const scheduler = new TaskScheduler({
-      db,
-      now: () => now,
-      getModelGate: async () => gate,
-      executeTaskRun: async (run) => {
-        started.push(run.id);
-      },
-      cancelActiveRunsForTask: async () => undefined,
-    });
-
-    const tick = await scheduler.tickTriggers();
-    expect(tick.enqueued).toBe(0);
-    expect(tick.skippedModelUnavailable).toBe(2);
-    expect((await listTaskRunRows(db, cronTask.id))[0]).toMatchObject({
-      status: "skipped",
-      skip_reason: "not_configured",
-    });
-    expect((await getTriggerRow(db, cronTrigger.id))?.next_fire_at).toBe(now + 3_600_000);
-    expect((await getTriggerRow(db, onceTrigger.id))?.enabled).toBe(0);
-
-    // Pre-existing queued run terminated when config is lost.
-    gate = { status: "ready" };
-    const queued = await createTaskRunRow(
-      db,
-      {
-        taskId: onceTask.id,
-        sessionKind: "task",
-        status: "queued",
-        executionScope: "memory_import",
-        executionContext: {
-          note_path: "imports/n1.md",
-          r2_key: "memory/imports/n1.md",
-          source_artifact_refs: [{ artifact_id: "art_1", version: 1 }],
-          authorized_machine_ids: ["mac_a"],
+      const cronTask = await createTaskRow(
+        db,
+        {
+          kind: "routine",
+          title: "巡检",
+          prompt: "p",
+          crons: ["0 * * * *"],
+          sourceArtifactRefs: [{ artifact_id: "art_1", version: 2 }],
+          executionScope: "memory_import",
+          authorizedMachineIds: ["mac_a", "mac_a"],
         },
-      },
-      now,
-    );
-    expect(parseExecutionContext(queued.execution_context_json)).toEqual({
-      note_path: "imports/n1.md",
-      r2_key: "memory/imports/n1.md",
-      source_artifact_refs: [{ artifact_id: "art_1", version: 1 }],
-      authorized_machine_ids: ["mac_a"],
-    });
-    expect(mapTaskRun(queued, [{ artifact_id: "art_1", version: 1 }]).artifact_refs).toEqual([
-      { artifact_id: "art_1", version: 1 },
-    ]);
-    expect("artifact_ids" in mapTaskRun(queued)).toBe(false);
+        now,
+      );
+      expect(parseArtifactRefs(cronTask.source_artifact_refs_json)).toEqual([
+        { artifact_id: "art_1", version: 2 },
+      ]);
+      expect(cronTask.execution_scope).toBe("memory_import");
+      expect(JSON.parse(cronTask.authorized_machine_ids_json)).toEqual(["mac_a"]);
 
-    expect(await scheduler.skipQueuedModelRuns("auth_failed")).toBe(1);
-    expect(await getTaskRunRow(db, queued.id)).toMatchObject({
-      status: "skipped",
-      skip_reason: "auth_failed",
-    });
-    expect(started).toHaveLength(0);
-  });
+      const updated = await updateTaskRow(
+        db,
+        cronTask.id,
+        { authorized_machine_ids: ["mac_b"] },
+        now + 10,
+      );
+      expect(updated?.id).toBe(cronTask.id);
+      expect(JSON.parse((await getTaskRow(db, cronTask.id))!.authorized_machine_ids_json)).toEqual([
+        "mac_b",
+      ]);
 
-  it("folds transient_block cycles to latest run and skips expired once/cron and disabled triggers on recovery", async () => {
-    const db = await setupDb();
-    let now = Date.parse("2026-12-27T01:00:00.000Z");
-    let gate: ModelGate = { status: "transient_block", reason: "rate_limited" };
-    const started: string[] = [];
+      const cronTrigger = await createTriggerRow(
+        db,
+        {
+          taskId: cronTask.id,
+          triggerKind: "cron",
+          cronExpr: "0 * * * *",
+          timezone: "UTC",
+          nextFireAt: now,
+        },
+        now,
+      );
+      const onceTask = await createTaskRow(
+        db,
+        { kind: "one_off", title: "一次提醒", prompt: "r", status: "scheduled" },
+        now,
+      );
+      const onceTrigger = await createTriggerRow(
+        db,
+        { taskId: onceTask.id, triggerKind: "once", fireAt: now, timezone: "UTC" },
+        now,
+      );
 
-    const task = await createTaskRow(
-      db,
-      { kind: "routine", title: "周期", prompt: "c", crons: ["0 * * * *"] },
-      now,
-    );
-    const trigger = await createTriggerRow(
-      db,
-      {
-        taskId: task.id,
-        triggerKind: "cron",
-        cronExpr: "0 * * * *",
-        timezone: "UTC",
-        misfireGraceMs: 30 * 60_000,
-        nextFireAt: now,
-      },
-      now,
-    );
-    const onceTask = await createTaskRow(
-      db,
-      { kind: "one_off", title: "过期一次", prompt: "o", status: "scheduled" },
-      now,
-    );
-    const onceTrigger = await createTriggerRow(
-      db,
-      {
-        taskId: onceTask.id,
-        triggerKind: "once",
-        fireAt: now,
-        timezone: "UTC",
-        misfireGraceMs: 30 * 60_000,
-      },
-      now,
-    );
-    const disabledTask = await createTaskRow(
-      db,
-      { kind: "routine", title: "将停用", prompt: "d", crons: ["0 * * * *"] },
-      now,
-    );
-    const disabledTrigger = await createTriggerRow(
-      db,
-      {
-        taskId: disabledTask.id,
-        triggerKind: "cron",
-        cronExpr: "0 * * * *",
-        timezone: "UTC",
-        nextFireAt: now,
-      },
-      now,
-    );
+      const scheduler = new TaskScheduler({
+        db,
+        now: () => now,
+        getModelGate: async () => gate,
+        executeTaskRun: async (run) => {
+          started.push(run.id);
+        },
+        cancelActiveRunsForTask: async () => undefined,
+      });
 
-    const scheduler = new TaskScheduler({
-      db,
-      now: () => now,
-      getModelGate: async () => gate,
-      executeTaskRun: async (run) => {
-        started.push(run.id);
-      },
-      cancelActiveRunsForTask: async () => undefined,
-    });
+      const tick = await scheduler.tickTriggers();
+      expect(tick.enqueued).toBe(0);
+      expect(tick.skippedModelUnavailable).toBe(2);
+      expect((await listTaskRunRows(db, cronTask.id))[0]).toMatchObject({
+        status: "skipped",
+        skip_reason: "not_configured",
+      });
+      expect((await getTriggerRow(db, cronTrigger.id))?.next_fire_at).toBe(now + 3_600_000);
+      expect((await getTriggerRow(db, onceTrigger.id))?.enabled).toBe(0);
 
-    // Cycle 1 queued during transient block.
-    await scheduler.tickTriggers();
-    const firstCronRun = (await listTaskRunRows(db, task.id))[0]!;
-    const expiredOnceRun = (await listTaskRunRows(db, onceTask.id))[0]!;
-    const disabledCronRun = (await listTaskRunRows(db, disabledTask.id))[0]!;
-    expect(firstCronRun.status).toBe("queued");
+      // Pre-existing queued run terminated when config is lost.
+      gate = { status: "ready" };
+      const queued = await createTaskRunRow(
+        db,
+        {
+          taskId: onceTask.id,
+          sessionKind: "task",
+          status: "queued",
+          executionScope: "memory_import",
+          executionContext: {
+            note_path: "imports/n1.md",
+            r2_key: "memory/imports/n1.md",
+            source_artifact_refs: [{ artifact_id: "art_1", version: 1 }],
+            authorized_machine_ids: ["mac_a"],
+          },
+        },
+        now,
+      );
+      expect(parseExecutionContext(queued.execution_context_json)).toEqual({
+        note_path: "imports/n1.md",
+        r2_key: "memory/imports/n1.md",
+        source_artifact_refs: [{ artifact_id: "art_1", version: 1 }],
+        authorized_machine_ids: ["mac_a"],
+      });
+      expect(mapTaskRun(queued, [{ artifact_id: "art_1", version: 1 }]).artifact_refs).toEqual([
+        { artifact_id: "art_1", version: 1 },
+      ]);
+      expect("artifact_ids" in mapTaskRun(queued)).toBe(false);
 
-    // Disable disabledTrigger while its run is queued.
-    await db.run(`UPDATE task_triggers SET enabled = 0 WHERE id = ?`, disabledTrigger.id);
+      expect(await scheduler.skipQueuedModelRuns("auth_failed")).toBe(1);
+      expect(await getTaskRunRow(db, queued.id)).toMatchObject({
+        status: "skipped",
+        skip_reason: "auth_failed",
+      });
+      expect(started).toHaveLength(0);
+    }));
 
-    // Cycle 2 arrives at +60m while still transiently blocked -> supersedes cycle 1.
-    now += 3_600_000;
-    await scheduler.tickTriggers();
-    const cronRuns = await listTaskRunRows(db, task.id);
-    const secondCronRun = cronRuns.find((r) => r.id !== firstCronRun.id)!;
-    expect(await getTaskRunRow(db, firstCronRun.id)).toMatchObject({
-      status: "skipped",
-      skip_reason: "superseded",
-    });
-    expect(secondCronRun.status).toBe("queued");
+  it("folds transient_block cycles to latest run and skips expired once/cron and disabled triggers on recovery", () =>
+    withDb(async (db) => {
+      let now = Date.parse("2026-12-27T01:00:00.000Z");
+      let gate: ModelGate = { status: "transient_block", reason: "rate_limited" };
+      const started: string[] = [];
 
-    // Manually insert another duplicate queued run to confirm drainQueue also keeps latest only.
-    const thirdCronRun = await enqueueTaskRunIdempotent(
-      db,
-      {
-        taskId: task.id,
-        triggerId: trigger.id,
-        dedupeKey: `trigger:${trigger.id}:${now + 60_000}`,
-        plannedAt: now + 60_000,
-        status: "queued",
-      },
-      now + 60_000,
-    );
+      const task = await createTaskRow(
+        db,
+        { kind: "routine", title: "周期", prompt: "c", crons: ["0 * * * *"] },
+        now,
+      );
+      const trigger = await createTriggerRow(
+        db,
+        {
+          taskId: task.id,
+          triggerKind: "cron",
+          cronExpr: "0 * * * *",
+          timezone: "UTC",
+          misfireGraceMs: 30 * 60_000,
+          nextFireAt: now,
+        },
+        now,
+      );
+      const onceTask = await createTaskRow(
+        db,
+        { kind: "one_off", title: "过期一次", prompt: "o", status: "scheduled" },
+        now,
+      );
+      const onceTrigger = await createTriggerRow(
+        db,
+        {
+          taskId: onceTask.id,
+          triggerKind: "once",
+          fireAt: now,
+          timezone: "UTC",
+          misfireGraceMs: 30 * 60_000,
+        },
+        now,
+      );
+      const disabledTask = await createTaskRow(
+        db,
+        { kind: "routine", title: "将停用", prompt: "d", crons: ["0 * * * *"] },
+        now,
+      );
+      const disabledTrigger = await createTriggerRow(
+        db,
+        {
+          taskId: disabledTask.id,
+          triggerKind: "cron",
+          cronExpr: "0 * * * *",
+          timezone: "UTC",
+          nextFireAt: now,
+        },
+        now,
+      );
 
-    // Recover at +61m (expiredOnceRun is 61m old > 30m grace; thirdCronRun is fresh).
-    now += 60_000;
-    gate = { status: "ready" };
-    const drain = await scheduler.drainQueue();
-    expect(drain.blocked).toBe(false);
-    expect(drain.started).toBe(1);
-    expect(drain.skippedExpired).toBe(1);
-    expect(drain.skippedDisabled).toBe(1);
-    expect(drain.foldedSuperseded).toBeGreaterThanOrEqual(1);
-    expect(started).toEqual([thirdCronRun.run.id]);
-    expect(await getTaskRunRow(db, expiredOnceRun.id)).toMatchObject({
-      status: "skipped",
-      skip_reason: "misfire",
-    });
-    expect(await getTaskRunRow(db, disabledCronRun.id)).toMatchObject({
-      status: "skipped",
-      skip_reason: "trigger_disabled",
-    });
-    expect(await getTaskRunRow(db, secondCronRun.id)).toMatchObject({
-      status: "skipped",
-      skip_reason: "superseded",
-    });
-    expect((await getTriggerRow(db, onceTrigger.id))?.enabled).toBe(0);
+      const scheduler = new TaskScheduler({
+        db,
+        now: () => now,
+        getModelGate: async () => gate,
+        executeTaskRun: async (run) => {
+          started.push(run.id);
+        },
+        cancelActiveRunsForTask: async () => undefined,
+      });
 
-    // Draining again never replays skipped/failed/cancelled runs.
-    const replay = await scheduler.drainQueue();
-    expect(replay.started).toBe(0);
-  });
+      // Cycle 1 queued during transient block.
+      await scheduler.tickTriggers();
+      const firstCronRun = (await listTaskRunRows(db, task.id))[0]!;
+      const expiredOnceRun = (await listTaskRunRows(db, onceTask.id))[0]!;
+      const disabledCronRun = (await listTaskRunRows(db, disabledTask.id))[0]!;
+      expect(firstCronRun.status).toBe("queued");
+
+      // Disable disabledTrigger while its run is queued.
+      await db.run(`UPDATE task_triggers SET enabled = 0 WHERE id = ?`, disabledTrigger.id);
+
+      // Cycle 2 arrives at +60m while still transiently blocked -> supersedes cycle 1.
+      now += 3_600_000;
+      await scheduler.tickTriggers();
+      const cronRuns = await listTaskRunRows(db, task.id);
+      const secondCronRun = cronRuns.find((r) => r.id !== firstCronRun.id)!;
+      expect(await getTaskRunRow(db, firstCronRun.id)).toMatchObject({
+        status: "skipped",
+        skip_reason: "superseded",
+      });
+      expect(secondCronRun.status).toBe("queued");
+
+      // Manually insert another duplicate queued run to confirm drainQueue also keeps latest only.
+      const thirdCronRun = await enqueueTaskRunIdempotent(
+        db,
+        {
+          taskId: task.id,
+          triggerId: trigger.id,
+          dedupeKey: `trigger:${trigger.id}:${now + 60_000}`,
+          plannedAt: now + 60_000,
+          status: "queued",
+        },
+        now + 60_000,
+      );
+
+      // Recover at +61m (expiredOnceRun is 61m old > 30m grace; thirdCronRun is fresh).
+      now += 60_000;
+      gate = { status: "ready" };
+      const drain = await scheduler.drainQueue();
+      expect(drain.blocked).toBe(false);
+      expect(drain.started).toBe(1);
+      expect(drain.skippedExpired).toBe(1);
+      expect(drain.skippedDisabled).toBe(1);
+      expect(drain.foldedSuperseded).toBeGreaterThanOrEqual(1);
+      expect(started).toEqual([thirdCronRun.run.id]);
+      expect(await getTaskRunRow(db, expiredOnceRun.id)).toMatchObject({
+        status: "skipped",
+        skip_reason: "misfire",
+      });
+      expect(await getTaskRunRow(db, disabledCronRun.id)).toMatchObject({
+        status: "skipped",
+        skip_reason: "trigger_disabled",
+      });
+      expect(await getTaskRunRow(db, secondCronRun.id)).toMatchObject({
+        status: "skipped",
+        skip_reason: "superseded",
+      });
+      expect((await getTriggerRow(db, onceTrigger.id))?.enabled).toBe(0);
+
+      // Draining again never replays skipped/failed/cancelled runs.
+      const replay = await scheduler.drainQueue();
+      expect(replay.started).toBe(0);
+    }));
 });

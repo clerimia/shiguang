@@ -47,7 +47,34 @@ authRoutes.get("/api/bootstrap", async (c) => {
 
 authRoutes.post("/api/onboarding/complete", async (c) => {
   const input = await readJson(c, onboardingCompleteSchema);
-  return c.json(await getHub(c.env).completeOnboarding(input));
+  const hub = getHub(c.env);
+  try {
+    return c.json(await hub.completeOnboarding(input));
+  } catch (err) {
+    const candidate = err as {
+      code?: unknown;
+      status?: unknown;
+      message?: unknown;
+      file?: unknown;
+    };
+    if (candidate?.code === "VERSION_CONFLICT") {
+      const file = candidate.file ?? (await hub.memoryFile("PROFILE.md"));
+      return c.json(
+        {
+          error: {
+            code: "VERSION_CONFLICT",
+            message:
+              typeof candidate.message === "string"
+                ? candidate.message
+                : "PROFILE.md 已被其他操作更新",
+          },
+          ...(file ? { file } : {}),
+        },
+        409,
+      );
+    }
+    throw err;
+  }
 });
 
 authRoutes.get("/api/bot", async (c) => c.json(await getHub(c.env).readBot()));

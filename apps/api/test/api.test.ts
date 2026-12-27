@@ -91,17 +91,22 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
     const onboardRes = await api(cookie, "/api/onboarding/complete", {
       method: "POST",
       body: {
+        action: "complete",
         user_display_name: "林深",
         bot_name: "拾光",
-        focus_areas: ["AI", "阅读"],
-        quiet_mode: true,
-        briefing_time: "08:00",
-        evening_briefing_time: "21:30",
+        avatar: { kind: "preset", id: "sky-1" },
+        profile: {
+          mode: "initialize",
+          expected_version: 1,
+          content_md:
+            "# 我对你的了解\n\n## 自我介绍\n你好\n\n## 明确兴趣\n- AI\n- 阅读\n\n## Bot 观察\n",
+        },
       },
     });
     expect(onboardRes.status).toBe(200);
     const after = bootstrapSchema.parse(await onboardRes.json());
     expect(after.needs_onboarding).toBe(false);
+    expect(after.onboarding_status).toBe("completed");
     expect(after.owner.display_name).toBe("林深");
     expect(after.bot.name).toBe("拾光");
 
@@ -223,6 +228,8 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
       method: "POST",
       body: {
         artifact_id: v1.artifact.id,
+        base_version: 1,
+        expected_current_version: 1,
         title: "架构重构总结",
         type: "document",
         content_text: "# v2 正文\n更新版本",

@@ -32,9 +32,51 @@ chatRoutes.get("/api/chat/history", async (c) => {
   return c.json(await getHub(c.env).getChatHistory(query));
 });
 
+const maybeModelUnavailable = async (
+  err: unknown,
+  hub: ReturnType<typeof getHub>,
+): Promise<Response | null> => {
+  if (!err || typeof err !== "object") return null;
+  const candidate = err as {
+    code?: unknown;
+    message?: unknown;
+    reason?: unknown;
+    retry_after?: unknown;
+  };
+  if (candidate.code !== "MODEL_UNAVAILABLE") return null;
+  let reason = typeof candidate.reason === "string" ? candidate.reason : undefined;
+  let retryAfter =
+    typeof candidate.retry_after === "number" && Number.isFinite(candidate.retry_after)
+      ? candidate.retry_after
+      : undefined;
+  if (!reason) {
+    const cfg = await hub.getModelConfig().catch(() => null);
+    reason = cfg?.reason;
+    if (retryAfter === undefined) retryAfter = cfg?.retry_after;
+  }
+  return Response.json(
+    {
+      error: {
+        code: "MODEL_UNAVAILABLE",
+        message: typeof candidate.message === "string" ? candidate.message : "模型暂不可用",
+        ...(reason !== undefined ? { reason } : {}),
+        ...(retryAfter !== undefined ? { retry_after: retryAfter } : {}),
+      },
+    },
+    { status: 503 },
+  );
+};
+
 chatRoutes.post("/api/chat/send", async (c) => {
   const body = await readJson(c, chatSendSchema);
-  return c.json(await getHub(c.env).sendChat(body), 202);
+  const hub = getHub(c.env);
+  try {
+    return c.json(await hub.sendChat(body), 202);
+  } catch (err) {
+    const res = await maybeModelUnavailable(err, hub);
+    if (res) return res;
+    throw err;
+  }
 });
 
 chatRoutes.get("/api/chat/search", async (c) => {
