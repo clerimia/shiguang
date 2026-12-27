@@ -1,6 +1,9 @@
 import {
+  briefingNotificationFor,
   notificationFor,
   pushSubscribeSchema,
+  type BriefingPeriod,
+  type NotificationPayload,
   type NotificationPreferences,
   type OutboxMessage,
   type PushConfig,
@@ -41,10 +44,7 @@ export function canNotify() {
   return document.visibilityState !== "visible" && notificationStatus().permission === "granted";
 }
 
-export async function notifyMessage(message: OutboxMessage, preferences: NotificationPreferences) {
-  if (!canNotify()) return false;
-  const payload = notificationFor(message, preferences);
-  if (!payload) return false;
+async function deliverNotification(payload: NotificationPayload): Promise<boolean> {
   const { title, body, tag, url } = payload;
   try {
     const notice = new Notification(title, { body, tag });
@@ -64,6 +64,23 @@ export async function notifyMessage(message: OutboxMessage, preferences: Notific
       return false;
     }
   }
+}
+
+export async function notifyMessage(message: OutboxMessage, preferences: NotificationPreferences) {
+  if (!canNotify()) return false;
+  const payload = notificationFor(message, preferences);
+  if (!payload) return false;
+  return deliverNotification(payload);
+}
+
+export async function notifyBriefing(
+  event: { date: string; period: BriefingPeriod; notify: boolean },
+  preferences: NotificationPreferences,
+) {
+  if (!canNotify()) return false;
+  const payload = briefingNotificationFor(event, preferences);
+  if (!payload) return false;
+  return deliverNotification(payload);
 }
 
 async function registerNotificationWorker() {
