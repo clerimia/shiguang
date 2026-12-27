@@ -14,6 +14,7 @@ import { authMode, verifyPasscode } from "../../services/auth";
 import { setSession } from "../middleware";
 import type { AppEnv } from "../types";
 import { readJson } from "../validate";
+import { rpcFailureResponse } from "./rpc-result";
 
 export const authRoutes = new Hono<AppEnv>();
 
@@ -47,34 +48,9 @@ authRoutes.get("/api/bootstrap", async (c) => {
 
 authRoutes.post("/api/onboarding/complete", async (c) => {
   const input = await readJson(c, onboardingCompleteSchema);
-  const hub = getHub(c.env);
-  try {
-    return c.json(await hub.completeOnboarding(input));
-  } catch (err) {
-    const candidate = err as {
-      code?: unknown;
-      status?: unknown;
-      message?: unknown;
-      file?: unknown;
-    };
-    if (candidate?.code === "VERSION_CONFLICT") {
-      const file = candidate.file ?? (await hub.memoryFile("PROFILE.md"));
-      return c.json(
-        {
-          error: {
-            code: "VERSION_CONFLICT",
-            message:
-              typeof candidate.message === "string"
-                ? candidate.message
-                : "PROFILE.md 已被其他操作更新",
-          },
-          ...(file ? { file } : {}),
-        },
-        409,
-      );
-    }
-    throw err;
-  }
+  const result = await getHub(c.env).completeOnboarding(input);
+  if (!result.ok) return rpcFailureResponse(result);
+  return c.json(result.data);
 });
 
 authRoutes.get("/api/bot", async (c) => c.json(await getHub(c.env).readBot()));

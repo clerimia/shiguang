@@ -80,6 +80,32 @@ describe("ModelGuard (SQLite v1 usage_logs)", () => {
     });
   });
 
+  it("blocks check() while a rate_limited retryAfter window is active, even without a hold", async () => {
+    await withDatabase(async (db) => {
+      let now = NOW;
+      const guard = new ModelGuard(db, {
+        now: () => now,
+        timezone: "Asia/Shanghai",
+        notify: async () => undefined,
+        recovered: async () => undefined,
+        complete: async () => message("stop"),
+      });
+
+      await guard.observe(message("error", "rate limit"), "chat", {
+        reason: "rate_limited",
+        retryAfterSec: 20,
+      });
+      expect(await guard.isHeld()).toBe(false);
+      await expect(guard.check(false)).rejects.toMatchObject({
+        message: "rate limit",
+        reason: "rate_limited",
+        retryAfterSec: 20,
+      });
+      now += 21_000;
+      await expect(guard.check(false)).resolves.toBeUndefined();
+    });
+  });
+
   it("holds after three ordinary failures while rate limits and context errors stay retryable", async () => {
     await withDatabase(async (db) => {
       const notifications: Array<{ id: string; text: string }> = [];

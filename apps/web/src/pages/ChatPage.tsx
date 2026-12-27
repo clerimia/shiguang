@@ -30,7 +30,8 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { MessageView } from "../components/MessageView";
 import { useToast } from "../components/toast";
-import { LogoMark, Spinner } from "../components/ui";
+import { BotAvatar } from "../components/BotAvatar";
+import { Spinner } from "../components/ui";
 import { api, ApiRequestError } from "../lib/api";
 import { useBootstrap } from "../lib/auth";
 import { buildChatTimeline, type TimelineItem } from "../lib/chat-timeline";
@@ -397,7 +398,12 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
             className="pointer-events-auto flex flex-col items-center justify-self-center rounded-2xl px-2 py-0.5 transition-transform outline-none hover:scale-[1.03] focus-visible:ring-2 focus-visible:ring-ring"
           >
             <span className="relative flex size-11 items-center justify-center rounded-full border border-glass-border bg-white shadow-md">
-              <LogoMark size={24} />
+              <BotAvatar
+                avatar={bootstrap.data?.bot.avatar}
+                avatarUrl={bootstrap.data?.bot.avatar_url}
+                name={companionName}
+                size={42}
+              />
               <span
                 aria-label={hasWaiting ? "有待确认事项" : online ? "实时连接正常" : "实时连接断开"}
                 className={cn(

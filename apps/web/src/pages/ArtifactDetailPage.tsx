@@ -240,7 +240,7 @@ const DownloadOnlyCard = ({
   revision: ArtifactRevision;
   downloadUrl: string;
 }) => (
-  <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-muted/65 px-4 py-4">
+  <div className="flex flex-wrap items-center justify-between gap-4 py-1">
     <div className="flex min-w-0 items-center gap-3">
       <FileText size={20} className="shrink-0 text-muted-foreground" />
       <div className="min-w-0">
@@ -287,7 +287,7 @@ const RevisionBody = ({
     );
   }
   if (revision.type === "document") {
-    return <Markdown content={revision.content_text ?? ""} />;
+    return <Markdown content={revision.content_text ?? ""} allowRemoteImages={false} />;
   }
   if (revision.type === "code") {
     return (

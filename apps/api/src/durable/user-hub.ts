@@ -161,6 +161,7 @@ import {
   isManualFixReason,
   isMockAllowed,
   isMockEnv,
+  readAssistantErrorMeta,
   runtimeRef,
 } from "../agent/pi-providers";
 import { maxTurnsFor, profileFor } from "../agent/profile";
@@ -169,6 +170,7 @@ import type { Env } from "../env";
 import { isValidCron, nextRunAt } from "../lib/cron";
 import { ApiError, badRequest, conflict, notFound } from "../lib/errors";
 import { decryptSecret, encryptSecret, sha256Hex } from "../lib/secrets";
+import type { RpcResult } from "../lib/rpc-result";
 import { OWNER_HUB_ID, type SessionPayload } from "../lib/session";
 import { safeMemoryPath, truncate } from "../lib/text";
 import { localDateKey } from "../lib/time";
@@ -223,6 +225,7 @@ import {
   deleteArtifact as deleteArtifactRow,
   deleteArtifactShare,
   gcDeletedArtifacts,
+  nextDeletedArtifactGcAt,
   getArtifactDetail,
   getArtifactRevision,
   getArtifactShareState,
@@ -443,6 +446,35 @@ class ModelUnavailableApiError extends ApiError {
     this.name = "ModelUnavailableApiError";
   }
 }
+
+class VersionConflictApiError extends ApiError {
+  constructor(
+    message: string,
+    readonly file: MemoryFile | null,
+  ) {
+    super(409, "VERSION_CONFLICT", message);
+    this.name = "VersionConflictApiError";
+  }
+}
+
+/** Converts model-unavailable throws into a structured result safe to return over DO RPC. */
+const modelRpc = async <T>(run: () => Promise<T>): Promise<RpcResult<T>> => {
+  try {
+    return { ok: true, data: await run() };
+  } catch (err) {
+    if (err instanceof ModelUnavailableApiError) {
+      return {
+        ok: false,
+        status: 503,
+        code: "MODEL_UNAVAILABLE",
+        message: err.message,
+        reason: err.reason,
+        ...(err.retry_after !== undefined ? { retry_after: err.retry_after } : {}),
+      };
+    }
+    throw err;
+  }
+};
 
 const observationsToList = (raw: string): string[] =>
   raw
@@ -808,6 +840,7 @@ export class UserHub extends DurableObject<Env> {
           await this.guard.nextProbe(),
           await nextTriggerFireAt(this.db),
           await nextPendingApprovalExpiryAt(this.db),
+          await nextDeletedArtifactGcAt(this.db, now),
         ].filter((value): value is number => value !== undefined && value !== null && value > 0);
 
         if (candidates.length === 0) {
@@ -1017,11 +1050,15 @@ export class UserHub extends DurableObject<Env> {
     }
     if (!reply || reply.stopReason === "error" || reply.stopReason === "aborted") {
       if (reply) {
-        await this.guard.observe(reply, "onboarding_welcome").catch(() => undefined);
+        await this.guard
+          .observe(reply, "onboarding_welcome", readAssistantErrorMeta(reply))
+          .catch(() => undefined);
       }
       return;
     }
-    await this.guard.observe(reply, "onboarding_welcome").catch(() => undefined);
+    await this.guard
+      .observe(reply, "onboarding_welcome", readAssistantErrorMeta(reply))
+      .catch(() => undefined);
     const text = reply.content
       .filter((block): block is { type: "text"; text: string } => block.type === "text")
       .map((block) => block.text)
@@ -1060,7 +1097,7 @@ export class UserHub extends DurableObject<Env> {
         targetChannel: "chat:web",
         channel: "web",
         parts: [{ type: "text", text }],
-        notified: false,
+        notified: true,
         runAnswerId: "onboarding:welcome",
         lineage: {
           turn_id: newId("turn"),
@@ -1073,13 +1110,32 @@ export class UserHub extends DurableObject<Env> {
       },
       now,
     );
-    // Broadcast via WS only when newly inserted; never send Web Push.
+    // Visible in chat/timeline and live WS; notificationCategory() returns null for
+    // trigger_source "onboarding", so it never triggers Notification API or Web Push.
     if (inserted && (await this.broadcast({ type: "outbox.message", message }))) {
       await markOutboxSent(this.db, [message.id]);
     }
   }
 
-  async completeOnboarding(input: OnboardingCompleteRequest): Promise<Bootstrap> {
+  async completeOnboarding(input: OnboardingCompleteRequest): Promise<RpcResult<Bootstrap>> {
+    try {
+      return { ok: true, data: await this.completeOnboardingInner(input) };
+    } catch (err) {
+      if (err instanceof VersionConflictApiError) {
+        const file = err.file ?? (await getMemoryFile(this.db, PROFILE_PATH));
+        return {
+          ok: false,
+          status: 409,
+          code: "VERSION_CONFLICT",
+          message: err.message,
+          ...(file ? { file } : {}),
+        };
+      }
+      throw err;
+    }
+  }
+
+  private async completeOnboardingInner(input: OnboardingCompleteRequest): Promise<Bootstrap> {
     await this.ready;
     const parsed = onboardingCompleteSchema.safeParse(input);
     if (!parsed.success) {
@@ -1095,6 +1151,8 @@ export class UserHub extends DurableObject<Env> {
       return this.bootstrap();
     }
 
+    // Duplicate submissions after a terminal state must not re-validate (possibly cleaned-up) avatars.
+    if ((await getOnboardingState(this.db)).status !== "pending") return this.bootstrap();
     await validateAndResolveAvatarRef(this.db, req.avatar);
     const gate = await this.getModelGate();
     const welcomeDecision = gate.status === "ready" ? "claimed" : "suppressed";
@@ -1113,12 +1171,7 @@ export class UserHub extends DurableObject<Env> {
         );
         if (!row || !isUntouchedProfileSeed(row) || row.version !== req.profile.expected_version) {
           const latest = await getMemoryFile(tx, PROFILE_PATH);
-          throw Object.assign(
-            new ApiError(409, "VERSION_CONFLICT", "PROFILE.md 已被其他操作更新"),
-            {
-              file: latest,
-            },
-          );
+          throw new VersionConflictApiError("PROFILE.md 已被其他操作更新", latest);
         }
         parseProfileMd(req.profile.content_md, { strictStructure: true });
         const saved = await saveMemoryFileByUser(
@@ -1131,12 +1184,7 @@ export class UserHub extends DurableObject<Env> {
           now,
         );
         if ("conflict" in saved) {
-          throw Object.assign(
-            new ApiError(409, "VERSION_CONFLICT", "PROFILE.md 已被其他操作更新"),
-            {
-              file: saved.conflict,
-            },
-          );
+          throw new VersionConflictApiError("PROFILE.md 已被其他操作更新", saved.conflict);
         }
       }
 
@@ -1408,7 +1456,9 @@ export class UserHub extends DurableObject<Env> {
 
   async deleteArtifact(id: string): Promise<boolean> {
     await this.ready;
-    return deleteArtifactRow(this.db, id, this.now());
+    const deleted = await deleteArtifactRow(this.db, id, this.now());
+    if (deleted) await this.syncAlarm();
+    return deleted;
   }
 
   async getArtifactShare(artifactId: string): Promise<ArtifactShareState | null> {
@@ -1612,7 +1662,11 @@ export class UserHub extends DurableObject<Env> {
     return { items: hits.slice(0, limit) };
   }
 
-  async sendChat(input: ChatSendRequest): Promise<AcceptedResponse> {
+  async sendChat(input: ChatSendRequest): Promise<RpcResult<AcceptedResponse>> {
+    return modelRpc(() => this.sendChatInner(input));
+  }
+
+  private async sendChatInner(input: ChatSendRequest): Promise<AcceptedResponse> {
     await this.ready;
     const text = input.text?.trim() ?? "";
     const selectedIds = [...new Set(input.handoff_moment_ids)];
@@ -1808,7 +1862,7 @@ export class UserHub extends DurableObject<Env> {
       return { status: 200, bodyJson: JSON.stringify({ ok: true, deduplicated: true }) };
     }
     try {
-      const accepted = await this.sendChat({
+      const accepted = await this.sendChatInner({
         text: inbound.text,
         channel: "feishu",
         client_event_id: `feishu_${inbound.eventId}`.slice(0, 120),
@@ -2494,7 +2548,11 @@ export class UserHub extends DurableObject<Env> {
     return { task, run };
   }
 
-  async createTask(input: CreateTaskRequest): Promise<Task> {
+  async createTask(input: CreateTaskRequest): Promise<RpcResult<Task>> {
+    return modelRpc(() => this.createTaskInner(input));
+  }
+
+  private async createTaskInner(input: CreateTaskRequest): Promise<Task> {
     await this.ready;
     const now = this.now();
     const targetChannel: Channel = input.target_channel ?? "web";
@@ -2708,7 +2766,11 @@ export class UserHub extends DurableObject<Env> {
     return ok;
   }
 
-  async runTaskNow(id: string): Promise<TaskRun> {
+  async runTaskNow(id: string): Promise<RpcResult<TaskRun>> {
+    return modelRpc(() => this.runTaskNowInner(id));
+  }
+
+  private async runTaskNowInner(id: string): Promise<TaskRun> {
     await this.ready;
     const row = await getTaskRow(this.db, id);
     if (!row) throw notFound("任务不存在");
@@ -3062,7 +3124,11 @@ export class UserHub extends DurableObject<Env> {
     };
   }
 
-  async replyToTask(id: string, input: TaskReplyRequest): Promise<AcceptedResponse> {
+  async replyToTask(id: string, input: TaskReplyRequest): Promise<RpcResult<AcceptedResponse>> {
+    return modelRpc(() => this.replyToTaskInner(id, input));
+  }
+
+  private async replyToTaskInner(id: string, input: TaskReplyRequest): Promise<AcceptedResponse> {
     await this.ready;
     await this.assertModelReady();
     const result = await this.steerOrUpdateTask(id, {
@@ -3514,6 +3580,13 @@ export class UserHub extends DurableObject<Env> {
   async generateBriefing(
     date?: string,
     period: BriefingPeriod = "morning",
+  ): Promise<RpcResult<{ briefing: DailyBriefing }>> {
+    return modelRpc(() => this.generateBriefingInner(date, period));
+  }
+
+  private async generateBriefingInner(
+    date?: string,
+    period: BriefingPeriod = "morning",
   ): Promise<{ briefing: DailyBriefing }> {
     await this.ready;
     const now = this.now();
@@ -3602,7 +3675,7 @@ export class UserHub extends DurableObject<Env> {
   private async runScheduledDiary(run: TaskRunRow, _task: TaskRow, now: number): Promise<void> {
     const targetDate = localDateKey(this.timezone, now);
     try {
-      const { diary } = await this.generateDiary(targetDate);
+      const { diary } = await this.generateDiaryInner(targetDate);
       await recordRunConclusion(this.db, run.id, { kind: "success", summary: diary.title }, now);
       await updateTaskRunStatus(this.db, run.id, "done", now);
     } catch (err) {
@@ -3639,7 +3712,11 @@ export class UserHub extends DurableObject<Env> {
     return getDiary(this.db, date);
   }
 
-  async generateDiary(date?: string): Promise<{ diary: CompanionDiary }> {
+  async generateDiary(date?: string): Promise<RpcResult<{ diary: CompanionDiary }>> {
+    return modelRpc(() => this.generateDiaryInner(date));
+  }
+
+  private async generateDiaryInner(date?: string): Promise<{ diary: CompanionDiary }> {
     await this.ready;
     const resolved = await this.assertModelReady();
     const now = this.now();
@@ -4590,7 +4667,16 @@ export class UserHub extends DurableObject<Env> {
     const task = await getTask(this.db, taskId);
     if (!task) return;
     const summary = task.latest_conclusion?.summary ?? statusSummary(task.status);
-    await updateTaskStatusParts(this.db, taskId, task.status, summary);
+    const [latestRevision] = await listArtifactRevisionsForTask(this.db, taskId);
+    await updateTaskStatusParts(
+      this.db,
+      taskId,
+      task.status,
+      summary,
+      latestRevision
+        ? { artifact_id: latestRevision.artifact_id, version: latestRevision.version }
+        : undefined,
+    );
     await this.broadcast({
       type: "task.status_update",
       task_id: taskId,

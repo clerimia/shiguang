@@ -47,7 +47,7 @@ const ArtifactWebPreviewFrame = ({
   }, [nonce, html]);
 
   return (
-    <div className="overflow-hidden rounded-xl border border-border bg-white">
+    <div className="overflow-hidden rounded-xl">
       <iframe
         ref={iframeRef}
         title={title}

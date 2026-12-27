@@ -10,6 +10,7 @@ import { getHub } from "../../durable/user-hub";
 import { badRequest, notFound } from "../../lib/errors";
 import type { AppEnv } from "../types";
 import { readJson } from "../validate";
+import { rpcFailureResponse } from "./rpc-result";
 
 export const dailyRoutes = new Hono<AppEnv>();
 
@@ -28,52 +29,12 @@ dailyRoutes.put("/api/briefings/preference", async (c) => {
   );
 });
 
-const maybeModelUnavailable = async (
-  err: unknown,
-  hub: ReturnType<typeof getHub>,
-): Promise<Response | null> => {
-  if (!err || typeof err !== "object") return null;
-  const candidate = err as {
-    code?: unknown;
-    message?: unknown;
-    reason?: unknown;
-    retry_after?: unknown;
-  };
-  if (candidate.code !== "MODEL_UNAVAILABLE") return null;
-  let reason = typeof candidate.reason === "string" ? candidate.reason : undefined;
-  let retryAfter =
-    typeof candidate.retry_after === "number" && Number.isFinite(candidate.retry_after)
-      ? candidate.retry_after
-      : undefined;
-  if (!reason) {
-    const cfg = await hub.getModelConfig().catch(() => null);
-    reason = cfg?.reason;
-    if (retryAfter === undefined) retryAfter = cfg?.retry_after;
-  }
-  return Response.json(
-    {
-      error: {
-        code: "MODEL_UNAVAILABLE",
-        message: typeof candidate.message === "string" ? candidate.message : "模型暂不可用",
-        ...(reason !== undefined ? { reason } : {}),
-        ...(retryAfter !== undefined ? { retry_after: retryAfter } : {}),
-      },
-    },
-    { status: 503 },
-  );
-};
-
 dailyRoutes.post("/api/briefings/generate", async (c) => {
   const raw = await c.req.text();
   const body = raw.trim() ? briefingGenerateRequestSchema.parse(JSON.parse(raw)) : {};
-  const hub = getHub(c.env);
-  try {
-    return c.json(await hub.generateBriefing(body.date, body.period ?? "morning"), 201);
-  } catch (err) {
-    const res = await maybeModelUnavailable(err, hub);
-    if (res) return res;
-    throw err;
-  }
+  const result = await getHub(c.env).generateBriefing(body.date, body.period ?? "morning");
+  if (!result.ok) return rpcFailureResponse(result);
+  return c.json(result.data, 201);
 });
 
 dailyRoutes.get("/api/diaries", async (c) => c.json(await getHub(c.env).listDiaries()));
@@ -81,14 +42,9 @@ dailyRoutes.get("/api/diaries", async (c) => c.json(await getHub(c.env).listDiar
 dailyRoutes.post("/api/diaries/generate", async (c) => {
   const raw = await c.req.text();
   const body = raw.trim() ? diaryGenerateRequestSchema.parse(JSON.parse(raw)) : {};
-  const hub = getHub(c.env);
-  try {
-    return c.json(await hub.generateDiary(body.date), 201);
-  } catch (err) {
-    const res = await maybeModelUnavailable(err, hub);
-    if (res) return res;
-    throw err;
-  }
+  const result = await getHub(c.env).generateDiary(body.date);
+  if (!result.ok) return rpcFailureResponse(result);
+  return c.json(result.data, 201);
 });
 
 dailyRoutes.get("/api/diaries/:date", async (c) => {

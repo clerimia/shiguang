@@ -577,6 +577,22 @@ export const deleteArtifact = (db: SqliteDatabase, id: string, now: number): Pro
   });
 
 const DELETED_ARTIFACT_GC_GRACE_MS = 10 * 60_000;
+const DELETED_ARTIFACT_GC_RETRY_MS = 60_000;
+
+/** Earliest time the alarm should wake to reclaim soft-deleted artifacts, if any are pending. */
+export const nextDeletedArtifactGcAt = async (
+  db: SqliteExecutor,
+  now: number,
+): Promise<number | undefined> => {
+  const row = await db.get<{ at: number | null }>(
+    `SELECT MIN(a.deleted_at) AS at
+       FROM artifacts a
+      WHERE a.deleted_at IS NOT NULL
+        AND EXISTS (SELECT 1 FROM artifact_revisions ar WHERE ar.artifact_id = a.id)`,
+  );
+  if (row?.at === null || row?.at === undefined) return undefined;
+  return Math.max(Number(row.at) + DELETED_ARTIFACT_GC_GRACE_MS, now + DELETED_ARTIFACT_GC_RETRY_MS);
+};
 
 export interface ArtifactGcResult {
   deletedArtifacts: number;
@@ -685,30 +701,6 @@ export const listArtifactRefsForRun = async (
   return dedupeArtifactRefs(
     rows.map((r) => ({ artifact_id: r.artifact_id, version: Number(r.version) })),
   );
-};
-
-/** @deprecated Wave 3 migrates callers to `listArtifactRevisionsForTask`. */
-export const listArtifactsForTask = async (
-  db: SqliteExecutor,
-  taskId: string,
-): Promise<ArtifactSummary[]> => {
-  const rows = await db.all<ArtifactRow>(
-    `SELECT * FROM artifacts WHERE task_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC`,
-    taskId,
-  );
-  return rows.map(mapSummary);
-};
-
-/** @deprecated Wave 3 migrates callers to `listArtifactRefsForRun`. */
-export const listArtifactIdsForRun = async (
-  db: SqliteExecutor,
-  runId: string,
-): Promise<string[]> => {
-  const rows = await db.all<{ artifact_id: string }>(
-    `SELECT DISTINCT artifact_id FROM artifact_revisions WHERE run_id = ? ORDER BY created_at ASC`,
-    runId,
-  );
-  return rows.map((r) => r.artifact_id);
 };
 
 export const countArtifacts = async (db: SqliteExecutor): Promise<number> => {

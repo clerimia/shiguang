@@ -118,8 +118,19 @@ export function ModelStep({ onReady }: { onReady: () => void }) {
       if (!testRes.ok) {
         return { ok: false as const, testRes };
       }
-      const updated = dirty ? await api.updateModelConfig(payload) : await api.modelConfig();
-      return { ok: true as const, testRes, updated };
+      let verifiedRes = testRes;
+      if (dirty) {
+        // Draft tests are never persisted server-side; save, then verify the saved config
+        // so the server records verification for its fingerprint.
+        await api.updateModelConfig(payload);
+        verifiedRes = await api.testModel({});
+        if (!verifiedRes.ok) {
+          await client.invalidateQueries({ queryKey: settingsKeys.model });
+          return { ok: false as const, testRes: verifiedRes };
+        }
+      }
+      const updated = await api.modelConfig();
+      return { ok: true as const, testRes: verifiedRes, updated };
     },
     onSuccess: (res) => {
       if (!res.ok) {

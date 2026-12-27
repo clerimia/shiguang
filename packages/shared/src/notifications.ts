@@ -27,6 +27,7 @@ export function notificationCategory(message: OutboxMessage): Category | null {
   if (
     !message.notified ||
     trigger_source === "stream" ||
+    trigger_source === "onboarding" ||
     message.target_channel.startsWith("setup:")
   )
     return null;

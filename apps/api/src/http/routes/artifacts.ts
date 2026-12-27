@@ -119,6 +119,11 @@ artifactRoutes.get("/api/artifacts/:id/versions/:version/download", async (c) =>
 /* Public share management (owner session Cookie + same-origin only)   */
 /* ------------------------------------------------------------------ */
 
+artifactRoutes.use("/api/artifacts/:id/share", async (c, next) => {
+  await next();
+  c.res.headers.set("x-robots-tag", "noindex, nofollow");
+});
+
 artifactRoutes.get("/api/artifacts/:id/share", requireOwnerCookieSameOrigin, async (c) => {
   const state = await getHub(c.env).getArtifactShare(c.req.param("id"));
   if (!state) throw notFound("产出物不存在");

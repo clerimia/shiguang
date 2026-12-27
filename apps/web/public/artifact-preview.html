@@ -6,7 +6,7 @@
     <meta name="referrer" content="no-referrer" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src 'self' about: data:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src about:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"
     />
     <title>Preview</title>
     <style>
@@ -72,7 +72,10 @@
           inner.style.height = "100%";
           inner.style.border = "0";
           inner.style.display = "block";
-          inner.srcdoc = CSP_META + data.html;
+          var doctypeMatch = /^\s*(<!doctype\s+html[^>]*>)/i.exec(data.html);
+          inner.srcdoc = doctypeMatch
+            ? doctypeMatch[1] + CSP_META + data.html.slice(doctypeMatch[0].length)
+            : "<!doctype html>" + CSP_META + data.html;
           document.body.innerHTML = "";
           document.body.appendChild(inner);
         }

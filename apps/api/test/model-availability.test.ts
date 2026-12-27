@@ -19,6 +19,7 @@ import {
   MOCK_PROVIDER_ID,
   ModelError,
   parseRetryAfterSeconds,
+  readAssistantErrorMeta,
   resolveModelRef,
 } from "../src/agent/pi-providers";
 import { ModelGuard } from "../src/durable/model-guard";
@@ -471,6 +472,64 @@ describe("ModelGuard manual-fix vs transient outage semantics", () => {
       });
       now += 31_000;
       expect(await guard.getStatus()).toEqual({ held: false, dailyExhausted: false });
+    }));
+
+  it("enforces rate_limited retryAfter in check() and computeAvailability() without a hold", () =>
+    withDb(async (db) => {
+      let now = NOW;
+      const guard = new ModelGuard(db, {
+        now: () => now,
+        timezone: "Asia/Shanghai",
+        notify: async () => undefined,
+        recovered: async () => undefined,
+        complete: async () => makeMessage("stop"),
+      });
+      const failed = {
+        ...makeMessage("error", "rate limit"),
+        shiguangErrorMeta: { reason: "rate_limited", retryAfterSec: 30 },
+      };
+      expect(readAssistantErrorMeta(failed)).toEqual({ reason: "rate_limited", retryAfterSec: 30 });
+      expect(readAssistantErrorMeta(makeMessage("error", "rate limit"))).toBeUndefined();
+      expect(readAssistantErrorMeta({ shiguangErrorMeta: { reason: "bogus" } })).toBeUndefined();
+      await guard.observe(failed, "chat", readAssistantErrorMeta(failed));
+      expect(await guard.isHeld()).toBe(false);
+
+      await expect(guard.check(false)).rejects.toMatchObject({
+        reason: "rate_limited",
+        retryAfterSec: 30,
+      });
+
+      const status = await guard.getStatus();
+      const mockEnv = makeEnv({ ALLOW_MOCK_LLM: "true", LLM_PROVIDER: "mock" });
+      const blocked = await resolveRuntimeModel(db, mockEnv, {}, false, now, {
+        held: status.held,
+        dailyExhausted: status.dailyExhausted,
+        ...(status.reason !== undefined ? { reason: status.reason } : {}),
+        retryAfter: Math.ceil((status.retryAfterMs ?? 0) / 1000),
+      });
+      expect(blocked.view.availability).toBe("blocked");
+      expect(blocked.view.reason).toBe("rate_limited");
+      expect(blocked.view.retry_after).toBe(30);
+
+      now += 31_000;
+      await expect(guard.check(false)).resolves.toBeUndefined();
+    }));
+
+  it("preserves explicit insufficient_balance reason over the coarse billing marker", () =>
+    withDb(async (db) => {
+      const guard = new ModelGuard(db, {
+        now: () => NOW,
+        timezone: "Asia/Shanghai",
+        notify: async () => undefined,
+        recovered: async () => undefined,
+        complete: async () => makeMessage("stop"),
+      });
+      const failed = {
+        ...makeMessage("error", "billing"),
+        shiguangErrorMeta: { reason: "insufficient_balance" },
+      };
+      await guard.observe(failed, "chat", readAssistantErrorMeta(failed));
+      expect((await guard.getStatus()).reason).toBe("insufficient_balance");
     }));
 });
 

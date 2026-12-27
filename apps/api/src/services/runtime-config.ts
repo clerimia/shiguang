@@ -286,6 +286,13 @@ const computeAvailability = (params: {
         ...(guardState.retryAfter !== undefined ? { retry_after: guardState.retryAfter } : {}),
       };
     }
+    if (guardState?.retryAfter !== undefined && guardState.retryAfter > 0) {
+      return {
+        availability: "blocked",
+        reason: guardState.reason ?? "rate_limited",
+        retry_after: guardState.retryAfter,
+      };
+    }
     return { availability: "ready" };
   }
   if (!configured || !baseUrl) {
@@ -301,6 +308,13 @@ const computeAvailability = (params: {
         availability: "blocked",
         reason: guardState.reason ?? stored.last_error_reason ?? "unavailable",
         ...(retryAfter !== undefined ? { retry_after: retryAfter } : {}),
+      };
+    }
+    if (guardState?.retryAfter !== undefined && guardState.retryAfter > 0) {
+      return {
+        availability: "blocked",
+        reason: guardState.reason ?? "rate_limited",
+        retry_after: guardState.retryAfter,
       };
     }
     if (stored.last_error_reason) {

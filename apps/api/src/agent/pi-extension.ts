@@ -83,7 +83,7 @@ import {
   taskMachine,
   type MachineAuthScope,
 } from "./machine-target";
-import { rejectPayload } from "./pi-providers";
+import { readAssistantErrorMeta, rejectPayload } from "./pi-providers";
 import { COST_BUDGETS, MACHINE_TOOL_NAMES, TOOL_SETS } from "./profile";
 import {
   buildContextPromptSection,
@@ -2394,7 +2394,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       try {
         summary = await host.guard.text(
           "compaction",
-          "请为下一页对话写一份简洁的中文交接摘要。保留用户目标、约束、关键事实、已作决定、已完成操作及审批结果、未完成事项、相关记忆与产出物 ID。",
+          "请为下一页对话写一份简洁的中文交接摘要。保留用户目标、约束、关键事实、已作决定、已完成操作及审批结果、未完成事项、相关记忆与产出物引用（保留 artifact_id@vN 形式的完整标识与版本号）。",
           JSON.stringify({ instructions, messages: messages.filter((m) => m.role !== "system") }),
           2048,
         );
@@ -2458,14 +2458,18 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       const meta = await readMeta(api, context);
       const live = await api.snapshot(LiveDoc, api.conversationId, context);
       const run = live?.run;
-      await host.guard.observe(message, {
-        id: `run_${Number(api.conversationId)}_${Number(run?.first ?? api.taskId)}`,
-        sessionId: meta.sessionId,
-        source: meta.triggerSource,
-        request: `${Number(api.taskId)}:${live?.generation?.attempt ?? 1}`,
-        provider: message.provider,
-        model: message.model,
-      });
+      await host.guard.observe(
+        message,
+        {
+          id: `run_${Number(api.conversationId)}_${Number(run?.first ?? api.taskId)}`,
+          sessionId: meta.sessionId,
+          source: meta.triggerSource,
+          request: `${Number(api.taskId)}:${live?.generation?.attempt ?? 1}`,
+          provider: message.provider,
+          model: message.model,
+        },
+        readAssistantErrorMeta(message),
+      );
     },
     afterRun: async (run, api, context) => {
       const meta = await readMeta(api, context);

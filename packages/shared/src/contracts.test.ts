@@ -1237,6 +1237,24 @@ describe("shared contracts (single-user v1)", () => {
     expect(notificationCategory(briefingOutbox)).toBeNull();
     expect(notificationFor(briefingOutbox, prefs)).toBeNull();
 
+    // Onboarding welcome is visible in chat but never notifies
+    const onboardingWelcome = {
+      id: "out_welcome",
+      target_channel: "chat" as const,
+      channel: "web" as const,
+      parts: [{ type: "text" as const, text: "你好，初次见面。" }],
+      lineage: {
+        ...lineage,
+        trigger_type: "system" as const,
+        trigger_source: "onboarding",
+      },
+      notified: true,
+      dispatch_status: "pending" as const,
+      created_at: now,
+    };
+    expect(notificationCategory(onboardingWelcome)).toBeNull();
+    expect(notificationFor(onboardingWelcome, prefs)).toBeNull();
+
     const artifactNotice = notificationFor(
       {
         id: "out_art",

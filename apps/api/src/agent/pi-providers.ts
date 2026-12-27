@@ -336,6 +336,44 @@ export class ModelError extends Error {
   }
 }
 
+/** Structured failure details carried alongside the fixed `errorMessage` marker. */
+export interface ShiguangErrorMeta {
+  reason: ModelUnavailableReason;
+  retryAfterSec?: number;
+}
+
+const MODEL_REASONS = new Set<string>([
+  "not_configured",
+  "auth_failed",
+  "invalid_model",
+  "insufficient_balance",
+  "daily_limit",
+  "rate_limited",
+  "unavailable",
+]);
+
+export const readAssistantErrorMeta = (
+  message: unknown,
+): { reason?: ModelUnavailableReason; retryAfterSec?: number } | undefined => {
+  if (!message || typeof message !== "object") return undefined;
+  const raw = (message as { shiguangErrorMeta?: unknown }).shiguangErrorMeta;
+  if (!raw || typeof raw !== "object") return undefined;
+  const { reason, retryAfterSec } = raw as { reason?: unknown; retryAfterSec?: unknown };
+  const validReason =
+    typeof reason === "string" && MODEL_REASONS.has(reason)
+      ? (reason as ModelUnavailableReason)
+      : undefined;
+  const validRetry =
+    typeof retryAfterSec === "number" && Number.isFinite(retryAfterSec) && retryAfterSec >= 0
+      ? retryAfterSec
+      : undefined;
+  if (validReason === undefined && validRetry === undefined) return undefined;
+  return {
+    ...(validReason !== undefined ? { reason: validReason } : {}),
+    ...(validRetry !== undefined ? { retryAfterSec: validRetry } : {}),
+  };
+};
+
 export interface ClassifiedProviderFailure {
   marker: ModelErrorMarker;
   reason: ModelUnavailableReason;
@@ -627,7 +665,7 @@ const emitStreamError = (
   aborted: boolean,
 ): void => {
   const reason: "aborted" | "error" = aborted ? "aborted" : "error";
-  const message: AssistantMessage = {
+  const message: AssistantMessage & { shiguangErrorMeta?: ShiguangErrorMeta } = {
     role: "assistant",
     content: [],
     api: model.api,
@@ -641,6 +679,14 @@ const emitStreamError = (
         ? error.message
         : "server error",
     timestamp: Date.now(),
+    ...(!aborted && error instanceof ModelError && error.reason !== undefined
+      ? {
+          shiguangErrorMeta: {
+            reason: error.reason,
+            ...(error.retryAfterSec !== undefined ? { retryAfterSec: error.retryAfterSec } : {}),
+          },
+        }
+      : {}),
   };
   stream.push({ type: "error", reason, error: message });
   stream.end(message);

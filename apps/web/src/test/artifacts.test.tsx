@@ -629,6 +629,97 @@ describe("Artifacts RFC-0008", () => {
     );
   });
 
+  it("blocks remote images in document artifacts while allowing safe base64 data images", async () => {
+    const safeData = "data:image/png;base64,iVBORw0KGgo=";
+    const docDetail: ArtifactDetail = {
+      artifact: {
+        id: "art_doc_img",
+        title: "文档图片安全",
+        type: "document",
+        mime_type: "text/markdown",
+        language: null,
+        current_version: 1,
+        size_bytes: 120,
+        summary: "",
+        task_id: null,
+        run_id: null,
+        source_machine_path: null,
+        created_at: now,
+        updated_at: now,
+      },
+      current_revision: makeRevision({
+        id: "rev_doc_img",
+        artifact_id: "art_doc_img",
+        version: 1,
+        title: "文档图片安全",
+        type: "document",
+        mime_type: "text/markdown",
+        content_text: [
+          "![远程图](https://evil.example/pixel.png)",
+          "![协议相对](//evil.example/rel.png)",
+          "![HTTP图](http://evil.example/http.png)",
+          `![内联图](${safeData})`,
+          "![SVG数据](data:image/svg+xml;base64,PHN2Zz4=)",
+        ].join("\n\n"),
+      }),
+      revisions: [
+        {
+          id: "rev_doc_img",
+          artifact_id: "art_doc_img",
+          version: 1,
+          title: "文档图片安全",
+          type: "document",
+          mime_type: "text/markdown",
+          language: null,
+          summary: "",
+          base_version: null,
+          r2_key: null,
+          download_url: null,
+          size_bytes: 120,
+          sha256: null,
+          change_note: "initial",
+          task_id: null,
+          run_id: null,
+          source_machine_path: null,
+          created_at: now,
+        },
+      ],
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/artifacts/art_doc_img") return jsonResponse(docDetail);
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ToastProvider>
+            <MemoryRouter initialEntries={["/artifacts/art_doc_img"]}>
+              <Routes>
+                <Route path="/artifacts/:id" element={<ArtifactDetailPage />} />
+              </Routes>
+            </MemoryRouter>
+          </ToastProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => expect(container.textContent).toContain("文档图片安全"));
+    const imgs = Array.from(container.querySelectorAll("img"));
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0]?.getAttribute("src")).toBe(safeData);
+    expect(imgs[0]?.getAttribute("referrerpolicy")).toBe("no-referrer");
+    expect(container.textContent).toContain("[图片: 远程图]");
+    expect(container.textContent).toContain("[图片: 协议相对]");
+    expect(container.textContent).toContain("[图片: HTTP图]");
+    expect(container.textContent).toContain("[图片: SVG数据]");
+  });
+
   it("handshakes ArtifactWebPreview with nonce and posts html strictly once", async () => {
     await act(async () => {
       root.render(<ArtifactWebPreview cacheKey="art_web@1" html="<h1>Hello</h1>" title="交互页" />);

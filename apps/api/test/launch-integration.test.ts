@@ -7,6 +7,8 @@ import {
   chatHistoryResponseSchema,
   machineInstallationSchema,
   machineRpcRequestSchema,
+  notificationCategory,
+  notificationFor,
   taskDetailSchema,
   type MachineRpcRequest,
 } from "@shiguang/shared";
@@ -796,5 +798,57 @@ describe("Architecture §7 Counterexamples + RFC-0007/0008 Integration", () => {
     });
     // Also ensure sha256Hex import is checked cleanly
     expect(await sha256Hex("ok")).toHaveLength(64);
+  });
+
+  it("RFC-0007: onboarding:welcome is visible in chat history yet never classified for foreground or push notification", async () => {
+    const cookie = await loginCookie();
+    const hub = getHub(bindings);
+    await runInDurableObject(hub, async (instance) => {
+      await instance.bootstrap();
+      const [bot, profile, soul] = await Promise.all([
+        instance.readBot(),
+        instance.memoryFile("PROFILE.md"),
+        instance.memoryFile("SOUL.md"),
+      ]);
+      await (
+        instance as unknown as {
+          runOnboardingWelcomeOnce(snapshot: {
+            botName: string;
+            botUpdatedAt: string;
+            ownerName: string;
+            profileVersion: number;
+            profileMd: string;
+            soulVersion: number;
+            soulMd: string;
+          }): Promise<void>;
+        }
+      ).runOnboardingWelcomeOnce({
+        botName: bot.name,
+        botUpdatedAt: bot.updated_at,
+        ownerName: "林夏",
+        profileVersion: profile?.version ?? 0,
+        profileMd: profile?.content_md ?? "",
+        soulVersion: soul?.version ?? 0,
+        soulMd: soul?.content_md ?? "",
+      });
+    });
+
+    const history = chatHistoryResponseSchema.parse(
+      await (await api(cookie, "/api/chat/history")).json(),
+    );
+    const welcome = history.messages.find((m) => m.lineage.trigger_source === "onboarding");
+    expect(welcome).toBeDefined();
+    expect(welcome?.notified).toBe(true);
+    expect(notificationCategory(welcome!)).toBeNull();
+    expect(
+      notificationFor(welcome!, {
+        enabled: true,
+        categories: { approval: true, proactive: true, briefing: true },
+      }),
+    ).toBeNull();
+    // Idempotent: a second claim never duplicates the welcome.
+    expect(history.messages.filter((m) => m.lineage.trigger_source === "onboarding")).toHaveLength(
+      1,
+    );
   });
 });

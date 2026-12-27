@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppLayout } from "../components/Layout";
 import { ToastProvider } from "../components/toast";
 import { WelcomePage } from "../pages/WelcomePage";
+import { ModelStep } from "../pages/welcome/ModelStep";
 import { DEFAULT_PROFILE_SEED_MD, INSTALLATION_STORAGE_KEY } from "../pages/welcome/data";
 
 const now = "2026-12-27T12:00:00.000Z";
@@ -615,5 +616,135 @@ describe("WelcomePage 8-screen flow", () => {
     expect(dump).not.toContain("TOP_SECRET_PAIRING_CODE_XYZ");
     expect(dump).not.toContain("install-linux.sh");
     expect(dump).not.toContain("curl");
+  });
+});
+
+describe("Welcome ModelStep test-and-save", () => {
+  let container: HTMLDivElement;
+  let root: ReturnType<typeof createRoot>;
+  let queryClient: QueryClient;
+
+  beforeEach(() => {
+    notifyManager.setNotifyFunction((cb) => act(cb));
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    notifyManager.setNotifyFunction((cb) => cb());
+    queryClient.clear();
+    container.remove();
+    vi.unstubAllGlobals();
+  });
+
+  const renderStep = async (onReady: () => void) => {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ModelStep onReady={onReady} />
+        </QueryClientProvider>,
+      );
+    });
+  };
+
+  it("tests the draft first, saves, verifies the saved config, and advances on the first click", async () => {
+    const calls: string[] = [];
+    let saved = false;
+    let verified = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        const body =
+          init?.body && typeof init.body === "string"
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : undefined;
+        if (url === "/api/settings/model" && method === "GET") {
+          calls.push("GET config");
+          return jsonResponse(
+            makeModel({
+              configured: saved,
+              source: saved ? "ui" : "none",
+              masked_key: saved ? "sk-***999" : null,
+              availability: !saved ? "unconfigured" : verified ? "ready" : "unverified",
+              reason: !saved ? "not_configured" : undefined,
+            }),
+          );
+        }
+        if (url === "/api/settings/model" && method === "PUT") {
+          calls.push("PUT config");
+          saved = true;
+          verified = false;
+          return jsonResponse(
+            makeModel({ configured: true, source: "ui", availability: "unverified" }),
+          );
+        }
+        if (url === "/api/settings/model/test" && method === "POST") {
+          const isDraft = Object.keys(body ?? {}).length > 0;
+          calls.push(isDraft ? "POST test draft" : "POST test saved");
+          if (!isDraft) verified = true;
+          return jsonResponse({ ok: true, latency_ms: 12 });
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    const onReady = vi.fn();
+    await renderStep(onReady);
+    await vi.waitFor(() => expect(container.textContent).toContain("测试并保存"));
+
+    await setInputValue(
+      container.querySelector<HTMLInputElement>('input[aria-label="模型 API Key"]')!,
+      "sk-test-123456",
+    );
+    await setInputValue(
+      container.querySelector<HTMLInputElement>('input[aria-label="模型名"]')!,
+      "claude-sonnet-4-6",
+    );
+    await clickButton("测试并保存", container);
+
+    await vi.waitFor(() => expect(onReady).toHaveBeenCalledTimes(1));
+    expect(calls.slice(1)).toEqual([
+      "POST test draft",
+      "PUT config",
+      "POST test saved",
+      "GET config",
+    ]);
+    expect(container.textContent).not.toContain("待验证");
+  });
+
+  it("never saves when the draft test fails", async () => {
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url === "/api/settings/model" && method === "GET") return jsonResponse(makeModel());
+        if (url === "/api/settings/model/test") {
+          calls.push("POST test draft");
+          return jsonResponse({ ok: false, latency_ms: 5, reason: "auth_failed" });
+        }
+        if (method === "PUT") calls.push("PUT config");
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    const onReady = vi.fn();
+    await renderStep(onReady);
+    await vi.waitFor(() => expect(container.textContent).toContain("测试并保存"));
+    await setInputValue(
+      container.querySelector<HTMLInputElement>('input[aria-label="模型 API Key"]')!,
+      "sk-bad-123456",
+    );
+    await clickButton("测试并保存", container);
+
+    await vi.waitFor(() => expect(container.textContent).toContain("鉴权失败"));
+    expect(calls).toEqual(["POST test draft"]);
+    expect(onReady).not.toHaveBeenCalled();
   });
 });

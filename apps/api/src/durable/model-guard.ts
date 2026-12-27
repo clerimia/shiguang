@@ -6,6 +6,7 @@ import {
   isManualFixReason,
   messageText,
   ModelError,
+  readAssistantErrorMeta,
 } from "../agent/pi-providers";
 import { localDayRange } from "../lib/time";
 import { accrueUsage, recordRunTrace, tokensInRange } from "./repos/tasks";
@@ -167,12 +168,22 @@ export class ModelGuard {
             : undefined;
         return { kind: "hold" as const, reason: state.reason, retryAfterSec };
       }
+      if (state.retryAfter !== undefined && state.retryAfter > now) {
+        return {
+          kind: "backoff" as const,
+          reason: state.reason ?? ("rate_limited" as const),
+          retryAfterSec: Math.ceil((state.retryAfter - now) / 1000),
+        };
+      }
       const dayStart = await this.exhaustedDay(tx, now);
       if (dayStart !== undefined) return { kind: "daily" as const, dayStart };
       return null;
     });
     if (blocked?.kind === "hold") {
       throw new ModelError("hold", undefined, blocked.reason, blocked.retryAfterSec);
+    }
+    if (blocked?.kind === "backoff") {
+      throw new ModelError("rate limit", undefined, blocked.reason, blocked.retryAfterSec);
     }
     if (blocked?.kind === "daily") {
       if (mainChat) {
@@ -319,7 +330,7 @@ export class ModelGuard {
       );
       return;
     }
-    await this.observe(reply, source);
+    await this.observe(reply, source, readAssistantErrorMeta(reply));
     return reply;
   }
 

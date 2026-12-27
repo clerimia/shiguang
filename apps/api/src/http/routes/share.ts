@@ -114,7 +114,7 @@ const renderShareHtml = (params: {
       html: params.contentText ?? "",
     });
     bodyHtml = `<div class="frame-wrap"><iframe id="preview-frame" src="/artifact-preview.html#${previewNonce}" sandbox="allow-scripts" referrerpolicy="no-referrer" title="${escapedTitle}"></iframe></div>`;
-    scriptHtml = `<script nonce="${scriptNonce}">(function(){var p=${payloadJson};var f=document.getElementById("preview-frame");if(!f)return;var sent=false;function onReady(e){if(sent)return;if(!f.contentWindow||e.source!==f.contentWindow)return;var d=e.data;if(!d||d.type!=="shiguang:artifact-preview-ready"||d.nonce!==p.nonce)return;sent=true;window.removeEventListener("message",onReady);f.contentWindow.postMessage({type:"shiguang:artifact-preview",nonce:p.nonce,html:p.html},"*");}window.addEventListener("message",onReady);})();</script>`;
+    scriptHtml = `<script nonce="${scriptNonce}">(function(){var p=${payloadJson};var f=document.getElementById("preview-frame");if(!f)return;var sent=false;function onReady(e){if(sent)return;if(!f.contentWindow||e.source!==f.contentWindow||e.origin!=="null")return;var d=e.data;if(!d||d.type!=="shiguang:artifact-preview-ready"||d.nonce!==p.nonce)return;sent=true;window.removeEventListener("message",onReady);f.contentWindow.postMessage({type:"shiguang:artifact-preview",nonce:p.nonce,html:p.html},"*");}window.addEventListener("message",onReady);})();</script>`;
   }
 
   const csp = [
