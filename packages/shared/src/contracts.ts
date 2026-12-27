@@ -117,8 +117,56 @@ export type BriefingPeriod = z.infer<typeof briefingPeriodSchema>;
 export const fontScaleSchema = z.enum(["normal", "large"]);
 export type FontScale = z.infer<typeof fontScaleSchema>;
 
-export const artifactTypeSchema = z.enum(["document", "code", "data", "file"]);
+export const artifactTypeSchema = z.enum(["document", "code", "data", "file", "web"]);
 export type ArtifactType = z.infer<typeof artifactTypeSchema>;
+
+export const artifactCategorySchema = z.enum(["web", "document", "data", "image", "file"]);
+export type ArtifactCategory = z.infer<typeof artifactCategorySchema>;
+
+export const memoryContentMdSchema = z.string().max(200_000);
+
+export const AVATAR_PRESET_IDS = [
+  "sky-1",
+  "sky-2",
+  "sky-3",
+  "sky-4",
+  "sky-5",
+  "sky-6",
+  "warm-1",
+  "warm-2",
+  "warm-3",
+  "warm-4",
+  "warm-5",
+  "warm-6",
+] as const;
+export type AvatarPresetId = (typeof AVATAR_PRESET_IDS)[number];
+
+export const onboardingStatusSchema = z.enum(["pending", "completed", "skipped"]);
+export type OnboardingStatus = z.infer<typeof onboardingStatusSchema>;
+
+export const avatarRefSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("preset"), id: z.string().trim().min(1).max(64) }).strict(),
+  z.object({ kind: z.literal("upload"), id: z.string().trim().min(1).max(128) }).strict(),
+]);
+export type AvatarRef = z.infer<typeof avatarRefSchema>;
+
+export const avatarUploadResponseSchema = z.object({
+  id: idSchema,
+  avatar_url: z.string().min(1),
+});
+export type AvatarUploadResponse = z.infer<typeof avatarUploadResponseSchema>;
+
+export const initialProfileSchema = z.discriminatedUnion("mode", [
+  z
+    .object({
+      mode: z.literal("initialize"),
+      expected_version: z.number().int().positive(),
+      content_md: memoryContentMdSchema,
+    })
+    .strict(),
+  z.object({ mode: z.literal("preserve") }).strict(),
+]);
+export type InitialProfile = z.infer<typeof initialProfileSchema>;
 
 export const successResponseSchema = z.object({ ok: z.literal(true) });
 export type SuccessResponse = z.infer<typeof successResponseSchema>;
@@ -127,28 +175,29 @@ export type SuccessResponse = z.infer<typeof successResponseSchema>;
 /* Bot, single-user owner profile & auth                               */
 /* ------------------------------------------------------------------ */
 
-export const botSchema = z.object({
-  name: z.string().max(40),
-  avatar_url: z.string().nullable(),
-  focus_areas: z.array(z.string().min(1).max(40)).max(8),
-  quiet_mode: z.boolean(),
-  briefing_time: timeOfDaySchema,
-  evening_briefing_time: timeOfDaySchema.default("21:00"),
-  timezone: z.string().min(1).max(64).default("Asia/Shanghai"),
-  created_at: isoTimestampSchema,
-  updated_at: isoTimestampSchema,
-});
+export const botSchema = z
+  .object({
+    name: z.string().max(40),
+    avatar_url: z.string().nullable(),
+    avatar: avatarRefSchema.nullable().optional(),
+    briefing_time: timeOfDaySchema,
+    evening_briefing_time: timeOfDaySchema.default("21:00"),
+    timezone: z.string().min(1).max(64).default("Asia/Shanghai"),
+    created_at: isoTimestampSchema,
+    updated_at: isoTimestampSchema,
+  })
+  .strict();
 export type Bot = z.infer<typeof botSchema>;
 
-export const botUpdateSchema = z.object({
-  name: z.string().trim().min(1).max(40).optional(),
-  avatar_url: z.string().max(2048).nullable().optional(),
-  focus_areas: z.array(z.string().trim().min(1).max(40)).max(8).optional(),
-  quiet_mode: z.boolean().optional(),
-  briefing_time: timeOfDaySchema.optional(),
-  evening_briefing_time: timeOfDaySchema.optional(),
-  timezone: z.string().trim().min(1).max(64).optional(),
-});
+export const botUpdateSchema = z
+  .object({
+    name: z.string().trim().min(1).max(40).optional(),
+    avatar: avatarRefSchema.nullable().optional(),
+    briefing_time: timeOfDaySchema.optional(),
+    evening_briefing_time: timeOfDaySchema.optional(),
+    timezone: z.string().trim().min(1).max(64).optional(),
+  })
+  .strict();
 export type BotUpdate = z.infer<typeof botUpdateSchema>;
 
 export const ownerProfileSchema = z.object({
@@ -184,21 +233,24 @@ export const loginResponseSchema = z.object({
 });
 export type LoginResponse = z.infer<typeof loginResponseSchema>;
 
-export const onboardingCompleteSchema = z
-  .object({
-    user_display_name: z.string().trim().min(1).max(40).optional(),
-    bot_name: z.string().trim().min(1).max(40),
-    focus_areas: z.array(z.string().trim().min(1).max(40)).max(8).optional(),
-    quiet_mode: z.boolean().optional(),
-    briefing_time: timeOfDaySchema.optional(),
-    evening_briefing_time: timeOfDaySchema.optional(),
-  })
-  .strict();
+export const onboardingCompleteSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("skip") }).strict(),
+  z
+    .object({
+      action: z.literal("complete"),
+      user_display_name: z.string().trim().min(1).max(40),
+      bot_name: z.string().trim().min(1).max(40),
+      avatar: avatarRefSchema,
+      profile: initialProfileSchema,
+    })
+    .strict(),
+]);
 export type OnboardingCompleteRequest = z.infer<typeof onboardingCompleteSchema>;
 
 export const bootstrapSchema = z.object({
   owner: ownerProfileSchema,
   bot: botSchema,
+  onboarding_status: onboardingStatusSchema,
   needs_onboarding: z.boolean(),
   server_time: isoTimestampSchema,
 });
@@ -406,6 +458,26 @@ export type MomentCaptureRotateResponse = z.infer<typeof momentCaptureRotateResp
 /* Artifacts (显式原子交付产出物)                                      */
 /* ------------------------------------------------------------------ */
 
+export const artifactRefSchema = z
+  .object({
+    artifact_id: idSchema,
+    version: z.number().int().positive().safe(),
+  })
+  .strict();
+export type ArtifactRef = z.infer<typeof artifactRefSchema>;
+
+export function dedupeArtifactRefs(refs: readonly ArtifactRef[]): ArtifactRef[] {
+  const seen = new Set<string>();
+  const out: ArtifactRef[] = [];
+  for (const ref of refs) {
+    const key = `${ref.artifact_id}@${ref.version}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ artifact_id: ref.artifact_id, version: ref.version });
+  }
+  return out;
+}
+
 export const artifactSummarySchema = z.object({
   id: idSchema,
   title: z.string().min(1).max(200),
@@ -428,7 +500,12 @@ export const artifactRevisionSchema = z.object({
   id: idSchema,
   artifact_id: idSchema,
   version: z.number().int().positive(),
+  title: z.string().min(1).max(200),
+  type: artifactTypeSchema,
   mime_type: z.string().min(1).max(128),
+  language: z.string().max(40).nullable(),
+  summary: z.string(),
+  base_version: z.number().int().positive().nullable(),
   content_text: z.string().nullable(),
   r2_key: z.string().nullable(),
   download_url: z.string().nullable(),
@@ -453,13 +530,19 @@ export const artifactDetailSchema = z.object({
 });
 export type ArtifactDetail = z.infer<typeof artifactDetailSchema>;
 
-export const artifactListQuerySchema = z.object({
-  type: artifactTypeSchema.optional(),
-  task_id: idSchema.optional(),
-  q: z.string().trim().max(200).optional(),
-  cursor: isoTimestampSchema.optional(),
-  limit: z.coerce.number().int().min(1).max(100).optional(),
-});
+export const artifactListQuerySchema = z
+  .object({
+    type: artifactTypeSchema.optional(),
+    category: artifactCategorySchema.optional(),
+    task_id: idSchema.optional(),
+    q: z.string().trim().max(200).optional(),
+    cursor: isoTimestampSchema.optional(),
+    limit: z.coerce.number().int().min(1).max(100).optional(),
+  })
+  .refine((v) => !(v.type !== undefined && v.category !== undefined), {
+    message: "type and category are mutually exclusive",
+    path: ["category"],
+  });
 export type ArtifactListQuery = z.infer<typeof artifactListQuerySchema>;
 
 export const artifactListResponseSchema = z.object({
@@ -471,6 +554,8 @@ export type ArtifactListResponse = z.infer<typeof artifactListResponseSchema>;
 export const publishArtifactInputSchema = z
   .object({
     artifact_id: idSchema.optional(),
+    base_version: z.number().int().positive().safe().optional(),
+    expected_current_version: z.number().int().positive().safe().optional(),
     title: z.string().trim().min(1).max(200),
     type: artifactTypeSchema,
     mime_type: z.string().trim().min(1).max(128).optional(),
@@ -481,10 +566,88 @@ export const publishArtifactInputSchema = z
     source_machine_path: z.string().trim().min(1).max(1024).optional(),
     change_note: z.string().trim().max(500).optional(),
   })
-  .refine((v) => v.content_text !== undefined || Boolean(v.source_machine_path), {
-    message: "content_text or source_machine_path is required",
+  .superRefine((v, ctx) => {
+    const hasContentText = v.content_text !== undefined;
+    const hasSourcePath = Boolean(v.source_machine_path);
+    if (hasContentText === hasSourcePath) {
+      ctx.addIssue({
+        code: "custom",
+        message: "exactly one of content_text or source_machine_path is required",
+        path: hasContentText ? ["source_machine_path"] : ["content_text"],
+      });
+    }
+    const hasArtifactId = v.artifact_id !== undefined;
+    const hasBaseVersion = v.base_version !== undefined;
+    const hasExpectedCurrent = v.expected_current_version !== undefined;
+    if (!hasArtifactId) {
+      if (hasBaseVersion) {
+        ctx.addIssue({
+          code: "custom",
+          message: "base_version must be omitted when creating a new artifact",
+          path: ["base_version"],
+        });
+      }
+      if (hasExpectedCurrent) {
+        ctx.addIssue({
+          code: "custom",
+          message: "expected_current_version must be omitted when creating a new artifact",
+          path: ["expected_current_version"],
+        });
+      }
+    } else {
+      if (!hasBaseVersion) {
+        ctx.addIssue({
+          code: "custom",
+          message: "base_version is required when revising an existing artifact",
+          path: ["base_version"],
+        });
+      }
+      if (!hasExpectedCurrent) {
+        ctx.addIssue({
+          code: "custom",
+          message: "expected_current_version is required when revising an existing artifact",
+          path: ["expected_current_version"],
+        });
+      }
+    }
   });
 export type PublishArtifactInput = z.infer<typeof publishArtifactInputSchema>;
+
+export const artifactShareRecordSchema = z.object({
+  version: z.number().int().positive().safe(),
+  binding_id: idSchema,
+  updated_at: isoTimestampSchema,
+});
+export type ArtifactShareRecord = z.infer<typeof artifactShareRecordSchema>;
+
+export const artifactShareStateSchema = z.object({
+  share_epoch: z.number().int().nonnegative().safe(),
+  share: artifactShareRecordSchema.nullable(),
+});
+export type ArtifactShareState = z.infer<typeof artifactShareStateSchema>;
+
+export const createArtifactShareSchema = z
+  .object({
+    version: z.number().int().positive().safe(),
+    expected_share_epoch: z.number().int().nonnegative().safe(),
+  })
+  .strict();
+export type CreateArtifactShareRequest = z.infer<typeof createArtifactShareSchema>;
+
+export const createArtifactShareResponseSchema = z.object({
+  share_epoch: z.number().int().nonnegative().safe(),
+  share: artifactShareRecordSchema,
+  share_path: z.string().min(1),
+});
+export type CreateArtifactShareResponse = z.infer<typeof createArtifactShareResponseSchema>;
+
+export const updateArtifactShareSchema = z
+  .object({
+    version: z.number().int().positive().safe(),
+    binding_id: idSchema,
+  })
+  .strict();
+export type UpdateArtifactShareRequest = z.infer<typeof updateArtifactShareSchema>;
 
 /* ------------------------------------------------------------------ */
 /* Message parts                                                       */
@@ -502,7 +665,7 @@ export const textPartSchema = z.object({
   type: z.literal("text"),
   text: z.string(),
   source_moment_ids: z.array(idSchema).optional(),
-  source_artifact_ids: z.array(idSchema).optional(),
+  source_artifact_refs: z.array(artifactRefSchema).optional(),
 });
 export type TextPart = z.infer<typeof textPartSchema>;
 
@@ -513,7 +676,7 @@ export const taskStatusPartSchema = z.object({
   title: z.string(),
   status: taskStatusSchema,
   summary: z.string(),
-  artifact_id: idSchema.optional(),
+  artifact_ref: artifactRefSchema.optional(),
 });
 export type TaskStatusPart = z.infer<typeof taskStatusPartSchema>;
 
@@ -705,7 +868,7 @@ export const userMessageSchema = z.object({
   channel: channelSchema.default("web"),
   content: z.string(),
   referenced_moment_ids: z.array(idSchema).optional(),
-  referenced_artifact_ids: z.array(idSchema).optional(),
+  referenced_artifact_refs: z.array(artifactRefSchema).optional(),
   turn_id: idSchema.nullable(),
   created_at: isoTimestampSchema,
 });
@@ -723,7 +886,7 @@ export const chatSendSchema = z
     text: z.string().trim().max(20_000).optional(),
     handoff_moment_ids: z.array(idSchema).max(20).optional(),
     handoff_thread_ids: z.array(idSchema).max(10).optional(),
-    artifact_ids: z.array(idSchema).max(10).optional(),
+    artifact_refs: z.array(artifactRefSchema).max(10).optional(),
     channel: channelSchema.optional(),
     client_event_id: clientEventIdSchema.optional(),
   })
@@ -732,9 +895,9 @@ export const chatSendSchema = z
       Boolean(v.text?.trim()) ||
       Boolean(v.handoff_moment_ids?.length) ||
       Boolean(v.handoff_thread_ids?.length) ||
-      Boolean(v.artifact_ids?.length),
+      Boolean(v.artifact_refs?.length),
     {
-      message: "text, handoff_moment_ids, handoff_thread_ids, or artifact_ids is required",
+      message: "text, handoff_moment_ids, handoff_thread_ids, or artifact_refs is required",
     },
   );
 export type ChatSendRequest = z.infer<typeof chatSendSchema>;
@@ -871,7 +1034,7 @@ export const taskRunSchema = z.object({
   turn_id: idSchema.nullable(),
   origin_message_id: idSchema.nullable(),
   conclusion: runConclusionSchema.nullable(),
-  artifact_ids: z.array(idSchema).default([]),
+  artifact_refs: z.array(artifactRefSchema).default([]),
   has_unseen_result: z.boolean(),
   started_at: isoTimestampSchema,
   completed_at: isoTimestampSchema.nullable(),
@@ -934,7 +1097,7 @@ export const taskDetailSchema = z.object({
   task: taskSchema,
   runs: z.array(taskRunSchema),
   latest_steps: z.array(taskStepSchema),
-  artifacts: z.array(artifactSummarySchema),
+  artifacts: z.array(artifactRevisionSummarySchema),
   messages: z.array(outboxMessageSchema),
   user_messages: z.array(userMessageSchema),
 });
@@ -953,7 +1116,8 @@ export const createTaskSchema = z
     timezone: z.string().trim().min(1).max(64).optional(),
     once: z.boolean().optional(),
     source_moment_ids: z.array(idSchema).max(20).optional(),
-    source_artifact_ids: z.array(idSchema).max(10).optional(),
+    source_artifact_refs: z.array(artifactRefSchema).max(10).optional(),
+    authorized_machine_ids: z.array(idSchema).max(10).optional(),
     client_event_id: clientEventIdSchema.optional(),
   })
   .refine((v) => v.kind !== "routine" || Boolean((v.crons && v.crons.length > 0) || v.fire_at), {
@@ -972,12 +1136,15 @@ export const updateTaskSchema = z.object({
   timezone: z.string().trim().min(1).max(64).optional(),
   schedule_status: scheduleStatusSchema.optional(),
   once: z.boolean().optional(),
+  authorized_machine_ids: z.array(idSchema).max(10).optional(),
 });
 export type UpdateTaskRequest = z.infer<typeof updateTaskSchema>;
 
 export const taskReplySchema = z.object({
   text: nonEmptyTextSchema,
   strategy: taskUpdateStrategySchema.default("steer"),
+  source_artifact_refs: z.array(artifactRefSchema).max(10).optional(),
+  authorized_machine_ids: z.array(idSchema).max(10).optional(),
   client_event_id: clientEventIdSchema.optional(),
 });
 export type TaskReplyRequest = z.infer<typeof taskReplySchema>;
@@ -1188,7 +1355,7 @@ export type MemoryWriteOutcome = z.infer<typeof memoryWriteOutcomeSchema>;
 
 export const memorySaveSchema = z.object({
   path: z.string().trim().min(1).max(200),
-  content_md: z.string().max(200_000),
+  content_md: memoryContentMdSchema,
   expected_version: z.number().int().nonnegative(),
 });
 export type MemorySaveRequest = z.infer<typeof memorySaveSchema>;
@@ -1353,12 +1520,29 @@ export const modelConfigUpdateSchema = z
   .strict();
 export type ModelConfigUpdate = z.infer<typeof modelConfigUpdateSchema>;
 
+export const modelAvailabilitySchema = z.enum(["unconfigured", "unverified", "ready", "blocked"]);
+export type ModelAvailability = z.infer<typeof modelAvailabilitySchema>;
+
+export const modelUnavailableReasonSchema = z.enum([
+  "not_configured",
+  "auth_failed",
+  "invalid_model",
+  "insufficient_balance",
+  "daily_limit",
+  "rate_limited",
+  "unavailable",
+]);
+export type ModelUnavailableReason = z.infer<typeof modelUnavailableReasonSchema>;
+
 export const modelConfigSchema = keyStatusSchema.extend({
   provider: modelProviderSchema,
   base_url: z.string(),
   model: z.string(),
   thinking_level: thinkingLevelSchema.nullable().default(null),
   daily_token_budget: budgetSchema,
+  availability: modelAvailabilitySchema,
+  reason: modelUnavailableReasonSchema.optional(),
+  retry_after: z.number().int().nonnegative().optional(),
   tier_models: z
     .object({
       fast: z.string(),
@@ -1656,22 +1840,25 @@ export type ConnectionTestResponse = z.infer<typeof connectionTestResponseSchema
 
 export const modelTestResponseSchema = connectionTestResponseSchema.extend({
   model: z.string(),
+  reason: modelUnavailableReasonSchema.optional(),
+  retry_after: z.number().int().nonnegative().optional(),
 });
 export type ModelTestResponse = z.infer<typeof modelTestResponseSchema>;
 
 /* Group 4: General */
-export const generalSettingsSchema = z.object({
-  owner_display_name: z.string().trim().min(1).max(40),
-  bot_name: z.string().max(40),
-  avatar_url: z.string().nullable(),
-  focus_areas: z.array(z.string().min(1).max(40)).max(8),
-  quiet_mode: z.boolean(),
-  briefing_time: timeOfDaySchema,
-  evening_briefing_time: timeOfDaySchema,
-  timezone: z.string(),
-  font_scale: fontScaleSchema,
-  notifications: notificationPreferencesSchema,
-});
+export const generalSettingsSchema = z
+  .object({
+    owner_display_name: z.string().trim().min(1).max(40),
+    bot_name: z.string().max(40),
+    avatar_url: z.string().nullable(),
+    avatar: avatarRefSchema.nullable().optional(),
+    briefing_time: timeOfDaySchema,
+    evening_briefing_time: timeOfDaySchema,
+    timezone: z.string(),
+    font_scale: fontScaleSchema,
+    notifications: notificationPreferencesSchema,
+  })
+  .strict();
 export type GeneralSettings = z.infer<typeof generalSettingsSchema>;
 
 export const settingsOverviewSchema = z.object({
@@ -1789,6 +1976,12 @@ export const wsFrameSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("moments.updated"),
   }),
+  z.object({
+    type: z.literal("briefing.updated"),
+    date: dateKeySchema,
+    period: briefingPeriodSchema,
+    notify: z.boolean(),
+  }),
   z.object({ type: z.literal("ping") }),
 ]);
 export type WsFrame = z.infer<typeof wsFrameSchema>;
@@ -1881,6 +2074,11 @@ export type DiaryGenerateRequest = z.infer<typeof diaryGenerateRequestSchema>;
 /* ------------------------------------------------------------------ */
 
 export const apiErrorSchema = z.object({
-  error: z.object({ code: z.string(), message: z.string() }),
+  error: z.object({
+    code: z.string(),
+    message: z.string(),
+    reason: z.string().optional(),
+    retry_after: z.number().int().nonnegative().optional(),
+  }),
 });
 export type ApiError = z.infer<typeof apiErrorSchema>;
