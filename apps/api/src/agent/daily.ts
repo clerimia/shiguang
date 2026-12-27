@@ -1,6 +1,7 @@
 import type {
   BriefingPeriod,
   BriefingSection,
+  ModelUnavailableReason,
   OutboxMessage,
   Moment,
   Task,
@@ -9,10 +10,31 @@ import type {
 import { truncate } from "../lib/text";
 import { localDateKey } from "../lib/time";
 import type { ModelGuard } from "../durable/model-guard";
+import { defaultMessageForReason, inferReasonFromMarker, ModelError } from "./pi-providers";
+
+export class DailyGenerationError extends Error {
+  constructor(
+    public readonly reason: ModelUnavailableReason,
+    message?: string,
+    public readonly retryAfterSec?: number,
+  ) {
+    super(message ?? defaultMessageForReason(reason));
+    this.name = "DailyGenerationError";
+  }
+}
 
 export interface DailyLlmContext {
-  guard: Pick<ModelGuard, "text">;
+  guard: Pick<ModelGuard, "text"> & Partial<Pick<ModelGuard, "getStatus">>;
   isMock: boolean;
+  allowMock?: boolean;
+}
+
+export interface DailyBriefingProfile {
+  version: number;
+  interests: string[];
+  introduction: string;
+  observations: string[];
+  promptText: string;
 }
 
 export interface DailyBriefingInput {
@@ -20,7 +42,7 @@ export interface DailyBriefingInput {
   period?: BriefingPeriod;
   timezone?: string;
   botName: string;
-  focusAreas: string[];
+  profile: DailyBriefingProfile;
   preference: string;
   recentMoments: Moment[];
   tasks: Task[];
@@ -197,8 +219,8 @@ const buildMockEveningBriefing = (input: DailyBriefingInput): GeneratedBriefing 
       items: [
         {
           title:
-            input.focusAreas.length > 0
-              ? `保持关注：${input.focusAreas.join("、")}`
+            input.profile.interests.length > 0
+              ? `保持关注：${input.profile.interests.join("、")}`
               : "留一点空白给自己",
           detail: "把今天的零星想法记进拾光，或打开今日日记收个尾。",
         },
@@ -303,8 +325,8 @@ const buildMockBriefing = (input: DailyBriefingInput): GeneratedBriefing => {
       items: [
         {
           title:
-            input.focusAreas.length > 0
-              ? `当前关注：${input.focusAreas.join("、")}`
+            input.profile.interests.length > 0
+              ? `当前关注：${input.profile.interests.join("、")}`
               : "保持轻松节奏",
           detail: "在拾光随手记录，明天早间简报会自动归纳进来。",
         },
@@ -492,57 +514,104 @@ const sanitizeDiary = (raw: unknown, fallbackDate: string): GeneratedDiary | nul
   };
 };
 
+const throwUnavailableFromGuard = async (llm: DailyLlmContext): Promise<never> => {
+  const status = await llm.guard.getStatus?.();
+  if (status?.held) {
+    throw new DailyGenerationError(
+      status.reason ?? "unavailable",
+      undefined,
+      status.retryAfterMs !== undefined ? Math.ceil(status.retryAfterMs / 1000) : undefined,
+    );
+  }
+  if (status?.dailyExhausted) {
+    throw new DailyGenerationError("daily_limit");
+  }
+  if (status?.reason) {
+    throw new DailyGenerationError(
+      status.reason,
+      undefined,
+      status.retryAfterMs !== undefined ? Math.ceil(status.retryAfterMs / 1000) : undefined,
+    );
+  }
+  throw new DailyGenerationError("unavailable");
+};
+
+const rethrowDailyError = (error: unknown): never => {
+  if (error instanceof DailyGenerationError) throw error;
+  if (error instanceof ModelError) {
+    const reason = error.reason ?? inferReasonFromMarker(error.message) ?? "unavailable";
+    throw new DailyGenerationError(reason, undefined, error.retryAfterSec);
+  }
+  throw new DailyGenerationError("unavailable", "模型返回内容无效，已保留原有内容");
+};
+
 export const generateDailyBriefing = async (
   llm: DailyLlmContext,
   input: DailyBriefingInput,
 ): Promise<GeneratedBriefing> => {
   const period: BriefingPeriod = input.period ?? "morning";
-  if (llm.isMock) return buildMockBriefing({ ...input, period });
-  try {
-    const payload = {
-      date: input.date,
-      period,
-      bot_name: input.botName,
-      focus_areas: input.focusAreas,
-      preference: input.preference,
-      recent_moments: input.recentMoments.slice(0, 20).map((a) => ({
-        happened_at: a.happened_at,
-        created_at: a.created_at,
-        content: truncate(a.content, 400),
-        ...(a.tags.length > 0 ? { tags: a.tags } : {}),
-        ...(a.thread_title ? { thread_title: a.thread_title } : {}),
-        ...(a.attachments.length > 0
-          ? {
-              attachments: a.attachments.map((att) => ({
-                kind: att.kind,
-                ...(att.title ? { title: att.title } : {}),
-                ...(att.filename ? { filename: att.filename } : {}),
-                ...(att.domain ? { domain: att.domain } : {}),
-                ...(att.duration_ms !== null ? { duration_ms: att.duration_ms } : {}),
-              })),
-            }
-          : {}),
-      })),
-      tasks: input.tasks.slice(0, 15).map((t) => ({
-        title: t.title,
-        status: t.status,
-        conclusion: t.latest_conclusion?.summary ?? null,
-      })),
-      routines: input.routines.slice(0, 10).map((r) => ({
-        title: r.title,
-        status: r.schedule?.status ?? r.status,
-        times: r.schedule?.times ?? [],
-      })),
-      memory_index: truncate(input.memoryIndex, 2000),
-    };
-    const systemPrompt = period === "evening" ? EVENING_BRIEFING_SYSTEM : MORNING_BRIEFING_SYSTEM;
-    const text = await llm.guard.text("briefing", systemPrompt, JSON.stringify(payload));
-    if (!text) return buildMockBriefing({ ...input, period });
-    const parsed = sanitizeBriefing(extractJson(text), input.date, period);
-    return parsed ?? buildMockBriefing({ ...input, period });
-  } catch (error) {
-    console.warn("[shiguang] generateDailyBriefing fallback to deterministic summary", error);
+  if (llm.isMock) {
+    if (llm.allowMock === false) {
+      throw new DailyGenerationError("not_configured", "当前环境不允许使用模拟模型");
+    }
     return buildMockBriefing({ ...input, period });
+  }
+  const payload = {
+    date: input.date,
+    period,
+    bot_name: input.botName,
+    profile: {
+      version: input.profile.version,
+      interests: input.profile.interests,
+      introduction: input.profile.introduction,
+      observations: input.profile.observations,
+      summary: input.profile.promptText,
+    },
+    preference: input.preference,
+    recent_moments: input.recentMoments.slice(0, 20).map((a) => ({
+      happened_at: a.happened_at,
+      created_at: a.created_at,
+      content: truncate(a.content, 400),
+      ...(a.tags.length > 0 ? { tags: a.tags } : {}),
+      ...(a.thread_title ? { thread_title: a.thread_title } : {}),
+      ...(a.attachments.length > 0
+        ? {
+            attachments: a.attachments.map((att) => ({
+              kind: att.kind,
+              ...(att.title ? { title: att.title } : {}),
+              ...(att.filename ? { filename: att.filename } : {}),
+              ...(att.domain ? { domain: att.domain } : {}),
+              ...(att.duration_ms !== null ? { duration_ms: att.duration_ms } : {}),
+            })),
+          }
+        : {}),
+    })),
+    tasks: input.tasks.slice(0, 15).map((t) => ({
+      title: t.title,
+      status: t.status,
+      conclusion: t.latest_conclusion?.summary ?? null,
+    })),
+    routines: input.routines.slice(0, 10).map((r) => ({
+      title: r.title,
+      status: r.schedule?.status ?? r.status,
+      times: r.schedule?.times ?? [],
+    })),
+    memory_index: truncate(input.memoryIndex, 2000),
+  };
+  const systemPrompt = period === "evening" ? EVENING_BRIEFING_SYSTEM : MORNING_BRIEFING_SYSTEM;
+  let text: string | undefined;
+  try {
+    text = await llm.guard.text("briefing", systemPrompt, JSON.stringify(payload));
+  } catch (error) {
+    return rethrowDailyError(error);
+  }
+  if (!text) return throwUnavailableFromGuard(llm);
+  try {
+    const parsed = sanitizeBriefing(extractJson(text), input.date, period);
+    if (!parsed) throw new DailyGenerationError("unavailable", "简报生成结果无效，已保留原有内容");
+    return parsed;
+  } catch (error) {
+    return rethrowDailyError(error);
   }
 };
 
@@ -550,46 +619,56 @@ export const generateCompanionDiary = async (
   llm: DailyLlmContext,
   input: CompanionDiaryInput,
 ): Promise<GeneratedDiary> => {
-  if (llm.isMock) return buildMockDiary(input);
-  try {
-    const payload = {
-      date: input.date,
-      bot_name: input.botName,
-      moments: input.recentMoments.slice(0, 25).map((a) => ({
-        happened_at: a.happened_at,
-        created_at: a.created_at,
-        content: truncate(a.content, 500),
-        ...(a.tags.length > 0 ? { tags: a.tags } : {}),
-        ...(a.thread_title ? { thread_title: a.thread_title } : {}),
-        ...(a.attachments.length > 0
-          ? {
-              attachments: a.attachments.map((att) => ({
-                kind: att.kind,
-                ...(att.title ? { title: att.title } : {}),
-                ...(att.filename ? { filename: att.filename } : {}),
-                ...(att.domain ? { domain: att.domain } : {}),
-                ...(att.duration_ms !== null ? { duration_ms: att.duration_ms } : {}),
-              })),
-            }
-          : {}),
-      })),
-      user_messages: input.chatUserMessages.slice(-20).map((m) => ({
-        created_at: m.created_at,
-        content: truncate(m.content, 400),
-      })),
-      tasks: input.tasks.slice(0, 12).map((t) => ({
-        title: t.title,
-        status: t.status,
-        conclusion: t.latest_conclusion?.summary ?? null,
-      })),
-      memory_index: truncate(input.memoryIndex, 1500),
-    };
-    const text = await llm.guard.text("diary", DIARY_SYSTEM, JSON.stringify(payload));
-    if (!text) return buildMockDiary(input);
-    const parsed = sanitizeDiary(extractJson(text), input.date);
-    return parsed ?? buildMockDiary(input);
-  } catch (error) {
-    console.warn("[shiguang] generateCompanionDiary fallback to deterministic summary", error);
+  if (llm.isMock) {
+    if (llm.allowMock === false) {
+      throw new DailyGenerationError("not_configured", "当前环境不允许使用模拟模型");
+    }
     return buildMockDiary(input);
+  }
+  const payload = {
+    date: input.date,
+    bot_name: input.botName,
+    moments: input.recentMoments.slice(0, 25).map((a) => ({
+      happened_at: a.happened_at,
+      created_at: a.created_at,
+      content: truncate(a.content, 500),
+      ...(a.tags.length > 0 ? { tags: a.tags } : {}),
+      ...(a.thread_title ? { thread_title: a.thread_title } : {}),
+      ...(a.attachments.length > 0
+        ? {
+            attachments: a.attachments.map((att) => ({
+              kind: att.kind,
+              ...(att.title ? { title: att.title } : {}),
+              ...(att.filename ? { filename: att.filename } : {}),
+              ...(att.domain ? { domain: att.domain } : {}),
+              ...(att.duration_ms !== null ? { duration_ms: att.duration_ms } : {}),
+            })),
+          }
+        : {}),
+    })),
+    user_messages: input.chatUserMessages.slice(-20).map((m) => ({
+      created_at: m.created_at,
+      content: truncate(m.content, 400),
+    })),
+    tasks: input.tasks.slice(0, 12).map((t) => ({
+      title: t.title,
+      status: t.status,
+      conclusion: t.latest_conclusion?.summary ?? null,
+    })),
+    memory_index: truncate(input.memoryIndex, 1500),
+  };
+  let text: string | undefined;
+  try {
+    text = await llm.guard.text("diary", DIARY_SYSTEM, JSON.stringify(payload));
+  } catch (error) {
+    return rethrowDailyError(error);
+  }
+  if (!text) return throwUnavailableFromGuard(llm);
+  try {
+    const parsed = sanitizeDiary(extractJson(text), input.date);
+    if (!parsed) throw new DailyGenerationError("unavailable", "日记生成结果无效，已保留原有内容");
+    return parsed;
+  } catch (error) {
+    return rethrowDailyError(error);
   }
 };

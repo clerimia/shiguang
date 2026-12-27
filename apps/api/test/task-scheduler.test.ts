@@ -479,4 +479,69 @@ describe("RFC-0004 TaskScheduler (Timer -> Inbox -> Scheduler)", () => {
       expect(await getTriggerRow(db, once.id)).toMatchObject({ trigger_kind: "once", enabled: 1 });
     });
   });
+
+  it("skips manual_fix without backlog, folds transient_block to latest cycle, and checks grace on recovery", async () => {
+    const stub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
+    await runInDurableObject(stub, async (instance, state) => {
+      await instance.bootstrap();
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      let now = Date.parse("2026-12-24T01:00:00.000Z");
+      let gate:
+        | { status: "ready" }
+        | { status: "manual_fix"; reason: "not_configured" | "auth_failed" }
+        | { status: "transient_block"; reason: "rate_limited" } = {
+        status: "manual_fix",
+        reason: "not_configured",
+      };
+      const started: string[] = [];
+
+      const task = await createTaskRow(
+        db,
+        { kind: "routine", title: "门控任务", prompt: "g", crons: ["0 * * * *"] },
+        now,
+      );
+      await createTriggerRow(
+        db,
+        {
+          taskId: task.id,
+          triggerKind: "cron",
+          cronExpr: "0 * * * *",
+          timezone: "UTC",
+          misfireGraceMs: 30 * 60_000,
+          nextFireAt: now,
+        },
+        now,
+      );
+
+      const scheduler = new TaskScheduler({
+        db,
+        now: () => now,
+        getModelGate: async () => gate,
+        executeTaskRun: async (r) => {
+          started.push(r.id);
+        },
+        cancelActiveRunsForTask: async () => undefined,
+      });
+
+      const manualTick = await scheduler.tickTriggers();
+      expect(manualTick.skippedModelUnavailable).toBe(1);
+      expect(manualTick.enqueued).toBe(0);
+
+      gate = { status: "transient_block", reason: "rate_limited" };
+      now += 3_600_000;
+      await scheduler.tickTriggers();
+      const run1 = (await listTaskRunRows(db, task.id)).find((r) => r.status === "queued")!;
+      now += 3_600_000;
+      await scheduler.tickTriggers();
+      expect((await getTaskRunRow(db, run1.id))?.skip_reason).toBe("superseded");
+
+      const run2 = (await listTaskRunRows(db, task.id)).find((r) => r.status === "queued")!;
+      expect(await scheduler.skipQueuedModelRuns("auth_failed")).toBe(1);
+      expect(await getTaskRunRow(db, run2.id)).toMatchObject({
+        status: "skipped",
+        skip_reason: "auth_failed",
+      });
+      expect(started).toHaveLength(0);
+    });
+  });
 });
