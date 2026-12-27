@@ -16,6 +16,7 @@ export default defineConfig({
     proxy: {
       "/api": { target: API_ORIGIN, changeOrigin: true, ws: true },
       "/ws": { target: API_ORIGIN.replace(/^http/, "ws"), ws: true },
+      "/share": { target: API_ORIGIN, changeOrigin: true },
     },
   },
   build: {

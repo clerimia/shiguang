@@ -13,6 +13,7 @@ import { mediaRoutes } from "./routes/media";
 import { memoryRoutes } from "./routes/memories";
 import { pushRoutes } from "./routes/push";
 import { settingsRoutes } from "./routes/settings";
+import { shareRoutes } from "./routes/share";
 import { momentRoutes } from "./routes/moments";
 import { taskRoutes } from "./routes/tasks";
 import type { AppEnv } from "./types";
@@ -20,6 +21,8 @@ import type { AppEnv } from "./types";
 export const app = new Hono<AppEnv>();
 
 app.use("*", securityHeaders);
+// Public artifact share routes are intentionally mounted outside requireAuth.
+app.route("/", shareRoutes);
 app.use("/api/*", requireAuth);
 app.use("/ws", requireAuth);
 
