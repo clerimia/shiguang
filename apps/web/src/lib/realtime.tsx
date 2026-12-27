@@ -3,7 +3,7 @@ import { notificationCategory, wsFrameSchema } from "@shiguang/shared";
 import { useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "./api";
-import { canNotify, notifyMessage } from "./notifications";
+import { canNotify, notifyBriefing, notifyMessage } from "./notifications";
 
 type RealtimeStatus = "connecting" | "online" | "offline";
 
@@ -15,6 +15,7 @@ export const RealtimeProvider = ({ children }: { children: ReactNode }) => {
   const queryClient = useQueryClient();
   const [status, setStatus] = useState<RealtimeStatus>("connecting");
   const retryRef = useRef(0);
+  const notifiedBriefingsRef = useRef(new Set<string>());
 
   useEffect(() => {
     let disposed = false;
@@ -35,6 +36,32 @@ export const RealtimeProvider = ({ children }: { children: ReactNode }) => {
 
     const handleFrame = (frame: WsFrame) => {
       if (frame.type === "ping") return;
+      if (frame.type === "briefing.updated") {
+        void queryClient.invalidateQueries({ queryKey: ["briefings"] });
+        const briefingTag = `briefing:${frame.date}:${frame.period}`;
+        if (frame.notify && canNotify() && !notifiedBriefingsRef.current.has(briefingTag)) {
+          notifiedBriefingsRef.current.add(briefingTag);
+          void queryClient
+            .fetchQuery({
+              queryKey: ["push"],
+              queryFn: api.pushConfig,
+              staleTime: 0,
+              retry: false,
+            })
+            .then(async ({ preferences }) => {
+              if (disposed) {
+                notifiedBriefingsRef.current.delete(briefingTag);
+                return;
+              }
+              const shown = await notifyBriefing(frame, preferences);
+              if (!shown) notifiedBriefingsRef.current.delete(briefingTag);
+            })
+            .catch(() => {
+              notifiedBriefingsRef.current.delete(briefingTag);
+            });
+        }
+        return;
+      }
       if (
         frame.type === "outbox.message" ||
         frame.type === "message.created" ||
@@ -44,9 +71,6 @@ export const RealtimeProvider = ({ children }: { children: ReactNode }) => {
         if (message.parts.some((part) => part.type === "memory_update")) {
           void queryClient.invalidateQueries({ queryKey: ["memories"] });
           void queryClient.invalidateQueries({ queryKey: ["memory"] });
-        }
-        if (message.parts.some((part) => part.type === "briefing")) {
-          void queryClient.invalidateQueries({ queryKey: ["briefings"] });
         }
         refreshArtifacts(
           message.parts.flatMap((part) => (part.type === "artifact" ? [part.artifact_id] : [])),

@@ -7,6 +7,7 @@ import { api } from "../lib/api";
 import {
   currentPushSubscription,
   notificationStatus,
+  notifyBriefing,
   notifyMessage,
   requestNotificationPermission,
   subscribePush,
@@ -58,7 +59,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("stays silent when visible, disabled, or for a silent task", async () => {
+it("stays silent when visible, disabled, or for a silent task or briefing outbox part", async () => {
   await notifyMessage(message, defaultNotificationPreferences);
   await notifyMessage(message, {
     ...preferences,
@@ -69,12 +70,25 @@ it("stays silent when visible, disabled, or for a silent task", async () => {
     { ...message, lineage: { ...message.lineage, trigger_type: "dreaming" } },
     preferences,
   );
+  await notifyMessage(
+    {
+      ...message,
+      parts: [{ type: "briefing", date: "2026-12-19", highlights: [], pending_reminders: [] }],
+    },
+    preferences,
+  );
+  await notifyBriefing({ date: "2026-12-19", period: "morning", notify: false }, preferences);
+  await notifyBriefing(
+    { date: "2026-12-19", period: "morning", notify: true },
+    { ...preferences, categories: { ...preferences.categories, briefing: false } },
+  );
   vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
   await notifyMessage(message, preferences);
+  await notifyBriefing({ date: "2026-12-19", period: "evening", notify: true }, preferences);
   expect(show).not.toHaveBeenCalled();
 });
 
-it("routes Outbox and approval frames through current preferences", async () => {
+it("routes Outbox, approval and briefing.updated frames through preferences with briefing dedupe", async () => {
   let socket: WebSocket;
   vi.stubGlobal(
     "WebSocket",
@@ -86,16 +100,15 @@ it("routes Outbox and approval frames through current preferences", async () => 
     },
   );
   const client = new QueryClient();
+  const invalidateSpy = vi.spyOn(client, "invalidateQueries");
   const root = createRoot(document.createElement("div"));
-  const receive = async (type: string, item: OutboxMessage) => {
+  const receive = async (payload: unknown) => {
     await act(async () => {
-      socket.onmessage!(
-        new MessageEvent("message", { data: JSON.stringify({ type, message: item }) }),
-      );
+      socket.onmessage!(new MessageEvent("message", { data: JSON.stringify(payload) }));
     });
   };
   const load = vi.spyOn(api, "pushConfig").mockResolvedValue(config);
-  const briefing: OutboxMessage = {
+  const briefingOutbox: OutboxMessage = {
     ...message,
     lineage: { ...message.lineage, trigger_type: "dreaming" },
     parts: [{ type: "briefing", date: "2026-12-19", highlights: [], pending_reminders: [] }],
@@ -129,17 +142,57 @@ it("routes Outbox and approval frames through current preferences", async () => 
         </QueryClientProvider>,
       );
     });
-    await receive("outbox.message", message);
+    await receive({ type: "outbox.message", message });
     expect(show).toHaveBeenCalledWith("拾光", { body: "你有一条新提醒", tag: "shiguang-out" });
-    await receive("message.created", briefing);
-    expect(show).toHaveBeenLastCalledWith(
-      "拾光",
-      expect.objectContaining({ body: "今日简报已送达" }),
-    );
-    load.mockResolvedValue({ ...config, preferences: onlyApproval });
-    await receive("message.created", briefing);
+
+    // Outbox briefing parts must not trigger notifications.
+    await receive({ type: "message.created", message: briefingOutbox });
+    expect(show).toHaveBeenCalledTimes(1);
+
+    // Silent briefing.updated invalidates query without notifying.
+    await receive({
+      type: "briefing.updated",
+      date: "2026-12-20",
+      period: "morning",
+      notify: false,
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["briefings"] });
+    expect(show).toHaveBeenCalledTimes(1);
+
+    // Scheduled briefing.updated notifies once per date+period tag.
+    await receive({
+      type: "briefing.updated",
+      date: "2026-12-20",
+      period: "evening",
+      notify: true,
+    });
+    await vi.waitFor(() => expect(show).toHaveBeenCalledTimes(2));
+    expect(show).toHaveBeenLastCalledWith("拾光", {
+      body: "晚间简报已送达",
+      tag: "briefing:2026-12-20:evening",
+    });
+
+    // Duplicate frame for the same date+period is deduplicated.
+    await receive({
+      type: "briefing.updated",
+      date: "2026-12-20",
+      period: "evening",
+      notify: true,
+    });
     expect(show).toHaveBeenCalledTimes(2);
-    await receive("approval.created", approval);
+
+    // Respects briefing category switch.
+    load.mockResolvedValue({ ...config, preferences: onlyApproval });
+    await receive({
+      type: "briefing.updated",
+      date: "2026-12-21",
+      period: "morning",
+      notify: true,
+    });
+    expect(show).toHaveBeenCalledTimes(2);
+
+    await receive({ type: "approval.created", message: approval });
+    await vi.waitFor(() => expect(show).toHaveBeenCalledTimes(3));
     expect(show).toHaveBeenLastCalledWith(
       "拾光",
       expect.objectContaining({ body: "有一项操作等待你确认" }),
@@ -150,15 +203,29 @@ it("routes Outbox and approval frames through current preferences", async () => 
   }
 });
 
-it("uses the service worker for task links when the browser requires persistent notices", async () => {
+it("uses the service worker for briefing deep links and task links when required", async () => {
   show.mockImplementationOnce(() => {
     throw new TypeError("use showNotification");
   });
   const showNotification = vi.fn();
   const serviceWorker = { register: vi.fn(), ready: Promise.resolve({ showNotification }) };
   vi.stubGlobal("navigator", { serviceWorker });
-  expect(await notifyMessage(message, preferences)).toBe(true);
+  expect(
+    await notifyBriefing({ date: "2026-12-20", period: "evening", notify: true }, preferences),
+  ).toBe(true);
   expect(showNotification).toHaveBeenCalledWith(
+    "拾光",
+    expect.objectContaining({
+      tag: "briefing:2026-12-20:evening",
+      data: { url: "/briefing?date=2026-12-20&period=evening" },
+    }),
+  );
+
+  show.mockImplementationOnce(() => {
+    throw new TypeError("use showNotification");
+  });
+  expect(await notifyMessage(message, preferences)).toBe(true);
+  expect(showNotification).toHaveBeenLastCalledWith(
     "拾光",
     expect.objectContaining({ data: { url: "/tasks/daily" } }),
   );

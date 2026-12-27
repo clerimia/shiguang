@@ -11,7 +11,6 @@ import { DESKTOP_MEDIA_QUERY, ShellActionsContext, type ShellActions } from "../
 import { cn } from "../lib/utils";
 import { ChatPane } from "../pages/ChatPage";
 import { MomentStreamPage } from "../pages/MomentStreamPage";
-import { CompanionDialog } from "./CompanionDialog";
 import { LogoMark, Spinner } from "./ui";
 
 type PanelTabKey = "briefing" | "stream" | "artifacts" | "memories";
@@ -42,7 +41,7 @@ const PANEL_TABS: Array<NavItem & { key: PanelTabKey }> = [
   {
     key: "artifacts",
     href: "/artifacts",
-    label: "产出物",
+    label: "交付",
     icon: Layers,
     match: (path) => path.startsWith("/artifacts"),
   },
@@ -103,7 +102,6 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
   const location = useLocation();
   const navigate = useNavigate();
   const isDesktop = useIsDesktop();
-  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const [panelCollapsed, setPanelCollapsed] = useState(false);
 
   const chatDraft = useRef("");
@@ -288,10 +286,6 @@ const Shell = ({ bootstrap }: { bootstrap: Bootstrap }) => {
             )}
           </div>
         )}
-
-        {!onboardingDismissed && bootstrap.needs_onboarding && (
-          <CompanionDialog bootstrap={bootstrap} onClose={() => setOnboardingDismissed(true)} />
-        )}
       </div>
     </ShellActionsContext.Provider>
   );
@@ -304,6 +298,9 @@ export const AppLayout = () => {
   if (bootstrap.isError) {
     if (authErrorStatus(bootstrap.error) === 401) return <Navigate to="/login" replace />;
     return <BootError onRetry={() => void bootstrap.refetch()} />;
+  }
+  if (bootstrap.data.onboarding_status === "pending") {
+    return <Navigate to="/welcome" replace />;
   }
 
   return (

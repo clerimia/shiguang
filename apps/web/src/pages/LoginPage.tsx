@@ -10,7 +10,7 @@ import {
 } from "@/components/ui/password-input";
 import { Spinner, Wordmark } from "../components/ui";
 import { api } from "../lib/api";
-import { useBootstrap } from "../lib/auth";
+import { authErrorStatus, useBootstrap } from "../lib/auth";
 import { clearPendingHandoff } from "../lib/handoff";
 
 export const LoginPage = () => {
@@ -24,37 +24,43 @@ export const LoginPage = () => {
     retry: 1,
     staleTime: 60_000,
   });
-  const bootstrap = useBootstrap(
-    Boolean(authConfig.data && authConfig.data.has_session_cookie !== false),
-  );
+  const hasSessionCookie = Boolean(authConfig.data && authConfig.data.has_session_cookie !== false);
+  const bootstrap = useBootstrap(hasSessionCookie);
 
   const passcodeLogin = useMutation({
     mutationFn: () => api.login(passcode),
-    onSuccess: async () => {
+    onSuccess: async (res) => {
       clearPendingHandoff();
       queryClient.clear();
       try {
-        await queryClient.fetchQuery({
+        const boot = await queryClient.fetchQuery({
           queryKey: ["bootstrap"],
           queryFn: () => api.bootstrap(),
         });
+        const pending = boot.needs_onboarding || boot.onboarding_status === "pending";
+        navigate(pending ? "/welcome" : "/chat", { replace: true });
+        return;
       } catch {
-        // Proceed to root where AppLayout handles bootstrap state.
+        navigate(res.needs_onboarding ? "/welcome" : "/chat", { replace: true });
       }
-      navigate("/", { replace: true });
     },
   });
 
   if (bootstrap.data) {
-    return <Navigate to="/" replace />;
+    const pending =
+      bootstrap.data.needs_onboarding || bootstrap.data.onboarding_status === "pending";
+    return <Navigate to={pending ? "/welcome" : "/chat"} replace />;
   }
+
+  const bootstrapFailed =
+    hasSessionCookie && bootstrap.isError && authErrorStatus(bootstrap.error) !== 401;
 
   return (
     <div className="flex min-h-dvh items-center justify-center px-6">
       <div className="w-full max-w-sm">
         <Wordmark name="拾光" />
 
-        {authConfig.isPending && (
+        {(authConfig.isPending || (hasSessionCookie && bootstrap.isLoading)) && (
           <div className="mt-8 flex justify-center py-8">
             <Spinner className="text-muted-foreground/60" />
           </div>
@@ -76,7 +82,23 @@ export const LoginPage = () => {
           </div>
         )}
 
-        {authConfig.data && (
+        {!authConfig.isPending && !authConfig.isError && bootstrapFailed && (
+          <div className="mt-8 space-y-4">
+            <p role="alert" className="text-xs text-destructive">
+              无法连接服务
+            </p>
+            <Button
+              variant="secondary"
+              size="lg"
+              className="w-full"
+              onClick={() => void bootstrap.refetch()}
+            >
+              重试
+            </Button>
+          </div>
+        )}
+
+        {authConfig.data && !bootstrap.isLoading && !bootstrapFailed && (
           <form
             className="mt-8"
             onSubmit={(event) => {

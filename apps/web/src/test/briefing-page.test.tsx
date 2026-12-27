@@ -1,4 +1,9 @@
-import type { Bootstrap, BriefingListResponse, DiaryListResponse } from "@shiguang/shared";
+import type {
+  Bootstrap,
+  BriefingListResponse,
+  DiaryListResponse,
+  ModelConfig,
+} from "@shiguang/shared";
 import { notifyManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -17,15 +22,15 @@ const makeBootstrap = (): Bootstrap => ({
   },
   bot: {
     name: "拾光",
+    avatar: { kind: "preset", id: "sky-1" },
     avatar_url: null,
-    focus_areas: [],
-    quiet_mode: true,
     briefing_time: "07:30",
     evening_briefing_time: "21:00",
     timezone: "Asia/Shanghai",
     created_at: now,
     updated_at: now,
   },
+  onboarding_status: "completed",
   needs_onboarding: false,
   server_time: now,
 });
@@ -50,6 +55,23 @@ const makeBriefings = (): BriefingListResponse => ({
         },
       ],
       highlights: ["今天记下了 2 条片段"],
+      pending_reminders: [],
+      created_at: now,
+      updated_at: now,
+    },
+    {
+      date: "2026-12-19",
+      period: "evening",
+      title: "昨日晚间简报",
+      summary: "昨日总结",
+      sections: [
+        {
+          tag: "昨日拾光",
+          title: "昨日完成迁移",
+          items: [{ title: "整理文档" }],
+        },
+      ],
+      highlights: ["昨日完成迁移"],
       pending_reminders: [],
       created_at: now,
       updated_at: now,
@@ -87,6 +109,19 @@ const makeDiaries = (): DiaryListResponse => ({
   ],
 });
 
+const readyModel: ModelConfig = {
+  configured: true,
+  source: "ui",
+  masked_key: "sk-***1234",
+  provider: "anthropic",
+  base_url: "https://api.anthropic.com",
+  model: "claude-sonnet-4-6",
+  thinking_level: null,
+  daily_token_budget: null,
+  availability: "ready",
+  tier_models: { fast: "", balanced: "", deep: "" },
+};
+
 const jsonResponse = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
     status,
@@ -119,10 +154,12 @@ describe("BriefingPage dual briefings", () => {
     url = "/briefing?period=morning",
     briefings = makeBriefings(),
     diaries = makeDiaries(),
+    model = readyModel,
   }: {
     url?: string;
     briefings?: BriefingListResponse;
     diaries?: DiaryListResponse;
+    model?: ModelConfig;
   } = {}) => {
     const calls: Array<{ path: string; method: string; body?: unknown }> = [];
 
@@ -136,14 +173,14 @@ describe("BriefingPage dual briefings", () => {
 
         if (path === "/api/bootstrap") return jsonResponse(makeBootstrap());
         if (path === "/api/briefings") return jsonResponse(briefings);
+        if (path === "/api/settings/model") return jsonResponse(model);
         if (path === "/api/diaries") return jsonResponse(diaries);
         if (path === "/api/settings/general" && method === "PUT") {
           return jsonResponse({
             owner_display_name: "小明",
             bot_name: "拾光",
+            avatar: { kind: "preset", id: "sky-1" },
             avatar_url: null,
-            focus_areas: [],
-            quiet_mode: true,
             briefing_time: "07:30",
             evening_briefing_time: "21:45",
             timezone: "Asia/Shanghai",
@@ -169,6 +206,7 @@ describe("BriefingPage dual briefings", () => {
               <Routes>
                 <Route path="/briefing" element={<BriefingPage />} />
                 <Route path="/diaries/:date" element={<div>日记详情页</div>} />
+                <Route path="/settings" element={<div>模型设置页</div>} />
               </Routes>
             </ToastProvider>
           </MemoryRouter>
@@ -178,6 +216,13 @@ describe("BriefingPage dual briefings", () => {
 
     return calls;
   };
+
+  it("deep links to the requested date and period from notification URL", async () => {
+    await renderPage({ url: "/briefing?date=2026-12-19&period=evening" });
+    await vi.waitFor(() => expect(container.textContent).toContain("昨日完成迁移"));
+    expect(container.querySelector("h1")?.textContent).toBe("晚间简报");
+    expect(container.textContent).not.toContain("今天记下了 2 条片段");
+  });
 
   it("switches between morning and evening briefings without rendering diary section", async () => {
     const calls = await renderPage({ url: "/briefing?period=morning" });
@@ -238,6 +283,30 @@ describe("BriefingPage dual briefings", () => {
     expect(
       calls.find((c) => c.path === "/api/settings/general" && c.method === "PUT")?.body,
     ).toEqual({ evening_briefing_time: "21:45" });
+  });
+
+  it("shows model recovery link when empty and model is unavailable without adding generate buttons", async () => {
+    await renderPage({
+      url: "/briefing?period=evening",
+      briefings: { ...makeBriefings(), items: [] },
+      diaries: { items: [] },
+      model: {
+        ...readyModel,
+        configured: false,
+        source: "none",
+        masked_key: null,
+        availability: "unconfigured",
+        reason: "not_configured",
+      },
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("还没有晚间简报"));
+    expect(container.textContent).toContain("未配置密钥");
+    const recoveryLink = container.querySelector<HTMLAnchorElement>(
+      'a[href="/settings?section=model"]',
+    );
+    expect(recoveryLink).toBeTruthy();
+    expect(container.querySelector('[aria-label="生成晚间简报"]')).toBeNull();
+    expect(container.textContent).not.toContain("生成晚间简报");
   });
 
   it("omits manual generate-briefing buttons in populated and empty states", async () => {

@@ -25,15 +25,15 @@ const bootstrapFixture: Bootstrap = {
   owner: { display_name: "小明", font_scale: "normal", updated_at: now },
   bot: {
     name: "拾光",
+    avatar: { kind: "preset", id: "sky-1" },
     avatar_url: null,
-    focus_areas: [],
-    quiet_mode: true,
     briefing_time: "07:30",
     evening_briefing_time: "21:00",
     timezone: "Asia/Shanghai",
     created_at: now,
     updated_at: now,
   },
+  onboarding_status: "completed",
   needs_onboarding: false,
   server_time: now,
 };
@@ -71,6 +71,7 @@ const overviewFixture: SettingsOverview = {
       model: "mock",
       daily_token_budget: null,
       thinking_level: null,
+      availability: "ready",
       tier_models: { fast: "", balanced: "", deep: "" },
     },
     profile: { model_tier: null, cost_tier: null },
@@ -123,9 +124,8 @@ const overviewFixture: SettingsOverview = {
   general: {
     owner_display_name: "小明",
     bot_name: "拾光",
+    avatar: { kind: "preset", id: "sky-1" },
     avatar_url: null,
-    focus_areas: [],
-    quiet_mode: true,
     briefing_time: "07:30",
     evening_briefing_time: "21:00",
     timezone: "Asia/Shanghai",
@@ -306,6 +306,16 @@ describe("Single-user 5-group SettingsPage", () => {
           });
         }
         if (url === "/api/settings/usage") return jsonResponse(overviewFixture.model.usage);
+        if (url === "/api/settings/model") {
+          return jsonResponse({
+            ...overviewFixture.model.config,
+            provider: "anthropic",
+            availability: "unconfigured",
+            reason: "not_configured",
+            configured: false,
+            source: "none",
+          });
+        }
         return jsonResponse({}, 404);
       }),
     );
@@ -314,6 +324,9 @@ describe("Single-user 5-group SettingsPage", () => {
 
     await vi.waitFor(() => expect(container.textContent).toContain("SOUL.md"));
     expect(container.textContent).toContain("外观");
+    expect(container.textContent).toContain("助手头像");
+    expect(container.textContent).toContain("重新进入初见");
+    expect(container.textContent).not.toContain("默认保持安静");
     expect(container.textContent).not.toContain("快捷键");
     expect(container.textContent).not.toContain("行为准则");
 
@@ -356,7 +369,8 @@ describe("Single-user 5-group SettingsPage", () => {
     root = createRoot(container);
     await renderSettings("/settings?section=other");
 
-    await vi.waitFor(() => expect(container.textContent).toContain("探测恢复"));
+    await vi.waitFor(() => expect(container.textContent).toContain("去配置"));
+    expect(container.textContent).toContain("未配置");
     expect(container.textContent).toContain("服务状态");
     expect(container.textContent).toContain("快捷键");
     expect(container.textContent).toContain("关于");
@@ -373,6 +387,7 @@ describe("Single-user 5-group SettingsPage", () => {
       model: "claude-sonnet-4-6",
       daily_token_budget: null,
       thinking_level: "high",
+      availability: "ready",
       tier_models: { fast: "", balanced: "", deep: "" },
       active_capabilities: {
         reasoning: true,
@@ -447,6 +462,8 @@ describe("Single-user 5-group SettingsPage", () => {
 
     await vi.waitFor(() => expect(container.textContent).toContain("思考强度"));
     expect(container.textContent).toContain("端点与密钥");
+    expect(container.textContent).toContain("已就绪");
+    expect(container.querySelector('[aria-label="提供商"]')?.textContent).not.toContain("Mock");
     expect(container.textContent).not.toContain("模型档");
     expect(container.textContent).not.toContain("成本档");
     expect(container.textContent).not.toContain("服务状态");
@@ -507,6 +524,107 @@ describe("Single-user 5-group SettingsPage", () => {
     expect(calls.find((c) => c.url === "/api/settings/model" && c.method === "PUT")?.body).toEqual({
       tier_models: { fast: "claude-haiku-4-5", balanced: "", deep: "" },
     });
+  });
+
+  it("displays model blocked reason, retry_after, hides mock, and preserves unsaved draft on failure", async () => {
+    const blockedConfig: ModelConfig = {
+      configured: true,
+      source: "ui",
+      masked_key: "sk-***1234",
+      provider: "openai",
+      base_url: "https://api.openai.com/v1",
+      model: "gpt-4o",
+      daily_token_budget: null,
+      thinking_level: null,
+      availability: "blocked",
+      reason: "rate_limited",
+      retry_after: 45,
+      tier_models: { fast: "", balanced: "", deep: "" },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url === "/api/bootstrap") return jsonResponse(bootstrapFixture);
+        if (url === "/api/settings/model" && method === "GET") return jsonResponse(blockedConfig);
+        if (url === "/api/settings/model" && method === "PUT") {
+          return jsonResponse({ error: { code: "BAD_REQUEST", message: "保存失败" } }, 500);
+        }
+        if (url === "/api/settings/usage") return jsonResponse(overviewFixture.model.usage);
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await renderSettings("/settings?section=model");
+
+    await vi.waitFor(() => expect(container.textContent).toContain("触发限流"));
+    expect(container.textContent).toContain("45s 后再试");
+    expect(container.querySelector('[aria-label="提供商"]')?.textContent).not.toContain("Mock");
+
+    const modelInput = container.querySelector<HTMLInputElement>('input[aria-label="模型名"]')!;
+    await setInputValue(modelInput, "gpt-4.1");
+    const saveBtn = container.querySelector<HTMLButtonElement>('button[aria-label="保存模型"]')!;
+    await act(async () => saveBtn.click());
+    await vi.waitFor(() => expect(modelInput.value).toBe("gpt-4.1"));
+  });
+
+  it("saves chosen preset avatar from GeneralSettings", async () => {
+    const calls: Array<{ url: string; method: string; body: unknown }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+        calls.push({ url, method, body });
+        if (url === "/api/bootstrap") return jsonResponse(bootstrapFixture);
+        if (url === "/api/settings/general" && method === "PUT") {
+          return jsonResponse({
+            ...overviewFixture.general,
+            ...(body as Partial<SettingsOverview["general"]>),
+          });
+        }
+        if (url === "/api/settings/soul") return jsonResponse(soulFixture);
+        if (url === "/api/settings/moment-capture") {
+          return jsonResponse({
+            enabled: false,
+            token_preview: null,
+            updated_at: null,
+            endpoint_path: "/api/moments/capture",
+          });
+        }
+        if (url === "/api/push/config") {
+          return jsonResponse({
+            vapid_configured: false,
+            vapid_public_key: null,
+            preferences: overviewFixture.general.notifications,
+            subscription_count: 0,
+          });
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await renderSettings("/settings?section=general");
+    await vi.waitFor(() => expect(container.textContent).toContain("助手头像"));
+    const groupBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === "换一组",
+    )!;
+    await act(async () => groupBtn.click());
+    const foxBtn = container.querySelector<HTMLButtonElement>('button[aria-label="小狐"]')!;
+    await act(async () => foxBtn.click());
+    const saveProfileBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === "保存",
+    )!;
+    await act(async () => saveProfileBtn.click());
+
+    await vi.waitFor(() =>
+      expect(calls.some((c) => c.url === "/api/settings/general" && c.method === "PUT")).toBe(true),
+    );
+    expect(
+      calls.find((c) => c.url === "/api/settings/general" && c.method === "PUT")?.body,
+    ).toEqual({ avatar: { kind: "preset", id: "warm-1" } });
   });
 
   describe("device onboarding", () => {

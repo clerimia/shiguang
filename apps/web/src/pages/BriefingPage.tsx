@@ -1,22 +1,28 @@
-import type { BriefingPeriod } from "@shiguang/shared";
+import type { BriefingPeriod, ModelUnavailableReason } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CalendarDays, Moon, SlidersHorizontal, Sun } from "lucide-react";
 import { useEffect, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "../components/toast";
 import { EmptyState, Field, Modal, Spinner } from "../components/ui";
-import { api } from "../lib/api";
+import { ApiRequestError, api } from "../lib/api";
 import { useBootstrap } from "../lib/auth";
 import { emitChatDraft } from "../lib/handoff";
 import { useShellActions } from "../lib/shell-actions";
 import { cn, dayKey } from "../lib/utils";
+import { MODEL_REASON_META } from "./welcome/model-status";
+import { settingsKeys } from "./settings/sections";
+import { Status } from "./settings/SettingsUi";
 
 const parsePeriod = (value: string | null): BriefingPeriod | null =>
   value === "morning" || value === "evening" ? value : null;
+
+const parseDateParam = (value: string | null): string | null =>
+  value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : null;
 
 const defaultBriefingPeriod = (): BriefingPeriod =>
   new Date().getHours() >= 18 ? "evening" : "morning";
@@ -37,8 +43,9 @@ export const BriefingPage = () => {
   const { toast } = useToast();
 
   const urlPeriod = parsePeriod(searchParams.get("period"));
+  const urlDate = parseDateParam(searchParams.get("date"));
   const [period, setPeriod] = useState<BriefingPeriod>(() => urlPeriod ?? defaultBriefingPeriod());
-  const [selectedDate, setSelectedDate] = useState<string | null>(null);
+  const [selectedDate, setSelectedDate] = useState<string | null>(() => urlDate);
   const [prefOpen, setPrefOpen] = useState(false);
 
   const isEvening = period === "evening";
@@ -46,13 +53,24 @@ export const BriefingPage = () => {
   useEffect(() => {
     if (urlPeriod && urlPeriod !== period) {
       setPeriod(urlPeriod);
-      setSelectedDate(null);
     }
   }, [urlPeriod, period]);
+
+  useEffect(() => {
+    if (urlDate !== null && urlDate !== selectedDate) {
+      setSelectedDate(urlDate);
+    }
+  }, [urlDate, selectedDate]);
 
   const query = useQuery({
     queryKey: ["briefings"],
     queryFn: api.briefings,
+  });
+
+  const modelQuery = useQuery({
+    queryKey: settingsKeys.model,
+    queryFn: api.modelConfig,
+    retry: false,
   });
 
   const data = query.data;
@@ -81,6 +99,15 @@ export const BriefingPage = () => {
     setSelectedDate(null);
     const updated = new URLSearchParams(searchParams);
     updated.set("period", next);
+    updated.delete("date");
+    setSearchParams(updated, { replace: true });
+  };
+
+  const handleDateChange = (date: string) => {
+    setSelectedDate(date);
+    const updated = new URLSearchParams(searchParams);
+    updated.set("period", period);
+    updated.set("date", date);
     setSearchParams(updated, { replace: true });
   };
 
@@ -104,6 +131,31 @@ export const BriefingPage = () => {
 
   const companionName = bootstrap.data?.bot.name.trim() || "拾光";
   const periodTitle = isEvening ? "晚间简报" : "早间简报";
+
+  const modelUnavailableError =
+    query.error instanceof ApiRequestError &&
+    query.error.status === 503 &&
+    query.error.code === "MODEL_UNAVAILABLE"
+      ? query.error
+      : null;
+
+  const modelUnavailableReason = (modelUnavailableError?.reason ??
+    (modelQuery.data && modelQuery.data.availability !== "ready"
+      ? modelQuery.data.reason
+      : undefined)) as ModelUnavailableReason | undefined;
+
+  const showModelRecovery =
+    Boolean(modelUnavailableError) ||
+    Boolean(
+      !query.isPending &&
+      !activeBriefing &&
+      modelQuery.data &&
+      modelQuery.data.availability !== "ready",
+    );
+
+  const recoveryLabel = modelUnavailableReason
+    ? MODEL_REASON_META[modelUnavailableReason].label
+    : "模型暂不可用";
 
   const askCompanion = (prompt: string) => {
     emitChatDraft(prompt);
@@ -165,7 +217,8 @@ export const BriefingPage = () => {
                 <button
                   key={`${item.date}-${item.period}`}
                   type="button"
-                  onClick={() => setSelectedDate(item.date)}
+                  aria-pressed={active}
+                  onClick={() => handleDateChange(item.date)}
                   className={cn(
                     "shrink-0 rounded-full px-3 py-1 text-xs font-medium tabular-nums transition-colors",
                     active
@@ -190,6 +243,19 @@ export const BriefingPage = () => {
           <EmptyState
             icon={isEvening ? <Moon size={28} /> : <Sun size={28} />}
             title={isEvening ? "还没有晚间简报" : "还没有早间简报"}
+            action={
+              showModelRecovery ? (
+                <div className="flex flex-col items-center gap-3">
+                  <Status tone="warning">{recoveryLabel}</Status>
+                  <Link
+                    to="/settings?section=model"
+                    className="inline-flex h-9 items-center rounded-full bg-white px-4 text-[13px] font-medium text-heading shadow-soft hover:bg-modal-surface"
+                  >
+                    前往模型设置
+                  </Link>
+                </div>
+              ) : undefined
+            }
           />
         )}
 
