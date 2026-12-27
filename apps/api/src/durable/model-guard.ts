@@ -1,6 +1,12 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import type { ModelProbeResponse } from "@shiguang/shared";
-import { emptyUsage, messageText, ModelError } from "../agent/pi-providers";
+import type { ModelProbeResponse, ModelUnavailableReason } from "@shiguang/shared";
+import {
+  emptyUsage,
+  inferReasonFromMarker,
+  isManualFixReason,
+  messageText,
+  ModelError,
+} from "../agent/pi-providers";
 import { localDayRange } from "../lib/time";
 import { accrueUsage, recordRunTrace, tokensInRange } from "./repos/tasks";
 import { deleteSetting, getSetting, getSettingNumber, setSetting } from "./repos/settings";
@@ -8,6 +14,7 @@ import type { SqliteDatabase, SqliteExecutor } from "./sqlite";
 
 const STATE = "model_outage_state";
 const INTERVAL = 5 * 60_000;
+const MAX_BACKOFF = 30 * 60_000;
 const WINDOW = 6 * 60 * 60_000;
 
 interface Outage {
@@ -15,13 +22,29 @@ interface Outage {
   since?: number;
   nextProbe?: number;
   retryAfter?: number;
+  reason?: ModelUnavailableReason;
 }
+
+const VALID_REASONS = new Set<ModelUnavailableReason>([
+  "not_configured",
+  "auth_failed",
+  "invalid_model",
+  "insufficient_balance",
+  "daily_limit",
+  "rate_limited",
+  "unavailable",
+]);
 
 const readState = async (db: SqliteExecutor): Promise<Outage> => {
   const raw = await getSetting(db, STATE);
   if (!raw) return { failures: 0 };
   try {
     const parsed = JSON.parse(raw) as Partial<Outage>;
+    const reason =
+      typeof parsed.reason === "string" &&
+      VALID_REASONS.has(parsed.reason as ModelUnavailableReason)
+        ? (parsed.reason as ModelUnavailableReason)
+        : undefined;
     return {
       failures:
         typeof parsed.failures === "number" && Number.isFinite(parsed.failures)
@@ -30,11 +53,25 @@ const readState = async (db: SqliteExecutor): Promise<Outage> => {
       ...(typeof parsed.since === "number" ? { since: parsed.since } : {}),
       ...(typeof parsed.nextProbe === "number" ? { nextProbe: parsed.nextProbe } : {}),
       ...(typeof parsed.retryAfter === "number" ? { retryAfter: parsed.retryAfter } : {}),
+      ...(reason ? { reason } : {}),
     };
   } catch {
     return { failures: 0 };
   }
 };
+
+export interface ModelGuardStatus {
+  held: boolean;
+  dailyExhausted: boolean;
+  reason?: ModelUnavailableReason;
+  retryAfterMs?: number;
+  nextProbe?: number;
+}
+
+export interface ObserveErrorMeta {
+  reason?: ModelUnavailableReason;
+  retryAfterSec?: number;
+}
 
 interface GuardHost {
   syncBudget?(): Promise<number | null>;
@@ -54,6 +91,11 @@ export type GuardGeneration = {
   model?: string;
 };
 
+const transientBackoffMs = (failures: number): number => {
+  const exponent = Math.max(0, Math.min(failures - 3, 3));
+  return Math.min(INTERVAL * 2 ** exponent, MAX_BACKOFF);
+};
+
 export class ModelGuard {
   constructor(
     private db: SqliteDatabase,
@@ -65,7 +107,45 @@ export class ModelGuard {
   }
 
   async nextProbe() {
-    return (await readState(this.db)).nextProbe;
+    const state = await readState(this.db);
+    if (state.since === undefined) return undefined;
+    if (state.reason && isManualFixReason(state.reason)) return undefined;
+    return state.nextProbe;
+  }
+
+  async getStatus(): Promise<ModelGuardStatus> {
+    await this.host.syncBudget?.();
+    const now = this.host.now();
+    return this.db.transaction(async (tx) => {
+      const state = await readState(tx);
+      const exhausted = await this.exhaustedDay(tx, now);
+      const held = state.since !== undefined;
+      const dailyExhausted = exhausted !== undefined;
+      const retryAfterMs =
+        state.retryAfter !== undefined && state.retryAfter > now
+          ? state.retryAfter - now
+          : undefined;
+      const manualFix = Boolean(state.reason && isManualFixReason(state.reason));
+      const nextProbe = held && !manualFix ? state.nextProbe : undefined;
+      const reason: ModelUnavailableReason | undefined = held
+        ? (state.reason ?? "unavailable")
+        : dailyExhausted
+          ? "daily_limit"
+          : retryAfterMs !== undefined
+            ? (state.reason ?? "rate_limited")
+            : undefined;
+      return {
+        held,
+        dailyExhausted,
+        ...(reason !== undefined ? { reason } : {}),
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+        ...(nextProbe !== undefined ? { nextProbe } : {}),
+      };
+    });
+  }
+
+  async clearOutage(): Promise<void> {
+    await deleteSetting(this.db, STATE);
   }
 
   private async exhaustedDay(tx: SqliteExecutor, now: number) {
@@ -79,21 +159,33 @@ export class ModelGuard {
     await this.host.syncBudget?.();
     const now = this.host.now();
     const blocked = await this.db.transaction(async (tx) => {
-      if ((await readState(tx)).since !== undefined) return "hold";
-      return this.exhaustedDay(tx, now);
-    });
-    if (blocked === "hold") throw new ModelError("hold");
-    if (blocked !== undefined) {
-      if (mainChat) {
-        await this.host.notify(`daily:${blocked}`, "今天的用量已到上限，我们明天再聊。");
+      const state = await readState(tx);
+      if (state.since !== undefined) {
+        const retryAfterSec =
+          state.retryAfter !== undefined && state.retryAfter > now
+            ? Math.ceil((state.retryAfter - now) / 1000)
+            : undefined;
+        return { kind: "hold" as const, reason: state.reason, retryAfterSec };
       }
-      throw new ModelError("daily_limit");
+      const dayStart = await this.exhaustedDay(tx, now);
+      if (dayStart !== undefined) return { kind: "daily" as const, dayStart };
+      return null;
+    });
+    if (blocked?.kind === "hold") {
+      throw new ModelError("hold", undefined, blocked.reason, blocked.retryAfterSec);
+    }
+    if (blocked?.kind === "daily") {
+      if (mainChat) {
+        await this.host.notify(`daily:${blocked.dayStart}`, "今天的用量已到上限，我们明天再聊。");
+      }
+      throw new ModelError("daily_limit", undefined, "daily_limit");
     }
   }
 
   async observe(
     message: Pick<AssistantMessage, "stopReason" | "errorMessage" | "usage">,
     run: GuardGeneration | string,
+    meta?: ObserveErrorMeta,
   ): Promise<void> {
     const now = this.host.now();
     const error =
@@ -155,14 +247,48 @@ export class ModelGuard {
       const state = await readState(tx);
       if (state.since !== undefined) return;
       if (!error) {
-        if (state.failures) await deleteSetting(tx, STATE);
+        if (state.failures || state.reason || state.retryAfter !== undefined) {
+          await deleteSetting(tx, STATE);
+        }
         return;
       }
-      if (error === "rate limit" || error === "context_length_exceeded") return;
-      state.failures++;
-      if (error === "billing" || state.failures >= 3) {
+      if (error === "context_length_exceeded") return;
+
+      const reason = meta?.reason ?? inferReasonFromMarker(error) ?? "unavailable";
+      const retryUntil =
+        meta?.retryAfterSec !== undefined && meta.retryAfterSec >= 0
+          ? now + meta.retryAfterSec * 1000
+          : undefined;
+
+      if (reason === "rate_limited") {
+        if (retryUntil !== undefined) {
+          state.reason = "rate_limited";
+          state.retryAfter = retryUntil;
+          await setSetting(tx, STATE, JSON.stringify(state), now);
+        }
+        return;
+      }
+
+      if (isManualFixReason(reason)) {
+        state.failures++;
         state.since = now;
-        state.nextProbe = now + INTERVAL;
+        state.reason = reason;
+        delete state.nextProbe;
+        delete state.retryAfter;
+        await setSetting(tx, STATE, JSON.stringify(state), now);
+        return state.since;
+      }
+
+      state.failures++;
+      state.reason = reason;
+      if (retryUntil !== undefined) {
+        state.retryAfter = retryUntil;
+      }
+      if (state.failures >= 3) {
+        state.since = now;
+        const backoff = transientBackoffMs(state.failures);
+        const minWait = retryUntil !== undefined ? Math.max(backoff, retryUntil - now) : backoff;
+        state.nextProbe = now + minWait;
       }
       await setSetting(tx, STATE, JSON.stringify(state), now);
       return state.since;
@@ -184,6 +310,12 @@ export class ModelGuard {
           usage: error instanceof ModelError && error.usage ? error.usage : emptyUsage(),
         },
         source,
+        error instanceof ModelError
+          ? {
+              ...(error.reason !== undefined ? { reason: error.reason } : {}),
+              ...(error.retryAfterSec !== undefined ? { retryAfterSec: error.retryAfterSec } : {}),
+            }
+          : { reason: "unavailable" },
       );
       return;
     }
@@ -213,9 +345,17 @@ export class ModelGuard {
     const claim = await this.db.transaction(async (tx) => {
       const state = await readState(tx);
       if (state.since === undefined) return "healthy";
+      const manualFix = Boolean(state.reason && isManualFixReason(state.reason));
+      if (mode === "alarm" && manualFix) {
+        if (state.nextProbe !== undefined) {
+          delete state.nextProbe;
+          await setSetting(tx, STATE, JSON.stringify(state), now);
+        }
+        return "cooldown";
+      }
       const deadline = state.since + WINDOW;
       if (mode === "manual") {
-        if (now < deadline) return "automatic";
+        if (!manualFix && now < deadline) return "automatic";
       } else {
         if (state.nextProbe === undefined || state.nextProbe > now) return "cooldown";
         if (now > deadline) {
@@ -225,9 +365,11 @@ export class ModelGuard {
         }
       }
       if (state.retryAfter !== undefined && now < state.retryAfter) return "cooldown";
-      state.nextProbe = mode === "alarm" && now + INTERVAL <= deadline ? now + INTERVAL : undefined;
+      const backoff = transientBackoffMs(Math.max(3, state.failures + 1));
+      state.nextProbe =
+        mode === "alarm" && !manualFix && now + backoff <= deadline ? now + backoff : undefined;
       const exhausted = (await this.exhaustedDay(tx, now)) !== undefined;
-      if (!exhausted) state.retryAfter = now + INTERVAL;
+      if (!exhausted) state.retryAfter = now + (manualFix ? INTERVAL : backoff);
       await setSetting(tx, STATE, JSON.stringify(state), now);
       return exhausted ? "daily_limit" : state.since;
     });

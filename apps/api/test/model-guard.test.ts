@@ -162,4 +162,47 @@ describe("ModelGuard (SQLite v1 usage_logs)", () => {
       await expect(guard.check(true)).resolves.toBeUndefined();
     });
   });
+
+  it("distinguishes manual-fix holds (no alarm probe) from transient backoff and supports clearOutage", async () => {
+    await withDatabase(async (db) => {
+      let probes = 0;
+      const guard = new ModelGuard(db, {
+        now: () => NOW,
+        timezone: "Asia/Shanghai",
+        notify: async () => undefined,
+        recovered: async () => undefined,
+        complete: async () => {
+          probes++;
+          return message("stop");
+        },
+      });
+
+      await guard.observe(message("error", "billing"), "main_chat", {
+        reason: "insufficient_balance",
+      });
+      expect(await guard.nextProbe()).toBeUndefined();
+      expect(await guard.getStatus()).toEqual({
+        held: true,
+        dailyExhausted: false,
+        reason: "insufficient_balance",
+      });
+      expect(await guard.probe("alarm")).toBe("cooldown");
+      expect(probes).toBe(0);
+
+      await guard.clearOutage();
+      expect(await guard.getStatus()).toEqual({ held: false, dailyExhausted: false });
+
+      await guard.observe(message("error", "rate limit"), "main_chat", {
+        reason: "rate_limited",
+        retryAfterSec: 45,
+      });
+      expect(await guard.isHeld()).toBe(false);
+      expect(await guard.getStatus()).toEqual({
+        held: false,
+        dailyExhausted: false,
+        reason: "rate_limited",
+        retryAfterMs: 45_000,
+      });
+    });
+  });
 });
