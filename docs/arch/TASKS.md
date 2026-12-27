@@ -68,7 +68,7 @@
 **跨端路由不变量**：
 
 1. **主动派发的后台 Task**：创建时**必须**记录 `origin_channel`（发起该任务的 Channel 标识）。其 `waiting` 卡片与终态回流默认路由回 `origin_channel` 的根 Session；若用户在另一端（如 Web）对该任务发起 `task_update`（steering）或显式指定“发到这边”，服务端**必须**更新其回流目标（或向当前交互端抄送回执）。
-2. **定时任务（Routine / `once`）与系统节律**：每条触发器**必须**携带显式 `target_channel`（默认取创建所在端；从 Web UI 创建默认 `web`），并允许用户在设置页或定时规则编辑中修改推送目标 Channel。
+2. **用户自建定时任务（Routine / `once`）**：每条触发器**必须**携带显式 `target_channel`（默认取创建所在端；从 Web UI 创建默认 `web`），并允许用户在设置页或定时规则编辑中修改推送目标 Channel。
 
 ---
 
@@ -76,13 +76,13 @@
 
 拾光在运行时严格区分两个角色，并做**硬性工具面剥离**（具体工具目录见 [RFC-0002](TOOLS.md)）：
 
-| 维度         | Channel 根 Session（Orchestrator）                                                                                                                                                                                      | Background Task Worker（单一通用执行者）                                                                                                |
-| :----------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------- |
-| **职责定位** | 常驻响应的主编排大脑（Chief of Staff）：理解意图、快速直答、拆派与纠偏任务、汇总结论、轻交付                                                                                                                            | 独立隔离的重执行工作台：多步调研、文件/代码处理、命令执行、浏览器与协管设备操作、重交付                                                 |
-| **对话隔离** | 按 Channel 长期连续，永不塞入后台工具日志                                                                                                                                                                               | 一次性 Task 独立子 `Conversation`（可续聊）；周期触发每次开全新子 `Conversation`（防滚雪球）                                            |
-| **独有工具** | 后台任务 5 件套：`task_start`、`task_list`、`task_get`、`task_update`、`task_cancel`                                                                                                                                    | Home 在线直出 7 文件原语 + 增强 `exec`；Companion `device_list` / `device_invoke`（含 `browser`）；重型/从设备拉取的 `publish_artifact` |
-| **禁用工具** | **禁止**挂载任何 Home 文件/`exec` 与 Companion 设备/浏览器工具                                                                                                                                                          | **禁止**挂载 `task_start` / `task_update` / `task_cancel` 等后台派发操控工具（**严格 1 层扁平，禁止嵌套派发**）                         |
-| **共有工具** | `memory`、`moment_search`、`web_search`、`web_fetch`、`list_artifacts`、`read_artifact`、`skill_load`、`tool_search` / `tool_call`、**定时触发 5 件套（`schedule_*`）**、轻量 `publish_artifact`（≤~2000 字自包含文本） | 同左（含 `schedule_*`，允许后台任务在执行中按需创建单次预约或落库定时规则）                                                             |
+| 维度         | Channel 根 Session（Orchestrator）                                                                                                                                                                                     | Background Task Worker（单一通用执行者）                                                                                                |
+| :----------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------- |
+| **职责定位** | 常驻响应的主编排大脑（Chief of Staff）：理解意图、快速直答、拆派与纠偏任务、汇总结论、轻交付                                                                                                                           | 独立隔离的重执行工作台：多步调研、文件/代码处理、命令执行、浏览器与协管设备操作、重交付                                                 |
+| **对话隔离** | 按 Channel 长期连续，永不塞入后台工具日志                                                                                                                                                                              | 一次性 Task 独立子 `Conversation`（可续聊）；周期触发每次开全新子 `Conversation`（防滚雪球）                                            |
+| **独有工具** | 后台任务 5 件套：`task_start`、`task_list`、`task_get`、`task_update`、`task_cancel`                                                                                                                                   | Home 在线直出 7 文件原语 + 增强 `exec`；Companion `device_list` / `device_invoke`（含 `browser`）；重型/从设备拉取的 `publish_artifact` |
+| **禁用工具** | **禁止**挂载任何 Home 文件/`exec` 与 Companion 设备/浏览器工具                                                                                                                                                         | **禁止**挂载 `task_start` / `task_update` / `task_cancel` 等后台派发操控工具（**严格 1 层扁平，禁止嵌套派发**）                         |
+| **共有工具** | `memory`、`moment_search`、`web_search`、`web_fetch`、`list_artifacts`、`read_artifact`、`skill_load`、`tool_search` / `tool_call`、**定时触发 5 件套（`schedule_*`）**、轻量 `publish_artifact`（≤3000 字自包含文本） | 同左（含 `schedule_*`，允许后台任务在执行中按需创建单次预约或落库定时规则）                                                             |
 
 **核心不变量**：
 
@@ -132,7 +132,7 @@
 #### 三张核心表与职责边界
 
 1. **`tasks`（任务定义 / 聚合实体）**：
-   - `id`、`title`、`prompt`、`kind`（`one_off` | `scheduled` | `system`）、`effort`、`origin_channel`、`target_channel`、`status`（收敛为 5 组：`scheduled / queued`、`running`、`waiting`、`done`、`failed / cancelled`）、`latest_run_id`、`latest_conclusion_json`、`is_system`（系统内置节律为 `1`，禁止删除）、`expected_outputs_json`、`prior_artifact_ids_json`。
+   - `id`、`title`、`prompt`、`kind`（`one_off` | `scheduled` | `system`）、`effort`、`origin_channel`、`target_channel`、`status`（收敛为 5 组：`scheduled / queued`、`running`、`waiting`、`done`、`failed / cancelled`）、`latest_run_id`、`latest_conclusion_json`、`is_system`（系统内置节律为 `1`，禁止删除）、`expected_outputs_json`、`source_artifact_refs_json`。
 2. **`task_triggers`（统一触发器）**：
    - `id`、`task_id`、`trigger_kind`（`once` | `cron`）、`cron_expr`（可空）、`fire_at`（`once` 目标时刻，可空）、`timezone`、`enabled`、`overlap_policy`（默认 `skip`）、`misfire_grace_ms`（默认 30 分钟；系统节律可按需配置）、`next_fire_at`、`last_fired_at`。
    - 废除独立的 `set_follow_up` 闹钟表与 `routine_setup` 会话类型：一次性提醒/预约即 `trigger_kind = "once"`，周期例行即 `trigger_kind = "cron"`，定时配置直接在主对话内经 `schedule_create`（带 `preview → confirm`）完成。
@@ -142,7 +142,7 @@
 #### 系统日常节律统一纳管
 
 - **早间简报**、**晚间简报**、**陪伴日记**、**夜间 Dreaming** 均作为 `is_system = true` 的受保护内置定时任务注册到 `tasks + task_triggers`：
-  - 用户可在设置页调整其触发时间、偏好与 `target_channel`，**禁止**通过普通删除接口移除；
+  - 简报可调生成时间与偏好，独立通知，不按 `target_channel` 发往聊天，见 [RFC-0007](FIRST-MEETING.md)，**禁止**通过普通删除接口移除；
   - 全部经由同一套 **Timer → Inbox → Scheduler** 引擎调度、限流、熔断保护与审计追踪，消除 `UserHub.alarm()` 内多套零散硬编码分支。
   - Dreaming 运行时仍遵循 [RFC-0001](STORAGE.md) 与 [RFC-0002](TOOLS.md) 的专用隔离剖面（从主对话/近期轨迹受控读取，禁挂载 Machine / Vault / 外部 MCP，禁改 `SOUL.md`）。
 
@@ -152,7 +152,8 @@
 - **全局并发上限**：默认同时最多 **3** 个活跃后台 `task_runs`（`running` 状态）；超过上限的新 Run 保持 `queued` 留在 Inbox 按 `planned_at / created_at` FIFO 排队，绝不拒绝或丢弃。
 - **Overlap（重叠）策略**：同一 `trigger_id` 触发时，若该任务上一轮 Run 仍处于 `running` 或 `waiting`，默认执行 **`skip`**（记一条 `skipped` 审计记录，不叠加堆积、不强杀正在等待审批的旧任务）。
 - **Misfire（错过触发）策略**：当因 DO 停机、模型熔断或长时间离线导致单个 `cron` 触发器错过多个计划点时，Timer **必须**折叠历史窗口，在 `misfire_grace_ms` 内最多投递 **1 次**最近周期的补跑（且在输入中注明 `Late: scheduled=... actual=...`），超出宽限窗口的过期点一律跳过，防止恢复瞬间任务雪崩。
-- **熔断退避**：当 `ModelGuard` 处于熔断或日预算耗尽状态时，Scheduler 暂缓拉起 `queued` Run 并根据下次恢复探测时间重设 DO Alarm；状态恢复后自动继续消费。
+- **模型门控**：配置缺失或需人工修复时，按 [RFC-0007](FIRST-MEETING.md) 跳过并审计。暂时不可用、限流或日预算耗尽按恢复时刻退避；同一触发器只保留最近一个未开始的周期，其余标记 `skipped`。恢复领取前再次核对启用状态、宽限期和重叠，过期的计划（含 once）跳过。取消、失败、跳过和已执行的副作用均不重放。普通并发排队不因此丢失用户手动任务。
+- **恢复权限与输入**：队列和 Run 保存服务端判定的执行来源及其受限上下文。恢复前还原 [受限导入](FIRST-MEETING.md)、[设备授权](MACHINE-ONBOARDING.md) 以及 [交付版本](ARTIFACTS.md)；缺失必要上下文则拒绝执行，不改用普通工具集、默认设备或最新版本。
 
 ---
 
@@ -160,10 +161,10 @@
 
 后台 Task 进入终态（`done` / `failed`）或被硬中止（`cancelled`）后，遵循**混合分层回流策略**：
 
-| 任务来源                                               | 默认回流规则                                                                                                                                                                                                  |
-| :----------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **主动派发的后台 Task**（用户或主对话触发）            | **必须**向目标 Channel 根 Session 的 `pi-durable InboxDoc` 投递结构化任务回执（含 `task_id`、`run_id`、`status`、`summary`、`published_artifact_ids`），由根 Session 整合上下文后决定如何回复用户或发起下一步 |
-| **定时触发任务**（`once` / `cron` Routine / 系统节律） | **默认安静入库**（`outcome = "silent"`，仅落库任务记录并在 `/tasks` 可查）；仅当本次 Run 产出面向用户的新发现、明确提醒、正式简报或需告知的失败时，才向 `target_channel` 根 Session 回流或推送                |
+| 任务来源                                               | 默认回流规则                                                                                                                                                                                                   |
+| :----------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **主动派发的后台 Task**（用户或主对话触发）            | **必须**向目标 Channel 根 Session 的 `pi-durable InboxDoc` 投递结构化任务回执（含 `task_id`、`run_id`、`status`、`summary`、`published_artifact_refs`），由根 Session 整合上下文后决定如何回复用户或发起下一步 |
+| **定时触发任务**（`once` / `cron` Routine / 系统节律） | **默认安静入库**（`outcome = "silent"`，仅落库任务记录并在 `/tasks` 可查）；仅当本次 Run 产出面向用户的新发现、明确提醒或需告知的失败（内置简报除外）时，才向 `target_channel` 根 Session 回流或推送           |
 
 **根 Session 三态投递（复用 `pi-durable InboxDoc`）**：
 
@@ -208,13 +209,13 @@
 
 #### 组 A：后台任务 5 件套（仅 Channel 根 Session 可见）
 
-| 工具名        | 关键参数                                                                                       | 语义与不变量                                                                                                                     |
-| :------------ | :--------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------- |
-| `task_start`  | `title`, `prompt`, `effort?` (`low\|medium\|high`), `expected_outputs?`, `prior_artifact_ids?` | 创建一次性后台任务并入派发队列，立即返回 `task_id`（非阻塞）；仅传提炼事实与引用，禁拷贝整段聊天历史；**禁标 `replay: "safe"`**  |
-| `task_list`   | `query?`, `status?`, `kind?`, `limit?`                                                         | 查询全局任务与最近结论摘要（支持跨 Channel 查找已有任务以便续聊）；`replay: "safe"`                                              |
-| `task_get`    | `task_id`, `limit?`, `cursor?`                                                                 | 读取单条任务详情：原始目标、状态、步骤轨迹、关联产出物与最近几轮对话；`replay: "safe"`                                           |
-| `task_update` | `task_id`, `message`, `strategy?` (`steer\|enqueue`), `prior_artifact_ids?`                    | 向运行中任务发中途指令，或唤醒 `done` 一次性任务续聊；若从非 `origin_channel` 发起则更新/抄送回流路由；**禁标 `replay: "safe"`** |
-| `task_cancel` | `task_id`, `reason?`                                                                           | 硬中止排队中或运行中的任务并清理未决审批；**禁标 `replay: "safe"`**                                                              |
+| 工具名        | 关键参数                                                                                        | 语义与不变量                                                                                                                     |
+| :------------ | :---------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------- |
+| `task_start`  | `title`, `prompt`, `effort?` (`low\|medium\|high`), `expected_outputs?`, `prior_artifact_refs?` | 创建一次性后台任务并入派发队列，立即返回 `task_id`（非阻塞）；仅传提炼事实与引用，禁拷贝整段聊天历史；**禁标 `replay: "safe"`**  |
+| `task_list`   | `query?`, `status?`, `kind?`, `limit?`                                                          | 查询全局任务与最近结论摘要（支持跨 Channel 查找已有任务以便续聊）；`replay: "safe"`                                              |
+| `task_get`    | `task_id`, `limit?`, `cursor?`                                                                  | 读取单条任务详情：原始目标、状态、步骤轨迹、关联产出物与最近几轮对话；`replay: "safe"`                                           |
+| `task_update` | `task_id`, `message`, `strategy?` (`steer\|enqueue`), `prior_artifact_refs?`                    | 向运行中任务发中途指令，或唤醒 `done` 一次性任务续聊；若从非 `origin_channel` 发起则更新/抄送回流路由；**禁标 `replay: "safe"`** |
+| `task_cancel` | `task_id`, `reason?`                                                                            | 硬中止排队中或运行中的任务并清理未决审批；**禁标 `replay: "safe"`**                                                              |
 
 #### 组 B：定时触发 5 件套（主对话与后台 Task 均可用）
 
@@ -267,7 +268,7 @@
 - [ ] **三层调度可靠性**：DO `alarm()` 仅做幂等入队不阻塞等待 LLM；同一 `dedupe_key` 重入不重复建 Run；活跃 Run 达上限时新任务排队等待；同触发器 Overlap 默认 `skip`；熔断恢复后 Misfire 折叠为最多 1 次补跑。
 - [ ] **三态回流与非阻塞 `waiting`**：主对话忙时 `steer` 注入回执、闲时唤醒整合（并发完成合批）、挂起审批时不打断审批；定时任务无新发现安静入库；子任务审批/反问/接管卡片直连子任务不唤醒根 Session。
 - [ ] **Fire-and-Steer 与续聊**：`task_update(steer)` 在运行中无缝纠偏保进度；`task_update(enqueue)` 待当前轮结束后追跑；`done` 一次性任务可原会话续聊；周期任务每次触发创建独立干净 `Conversation`；`task_cancel` 立即中止并清理未决审批。
-- [ ] **系统节律纳管**：早晚简报、陪伴日记与夜间 Dreaming 均经同一 Timer → Inbox → Scheduler 触发，支持调整时间与 `target_channel`，拒绝被 `schedule_remove` 删除。
+- [ ] **系统节律纳管**：早晚简报、陪伴日记与夜间 Dreaming 均经同一 Timer → Inbox → Scheduler 触发，简报可调时间但不写聊天，拒绝被 `schedule_remove` 删除。
 
 ### 参考来源
 

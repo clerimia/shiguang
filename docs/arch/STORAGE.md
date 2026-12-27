@@ -1,4 +1,4 @@
-# RFC-0001：五处隔离存储域、Vault、Agent 工作区与产出物生命周期
+# RFC-0001：五处隔离存储域、Vault、Agent 工作区与交付生命周期
 
 | 字段           | 值                                                                                                                      |
 | :------------- | :---------------------------------------------------------------------------------------------------------------------- |
@@ -7,7 +7,7 @@
 | **覆盖范围**   | `apps/api/src/durable`、`apps/api/src/agent`、`packages/shared`                                                         |
 | **所属总架构** | [RFC-0000 总体架构](../ARCHITECTURE.md)                                                                                 |
 | **关联 RFC**   | [RFC-0002 工具面与安全门禁](TOOLS.md) · [RFC-0003 Machine 多设备协议](MACHINE.md) · [RFC-0004 任务编排与调度](TASKS.md) |
-| **更新日期**   | `2026-12-25`                                                                                                            |
+| **更新日期**   | `2026-12-27`                                                                                                            |
 
 > 本文关键词 **必须（MUST）**、**禁止（MUST NOT）**、**应该（SHOULD）**、**可选（MAY）** 遵循 RFC 2119 语义。
 
@@ -54,14 +54,14 @@
 | 存储域                                 | 物理落点                                                                                                       | 访问与写入权限                                                                                         | 生命周期与职责                                                                                |
 | :------------------------------------- | :------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------- |
 | **`Moment Stream`（第 1 层原始轨迹）** | DO SQLite `moments` / `threads` / `moment_attachments` / `tags` / `moment_tags` / `moment_fts` + R2 `moments/` | 用户录入/编辑/删除（含 `happened_at` 与 `client_event_id` 幂等）；Bot **仅限只读**检索或按用户引用读取 | 只追加不篡改（Bot 侧），第一事实源，录入绝不触发 AI                                           |
-| **`Memory`（第 2/3 层长期记忆）**      | DO SQLite `memory_files` / `memory_revisions`                                                                  | 用户与 Bot 共读共写（乐观锁 + 修订历史）                                                               | 长期保留，面向 Bot 理解用户的背景知识；非交付物、非临时中转                                   |
+| **`Memory`（第 2/3 层长期记忆）**      | DO SQLite `memory_files` / `memory_revisions`                                                                  | 按文件与章节授权（乐观锁 + 修订历史）                                                                  | 长期保留，面向 Bot 理解用户的背景知识；非交付物、非临时中转                                   |
 | **`Vault`（敏感资料库）**              | DO SQLite 加密表（HKDF + AES-256-GCM）                                                                         | 仅经延迟工具 `vault_read` / `vault_save` 受控取用                                                      | 长期加密保存，归属个人资料/安全设置，不新增顶层核心概念                                       |
 | **`Agent Workspace`（内部工作区）**    | ① 云端 R2 `agent/` 前缀（带 TTL）<br>② Home VPS 持久磁盘工作台                                                 | 仅 Bot 内部使用，**禁止**暴露在用户 `Artifacts` 列表                                                   | ① 云端/MCP 超限输出溢写与任务暂存（到期自动清理）<br>② 持久工具链、仓库、缓存、脚本与命令溢写 |
 | **`Artifacts`（正式交付台）**          | DO SQLite 元数据/轻文本 + R2 `artifacts/`                                                                      | 用户为主消费者；**普通写/改/删工具无权触碰**                                                           | 长期保留、不可变版本链（`v1 → v2`），仅经 `publish_artifact` 原子发布                         |
 
 **归属判据**：
 
-> 帮 Bot 更懂我的背景知识 → **`Memory`**；证件/抬头/联系方式等高敏资料 → **`Vault`**；脚本/中间稿/超限溢写 → **`Agent Workspace`**；交给我的正式作业 → **`Artifacts`**。
+> 帮 Bot 更懂我的背景知识 → **`Memory`**；证件/抬头/联系方式等高敏资料 → **`Vault`**；脚本/中间稿/超限溢写 → **`Agent Workspace`**；交给我独立使用的快照 → **`Artifacts`**。
 
 ### 4.2 三层 `Memory` 与 `Dreaming` 写入不变量
 
@@ -71,6 +71,7 @@
    - 每次写入**必须**记录修订历史与 Diff。
 3. **第 3 层（轻量常驻索引）**：`MEMORY.md` 仅作轻量索引地图随会话注入，引导 Bot 按需读取第 2 层详情。
 4. **Dreaming 离线整理**：与在线增量写入**共用同一套第 2 层目录**；空闲/夜间按水位线增量回顾新 `Moment` 与近期 `Task` 结论，原地去重、合并冲突、刷新 `MEMORY.md` 并温和更新 `PROFILE.md`，**禁止**修改 `Moment` 原文与 `SOUL.md`，遇到用户近期手工修订**禁止**静默覆盖。
+5. **受保护记忆**：三份核心文件禁止删除或改名；`SOUL.md` 仅主人可改。`PROFILE.md` 区分主人明确兴趣和 Bot 观察，`MEMORY.md` 为主人可纠正的长期索引。各写入路径和上下文预算见 [RFC-0007](FIRST-MEETING.md)。
 
 ### 4.3 `Vault` 独立加密敏感资料库
 
@@ -96,11 +97,13 @@
 
 ### 4.5 `Artifacts` 显式原子交付与不可变版本链
 
+**发布不等于公开。** 这里的原子性指用户只能看到已完整提交的版本，不是 SQLite 与 R2 之间存在跨库事务。新交付类型、并发头校验、历史引用、访问控制与回收以 [RFC-0008](ARTIFACTS.md) 为准。
+
 #### 三步流转
 
 1. **生产**：Bot 在对话、任务或 Home 工作台生成内容（大结果自动溢写至 `Agent Workspace`）。
 2. **显式原子发布**：调用唯一入口 `publish_artifact`（传入 `content_text`，或指定 `source_machine_id` + `source_machine_path` 由大脑经内部 RPC `read_artifact_bytes` 拉取快照固化）：
-   - 轻量文本类（`document`、`code`、`data`）：正文与全部元信息写入 DO SQLite；
+   - 轻量文本类（文档、数据、源码和自包含网页，按 RFC-0008 限额）：正文与全部元信息写入 DO SQLite；
    - 大文件/二进制类（`file`，如 PDF、图片、压缩包）：实体写入 R2 `artifacts/<artifact_id>/<blob_id>`（**必须**带 `If-None-Match: *` 防止覆盖），DO SQLite 存元信息与 R2 key；
    - **原子回滚**：若数据库提交事务失败且新写入的 R2 对象未被引用，**必须**自动清理该孤儿对象。
 3. **交付与反向引用**：通过 `artifact` 卡片投递主 `Chat` 或 `Task`；后续对话或任务可按 `artifact_id` + `version` 反向引用再加工。
@@ -108,7 +111,7 @@
 #### 版本与溯源契约
 
 - **稳定 ID + 不可变修订**：修订已有产物时 `artifact_id` 保持不变，新增递增版本（`v1 → v2`）；历史版本**禁止**原地覆写或静默删除。
-- **必填溯源字段**：每个修订记录 `task_id`、`run_id`、`source_machine_id`（可空）、`source_machine_path`（可空）、`mime_type`、`size_bytes` 与 `sha256`。
+- **必填溯源字段**：每个修订记录 `task_id`（直接交付可空）、`run_id`、`source_machine_id`（可空）、`source_machine_path`（可空）、`mime_type`、`size_bytes` 与 `sha256`。
 - **解耦源设备**：正文或二进制快照固化在 Cloudflare（DO SQLite / R2）；源设备离线、移除或清理工作区**禁止**影响历史 `Artifact` 查阅与下载。
 - **完整性校验**：`read_artifact` 支持 `expected_sha256`；校验不匹配时**必须**显式报错，避免模型误信过期版本。
 

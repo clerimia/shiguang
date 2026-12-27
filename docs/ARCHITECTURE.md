@@ -7,7 +7,7 @@
 | **覆盖范围**   | `apps/api`、`apps/web`、`apps/machine`、`packages/shared`                                                                                                                         |
 | **前置需求**   | [PRODUCT.md](PRODUCT.md)（User Stories `US-01` ~ `US-19`）                                                                                                                        |
 | **子架构 RFC** | [RFC-0001 存储域与产物](arch/STORAGE.md) · [RFC-0002 工具面与安全门禁](arch/TOOLS.md) · [RFC-0003 Machine 多设备协议](arch/MACHINE.md) · [RFC-0004 任务编排与调度](arch/TASKS.md) |
-| **更新日期**   | `2026-12-25`                                                                                                                                                                      |
+| **更新日期**   | `2026-12-27`                                                                                                                                                                      |
 
 > 本文关键词 **必须（MUST）**、**禁止（MUST NOT）**、**应该（SHOULD）**、**可选（MAY）** 遵循 RFC 2119 语义。前端视觉与交互约束见 [../DESIGN.md](../DESIGN.md)。
 
@@ -27,6 +27,10 @@
 | **RFC-0004** | [docs/arch/TASKS.md](arch/TASKS.md)                 | 多 Channel 独立根会话、主子硬剥离编排、Fire-and-Steer、三态回流与 DO 内 Timer → Inbox → Scheduler                 |
 | **RFC-0005** | [docs/arch/MOMENT-STREAM.md](arch/MOMENT-STREAM.md) | 一刻、命名线索、离线捕获与 Chat 精确引用                                                                          |
 | **RFC-0006** | [Machine 接入与管理](arch/MACHINE-ONBOARDING.md)    | Home / Server / Companion、临时安装会话、Go 客户端、签名分发与发布门槛                                            |
+| **RFC-0007** | [初见与记忆](arch/FIRST-MEETING.md)                 | 从初见到模型恢复、记忆写入权、独立简报通知                                                                        |
+| **RFC-0008** | [交付与公开分享](arch/ARTIFACTS.md)                 | 精确引用、静态快照、隔离预览、公开授权与撤销                                                                      |
+
+> RFC-0007、0008 为待实现的目标协议。工程落地前先更新共享契约，再按各 RFC 的验收用例验证；现有代码不代表这些能力已经上线。
 
 ---
 
@@ -104,7 +108,7 @@
 `UserHub DO` 内部**必须**严格区分以下两类记录：
 
 - **模型上下文（`pi_*` 对话条目）**：完整记录推理过程、工具调用参数、工具返回预览与压缩摘要，仅面向 LLM 运行时与调试诊断。
-- **用户视图（`outbox`）**：仅保存面向用户渲染的结构化消息（`parts`：正文、任务卡、产出物卡、审批卡、简报卡、记忆变更、反问与接管卡）。单次运行的多个产出聚合于同一条用户消息，后台冗长工具日志**禁止**灌入主 `Chat` 视图。
+- **用户视图（`outbox`）**：仅保存面向用户渲染的结构化消息（`parts`：正文、任务卡、交付卡、审批卡、记忆变更、反问与接管卡）。单次运行的多个产出聚合于同一条用户消息，后台冗长工具日志**禁止**灌入主 `Chat` 视图。
 
 ### 4.3 多 Channel 根 `Chat`、`Task` / `Run` 与 `pi-durable` 映射
 
@@ -115,7 +119,7 @@
 | **各 Channel 根 `Chat`**                   | 1 Channel ↔ 1 独立根 `Conversation`（`channel_root:<channel_id>`）                                                | 纯轻量编排大脑（Orchestrator），各端聊天流独立不混流；硬剥离 Home 文件/`exec` 与设备工具，不塞入后台工具日志                 |
 | **一次性 `Task`**                          | 1 个独立子 `Conversation`（单一通用 Task Worker）                                                                 | 1 层扁平禁嵌套；隔离并发执行，支持中途 `steer / enqueue`、硬中止与 `done` 后原会话续聊（reopen）                             |
 | **定时 `Task`（`once` / `cron` Routine）** | `tasks + task_triggers` 经 DO 内 Timer → Inbox → Scheduler 触发；**周期触发每次创建全新子 `Conversation`（Run）** | 防止长期复用导致上下文滚雪球；跨周期仅经 `Memory` 与上一期 `Artifact` 衔接；与一次性 Task 共享同一 Worker 与统一安全审批边界 |
-| **系统节律（双简报 / 日记 / Dreaming）**   | 受保护内置定时 `Task`（`is_system = true`），共用 Timer → Inbox → Scheduler                                       | 可调时间与 `target_channel`、不可误删；Dreaming 仍运行于专用只读/记忆隔离剖面，**禁止**回写污染主对话历史                    |
+| **系统节律（双简报 / 日记 / Dreaming）**   | 受保护内置定时 `Task`（`is_system = true`），共用 Timer → Inbox → Scheduler                                       | 简报可调时间，独立通知，不写聊天、不可误删；Dreaming 仍运行于专用只读/记忆隔离剖面，**禁止**回写污染主对话历史               |
 
 **Task ↔ Channel 根会话联动契约**（完整规范见 [RFC-0004](arch/TASKS.md)）：
 
@@ -129,24 +133,27 @@
 
 - 采用 **1 Channel ↔ 1 独立根 Session** 架构：Web/PWA（`web`）与飞书个人私聊（`feishu`）各自维护独立的连续根 `Conversation` 与 Outbox 聊天流，不互相混流；`Moment Stream`、`Memory`、`Vault`、`Artifacts`、`Capabilities` 与全部 `Task / Schedule` 归属同一 Bot 全局共享。
 - Worker 网关负责飞书 Webhook 验签、事件去重与入站格式归一化，再转发至 `UserHub DO` 对应 Channel 根 Session。
-- 主动派发的后台 `Task` 默认记录 `origin_channel` 并回流原端（若用户在另一端发起 steering 可更新/抄送当前端）；定时任务与系统节律通过显式可配置的 `target_channel` 决定推送去向。
+- 主动派发的后台 `Task` 默认记录 `origin_channel` 并回流原端（若用户在另一端发起 steering 可更新/抄送当前端）；用户自建定时任务通过显式可配置的 `target_channel` 决定推送去向。
 - 各端 Outbox 写入后，Web 端经在线 WebSocket 与离线 Web Push（VAPID）送达，飞书端经飞书开放平台接口回传私聊回复。
 
 ### 4.5 早晚双简报与陪伴日记
 
-- 早晚双简报与晚间陪伴日记作为受保护的系统内置定时任务（`is_system = true`）并入统一的 **Timer → Inbox → Scheduler** 引擎，支持在设置中配置触发时间、独立偏好与推送 `target_channel`；`/briefing` 18:00 后默认呈现晚间视图并支持按日回看与一键带入对话。
+- 早晚双简报与晚间陪伴日记作为受保护的系统内置定时任务（`is_system = true`）并入统一的 **Timer → Inbox → Scheduler** 引擎，支持在设置中配置生成时间与独立偏好；`/briefing` 18:00 后默认呈现晚间视图并支持按日回看与一键带入对话。
 - 晚间时段衔接生成第一人称陪伴日记，落库供 `/briefing` 晚间底部与 `/tasks`「日记」分段（`/diaries/:date`）浏览、编辑与重新生成。
-- 简报与日记生成轨迹纳入统一 `Task` / `Artifacts` 视角，无值得提醒的新内容时保持简短或安静。
+- 简报与日记记录运行轨迹，不自动创建交付。简报按日期和时段更新，不写 Channel；仅有新内容且通知偏好允许时发送独立通知。
 
 ### 4.6 核心子系统规范委托
 
-为避免文档重复与漂移，以下五类核心机制的完整规范由对应子 RFC 定义：
+为避免文档重复与漂移，按职责查阅子 RFC：
 
 1. **五处存储域、三层 `Memory`、`Vault`、`Agent Workspace` 与 `Artifacts` 不可变版本交付**：见 [RFC-0001（STORAGE.md）](arch/STORAGE.md)。
 2. **Core + Deferred 工具分层、主子硬剥离、复合 `memory`、增强读取、压缩友好契约与审批/重放矩阵**：见 [RFC-0002（TOOLS.md）](arch/TOOLS.md)。
 3. **Home / Companion 设备分层、管理面 API、零唤醒反向 WSS、标准能力原语与浏览器/桌面接管**：见 [RFC-0003（MACHINE.md）](arch/MACHINE.md)。
 4. **多 Channel 独立根会话、Orchestrator ↔ Task Worker 编排、Fire-and-Steer、三态回流与 Timer → Inbox → Scheduler 引擎**：见 [RFC-0004（TASKS.md）](arch/TASKS.md)。
 5. **Moment Stream 的捕获、归属、时间轴与 Chat 引用**：见 [RFC-0005（MOMENT-STREAM.md）](arch/MOMENT-STREAM.md)。
+6. **按用途连接自备主机、安装验证与运行权限**：见 [RFC-0006](arch/MACHINE-ONBOARDING.md)。
+7. **首次启动与日常相处**：初见只协调各域，不持有密钥或配对码；PROFILE 为主动兴趣唯一来源，模型离线不阻塞记录。见 [RFC-0007](arch/FIRST-MEETING.md)。
+8. **交给主人与向外分享**：主人的会话授权读写交付；公开令牌只授权读取指定快照，不能进入其他 API。Moment 本地分享不走此路径。见 [RFC-0008](arch/ARTIFACTS.md)。
 
 ---
 
@@ -155,7 +162,7 @@
 1. **零直连与统一鉴权**：Worker 网关承担 Cookie/Bearer 会话校验、飞书签名验证、Machine 令牌哈希校验与请求参数 Zod 校验；内部管理接口均设置 `Cache-Control: private, no-store`。
 2. **凭据不离脑**：大模型 API Key、搜索密钥、飞书应用凭据与 `Vault` 加密资料仅存储于边缘大脑侧（经 HKDF + AES-256-GCM 加密落 DO SQLite，支持 `.dev.vars` 回退），**禁止**向任何执行节点注入。
 3. **通用挂起审批（HITL）**：运行时 `beforeTool` 钩子对受限外部 MCP 工具及 `confirm_high_risk` 协管电脑上的高危操作触发 `ToolPark` + 通用 `ApprovalSignal`，使 `ToolTask` 进入零算力休眠；在 `outbox` 推送有效期默认 48 小时的审批卡，待用户确认/编辑/拒绝后携带信号原地恢复。
-4. **成本与熔断保护**：`ModelGuard` 负责日 Token 预算统计、配额拦截、异常熔断与恢复探测；零模型密钥时自动切换确定性 Mock LLM。
+4. **成本与熔断保护**：`ModelGuard` 负责日 Token 预算统计、配额拦截、异常熔断与恢复探测；生产未配置模型时返回可修复状态，不使用 Mock；后台任务同样受限。
 5. **契约优先**：前后端与 Machine 共享 `packages/shared` Zod Schema；任何新增接口字段**必须**先更新共享契约再改调用方。
 
 ---
@@ -178,3 +185,15 @@
 - **单实例强一致**：全部业务状态仅依赖 `UserHub DO` SQLite 与 R2，无 D1 绑定即可完整部署与运行集成测试。
 - **跨端隔离与路由一致性**：各 Channel 根对话互不混流，全局资产与任务库一致可见；断线重连后客户端经 Outbox 恢复完整视图且消息血缘字段齐全；任务按 `origin_channel` / `target_channel` 准确回流。
 - **挂起可恢复**：审批挂起与 DO 休眠后，收到审批信号能准确恢复原 `ToolTask`，超时未批自动失效不执行副作用。
+
+### 上线前设计评审 · 2026-12-27
+
+本轮评审对照 `8f77694` 的实现和新协议。以下五项已修订设计，**不是测试通过记录**。必须在实现后逐条取得证据，不能以交互稿代替。前两项涉及现有权限边界，优先验证。
+
+| 复现场景                         | 放行条件                                                           | 规范                                   |
+| -------------------------------- | ------------------------------------------------------------------ | -------------------------------------- |
+| 导入整理入队，DO 重启后再领取    | 只获得整理工具；原件引用失效时失败，不扩大权限                     | [初见与记忆](arch/FIRST-MEETING.md)    |
+| 主人选服务器 A，模型填入 B 的 ID | 即便 B 在线，读取、执行、交付拉取都不发往 B                        | [设备接入](arch/MACHINE-ONBOARDING.md) |
+| 首次创建分享的请求延迟到撤销之后 | 旧请求冲突，已撤销的版本仍不可匿名访问                             | [公开分享](arch/ARTIFACTS.md)          |
+| 以 v1 派发任务，排队时已有更新   | 输入仍是 v1；旧预期头不能覆盖新版本，回执指向实际提交版            | [任务](arch/TASKS.md)                  |
+| 模型跨多个计划周期不可用         | 无密钥不积压；临时故障恢复后只领取宽限期内最近一次，审批计时不停止 | [任务调度](arch/TASKS.md)              |
