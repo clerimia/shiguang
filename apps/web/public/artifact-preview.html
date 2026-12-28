@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>Preview</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: transparent;
+      }
+      iframe {
+        border: 0;
+        width: 100%;
+        height: 100%;
+        display: block;
+      }
+    </style>
+  </head>
+  <body>
+    <script>
+      (function () {
+        var INNER_CSP =
+          "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'\">";
+        var loaded = false;
+
+        function injectCsp(html) {
+          if (/<head[^>]*>/i.test(html)) {
+            return html.replace(/<head([^>]*)>/i, "<head$1>" + INNER_CSP);
+          }
+          if (/<!doctype[^>]*>/i.test(html)) {
+            return html.replace(/<!doctype[^>]*>/i, "$&" + INNER_CSP);
+          }
+          return INNER_CSP + html;
+        }
+
+        window.addEventListener("message", function (event) {
+          if (loaded) return;
+          if (event.source !== window.parent) return;
+          var data = event.data;
+          if (!data || data.type !== "shiguang:artifact-preview") return;
+          if (typeof data.html !== "string") return;
+          loaded = true;
+          var frame = document.createElement("iframe");
+          frame.setAttribute("sandbox", "allow-scripts");
+          frame.setAttribute("referrerpolicy", "no-referrer");
+          frame.setAttribute("title", "Artifact");
+          frame.srcdoc = injectCsp(data.html);
+          document.body.textContent = "";
+          document.body.appendChild(frame);
+        });
+
+        try {
+          window.parent.postMessage({ type: "shiguang:preview-ready" }, "*");
+        } catch (err) {
+          void err;
+        }
+      })();
+    </script>
+  </body>
+</html>

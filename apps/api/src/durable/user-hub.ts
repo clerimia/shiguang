@@ -257,13 +257,20 @@ import {
 } from "./repos/browser-handoffs";
 import {
   countArtifacts,
-  deleteArtifact as deleteArtifactRow,
   getArtifactDetail,
   getArtifactRevision,
   listArtifactRefsForRun,
   listArtifacts as listArtifactRows,
   listArtifactsForTask,
 } from "./repos/artifacts";
+import {
+  deleteArtifactWithLifecycle,
+  nextArtifactGcAt,
+  restoreArtifactWithLifecycle,
+  runArtifactMediaGc as executeArtifactMediaGc,
+  type ArtifactGcResult,
+  type RestoreArtifactResult,
+} from "./artifact-gc";
 import {
   createMcpServerRow,
   deleteMcpServerRow,
@@ -505,6 +512,7 @@ export class UserHub extends DurableObject<Env> {
   private modelRetryAt: number | null = null;
   private avatarQueue = Promise.resolve();
   private momentLifecycleQueue = Promise.resolve();
+  private artifactLifecycleQueue = Promise.resolve();
   private scheduler!: TaskScheduler;
   private models!: ReturnType<typeof createRuntimeModels>;
   private extension!: Extension;
@@ -789,6 +797,7 @@ export class UserHub extends DurableObject<Env> {
           await nextMomentGcAt(this.db),
           await nextOutboundRetryAt(this.db),
           await nextBrowserHandoffExpiryAt(this.db),
+          await nextArtifactGcAt(this.db),
         ].filter((value): value is number => value !== undefined && value !== null && value > 0);
 
         if (candidates.length === 0) {
@@ -1327,9 +1336,44 @@ export class UserHub extends DurableObject<Env> {
     return getArtifactRevision(this.db, id, version);
   }
 
+  private withArtifactLifecycleLock<T>(fn: () => Promise<T>): Promise<T> {
+    const work = this.artifactLifecycleQueue.then(fn);
+    this.artifactLifecycleQueue = work.then(
+      () => undefined,
+      () => undefined,
+    );
+    return work;
+  }
+
   async deleteArtifact(id: string): Promise<boolean> {
     await this.ready;
-    return deleteArtifactRow(this.db, id, this.now());
+    const ok = await this.withArtifactLifecycleLock(() =>
+      this.db.transaction((tx) => deleteArtifactWithLifecycle(tx, id, this.now())),
+    );
+    if (ok) await this.syncAlarm();
+    return ok;
+  }
+
+  async restoreArtifact(id: string): Promise<RestoreArtifactResult> {
+    await this.ready;
+    const result = await this.withArtifactLifecycleLock(() =>
+      this.db.transaction((tx) => restoreArtifactWithLifecycle(tx, id, this.now())),
+    );
+    if (result.status === "restored" && !result.alreadyActive) await this.syncAlarm();
+    return result;
+  }
+
+  async runArtifactMediaGc(): Promise<ArtifactGcResult> {
+    await this.ready;
+    const result = await this.withArtifactLifecycleLock(() =>
+      executeArtifactMediaGc(
+        this.db,
+        { delete: (key) => this.env.MEDIA.delete(key) },
+        this.now(),
+      ),
+    );
+    await this.syncAlarm();
+    return result;
   }
 
   async publishArtifactResult(
@@ -4382,6 +4426,9 @@ export class UserHub extends DurableObject<Env> {
     await this.drainTasks();
     await this.runMomentMediaGc().catch((error) => {
       console.warn("[shiguang] moment media GC failed", error);
+    });
+    await this.runArtifactMediaGc().catch((error) => {
+      console.warn("[shiguang] artifact media GC failed", error);
     });
     await dispatchDueOutbound(this.outboundDeps(), "feishu", now);
 
