@@ -4,6 +4,7 @@ import {
   AssistantEntry,
   CompactionTask,
   defineExtension,
+  defineSignal,
   defineTool,
   GenerationTask,
   hook,
