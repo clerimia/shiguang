@@ -158,6 +158,7 @@ import { isValidCron, nextRunAt } from "../lib/cron";
 import { ApiError, badRequest, conflict, notFound } from "../lib/errors";
 import { decryptSecret, encryptSecret, sha256Hex } from "../lib/secrets";
 import { OWNER_HUB_ID, type SessionPayload } from "../lib/session";
+import { isAutoRhythmDisabled, isOutboundDeliveryDisabled } from "../lib/staging-safety";
 import { safeMemoryPath, truncate } from "../lib/text";
 import { localDateKey } from "../lib/time";
 import { testModelConfig, timed } from "../services/connection-test";
@@ -531,6 +532,7 @@ export class UserHub extends DurableObject<Env> {
       this.scheduler = new TaskScheduler({
         db: this.db,
         now: this.now,
+        disableSystemRhythms: isAutoRhythmDisabled(this.env),
         getModelAvailability: async () => {
           const { view, retryAt } = await resolveRuntimeModel(this.db, this.env, {}, false, this.now());
           switch (view.availability) {
@@ -1537,7 +1539,11 @@ export class UserHub extends DurableObject<Env> {
       );
       return;
     }
-    const result = await sendFeishuTextMessage(secrets, { receiveId, receiveIdType, text });
+    const result = await sendFeishuTextMessage(
+      secrets,
+      { receiveId, receiveIdType, text },
+      { dryRun: isOutboundDeliveryDisabled(this.env) },
+    );
     await recordOutboundChannelEvent(
       this.db,
       {
@@ -3527,6 +3533,7 @@ export class UserHub extends DurableObject<Env> {
   }
 
   private async pushOffline(message: OutboxMessage) {
+    if (isOutboundDeliveryDisabled(this.env)) return;
     if (message.target_channel === "chat:feishu") return;
     const config = vapidConfig(this.env);
     if (!config) return;

@@ -319,8 +319,10 @@ jobs:
         with:
           node-version-file: .nvmrc
 
-      - name: Run CI gate verification tests
-        run: node --test scripts/ci-gate.test.mjs
+      - name: Run CI gate and staging guard self-tests
+        run: |
+          node --test scripts/ci-gate.test.mjs scripts/staging-guard.test.mjs scripts/staging-smoke.test.mjs
+          node scripts/staging-guard.mjs --mode auto
 
       - name: Verify all required CI jobs succeeded
         env:

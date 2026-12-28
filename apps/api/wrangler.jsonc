@@ -42,4 +42,39 @@
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
   },
+  "env": {
+    "staging": {
+      "name": "shiguang-api-staging",
+      "workers_dev": true,
+      "observability": {
+        "enabled": true,
+        "logs": { "enabled": true, "invocation_logs": false },
+        "traces": { "enabled": false },
+      },
+      "vars": {
+        "APP_ENV": "production",
+        "PUBLIC_SHARE_ENABLED": "false",
+        "AGENT_MODEL": "claude-sonnet-5-5",
+        "BOT_NAME": "拾光 (Staging)",
+        "TIMEZONE": "Asia/Shanghai",
+        "DISABLE_OUTBOUND_DELIVERY": "true",
+        "DISABLE_PAID_MODELS": "true",
+        "DISABLE_AUTO_RHYTHM": "true",
+      },
+      "durable_objects": {
+        "bindings": [
+          {
+            "name": "USER_HUB",
+            "class_name": "UserHub",
+          },
+        ],
+      },
+      "r2_buckets": [
+        {
+          "binding": "MEDIA",
+          "bucket_name": "shiguang-media-staging",
+        },
+      ],
+    },
+  },
 }

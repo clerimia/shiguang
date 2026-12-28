@@ -38,4 +38,9 @@ export interface Env {
   FEISHU_ALLOWED_OPEN_ID?: string;
   MACHINE_TOKEN?: string;
   VAPID_PRIVATE_KEY?: string;
+
+  /* staging safety flags (default false/unset in production and development) */
+  DISABLE_OUTBOUND_DELIVERY?: string;
+  DISABLE_PAID_MODELS?: string;
+  DISABLE_AUTO_RHYTHM?: string;
 }
