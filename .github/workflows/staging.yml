@@ -1,0 +1,207 @@
+name: Staging
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Staging deployment mode"
+        type: choice
+        default: safe
+        options:
+          - safe
+          - real-verification
+      smoke_only:
+        description: "Skip deploy and run staging smoke verification only"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-deploy
+  cancel-in-progress: false
+
+env:
+  CI: "true"
+  WRANGLER_SEND_METRICS: "false"
+
+jobs:
+  deploy-staging:
+    name: Deploy Staging (Safe Defaults)
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 15
+    if: >-
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.event == 'push') ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref == 'refs/heads/main' &&
+       inputs.mode == 'safe')
+    steps:
+      - name: Checkout trusted main revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+          run_install: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Verify staging guard and smoke test suites
+        run: node --test scripts/staging-guard.test.mjs scripts/staging-smoke.test.mjs
+
+      - name: Enforce staging isolation and credential guard
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          STAGING_APP_PASSCODE: ${{ secrets.STAGING_APP_PASSCODE }}
+          STAGING_SESSION_SECRET: ${{ secrets.STAGING_SESSION_SECRET }}
+          STAGING_DATA_ENCRYPTION_KEY: ${{ secrets.STAGING_DATA_ENCRYPTION_KEY }}
+          STAGING_URL: ${{ vars.STAGING_URL }}
+          PROD_URL: ${{ vars.PROD_URL }}
+          PROD_APP_PASSCODE_SHA256: ${{ vars.PROD_APP_PASSCODE_SHA256 }}
+          PROD_SESSION_SECRET_SHA256: ${{ vars.PROD_SESSION_SECRET_SHA256 }}
+          PROD_DATA_ENCRYPTION_KEY_SHA256: ${{ vars.PROD_DATA_ENCRYPTION_KEY_SHA256 }}
+        run: node scripts/staging-guard.mjs --mode auto --check-env
+
+      - name: Install dependencies
+        if: ${{ !inputs.smoke_only }}
+        run: pnpm install --frozen-lockfile
+
+      - name: Build staging Worker bundle and record artifact digests
+        if: ${{ !inputs.smoke_only }}
+        env:
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          pnpm --filter @shiguang/machine build
+          pnpm --filter @shiguang/web build
+          pnpm --filter @shiguang/api exec wrangler deploy --env staging --dry-run --outdir dist-staging
+          {
+            echo "## Staging Build Manifest"
+            echo "- Commit: \`$TARGET_SHA\`"
+            echo "- Environment: \`staging\` (safe defaults: outbound/paid-models/auto-rhythm disabled)"
+            echo '```text'
+            sha256sum apps/api/dist-staging/*.js apps/web/dist/index.html
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Deploy staging Worker and sync isolated staging secrets
+        if: ${{ !inputs.smoke_only }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          STAGING_APP_PASSCODE: ${{ secrets.STAGING_APP_PASSCODE }}
+          STAGING_SESSION_SECRET: ${{ secrets.STAGING_SESSION_SECRET }}
+          STAGING_DATA_ENCRYPTION_KEY: ${{ secrets.STAGING_DATA_ENCRYPTION_KEY }}
+        run: |
+          pnpm --filter @shiguang/api exec wrangler deploy --env staging
+          node -e '
+            const secrets = {
+              APP_PASSCODE: process.env.STAGING_APP_PASSCODE,
+              SESSION_SECRET: process.env.STAGING_SESSION_SECRET,
+              DATA_ENCRYPTION_KEY: process.env.STAGING_DATA_ENCRYPTION_KEY,
+            };
+            process.stdout.write(JSON.stringify(secrets));
+          ' | pnpm --filter @shiguang/api exec wrangler secret bulk --env staging
+
+      - name: Run staging smoke verification
+        env:
+          STAGING_URL: ${{ vars.STAGING_URL }}
+          STAGING_APP_PASSCODE: ${{ secrets.STAGING_APP_PASSCODE }}
+          STAGING_COMMIT_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: node scripts/staging-smoke.mjs
+
+  deploy-staging-real:
+    name: Deploy Staging (Protected Real Verification)
+    runs-on: ubuntu-latest
+    environment: staging-real
+    timeout-minutes: 15
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.mode == 'real-verification'
+    steps:
+      - name: Checkout trusted main revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+          run_install: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Enforce staging isolation guard (real-verification mode)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          STAGING_APP_PASSCODE: ${{ secrets.STAGING_APP_PASSCODE }}
+          STAGING_SESSION_SECRET: ${{ secrets.STAGING_SESSION_SECRET }}
+          STAGING_DATA_ENCRYPTION_KEY: ${{ secrets.STAGING_DATA_ENCRYPTION_KEY }}
+          STAGING_URL: ${{ vars.STAGING_URL }}
+          PROD_URL: ${{ vars.PROD_URL }}
+          PROD_APP_PASSCODE_SHA256: ${{ vars.PROD_APP_PASSCODE_SHA256 }}
+          PROD_SESSION_SECRET_SHA256: ${{ vars.PROD_SESSION_SECRET_SHA256 }}
+          PROD_DATA_ENCRYPTION_KEY_SHA256: ${{ vars.PROD_DATA_ENCRYPTION_KEY_SHA256 }}
+        run: node scripts/staging-guard.mjs --mode real --check-env
+
+      - name: Install dependencies
+        if: ${{ !inputs.smoke_only }}
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and deploy staging Worker with explicit real-verification overrides
+        if: ${{ !inputs.smoke_only }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          STAGING_APP_PASSCODE: ${{ secrets.STAGING_APP_PASSCODE }}
+          STAGING_SESSION_SECRET: ${{ secrets.STAGING_SESSION_SECRET }}
+          STAGING_DATA_ENCRYPTION_KEY: ${{ secrets.STAGING_DATA_ENCRYPTION_KEY }}
+        run: |
+          pnpm --filter @shiguang/machine build
+          pnpm --filter @shiguang/web build
+          pnpm --filter @shiguang/api exec wrangler deploy --env staging \
+            --var DISABLE_OUTBOUND_DELIVERY:false \
+            --var DISABLE_PAID_MODELS:false \
+            --var DISABLE_AUTO_RHYTHM:false
+          node -e '
+            const secrets = {
+              APP_PASSCODE: process.env.STAGING_APP_PASSCODE,
+              SESSION_SECRET: process.env.STAGING_SESSION_SECRET,
+              DATA_ENCRYPTION_KEY: process.env.STAGING_DATA_ENCRYPTION_KEY,
+            };
+            process.stdout.write(JSON.stringify(secrets));
+          ' | pnpm --filter @shiguang/api exec wrangler secret bulk --env staging
+
+      - name: Run staging smoke verification
+        env:
+          STAGING_URL: ${{ vars.STAGING_URL }}
+          STAGING_APP_PASSCODE: ${{ secrets.STAGING_APP_PASSCODE }}
+          STAGING_COMMIT_SHA: ${{ github.sha }}
+        run: node scripts/staging-smoke.mjs

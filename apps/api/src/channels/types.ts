@@ -34,6 +34,7 @@ export type ChannelWebhookOutcome =
 
 export interface ChannelOutboundDeps<TSecrets = unknown> {
   secrets?: TSecrets;
+  dryRun?: boolean;
   broadcast: (frame: WsFrame) => Promise<boolean>;
   markOutboxSent: (ids: string[]) => Promise<void>;
   pushOffline: (message: OutboxMessage) => Promise<void>;

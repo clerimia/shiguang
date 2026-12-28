@@ -407,7 +407,11 @@ export const feishuChannelAdapter: ChannelAdapter<ResolvedFeishuSecrets> = {
       return { status: "failed", error };
     }
 
-    const result = await sendFeishuTextMessage(secrets, { receiveId, receiveIdType, text });
+    const result = await sendFeishuTextMessage(
+      secrets,
+      { receiveId, receiveIdType, text },
+      deps.dryRun ? { dryRun: true } : undefined,
+    );
     await deps.recordOutboundEvent({
       channel: "feishu",
       externalEventId: message.id,

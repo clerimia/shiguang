@@ -10,6 +10,7 @@ import { getConfigRow, compareAndSetConfig } from "../durable/repos/settings";
 import type { SqliteExecutor } from "../durable/sqlite";
 import type { Env } from "../env";
 import { ApiError, badRequest } from "../lib/errors";
+import { isPaidModelsDisabled } from "../lib/staging-safety";
 import { readConnectorSecret, readJsonConfig, saveJsonConfig, updateEncryptedSecret } from "./config-store";
 import {
   evaluateModelLimits,
@@ -108,6 +109,7 @@ async function computeStoredFingerprint(
   env: Env,
   stored: StoredModelConfig,
 ): Promise<string | undefined> {
+  if (isPaidModelsDisabled(env)) return undefined;
   const fallbackProvider = envProvider(env);
   const requested = stored.provider ?? fallbackProvider;
   const disabledMock =
@@ -231,8 +233,9 @@ export async function resolveRuntimeModel(
   const fallbackUrl = normalizeEndpoint((sameFamily && env.LLM_BASE_URL?.trim()) || defaultUrl);
   const baseUrl = mock ? "" : normalizeEndpoint(next.base_url || fallbackUrl);
   const fallbackKey = anthropic ? env.ANTHROPIC_API_KEY : env.LLM_API_KEY;
+  const paidModelsDisabled = isPaidModelsDisabled(env);
   const secret =
-    disabledMock || mock
+    paidModelsDisabled || disabledMock || mock
       ? await readConnectorSecret(env)
       : await readConnectorSecret(env, next.api_key_enc, fallbackKey);
   if (api_key !== undefined) {

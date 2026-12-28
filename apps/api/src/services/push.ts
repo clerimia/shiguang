@@ -6,6 +6,7 @@ import {
 } from "@shiguang/shared";
 import type { Env } from "../env";
 import { base64UrlDecode, base64UrlEncode } from "../lib/crypto";
+import { isOutboundDeliveryDisabled } from "../lib/staging-safety";
 import {
   deletePushSubscription,
   getNotificationPreferences,
@@ -147,6 +148,7 @@ export async function sendBriefingPush({
   env,
   event,
 }: BriefingPushInput): Promise<BriefingPushResult> {
+  if (isOutboundDeliveryDisabled(env)) return { sent: 0, skipped: true };
   try {
     const preferences = await getNotificationPreferences(db);
     const payload = notificationForBriefing(event, preferences);

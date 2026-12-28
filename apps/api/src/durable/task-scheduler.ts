@@ -9,6 +9,7 @@ import {
   listQueuedTaskRuns,
   markTaskRunSkipped,
   recordRunConclusion,
+  SYSTEM_RHYTHM_TASK_IDS,
   updateTaskRunStatus,
   type TaskRow,
   type TaskRunRow,
@@ -28,6 +29,7 @@ export const MAX_CONCURRENT_TASK_RUNS = 3;
 export { DEFAULT_MISFIRE_GRACE_MS };
 const QUEUE_PAGE_SIZE = 20;
 const DEFAULT_RETRY_MS = 60_000;
+const SYSTEM_RHYTHM_SET = new Set<string>(SYSTEM_RHYTHM_TASK_IDS);
 
 type RepairReason =
   "not_configured" | "unverified" | "auth_failed" | "invalid_model" | "insufficient_balance";
@@ -94,6 +96,7 @@ export interface TaskSchedulerDeps {
   getModelAvailability?: () => SchedulerModelAvailability | Promise<SchedulerModelAvailability>;
   /** Legacy ModelGuard only knows temporary blocking. Ignored when a snapshot is supplied. */
   isModelBlocked?: () => Promise<boolean>;
+  disableSystemRhythms?: boolean;
   executeTaskRun: (run: TaskRunRow, task: TaskRow) => Promise<void>;
   cancelActiveRunsForTask: (taskId: string) => Promise<void>;
 }
@@ -205,6 +208,10 @@ export class TaskScheduler {
           }
           plannedAt = window.latestDue;
           nextFireAt = window.nextFuture;
+        }
+        if (this.deps.disableSystemRhythms && SYSTEM_RHYTHM_SET.has(task.id)) {
+          await advanceTriggerAfterFire(tx, id, nextFireAt, now, once);
+          return;
         }
         const skipReason =
           gate.action === "skip"

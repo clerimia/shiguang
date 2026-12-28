@@ -168,6 +168,7 @@ import {
 } from "../lib/logger";
 import { sha256Hex } from "../lib/secrets";
 import { OWNER_HUB_ID, type SessionPayload } from "../lib/session";
+import { isAutoRhythmDisabled, isOutboundDeliveryDisabled } from "../lib/staging-safety";
 import { safeMemoryPath, truncate } from "../lib/text";
 import { localDateKey } from "../lib/time";
 import { testModelConfig, timed } from "../services/connection-test";
@@ -586,6 +587,7 @@ export class UserHub extends DurableObject<Env> {
       this.scheduler = new TaskScheduler({
         db: this.db,
         now: this.now,
+        disableSystemRhythms: isAutoRhythmDisabled(this.env),
         getModelAvailability: async () => {
           const { view, retryAt } = await resolveRuntimeModel(
             this.db,
@@ -1652,6 +1654,7 @@ export class UserHub extends DurableObject<Env> {
       channel === "feishu" ? (await resolveFeishuConfig(this.db, this.env)).secrets : undefined;
     await adapter.deliverOutbound(message, {
       secrets,
+      dryRun: isOutboundDeliveryDisabled(this.env),
       broadcast: (frame) => this.broadcast(frame),
       markOutboxSent: (ids) => markOutboxSent(this.db, ids),
       pushOffline: async (msg) => {
@@ -1686,13 +1689,17 @@ export class UserHub extends DurableObject<Env> {
               recordDiagnostic: true,
             });
           } else {
-            this.logHubEvent(safeError?.includes("缺少") ? "warn" : "error", "feishu.outbound_failed", {
-              correlationId: message.id,
-              durationMs,
-              errorCategory: safeError?.includes("缺少") ? "config" : "upstream_feishu",
-              detail: safeError ?? "feishu_send_failed",
-              recordDiagnostic: true,
-            });
+            this.logHubEvent(
+              safeError?.includes("缺少") ? "warn" : "error",
+              "feishu.outbound_failed",
+              {
+                correlationId: message.id,
+                durationMs,
+                errorCategory: safeError?.includes("缺少") ? "config" : "upstream_feishu",
+                detail: safeError ?? "feishu_send_failed",
+                recordDiagnostic: true,
+              },
+            );
           }
         }
       },
@@ -3945,6 +3952,7 @@ export class UserHub extends DurableObject<Env> {
   }
 
   private async pushOffline(message: OutboxMessage) {
+    if (isOutboundDeliveryDisabled(this.env)) return;
     if (message.target_channel === "chat:feishu") return;
     const config = vapidConfig(this.env);
     if (!config) return;
