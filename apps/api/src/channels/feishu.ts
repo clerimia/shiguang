@@ -109,9 +109,9 @@ export const parseFeishuInboundText = (
   if (payload.header?.event_type !== "im.message.receive_v1") return null;
   const msg = payload.event?.message;
   const sender = payload.event?.sender;
-  if (!msg || sender?.sender_type === "app") return null;
-  // Single-user personal DM only.
-  if (msg.chat_type && msg.chat_type !== "p2p") return null;
+  // Single-user personal DM only: require explicit p2p chat_type and human user sender_type.
+  if (!msg || sender?.sender_type !== "user") return null;
+  if (msg.chat_type !== "p2p") return null;
   if (msg.message_type !== "text" || !msg.content) return null;
 
   let text: string;
@@ -269,7 +269,28 @@ export const parseFeishuWebhookRequest = async (
   }
 
   let envelope = rawObj as FeishuWebhookEnvelope;
+  if (!secrets.enabled) {
+    return {
+      kind: "rejected",
+      status: 403,
+      bodyJson: JSON.stringify({
+        error: { code: "CHANNEL_DISABLED", message: "飞书通道未启用" },
+      }),
+    };
+  }
+
   const encryptKey = secrets.encryptKey?.trim();
+  const verificationToken = secrets.verificationToken?.trim();
+  if (!encryptKey && !verificationToken) {
+    return {
+      kind: "rejected",
+      status: 403,
+      bodyJson: JSON.stringify({
+        error: { code: "CHANNEL_NOT_CONFIGURED", message: "飞书通道尚未完成校验配置" },
+      }),
+    };
+  }
+
   const signature = readHeader(input.headers, "x-lark-signature");
   const timestamp = readHeader(input.headers, "x-lark-request-timestamp");
   const nonce = readHeader(input.headers, "x-lark-request-nonce");
@@ -288,6 +309,15 @@ export const parseFeishuWebhookRequest = async (
         status: 403,
         bodyJson: JSON.stringify({
           error: { code: "INVALID_SIGNATURE", message: "飞书签名校验失败" },
+        }),
+      };
+    }
+    if (typeof envelope.encrypt !== "string") {
+      return {
+        kind: "rejected",
+        status: 403,
+        bodyJson: JSON.stringify({
+          error: { code: "ENCRYPTION_REQUIRED", message: "飞书事件需要加密传输" },
         }),
       };
     }
@@ -334,15 +364,22 @@ export const parseFeishuWebhookRequest = async (
     };
   }
 
+  const allowedOpenId = secrets.allowedOpenId?.trim();
+  if (!secrets.appId?.trim() || !secrets.appSecret?.trim() || !allowedOpenId) {
+    return {
+      kind: "rejected",
+      status: 403,
+      bodyJson: JSON.stringify({
+        error: { code: "CHANNEL_NOT_CONFIGURED", message: "飞书通道配置不完整" },
+      }),
+    };
+  }
+
   const inbound = parseFeishuInboundText(envelope);
   if (!inbound) {
     return { kind: "ignored", status: 200, bodyJson: JSON.stringify({ ok: true, ignored: true }) };
   }
-  if (
-    secrets.allowedOpenId &&
-    inbound.senderOpenId &&
-    inbound.senderOpenId !== secrets.allowedOpenId
-  ) {
+  if (!inbound.senderOpenId || !constantTimeEqual(inbound.senderOpenId, allowedOpenId)) {
     return {
       kind: "ignored",
       status: 200,
@@ -358,10 +395,20 @@ export const parseFeishuWebhookRequest = async (
       clientEventId: `feishu_${inbound.eventId}`.slice(0, 120),
       text: inbound.text,
       chatId: inbound.chatId,
-      senderId: inbound.senderOpenId || null,
+      senderId: inbound.senderOpenId,
       messageId: inbound.messageId,
       triggerSource: "feishu_dm",
-      rawPayload: envelope,
+      // Persist only non-sensitive metadata (no raw message text, tokens, or secrets).
+      rawPayload: {
+        ...(envelope.schema ? { schema: envelope.schema } : {}),
+        ...(envelope.header?.event_type ? { event_type: envelope.header.event_type } : {}),
+        ...(envelope.event?.message?.chat_type
+          ? { chat_type: envelope.event.message.chat_type }
+          : {}),
+        ...(envelope.event?.message?.message_type
+          ? { message_type: envelope.event.message.message_type }
+          : {}),
+      },
     },
   };
 };

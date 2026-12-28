@@ -1629,13 +1629,13 @@ export class UserHub extends DurableObject<Env> {
         }),
       };
     } catch (err) {
-      const safeErr = redactString(err instanceof Error ? err.message : "dispatch failed");
-      await updateChannelEventStatus(this.db, claim.id, "failed", safeErr, this.now());
+      const errorCode = err instanceof ApiError ? err.code : "DISPATCH_FAILED";
+      await updateChannelEventStatus(this.db, claim.id, "failed", errorCode, this.now());
       this.logHubEvent("error", "feishu.inbound_failed", {
         correlationId: claim.id,
         errorCategory: categorizeError(err, "upstream_feishu"),
         errorCode: "FEISHU_DISPATCH_FAILED",
-        detail: safeErr,
+        detail: errorCode,
         recordDiagnostic: true,
       });
       return {
