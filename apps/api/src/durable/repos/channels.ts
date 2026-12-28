@@ -33,6 +33,8 @@ const mapEvent = (row: ChannelEventRow): ChannelEvent => ({
   updated_at: toIso(row.updated_at)!,
 });
 
+export const STALE_INBOUND_CLAIM_MS = 30_000;
+
 export const claimInboundChannelEvent = async (
   db: SqliteExecutor,
   input: {
@@ -44,7 +46,13 @@ export const claimInboundChannelEvent = async (
     payload: unknown;
   },
   now: number,
-): Promise<{ claimed: boolean; id: string }> => {
+  options?: { staleAfterMs?: number },
+): Promise<{
+  claimed: boolean;
+  reclaimed: boolean;
+  id: string;
+  status: "received" | "processed" | "sent" | "failed";
+}> => {
   const id = newId("chev");
   const inserted = await db.runCounted(
     `INSERT OR IGNORE INTO channel_events
@@ -61,14 +69,42 @@ export const claimInboundChannelEvent = async (
     now,
     now,
   );
-  if (inserted > 0) return { claimed: true, id };
-  const existing = await db.get<{ id: string }>(
-    `SELECT id FROM channel_events
+  if (inserted > 0) {
+    return { claimed: true, reclaimed: false, id, status: "received" };
+  }
+
+  const staleAfterMs = options?.staleAfterMs ?? STALE_INBOUND_CLAIM_MS;
+  const staleBefore = now - staleAfterMs;
+  const reclaimed = await db.runCounted(
+    `UPDATE channel_events
+        SET status = 'received', error = NULL, updated_at = ?
+      WHERE channel = ? AND external_event_id = ? AND direction = 'inbound'
+        AND (status = 'failed' OR (status = 'received' AND updated_at <= ?))`,
+    now,
+    input.channel,
+    input.externalEventId,
+    staleBefore,
+  );
+
+  const existing = await db.get<{
+    id: string;
+    status: "received" | "processed" | "sent" | "failed";
+  }>(
+    `SELECT id, status FROM channel_events
       WHERE channel = ? AND external_event_id = ? AND direction = 'inbound'`,
     input.channel,
     input.externalEventId,
   );
-  return { claimed: false, id: existing?.id ?? id };
+
+  if (reclaimed > 0) {
+    return { claimed: true, reclaimed: true, id: existing?.id ?? id, status: "received" };
+  }
+  return {
+    claimed: false,
+    reclaimed: false,
+    id: existing?.id ?? id,
+    status: existing?.status ?? "received",
+  };
 };
 
 export const updateChannelEventStatus = async (

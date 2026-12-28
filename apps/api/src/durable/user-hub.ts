@@ -1542,13 +1542,8 @@ export class UserHub extends DurableObject<Env> {
         }),
       };
     } catch (err) {
-      await updateChannelEventStatus(
-        this.db,
-        claim.id,
-        "failed",
-        err instanceof Error ? err.message : "dispatch failed",
-        this.now(),
-      );
+      const errorCode = err instanceof ApiError ? err.code : "DISPATCH_FAILED";
+      await updateChannelEventStatus(this.db, claim.id, "failed", errorCode, this.now());
       return {
         status: 500,
         bodyJson: JSON.stringify({
