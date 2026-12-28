@@ -156,7 +156,7 @@ import { MACHINE_BUNDLE_SHA256 } from "../generated/machine-bundle";
 import type { Env } from "../env";
 import { isValidCron, nextRunAt } from "../lib/cron";
 import { ApiError, badRequest, conflict, notFound } from "../lib/errors";
-import { decryptSecret, encryptSecret, sha256Hex } from "../lib/secrets";
+import { sha256Hex } from "../lib/secrets";
 import { OWNER_HUB_ID, type SessionPayload } from "../lib/session";
 import { safeMemoryPath, truncate } from "../lib/text";
 import { localDateKey } from "../lib/time";
@@ -173,7 +173,9 @@ import { callMcpTool, listMcpTools, testMcpServer } from "../services/mcp";
 import { IMPORT_KEY_PATTERN, isValidMomentMediaKey } from "../services/media";
 import { sendBriefingPush, sendWebPush, vapidConfig } from "../services/push";
 import {
+  decryptMcpAuthHeader,
   disableMomentCaptureToken,
+  encryptMcpAuthHeader,
   getMomentCaptureSettings,
   resolveFeishuConfig,
   resolveSearchConfig,
@@ -185,6 +187,12 @@ import {
   readDailyTokenBudget,
   resolveRuntimeModel,
 } from "../services/model-runtime";
+import {
+  getEncryptionKeyStatus,
+  rotateDataEncryptionKeys,
+  type EncryptionKeyStatus,
+  type RotationStateView,
+} from "../services/key-rotation";
 import { fetchPageText, searchWeb, tavilySearch } from "../services/web";
 import * as shares from "./artifact-shares";
 import type { ArtifactRef } from "@shiguang/shared";
@@ -3121,9 +3129,7 @@ export class UserHub extends DurableObject<Env> {
 
   async createMcpServer(input: McpServerCreateRequest): Promise<McpServer> {
     await this.ready;
-    const authEnc = input.auth_header?.trim()
-      ? await encryptSecret(input.auth_header.trim(), this.env.SESSION_SECRET ?? "")
-      : null;
+    const authEnc = await encryptMcpAuthHeader(this.env, input.auth_header);
     const row = await createMcpServerRow(
       this.db,
       {
@@ -3145,9 +3151,7 @@ export class UserHub extends DurableObject<Env> {
     const authEnc =
       input.auth_header === undefined
         ? undefined
-        : input.auth_header === null || input.auth_header === ""
-          ? null
-          : await encryptSecret(input.auth_header.trim(), this.env.SESSION_SECRET ?? "");
+        : await encryptMcpAuthHeader(this.env, input.auth_header);
     const row = await updateMcpServerRow(
       this.db,
       id,
@@ -3336,9 +3340,15 @@ export class UserHub extends DurableObject<Env> {
     if (input.capability === "mcp") {
       const row = await getMcpServerRow(this.db, input.server_id);
       if (!row) return { ok: false, latency_ms: 0, error: "MCP 服务不存在" };
-      const authHeader = row.auth_header_enc
-        ? await decryptSecret(row.auth_header_enc, this.env.SESSION_SECRET ?? "").catch(() => null)
-        : null;
+      let authHeader: string | null = null;
+      try {
+        authHeader = await decryptMcpAuthHeader(this.env, row.auth_header_enc);
+      } catch (error) {
+        if (error instanceof ApiError && error.code === "SECRET_DECRYPT_FAILED") {
+          return { ok: false, latency_ms: 0, error: "请重新录入 MCP 凭据" };
+        }
+        throw error;
+      }
       return timed(async () => {
         const res = await testMcpServer({
           id: row.id,
@@ -3365,6 +3375,16 @@ export class UserHub extends DurableObject<Env> {
         ? { detail: "工作区可访问" }
         : { error: "工作区目录不可访问" };
     });
+  }
+
+  async getEncryptionKeyStatus(): Promise<EncryptionKeyStatus> {
+    await this.ready;
+    return getEncryptionKeyStatus(this.db, this.env);
+  }
+
+  async rotateDataEncryptionKeys(): Promise<RotationStateView> {
+    await this.ready;
+    return rotateDataEncryptionKeys(this.db, this.env, { now: this.now });
   }
 
   async getGeneralSettings(): Promise<GeneralSettings> {
@@ -4099,9 +4119,7 @@ export class UserHub extends DurableObject<Env> {
       listMcpToolsForServer: async (serverId) => {
         const row = await getMcpServerRow(this.db, serverId);
         if (!row) throw new Error("MCP 服务不存在");
-        const authHeader = row.auth_header_enc
-          ? await decryptSecret(row.auth_header_enc, this.env.SESSION_SECRET ?? "")
-          : null;
+        const authHeader = await decryptMcpAuthHeader(this.env, row.auth_header_enc);
         return listMcpTools({
           id: row.id,
           name: row.name,
@@ -4113,9 +4131,7 @@ export class UserHub extends DurableObject<Env> {
       callMcpTool: async (serverId, toolName, args) => {
         const row = await getMcpServerRow(this.db, serverId);
         if (!row) throw new Error("MCP 服务不存在");
-        const authHeader = row.auth_header_enc
-          ? await decryptSecret(row.auth_header_enc, this.env.SESSION_SECRET ?? "")
-          : null;
+        const authHeader = await decryptMcpAuthHeader(this.env, row.auth_header_enc);
         return callMcpTool(
           { id: row.id, name: row.name, url: row.url, transport: row.transport, authHeader },
           toolName,

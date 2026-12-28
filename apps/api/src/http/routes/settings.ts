@@ -271,6 +271,26 @@ settingsRoutes.delete("/moment-capture", async (c) => {
   return c.json(await getHub(c.env).disableMomentCaptureToken());
 });
 
+/* Encryption key status & rotation (non-secret metadata only) */
+settingsRoutes.get("/security/keys", async (c) => {
+  return c.json(await getHub(c.env).getEncryptionKeyStatus());
+});
+settingsRoutes.post("/security/keys/rotate", async (c) => {
+  const raw = await c.req.text();
+  if (raw.trim()) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw badRequest("请求体 JSON 格式无效");
+    }
+    if (!z.object({}).strict().safeParse(parsed).success) {
+      throw badRequest("密钥轮换请求体只能为空对象");
+    }
+  }
+  return c.json(await getHub(c.env).rotateDataEncryptionKeys());
+});
+
 /* SOUL.md (personality & preferences) */
 settingsRoutes.get("/soul", async (c) => {
   const file = await getHub(c.env).getSoulFile();

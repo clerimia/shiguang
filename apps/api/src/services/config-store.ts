@@ -34,13 +34,11 @@ export async function updateEncryptedSecret(
   input: string | undefined,
 ): Promise<string | undefined> {
   if (input === undefined) return previous;
-  return input ? encryptSecret(input, env.SESSION_SECRET ?? "") : undefined;
+  return input ? encryptSecret(input, env) : undefined;
 }
 
 export async function readSecret(env: Env, encrypted?: string, fallback?: string) {
-  const value = encrypted
-    ? await decryptSecret(encrypted, env.SESSION_SECRET ?? "")
-    : fallback?.trim();
+  const value = encrypted ? await decryptSecret(encrypted, env) : fallback?.trim();
   return {
     value: value || undefined,
     source: (encrypted ? "ui" : value ? "env" : "none") as "ui" | "env" | "none",

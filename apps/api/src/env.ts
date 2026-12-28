@@ -21,6 +21,9 @@ export interface Env {
   /* secrets (all sensitive runtime configs can also be saved encrypted in UserHub DO) */
   APP_PASSCODE?: string;
   SESSION_SECRET?: string;
+  DATA_ENCRYPTION_KEY?: string;
+  DATA_ENCRYPTION_KEY_ID?: string;
+  DATA_ENCRYPTION_KEYRING?: string;
   ANTHROPIC_API_KEY?: string;
   LLM_API_KEY?: string;
   LLM_PROVIDER?: string;
