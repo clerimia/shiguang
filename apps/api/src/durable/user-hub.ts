@@ -503,7 +503,7 @@ export class UserHub extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.ready = this.ctx.blockConcurrencyWhile(async () => {
+    const ready = this.ctx.blockConcurrencyWhile(async () => {
       const fallback = Date.now() + 60_000;
       const currentAlarm = await this.ctx.storage.getAlarm();
       if (currentAlarm === null || currentAlarm > fallback) {
@@ -642,6 +642,8 @@ export class UserHub extends DurableObject<Env> {
       await this.syncAlarm();
       this.harness.resume();
     });
+    ready.catch(() => undefined);
+    this.ready = ready;
   }
 
   private async drainTasks(){
@@ -3630,6 +3632,7 @@ export class UserHub extends DurableObject<Env> {
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    await this.ready;
     const attachment = ws.deserializeAttachment() as SocketAttachment | null;
     if (!attachment) return;
     if (attachment.kind !== "web") return this.machineRuntime.receive(ws, attachment, message);
