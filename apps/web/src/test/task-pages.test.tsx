@@ -245,7 +245,8 @@ describe("TaskDetailPage & RoutineDetailPage", () => {
     await act(async () => sendBtn.click());
 
     await vi.waitFor(() => expect(replies).toHaveLength(1));
-    expect(replies[0]).toMatchObject({ prior_artifact_refs: [ref] });
+    expect(replies[0]).toMatchObject({ source_artifact_refs: [ref] });
+    expect(replies[0]).not.toHaveProperty("prior_artifact_refs");
   });
 
   it("updates target_channel and effort on RoutineDetailPage and hides Delete for system tasks", async () => {

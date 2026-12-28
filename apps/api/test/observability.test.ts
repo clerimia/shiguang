@@ -616,10 +616,19 @@ describe("Synthetic faults and recovery observability across model, Feishu, R2, 
     const unsubscribe = addLogSink((entry) => logs.push(entry));
     try {
       const cookie = await loginOwner();
-      const mediaKey = "moments/owner/11111111-1111-4111-8111-111111111111.txt";
-      await bindings.MEDIA.put(mediaKey, "私人附件文本内容", {
-        httpMetadata: { contentType: "text/plain" },
-      });
+      const uploadForm = new FormData();
+      uploadForm.set(
+        "file",
+        new File(["私人附件文本内容"], "note.txt", { type: "text/plain" }),
+      );
+      const uploadRes = await app.request(
+        "/api/moments/media",
+        { method: "POST", headers: { cookie }, body: uploadForm },
+        bindings,
+      );
+      expect(uploadRes.status).toBe(201);
+      const uploaded = await uploadRes.json<{ r2_key: string }>();
+      const mediaKey = uploaded.r2_key;
 
       const faultyR2Env: Env = {
         ...bindings,

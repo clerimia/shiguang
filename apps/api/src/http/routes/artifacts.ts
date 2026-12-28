@@ -1,7 +1,8 @@
 import { Hono } from "hono";
 import { artifactListQuerySchema, publishArtifactInputSchema } from "@shiguang/shared";
 import { getHub } from "../../durable/user-hub";
-import { badRequest, forbidden, notFound } from "../../lib/errors";
+import { ApiError, badRequest, forbidden, notFound } from "../../lib/errors";
+import { sha256Hex } from "../../lib/secrets";
 import { r2MediaStore } from "../../services/media";
 import { safeArtifactFilename, safeDownloadMime } from "../artifact-download";
 import type { AppEnv } from "../types";
@@ -75,7 +76,14 @@ artifactRoutes.get("/api/artifacts/:id/versions/:version/download", async (c) =>
   if (revision.r2_key) {
     const object = await r2MediaStore(c.env.MEDIA).get(revision.r2_key);
     if (!object) throw notFound("产出物文件实体不存在");
-    return new Response(object.body, {
+    const bytes = new Uint8Array(await new Response(object.body).arrayBuffer());
+    if (revision.sha256) {
+      const actual = await sha256Hex(bytes);
+      if (actual !== revision.sha256.trim().toLowerCase()) {
+        throw new ApiError(500, "CHECKSUM_MISMATCH", "交付内容校验失败");
+      }
+    }
+    return new Response(bytes, {
       headers: {
         "content-type": mime,
         "content-disposition": `attachment; filename="${encodeURIComponent(filename)}"`,
@@ -85,7 +93,14 @@ artifactRoutes.get("/api/artifacts/:id/versions/:version/download", async (c) =>
     });
   }
 
-  return new Response(revision.content_text ?? "", {
+  const text = revision.content_text ?? "";
+  if (revision.sha256) {
+    const actual = await sha256Hex(new TextEncoder().encode(text));
+    if (actual !== revision.sha256.trim().toLowerCase()) {
+      throw new ApiError(500, "CHECKSUM_MISMATCH", "交付内容校验失败");
+    }
+  }
+  return new Response(text, {
     headers: {
       "content-type": mime.startsWith("text/") ? `${mime}; charset=utf-8` : mime,
       "content-disposition": `attachment; filename="${encodeURIComponent(filename)}"`,

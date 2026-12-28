@@ -24,6 +24,7 @@ import {
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import {
+  artifactRefsSchema,
   newId,
   notificationFor,
   toIso,
@@ -1248,6 +1249,7 @@ export class UserHub extends DurableObject<Env> {
     await this.ready;
     return listArtifactRows(this.db, {
       ...(query.type ? { type: query.type } : {}),
+      ...(query.category ? { category: query.category } : {}),
       ...(query.task_id ? { taskId: query.task_id } : {}),
       ...(query.q ? { q: query.q } : {}),
       ...(query.cursor ? { cursor: query.cursor } : {}),
@@ -2082,6 +2084,12 @@ export class UserHub extends DurableObject<Env> {
       agentChange.tools = filterToolsForMemoryImport(agentChange.tools);
     }
 
+    const priorRefs = artifactRefsSchema.parse(JSON.parse(runRow.prior_artifact_refs_json || "[]"));
+    const prior = priorRefs.length ? await this.validateArtifactRefs(priorRefs) : [];
+    const modelContent = prior.length
+      ? `${options.prompt}\n\n以下是引用的交付：\n\n${formatArtifactHandoff(prior)}`
+      : options.prompt;
+
     await this.syncAlarm(true);
     const conv = await this.harness.createConversation(
       {
@@ -2110,6 +2118,7 @@ export class UserHub extends DurableObject<Env> {
           meta.triggerType = runRow.trigger_type;
           meta.triggerSource = runRow.trigger_source;
           meta.originMessageId = runRow.origin_message_id;
+          meta.sourceArtifactRefs = priorRefs;
           meta.routineTaskId = options.isScheduled ? taskRow.id : null;
           meta.profileModelTier = profile.model_tier;
           meta.profileCostTier = profile.cost_tier;
@@ -2130,14 +2139,14 @@ export class UserHub extends DurableObject<Env> {
       trigger_source: runRow.trigger_source,
       origin_message_id: runRow.origin_message_id,
       source_moment_ids: [],
-      source_artifact_refs: [],
+      source_artifact_refs: priorRefs,
       created_at: now,
     };
     await conv.submit(
       {
         type: "input",
         requestId: options.requestId,
-        content: options.prompt,
+        content: modelContent,
         entry: {
           kind: UserInputEntry.kind,
           data: copyJson(inputData, { omitUndefinedProperties: true }),
@@ -2615,10 +2624,36 @@ export class UserHub extends DurableObject<Env> {
       );
     }
 
-    // Case 1: Queued run — merge instruction into task prompt before it starts.
+    // Case 1: Queued run — merge instruction and pinned artifact refs into the run before it starts.
     if (runRow.status === "queued") {
+      if (input.priorArtifactRefs?.length) {
+        await this.validateArtifactRefs(input.priorArtifactRefs);
+      }
       const mergedPrompt = [row.prompt, `[补充指令] ${input.message}`].filter(Boolean).join("\n\n");
-      await updateTaskRow(this.db, id, { prompt: mergedPrompt }, now);
+      const existingPrior = artifactRefsSchema.parse(
+        JSON.parse(runRow.prior_artifact_refs_json || "[]"),
+      );
+      const mergedPrior = input.priorArtifactRefs?.length
+        ? [
+            ...new Map(
+              [...existingPrior, ...input.priorArtifactRefs].map((ref) => [
+                `${ref.artifact_id}:${ref.version}`,
+                ref,
+              ]),
+            ).values(),
+          ]
+        : existingPrior;
+      await this.db.transaction(async (tx) => {
+        await updateTaskRow(tx, id, { prompt: mergedPrompt }, now);
+        if (input.priorArtifactRefs?.length) {
+          await tx.run(
+            `UPDATE task_runs SET prior_artifact_refs_json = ?, updated_at = MAX(updated_at, ?) WHERE id = ?`,
+            JSON.stringify(mergedPrior),
+            now,
+            runRow.id,
+          );
+        }
+      });
       return {
         ok: true,
         status: "queued",
@@ -4384,7 +4419,12 @@ export class UserHub extends DurableObject<Env> {
     const task = await getTask(this.db, taskId);
     if (!task) return;
     const summary = task.latest_conclusion?.summary ?? statusSummary(task.status);
-    await updateTaskStatusParts(this.db, taskId, task.status, summary);
+    const outputs = await listArtifactsForTask(this.db, taskId);
+    const latestOutput = outputs[0];
+    const artifactRef = latestOutput
+      ? { artifact_id: latestOutput.artifact_id, version: latestOutput.version }
+      : undefined;
+    await updateTaskStatusParts(this.db, taskId, task.status, summary, artifactRef);
     await this.broadcast({
       type: "task.status_update",
       task_id: taskId,

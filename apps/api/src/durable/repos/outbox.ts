@@ -1,4 +1,5 @@
 import type {
+  ArtifactRef,
   Channel,
   MessageLineage,
   MessagePart,
@@ -283,6 +284,7 @@ export const updateTaskStatusParts = async (
   taskId: string,
   status: TaskStatus,
   summary: string,
+  artifactRef?: ArtifactRef | null,
 ): Promise<void> => {
   const rows = await db.all<{ id: string; parts_json: string }>(
     `SELECT id, parts_json FROM outbox WHERE parts_json LIKE '%"task_status"%'`,
@@ -293,7 +295,12 @@ export const updateTaskStatusParts = async (
     const updated = parts.map((part) => {
       if (part.type !== "task_status" || part.task_id !== taskId) return part;
       changed = true;
-      return { ...part, status, summary };
+      return {
+        ...part,
+        status,
+        summary,
+        ...(artifactRef ? { artifact_ref: artifactRef } : {}),
+      };
     });
     if (!changed) continue;
     await db.run(`UPDATE outbox SET parts_json = ? WHERE id = ?`, JSON.stringify(updated), row.id);

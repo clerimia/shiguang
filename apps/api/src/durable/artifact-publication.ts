@@ -9,7 +9,7 @@ import {
   type MachineRole,
   type WsFrame,
 } from "@shiguang/shared";
-import { ApiError } from "../lib/errors";
+import { ApiError, badRequest, forbidden } from "../lib/errors";
 import { sha256Hex } from "../lib/secrets";
 import { isArtifactObjectReferenced, publishArtifactRecord } from "./repos/artifacts";
 import type { SqliteDatabase } from "./sqlite";
@@ -61,7 +61,7 @@ export async function publishArtifact(
   let r2Key: string | null = null;
 
   if (input.source_machine_path && contentText===null && authorizedMachineId!==undefined && (!authorizedMachineId || !['primary','server'].includes(authorizedMachineRole??'') || input.source_machine_id!==authorizedMachineId)) {
-    throw new Error("交付来源未获任务设备授权");
+    throw forbidden("交付来源未获任务设备授权");
   }
 
   if (input.source_machine_path && contentText === null) {
@@ -73,6 +73,13 @@ export async function publishArtifact(
     const binary = atob(pulled.contentBase64);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    if (bytes.byteLength !== pulled.sizeBytes || bytes.byteLength > MACHINE_MAX_ARTIFACT_BYTES) {
+      throw badRequest("交付内容大小与校验信息不符");
+    }
+    const actualSha256 = await sha256Hex(bytes);
+    if (!pulled.sha256 || actualSha256 !== pulled.sha256.trim().toLowerCase()) {
+      throw badRequest("交付内容 SHA-256 校验失败");
+    }
     if (input.type === "file") {
       // The upload owns a unique key before SQLite assigns a version at commit time.
       r2Key = `artifacts/${artifactId}/${newId("blob")}`;
@@ -80,9 +87,9 @@ export async function publishArtifact(
         onlyIf: new Headers({ "If-None-Match": "*" }),
         httpMetadata: { contentType: mimeType },
       });
-      if (!uploaded) throw new Error("交付存储键已存在");
-      sizeBytes = pulled.sizeBytes;
-      sha256 = pulled.sha256;
+      if (!uploaded) throw new ApiError(409, "STORAGE_CONFLICT", "交付存储键已存在");
+      sizeBytes = bytes.byteLength;
+      sha256 = actualSha256;
     } else {
       contentText = new TextDecoder().decode(bytes);
     }
