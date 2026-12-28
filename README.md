@@ -98,7 +98,10 @@ pnpm dev
 | 变量                                                       | 必需             | 说明                                                   |
 | :--------------------------------------------------------- | :--------------- | :----------------------------------------------------- |
 | `APP_PASSCODE`                                             | 本地口令模式必填 | 单人登录口令                                           |
-| `SESSION_SECRET`                                           | 是               | ≥ 32 字节随机字符串（HMAC 会话签名与页内密钥加密）     |
+| `SESSION_SECRET`                                           | 是               | ≥ 32 字节随机字符串（仅用于 HMAC 会话签名）            |
+| `DATA_ENCRYPTION_KEY`                                      | 是（生产必填）   | ≥ 32 字节随机字符串（独立于会话密钥的数据加密主密钥）  |
+| `DATA_ENCRYPTION_KEY_ID`                                   | 否               | 当前数据加密密钥版本标识，默认 `k1`                    |
+| `DATA_ENCRYPTION_KEYRING`                                  | 否               | JSON 历史密钥环（如 `{"k1":"..."}`），用于轮换与旧备份 |
 | `ANTHROPIC_API_KEY` / `LLM_API_KEY`                        | 否               | Anthropic 或 OpenAI 兼容网关密钥；使用真实模型时配置   |
 | `LLM_PROVIDER` / `LLM_BASE_URL` / `LLM_MODEL`              | 否               | 模型供应商、端点与默认模型（支持分档覆盖）             |
 | `DAILY_TOKEN_BUDGET`                                       | 否               | 每日 Token 预算上限                                    |

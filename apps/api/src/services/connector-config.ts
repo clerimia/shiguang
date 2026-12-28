@@ -10,6 +10,7 @@ import { toIso } from "@shiguang/shared";
 import type { SqliteExecutor } from "../durable/sqlite";
 import type { Env } from "../env";
 import { constantTimeEqual } from "../lib/crypto";
+import { ApiError } from "../lib/errors";
 import { decryptSecret, encryptSecret } from "../lib/secrets";
 import {
   readConnectorSecret,
@@ -66,7 +67,7 @@ export async function rotateMomentCaptureToken(
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
   const token = `sg_cap_${hex}`;
-  const tokenEnc = await encryptSecret(token, env.SESSION_SECRET ?? "");
+  const tokenEnc = await encryptSecret(token, env);
   const preview = formatCaptureTokenPreview(token);
   const next: StoredMomentCaptureConfig = {
     token_enc: tokenEnc,
@@ -108,10 +109,11 @@ export async function verifyMomentCaptureToken(
   const { stored } = await readJsonConfig<StoredMomentCaptureConfig>(db, MOMENT_CAPTURE_KEY);
   if (!stored.token_enc) return false;
   try {
-    const expected = await decryptSecret(stored.token_enc, env.SESSION_SECRET ?? "");
+    const expected = await decryptSecret(stored.token_enc, env);
     return constantTimeEqual(candidate.trim(), expected);
-  } catch {
-    return false;
+  } catch (error) {
+    if (error instanceof ApiError && error.code === "SECRET_DECRYPT_FAILED") return false;
+    throw error;
   }
 }
 
@@ -220,4 +222,20 @@ export async function resolveFeishuConfig(
       allowedOpenId,
     },
   };
+}
+
+export async function encryptMcpAuthHeader(
+  env: Env,
+  authHeader: string | null | undefined,
+): Promise<string | null> {
+  const trimmed = authHeader?.trim();
+  return trimmed ? encryptSecret(trimmed, env) : null;
+}
+
+export async function decryptMcpAuthHeader(
+  env: Env,
+  encrypted: string | null | undefined,
+): Promise<string | null> {
+  if (!encrypted) return null;
+  return decryptSecret(encrypted, env);
 }

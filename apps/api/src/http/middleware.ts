@@ -56,6 +56,7 @@ export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
   if (
     shareWrite ||
     path.startsWith("/api/settings/capabilities/machine") ||
+    path.startsWith("/api/settings/security") ||
     path === "/api/settings/capabilities/test"
   ) {
     const origin = c.req.header("Origin");

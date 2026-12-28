@@ -131,6 +131,33 @@
 - **并发防覆盖**：`Memory` 使用乐观锁（冲突 `409`）；`Artifacts` 采用不可变版本链与 R2 `If-None-Match: *` 写入保护。
 - **无残留孤儿对象**：R2 写入与 DO SQLite 事务绑定失败清理逻辑，云端 `agent/` 前缀通过 TTL 回收。
 
+### 5.1 数据加密密钥隔离、轮换与桶外离线保管
+
+持久化凭据（模型密钥、搜索密钥、飞书应用凭据、MCP `auth_header` 与拾光外部速记捕获凭据）的加密与用户登录鉴权严格解耦：
+
+1. **三类密钥职责分离**：
+   - `APP_PASSCODE`：单人登录口令校验；
+   - `SESSION_SECRET`：仅用于 Web 会话 Cookie 的 HMAC-SHA256 签名与校验；
+   - `DATA_ENCRYPTION_KEY` / `DATA_ENCRYPTION_KEY_ID` / `DATA_ENCRYPTION_KEYRING`：仅用于 DO SQLite 敏感凭据加密与历史版本/备份解密。更换 `APP_PASSCODE`、`SESSION_SECRET` 或调用 `/api/auth/logout` 撤销全部会话后，已保存的凭据仍可正常解密与使用。
+2. **密文信封与密钥版本**：
+   - 密文统一使用 `v2:<keyId>:<iv_b64u>:<ciphertext_b64u>` 信封格式；
+   - 采用 HKDF-SHA256（`salt = "shiguang:data:v2"`，`info = "shiguang:secret:" + keyId`）派生 AES-256-GCM 密钥，并将 `v2:<keyId>` 作为 GCM AAD 绑定信封头与密文完整性。
+3. **生产环境 Fail-Closed 红线**：
+   - 非 `development` / `test` 环境（包括未显式设置 `APP_ENV`）缺失 `DATA_ENCRYPTION_KEY` 时，加密与读取均明确抛出 `500 CONFIG_ERROR`，**禁止**静默回退到 `SESSION_SECRET` 或 `APP_PASSCODE`；仅 `APP_ENV` 为 `development` / `test` 且显式未配置数据密钥时允许受控开发回退（标记为 `dev-session`）。
+   - 密钥错误、信封篡改或密文损坏统一返回 `409 SECRET_DECRYPT_FAILED`，**禁止**静默清空、覆盖既有密文，或回退环境变量默认值掩盖解密故障。
+   - 日志、错误响应与密钥状态接口（`GET /api/settings/security/keys`、`POST /api/settings/security/keys/rotate`）只暴露 `keyId` 与槽位状态，**禁止**回显明文凭据、密文或密钥材料。
+4. **密钥轮换（中断可恢复与重加密校验）**：
+   - 轮换前通过 `DATA_ENCRYPTION_KEY_ID` + `DATA_ENCRYPTION_KEY` 指定新主密钥，并在 `DATA_ENCRYPTION_KEYRING` 中保留旧版本密钥（例如 `{"k1":"<old-key>"}`）；
+   - 执行 `POST /api/settings/security/keys/rotate`（或 `UserHub.rotateDataEncryptionKeys()`）时，逐槽位以原子事务 + CAS 重加密、立即使用新密钥单独回解校验一致后再提交，并在 `app_config.data_key_rotation_state` 持久化进度；
+   - 若轮换中途进程中断，再次触发轮换会跳过已完成且通过新密钥校验的槽位并续跑剩余槽位；全部槽位提交后执行全库单密钥（仅目标 `keyId`）解密复核，确认 `remaining_key_ids` 为空后才标记 `completed` 与 `old_keys_retirable = true`。
+5. **桶外离线保管（Offline Key Custody）与旧密钥退役条件**：
+   - **桶外离线保管**：`DATA_ENCRYPTION_KEY` 及全部历史 `keyId -> secret` 映射**必须**保存在独立于 R2 媒体/备份存储桶和 DO SQLite 备份之外的离线密钥保管介质（如硬件安全钥匙、离线密码库或受控 KMS），**禁止**与数据库/对象存储备份存放在同一存储桶、同一备份快照或 Git 仓库中。
+   - **历史备份解密**：通过 `DATA_ENCRYPTION_KEYRING` 或离线恢复工具 `decryptBackupSnapshot` / `verifyBackupSnapshotDecryptable` 按信封携带的 `keyId` 定向匹配历史密钥，在不修改线上主密钥的前提下解密历史快照。
+   - **旧密钥退役条件**：某旧版 `keyId` 仅在**同时满足**以下三项条件后，才允许从生产环境 `DATA_ENCRYPTION_KEYRING` 移除并停止活跃使用：
+     1. 线上最近一次轮换状态为 `status === "completed"`、`old_keys_retirable === true`，且 `remaining_key_ids` 不再包含该 `keyId`；
+     2. 已在轮换完成后生成并校验过至少一份新的全量备份；
+     3. 所有由该 `keyId` 加密的历史备份已超出保留期并被销毁，或该 `keyId` 已在桶外离线保管介质中归档至对应历史备份保留期结束。
+
 ---
 
 ## 6. 备选方案与取舍（Alternatives Considered）

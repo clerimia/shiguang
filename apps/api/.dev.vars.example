@@ -1,7 +1,13 @@
 # Copy to .dev.vars and fill in. Never commit .dev.vars.
 AUTH_MODE=passcode
 APP_PASSCODE=shiguang
+# Session HMAC signing key ONLY (>= 32 random bytes). Separate from DATA_ENCRYPTION_KEY.
 SESSION_SECRET=replace-with-32-random-bytes
+# Data encryption key for saved model, search, Feishu, MCP, and capture secrets (>= 32 random bytes).
+DATA_ENCRYPTION_KEY=replace-with-32-random-bytes-for-data
+DATA_ENCRYPTION_KEY_ID=k1
+# Optional historical keyring JSON for rotation & backup decryption, e.g. {"k0":"old-key"}
+DATA_ENCRYPTION_KEYRING=
 BOT_NAME=拾光
 TIMEZONE=Asia/Shanghai
 
