@@ -16,6 +16,7 @@ import { ApiError, badRequest } from "../lib/errors";
 import type { SessionPayload } from "../lib/session";
 import { MachineVisualRelay, type ViewAttachment } from "./machine-visual-relay";
 import { listMachines, updateMachineTelemetry } from "./repos/machines";
+import { getSessionVersion } from "./repos/settings";
 import type { SqliteDatabase } from "./sqlite";
 
 export { selectMachine };
@@ -195,7 +196,13 @@ export class MachineRuntime {
   }
 
   async receive(ws: WebSocket, data: MachineAttachment, raw: string | ArrayBuffer) {
-    if (data.kind === "desktop") return this.visualRelay.relay(ws, data, raw);
+    if (data.kind === "desktop") {
+      if (data.sessionVersion !== (await getSessionVersion(this.db))) {
+        this.visualRelay.closeView(data.viewId);
+        return;
+      }
+      return this.visualRelay.relay(ws, data, raw);
+    }
     const { nodeId, epoch } = data;
     const current = this.socket(nodeId);
     if (!current || !epoch || link(current).epoch !== epoch) return close(ws, 4003);

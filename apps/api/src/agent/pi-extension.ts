@@ -233,6 +233,19 @@ export const ApprovalSignal = defineSignal({
   }),
 });
 
+/**
+ * Browser human takeover signal. Delivered exactly once on explicit
+ * view release (after stopping human input and releasing the device lock).
+ */
+export const BrowserHandoffSignal = defineSignal({
+  name: "shiguang.browser_handoff",
+  version: 1,
+  schema: obj({
+    released: bool(),
+    reason: opt(str()),
+  }),
+});
+
 /* ------------------------------------------------------------------ */
 /* Host Adapter Contract (zero Cloudflare dependency)                  */
 /* ------------------------------------------------------------------ */
@@ -496,6 +509,26 @@ export interface ShiguangHost {
     edited?: Record<string, string>,
   ): Promise<ApprovalRow | null>;
   recordApprovalExecution(approvalId: string, result: Record<string, unknown>): Promise<void>;
+
+  /* Browser Handoff (optional for minimal unit test doubles) */
+  createBrowserHandoffIfAbsent?(input: {
+    id: string;
+    nodeId: string;
+    nodeName: string;
+    spaceId: 1 | 2;
+    sessionId: string;
+    taskId: string | null;
+    runId: string | null;
+    toolTaskId: number | null;
+    canView: boolean;
+    canRelease: boolean;
+    expiresAt: number;
+  }): Promise<boolean>;
+  finalizeBrowserHandoff?(
+    id: string,
+    status: "released" | "cancelled" | "expired",
+    now: number,
+  ): Promise<{ status: "waiting" | "released" | "cancelled" | "expired" } | null>;
 
   /* Outbox & Status Sync */
   postOutboxMessage(input: {
@@ -1372,19 +1405,146 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       text: opt(str({ maxLength: 8192, description: "fill 的内容，禁止填写登录凭据或验证码" })),
     }),
     execute: async (args, api, context) => {
+      const checkpoint = api.checkpoint as
+        | {
+            handoffId?: string;
+            nodeId?: string;
+            nodeName?: string;
+            spaceId?: 1 | 2;
+            expiresAt?: number;
+          }
+        | undefined;
+      if (checkpoint?.handoffId) {
+        const meta = await readMeta(api, context);
+        const label = `${checkpoint.nodeName ?? ""} (${checkpoint.nodeId ?? ""})\n`;
+        const state = await api.readSignal(BrowserHandoffSignal, checkpoint.handoffId, context);
+        const decision =
+          state?.kind === "expired" || (checkpoint.expiresAt ?? Infinity) <= api.now()
+            ? "expired"
+            : state?.kind === "value" && state.value.released
+              ? "released"
+              : "cancelled";
+        const finalized = await host.finalizeBrowserHandoff?.(
+          checkpoint.handoffId,
+          decision,
+          api.now(),
+        );
+        const effectiveStatus = finalized?.status ?? decision;
+        if (meta.kind === "task" && effectiveStatus === "released") {
+          await host.updateRunStatus(meta.runId, "running", api.now());
+          await host.syncTaskParts(meta.taskId);
+        }
+        if (effectiveStatus === "released") {
+          return textResult(
+            `${label}用户已显式交还浏览器控制权（空间 ${checkpoint.spaceId ?? 1}），可继续操作。`,
+          );
+        }
+        if (effectiveStatus === "expired") {
+          return textResult(
+            `${label}浏览器接管已过期，控制权尚未交还，请勿继续自动化。`,
+            true,
+          );
+        }
+        return textResult(`${label}浏览器接管已取消，未恢复操作。`, true);
+      }
+
       const approvalId = await api.memo<string>("approvalId", context);
       let label = "";
       try {
-        const meta=await readMeta(api,context);
+        const meta = await readMeta(api, context);
         const { node, input, approval } = taskBrowser(
           await host.machineNodes(),
-          meta.homeId,args,meta.machineRole,
+          meta.homeId,
+          args,
+          meta.machineRole,
         );
         label = `${node.name} (${node.id})\n`;
         if (approval && !approvalId)
           return textResult(label + "设备权限已变化，请重新发起审批。", true);
-        const result = await host.machineBrowser(node.id, input,{id:node.id,role:node.role});
+        const result = await host.machineBrowser(node.id, input, { id: node.id, role: node.role });
         if (approvalId) await host.recordApprovalExecution(approvalId, { ok: true });
+        if (
+          input.action === "handoff" &&
+          meta.kind === "task" &&
+          host.createBrowserHandoffIfAbsent
+        ) {
+          const handoffId = await api.memo("browserHandoffId", newId("bh"), context);
+          const expiresAt = await api.memo(
+            "browserHandoffExpiresAt",
+            api.now() + 30 * 60_000,
+            context,
+          );
+          const spaceId: 1 | 2 = input.spaceId === 2 ? 2 : 1;
+          const canView = Boolean(node.capabilities?.includes("browser.view"));
+          const canRelease = Boolean(node.capabilities?.includes("view.release"));
+          const inserted = await host.createBrowserHandoffIfAbsent({
+            id: handoffId,
+            nodeId: node.id,
+            nodeName: node.name,
+            spaceId,
+            sessionId: meta.sessionId,
+            taskId: meta.taskId,
+            runId: meta.runId || null,
+            toolTaskId: Number(api.taskId),
+            canView,
+            canRelease,
+            expiresAt,
+          });
+          if (inserted) {
+            await host.updateRunStatus(meta.runId, "waiting", api.now());
+            await host.syncTaskParts(meta.taskId);
+            const live = await api.snapshot(LiveDoc, api.conversationId, context);
+            const inputs = host.readRunInputs
+              ? await host.readRunInputs(api.conversationId, live?.run?.first, undefined)
+              : [];
+            const { lineage } = resolveLineageFromInputs(meta, inputs, false);
+            const handoffPart: MessagePart = {
+              type: "browser_handoff",
+              handoff_id: handoffId,
+              node_id: node.id,
+              node_name: node.name,
+              space_id: spaceId,
+              task_id: meta.taskId,
+              run_id: meta.runId || null,
+              can_view: canView,
+              can_release: canRelease,
+              status: "waiting",
+              expires_at: new Date(expiresAt).toISOString(),
+            };
+            await Promise.all([
+              host.postOutboxMessage({
+                channel: `task:${meta.taskId}`,
+                sourceChannel: meta.targetChannel,
+                parts: [handoffPart],
+                notified: false,
+                isFinal: false,
+                lineage,
+                runAnswerId: `bh:${handoffId}`,
+              }),
+              host.postOutboxMessage({
+                channel: `chat:${meta.targetChannel}`,
+                sourceChannel: meta.targetChannel,
+                parts: [handoffPart],
+                notified: true,
+                isFinal: false,
+                lineage: { ...lineage, source_channel: meta.targetChannel },
+                runAnswerId: `bh:${handoffId}:chat`,
+              }),
+            ]);
+          }
+          return {
+            kind: "sleep",
+            checkpoint: {
+              handoffId,
+              nodeId: node.id,
+              nodeName: node.name,
+              spaceId,
+              expiresAt,
+            },
+            signals: [BrowserHandoffSignal.key(handoffId)],
+            until: expiresAt,
+          };
+        }
         const userControlled =
           input.action === "handoff" ||
           (input.action === "list" && result.text === "user") ||

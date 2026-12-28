@@ -7,6 +7,8 @@ import {
   machineBrowserSchema,
   machineMaintenanceSchema,
   machineViewSchema,
+  machineViewReleaseRequestSchema,
+  machineViewReleaseResponseSchema,
   machineNodeUpdateSchema,
   machinePatchSchema,
   mcpServerCreateSchema,
@@ -221,8 +223,12 @@ settingsRoutes.post("/capabilities/machines/:id/browser", async (c) => {
   return c.json(await getHub(c.env).callMachineRpc("browser", input, 30000, c.req.param("id")));
 });
 settingsRoutes.post("/capabilities/machines/:id/release", async (c) => {
-  await readJson(c, z.object({}).strict());
-  return c.json(await getHub(c.env).releaseMachineView(c.req.param("id")));
+  const input = await readJson(c, machineViewReleaseRequestSchema);
+  return c.json(
+    machineViewReleaseResponseSchema.parse(
+      await getHub(c.env).releaseMachineView(c.req.param("id"), input.handoff_id),
+    ),
+  );
 });
 settingsRoutes.get("/capabilities/machines/:id/view", async (c) => {
   if (c.req.header("Upgrade")?.toLowerCase() !== "websocket") return c.body(null, 426);
