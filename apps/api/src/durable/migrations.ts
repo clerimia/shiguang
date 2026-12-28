@@ -612,9 +612,52 @@ const V2_STATEMENTS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS idx_moment_deletion_audit_key ON moment_deletion_audit(r2_key, occurred_at DESC) WHERE r2_key IS NOT NULL`,
 ];
 
+/**
+ * v3: Artifact 30-day retention deadline, retryable media GC queue,
+ * and durable share revocation / artifact deletion audit trail (#30).
+ */
+const V3_STATEMENTS: readonly string[] = [
+  `ALTER TABLE artifacts ADD COLUMN purge_after INTEGER`,
+  `UPDATE artifacts SET purge_after = deleted_at + 2592000000 WHERE deleted_at IS NOT NULL AND purge_after IS NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_artifacts_purge_after ON artifacts(deleted_at, purge_after) WHERE deleted_at IS NOT NULL`,
+
+  `CREATE TABLE IF NOT EXISTS artifact_media_gc (
+    r2_key TEXT PRIMARY KEY,
+    source_artifact_id TEXT,
+    eligible_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','deleted','kept_referenced','failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at INTEGER,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_artifact_media_gc_due ON artifact_media_gc(status, eligible_at, next_retry_at) WHERE status IN ('pending','failed')`,
+
+  `CREATE TABLE IF NOT EXISTS artifact_audit (
+    id TEXT PRIMARY KEY,
+    artifact_id TEXT,
+    version INTEGER,
+    binding_id TEXT,
+    share_epoch INTEGER,
+    r2_key TEXT,
+    action TEXT NOT NULL CHECK (action IN (
+      'share_created','share_updated','share_revoked',
+      'artifact_deleted','artifact_restored','artifact_purged',
+      'media_deleted','media_kept_referenced','media_delete_failed'
+    )),
+    reason TEXT NOT NULL DEFAULT '',
+    occurred_at INTEGER NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}'
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_artifact_audit_artifact ON artifact_audit(artifact_id, occurred_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_artifact_audit_key ON artifact_audit(r2_key, occurred_at DESC) WHERE r2_key IS NOT NULL`,
+];
+
 export const SHIGUANG_MIGRATIONS: readonly SqliteMigration[] = freezeMigrations([
   { version: 1, statements: V1_STATEMENTS },
   { version: 2, statements: V2_STATEMENTS },
+  { version: 3, statements: V3_STATEMENTS },
 ]);
 
 export const CURRENT_BUSINESS_SCHEMA_VERSION = SHIGUANG_MIGRATIONS.at(-1)?.version ?? 0;
@@ -635,6 +678,7 @@ export async function computeMigrationChecksum(migration: SqliteMigration): Prom
 export const FROZEN_MIGRATION_CHECKSUMS: Readonly<Record<number, string>> = Object.freeze({
   1: "84b1453a9db927e2ff269a09a70f4850df61394f6fe6f0b82c1e0a5c710df64f",
   2: "fc90f89bda04301411dcb79147ddfae81f38ed5e270c5c7bd1c1677f6d4430fc",
+  3: "cc3bdd5c3344569b59eb76ce3fd8f39177e647deaec5c515f5c6a1a62ce25673",
 });
 
 export async function assertPublishedMigrationsImmutable(

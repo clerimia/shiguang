@@ -48,8 +48,8 @@ describe("business schema Chord migrations", () => {
     expect(BUSINESS_SCHEMA_TABLE).toBe("shiguang_schema");
     expect(BUSINESS_SCHEMA_TABLE.startsWith("pi_")).toBe(false);
     expect(RUNTIME_SCHEMA_TABLE).toBe("pi_durable_schema");
-    expect(SHIGUANG_MIGRATIONS.map((m) => m.version)).toEqual([1, 2]);
-    expect(CURRENT_BUSINESS_SCHEMA_VERSION).toBe(2);
+    expect(SHIGUANG_MIGRATIONS.map((m) => m.version)).toEqual([1, 2, 3]);
+    expect(CURRENT_BUSINESS_SCHEMA_VERSION).toBe(3);
 
     await withEmptyDatabase(async (db) => {
       expect(await readBusinessSchemaVersion(db)).toBe(0);
@@ -58,7 +58,7 @@ describe("business schema Chord migrations", () => {
       await initializeSchema(db);
       await seedDatabase(db, 1000);
 
-      expect(await readBusinessSchemaVersion(db)).toBe(2);
+      expect(await readBusinessSchemaVersion(db)).toBe(3);
       // Business migration must not touch pi_* runtime schema tables.
       expect(await readRuntimeSchemaVersion(db)).toBe(0);
       expect(
@@ -69,7 +69,7 @@ describe("business schema Chord migrations", () => {
       const piStorage = await SqliteStorage.open(db, { prefix: "pi_" });
       try {
         expect(await readRuntimeSchemaVersion(db)).toBe(CURRENT_SQLITE_SCHEMA_VERSION);
-        expect(await readBusinessSchemaVersion(db)).toBe(2);
+        expect(await readBusinessSchemaVersion(db)).toBe(3);
       } finally {
         await piStorage.close({} as never);
       }
@@ -94,7 +94,7 @@ describe("business schema Chord migrations", () => {
       await initializeSchema(db);
       await seedDatabase(db, 2000);
 
-      expect(await readBusinessSchemaVersion(db)).toBe(2);
+      expect(await readBusinessSchemaVersion(db)).toBe(3);
       expect(await readRuntimeSchemaVersion(db)).toBe(CURRENT_SQLITE_SCHEMA_VERSION);
       expect(await db.get(`SELECT COUNT(*) AS count FROM memory_files WHERE is_core = 1`)).toEqual({
         count: 3,
@@ -112,7 +112,7 @@ describe("business schema Chord migrations", () => {
     expect(Object.isFrozen(SHIGUANG_MIGRATIONS)).toBe(true);
     expect(Object.isFrozen(SHIGUANG_MIGRATIONS[0])).toBe(true);
     expect(Object.isFrozen(SHIGUANG_MIGRATIONS[0]!.statements)).toBe(true);
-    expect(Object.keys(FROZEN_MIGRATION_CHECKSUMS)).toEqual(["1", "2"]);
+    expect(Object.keys(FROZEN_MIGRATION_CHECKSUMS)).toEqual(["1", "2", "3"]);
 
     // Tampering with a published migration must be caught by the CI guard.
     const tampered = Object.freeze([
@@ -124,6 +124,7 @@ describe("business schema Chord migrations", () => {
         ]),
       }),
       SHIGUANG_MIGRATIONS[1]!,
+      SHIGUANG_MIGRATIONS[2]!,
     ]);
     await expect(assertPublishedMigrationsImmutable(tampered)).rejects.toThrow(
       /checksum mismatch/i,

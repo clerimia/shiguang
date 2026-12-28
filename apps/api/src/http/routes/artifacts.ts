@@ -57,6 +57,18 @@ artifactRoutes.delete("/api/artifacts/:id", async (c) => {
   return c.json({ ok });
 });
 
+artifactRoutes.post("/api/artifacts/:id/restore", async (c) => {
+  const result = await getHub(c.env).restoreArtifact(c.req.param("id"));
+  if (result.status === "not_found") throw notFound("产出物不存在");
+  if (result.status === "expired") {
+    return c.json(
+      { error: { code: "ARTIFACT_RESTORE_EXPIRED", message: "已超过 30 天恢复期限" } },
+      410,
+    );
+  }
+  return c.json({ artifact: result.artifact, already_active: result.alreadyActive });
+});
+
 artifactRoutes.get("/api/artifacts/:id/versions/:version", async (c) => {
   const version = parseVersion(c.req.param("version"));
   const found = await getHub(c.env).getArtifactVersion(c.req.param("id"), version);
