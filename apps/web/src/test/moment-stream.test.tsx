@@ -587,14 +587,13 @@ describe("GeneralSettings Moment Capture Webhook card", () => {
       bot: {
         name: "拾光",
         avatar_url: null,
-        focus_areas: [],
-        quiet_mode: false,
         briefing_time: "08:00",
         evening_briefing_time: "21:00",
         timezone: "Asia/Shanghai",
         created_at: "2026-01-01T00:00:00.000Z",
         updated_at: "2026-12-25T00:00:00.000Z",
       },
+      onboarding_status: "completed",
       needs_onboarding: false,
       server_time: "2026-12-25T10:00:00.000Z",
     };
@@ -603,7 +602,9 @@ describe("GeneralSettings Moment Capture Webhook card", () => {
       root.render(
         <QueryClientProvider client={queryClient}>
           <ToastProvider>
-            <GeneralSettings bootstrap={bootstrap} />
+            <MemoryRouter>
+              <GeneralSettings bootstrap={bootstrap} />
+            </MemoryRouter>
           </ToastProvider>
         </QueryClientProvider>,
       );

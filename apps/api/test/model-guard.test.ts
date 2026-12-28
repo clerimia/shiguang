@@ -80,6 +80,32 @@ describe("ModelGuard (SQLite v1 usage_logs)", () => {
     });
   });
 
+  it("blocks check() while a rate_limited retryAfter window is active, even without a hold", async () => {
+    await withDatabase(async (db) => {
+      let now = NOW;
+      const guard = new ModelGuard(db, {
+        now: () => now,
+        timezone: "Asia/Shanghai",
+        notify: async () => undefined,
+        recovered: async () => undefined,
+        complete: async () => message("stop"),
+      });
+
+      await guard.observe(message("error", "rate limit"), "chat", {
+        reason: "rate_limited",
+        retryAfterSec: 20,
+      });
+      expect(await guard.isHeld()).toBe(false);
+      await expect(guard.check(false)).rejects.toMatchObject({
+        message: "rate limit",
+        reason: "rate_limited",
+        retryAfterSec: 20,
+      });
+      now += 21_000;
+      await expect(guard.check(false)).resolves.toBeUndefined();
+    });
+  });
+
   it("holds after three ordinary failures while rate limits and context errors stay retryable", async () => {
     await withDatabase(async (db) => {
       const notifications: Array<{ id: string; text: string }> = [];
@@ -160,6 +186,49 @@ describe("ModelGuard (SQLite v1 usage_logs)", () => {
       // Next local day is unblocked.
       current = NOW + 24 * 60 * 60 * 1000;
       await expect(guard.check(true)).resolves.toBeUndefined();
+    });
+  });
+
+  it("distinguishes manual-fix holds (no alarm probe) from transient backoff and supports clearOutage", async () => {
+    await withDatabase(async (db) => {
+      let probes = 0;
+      const guard = new ModelGuard(db, {
+        now: () => NOW,
+        timezone: "Asia/Shanghai",
+        notify: async () => undefined,
+        recovered: async () => undefined,
+        complete: async () => {
+          probes++;
+          return message("stop");
+        },
+      });
+
+      await guard.observe(message("error", "billing"), "main_chat", {
+        reason: "insufficient_balance",
+      });
+      expect(await guard.nextProbe()).toBeUndefined();
+      expect(await guard.getStatus()).toEqual({
+        held: true,
+        dailyExhausted: false,
+        reason: "insufficient_balance",
+      });
+      expect(await guard.probe("alarm")).toBe("cooldown");
+      expect(probes).toBe(0);
+
+      await guard.clearOutage();
+      expect(await guard.getStatus()).toEqual({ held: false, dailyExhausted: false });
+
+      await guard.observe(message("error", "rate limit"), "main_chat", {
+        reason: "rate_limited",
+        retryAfterSec: 45,
+      });
+      expect(await guard.isHeld()).toBe(false);
+      expect(await guard.getStatus()).toEqual({
+        held: false,
+        dailyExhausted: false,
+        reason: "rate_limited",
+        retryAfterMs: 45_000,
+      });
     });
   });
 });

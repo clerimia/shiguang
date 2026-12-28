@@ -1,6 +1,7 @@
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
+import { createShiguangExtension, ShiguangSessionMetaDoc } from "../src/agent/pi-extension";
 import { publishArtifact } from "../src/durable/artifact-publication";
 import { getArtifactDetail, getArtifactRevision } from "../src/durable/repos/artifacts";
 import type { Env } from "../src/env";
@@ -33,9 +34,112 @@ const withPublisher = async (
 };
 
 describe("artifact publication", () => {
+  it("enforces the task tool's frozen head before publication without pinning the base to that head", async () => {
+    const hub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
+    await runInDurableObject(hub, async (instance, state) => {
+      await instance.bootstrap();
+      const input = { title: "Synthetic", type: "document" } as const;
+      const first = await instance.publishArtifact({ ...input, content_text: "v1" });
+      const id = first.artifact.id;
+      const revision = { ...input, artifact_id: id, base_version: 1 };
+      const meta = {
+        ...ShiguangSessionMetaDoc.definition.initial(),
+        kind: "task",
+        taskId: "task_synthetic",
+        runId: "run_queued",
+        sourceArtifactRefs: [{ artifact_id: id, version: 1 }],
+        observedArtifactHeads: { [id]: 1 },
+      };
+      await instance.publishArtifact({
+        ...revision,
+        expected_current_version: 1,
+        content_text: "v2",
+      });
+
+      const host = instance["createHost"]();
+      const publish = vi.spyOn(host, "publishArtifact");
+      const machineNodes = vi.spyOn(host, "machineNodes");
+      const tool = createShiguangExtension(host).tools!.find(
+        ({ name }) => name === "publish_artifact",
+      )!;
+      const buffer = { runKey: "0", parts: [] };
+      const api = {
+        snapshot: async (doc: unknown) => (doc === ShiguangSessionMetaDoc ? meta : null),
+        commit: vi.fn(async (write: (tx: { doc: () => unknown }) => Promise<void>) =>
+          write({ doc: () => buffer }),
+        ),
+        now: () => 0,
+      } as unknown as Parameters<typeof tool.execute>[1];
+
+      // Refreshing the model-supplied expected version is not allowed, even when it matches the live head.
+      const changed = await tool.execute(
+        {
+          ...revision,
+          type: "file",
+          expected_current_version: 2,
+          source_machine_path: "draft.bin",
+        },
+        api,
+        {} as never,
+      );
+      expect(changed).toMatchObject({
+        isError: true,
+        output: [{ text: expect.stringContaining("v1") }],
+      });
+      expect(machineNodes).not.toHaveBeenCalled();
+      expect(
+        await tool.execute(
+          { ...revision, expected_current_version: 2, content_text: "silently refreshed" },
+          api,
+          {} as never,
+        ),
+      ).toMatchObject({ isError: true });
+      expect(publish).not.toHaveBeenCalled();
+
+      const stale = await tool.execute(
+        { ...revision, expected_current_version: 1, content_text: "stale" },
+        api,
+        {} as never,
+      );
+      expect(stale).toMatchObject({
+        isError: true,
+        output: [{ text: expect.stringContaining("v2") }],
+      });
+      expect(api.commit).not.toHaveBeenCalled();
+
+      // A new run that observed v2 may branch from the older, referenced v1.
+      meta.observedArtifactHeads = { [id]: 2 };
+      meta.runId = "run_fresh";
+      publish.mockClear();
+      expect(
+        await tool.execute(
+          { ...revision, base_version: 2, expected_current_version: 2, content_text: "wrong base" },
+          api,
+          {} as never,
+        ),
+      ).toMatchObject({ isError: true, output: [{ text: expect.stringContaining("基线") }] });
+      expect(publish).not.toHaveBeenCalled();
+      const branched = await tool.execute(
+        { ...revision, expected_current_version: 2, content_text: "based on v1" },
+        api,
+        {} as never,
+      );
+      expect(branched.isError).toBeUndefined();
+      expect(publish).toHaveBeenLastCalledWith(
+        expect.objectContaining({ baseVersion: 1, expectedCurrentVersion: 2 }),
+      );
+      expect(buffer).toMatchObject({ publishedArtifactRefs: [{ artifact_id: id, version: 3 }] });
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      expect((await getArtifactRevision(db, id, 3))?.revision).toMatchObject({
+        base_version: 1,
+        task_id: meta.taskId,
+        run_id: meta.runId,
+      });
+    });
+  });
+
   it("retains a referenced upload if the transaction acknowledgement is lost", async () => {
     await withPublisher(async (deps) => {
-      const artifact_id = crypto.randomUUID();
       const commit = deps.db.transaction.bind(deps.db);
       vi.spyOn(deps.db, "transaction").mockImplementationOnce(async (write) => {
         await commit(write);
@@ -43,13 +147,13 @@ describe("artifact publication", () => {
       });
       await expect(
         publishArtifact(deps, {
-          artifact_id,
           title: "report",
           type: "file",
           source_machine_path: "a.bin",
         }),
       ).rejects.toThrow("commit acknowledgement lost");
-      const saved = await getArtifactRevision(deps.db, artifact_id, 1);
+      const createdId = (await deps.db.get<{ id: string }>(`SELECT id FROM artifacts`))!.id;
+      const saved = await getArtifactRevision(deps.db, createdId, 1);
       const object = await bindings.MEDIA.get(saved!.revision.r2_key!);
       expect(await object?.text()).toBe("a");
       expect(deps.broadcast).not.toHaveBeenCalled();
@@ -58,22 +162,18 @@ describe("artifact publication", () => {
 
   it("broadcasts after commit and leaves the snapshot intact if notification fails", async () => {
     await withPublisher(async (deps) => {
-      const artifact_id = crypto.randomUUID();
       vi.mocked(deps.broadcast).mockImplementationOnce(async ({ artifact }) => {
-        const saved = await getArtifactRevision(deps.db, artifact_id, 1);
+        const saved = await getArtifactRevision(deps.db, artifact.id, 1);
         expect(saved?.artifact).toEqual(artifact);
         throw new Error("broadcast failed");
       });
-      await expect(
-        publishArtifact(deps, {
-          artifact_id,
-          title: "report",
-          type: "file",
-          source_machine_path: "b.bin",
-        }),
-      ).rejects.toThrow("broadcast failed");
+      const published = await publishArtifact(deps, {
+        title: "report",
+        type: "file",
+        source_machine_path: "b.bin",
+      });
       expect(deps.broadcast).toHaveBeenCalledTimes(1);
-      const saved = await getArtifactRevision(deps.db, artifact_id, 1);
+      const saved = await getArtifactRevision(deps.db, published.artifact.id, 1);
       const object = await bindings.MEDIA.get(saved!.revision.r2_key!);
       expect(await object?.text()).toBe("b");
     });
@@ -91,6 +191,8 @@ describe("artifact publication", () => {
       const id = first.artifact.id;
       const second = await publishArtifact(deps, {
         artifact_id: id,
+        base_version: 1,
+        expected_current_version: 1,
         title: "updated",
         type: "document",
         source_machine_id: "mach_server",
@@ -103,6 +205,9 @@ describe("artifact publication", () => {
       const original = await getArtifactRevision(deps.db, id, 1);
       expect(original?.revision).toEqual(first.revision);
       expect(original?.revision).toMatchObject({
+        title: "report",
+        type: "document",
+        base_version: null,
         content_text: "你好",
         size_bytes: 6,
         mime_type: "text/markdown",
@@ -116,11 +221,14 @@ describe("artifact publication", () => {
       expect(detail?.current_revision).toEqual(second.revision);
       expect(detail?.current_revision).toMatchObject({
         version: 2,
+        title: "updated",
+        type: "document",
+        base_version: 1,
         content_text: "b",
         size_bytes: 1,
         mime_type: "text/plain",
         r2_key: null,
-        task_id: "task_1",
+        task_id: null,
         run_id: "run_2",
         source_machine_id: "mach_server",
         source_machine_path: "b.md",
@@ -144,6 +252,8 @@ describe("artifact publication", () => {
         publishArtifact(deps, {
           ...input,
           artifact_id,
+          base_version: 1,
+          expected_current_version: 1,
           title: "second",
           source_machine_path: "b.bin",
         }),
@@ -157,44 +267,39 @@ describe("artifact publication", () => {
     });
   });
 
-  it("keeps each concurrent binary upload readable under its committed version", async () => {
+  it("allows exactly one concurrent revision with the same expected head and cleans up the loser upload", async () => {
     await withPublisher(async (deps) => {
-      const artifact_id = crypto.randomUUID();
-      const results = await Promise.all(
+      const first = await publishArtifact(deps, {
+        title: "v1",
+        type: "file",
+        source_machine_path: "a.bin",
+      });
+      const artifact_id = first.artifact.id;
+      const settled = await Promise.allSettled(
         ["a.bin", "b.bin"].map((path) =>
           publishArtifact(deps, {
             artifact_id,
+            base_version: 1,
+            expected_current_version: 1,
             title: path,
             type: "file",
             source_machine_path: path,
           }),
         ),
       );
+      const winners = settled.filter((r) => r.status === "fulfilled");
+      const losers = settled.filter((r) => r.status === "rejected");
+      expect(winners).toHaveLength(1);
+      expect(losers).toHaveLength(1);
+      expect((losers[0] as PromiseRejectedResult).reason).toMatchObject({
+        status: 409,
+        code: "VERSION_CONFLICT",
+      });
       const detail = await getArtifactDetail(deps.db, artifact_id);
       expect(detail?.revisions.map((r) => r.version)).toEqual([2, 1]);
-      expect(new Set(results.map((r) => r.revision.r2_key)).size).toBe(2);
       expect(deps.broadcast).toHaveBeenCalledTimes(2);
-      for (const [index, { artifact, revision, isNew }] of results.entries()) {
-        const name = index === 0 ? "a" : "b";
-        expect(isNew).toBe(revision.version === 1);
-        expect(artifact.current_version).toBe(revision.version);
-        expect(deps.readMachine).toHaveBeenCalledWith({
-          path: `${name}.bin`,
-          maxBytes: 10 * 1024 * 1024,
-        });
-        expect(deps.broadcast).toHaveBeenCalledWith({ type: "artifact.published", artifact });
-        const saved = await getArtifactRevision(deps.db, artifact_id, revision.version);
-        expect(saved?.revision).toEqual(revision);
-        expect(revision).toMatchObject({
-          content_text: null,
-          size_bytes: 1,
-          source_machine_path: `${name}.bin`,
-          sha256: index === 0 ? aHash : bHash,
-        });
-        const object = await bindings.MEDIA.get(revision.r2_key!);
-        expect(await object?.text()).toBe(name);
-      }
-      expect(detail?.current_revision).toEqual(results.find((r) => !r.isNew)?.revision);
+      const remaining = await bindings.MEDIA.list({ prefix: `artifacts/${artifact_id}/` });
+      expect(remaining.objects).toHaveLength(2);
     });
   });
 });

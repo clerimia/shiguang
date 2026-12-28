@@ -15,10 +15,10 @@
 
 以下为美元，仅比较存储与操作费；两者的操作计量单位不同。
 
-| 项目 | Cloudflare Artifacts | R2 Standard |
-| --- | --- | --- |
-| [Git 限制](https://developers.cloudflare.com/artifacts/platform/limits/) / [对象限制及脚注](https://developers.cloudflare.com/r2/platform/limits/) | 单文件 32 MiB，ZIP 等已压缩文件略低于上限也可能被拒；单次推送 64 MiB、最多 5 万个 Git 对象。Free 每仓 32 MB、账户 100 MB、最多 1,000 仓；Paid 新仓 1 GB、账户默认 1 TB | 单次上传约 4.995 GiB，分片后单对象约 4.995 TiB；经 Worker 上传另受请求体限制 |
-| [Artifacts 价格](https://developers.cloudflare.com/artifacts/platform/pricing/) / [R2 价格](https://developers.cloudflare.com/r2/pricing/) | Free 每日 1,000 次操作；Paid 每月含 1 GB·月和 1 万次操作，超出后 $0.50/GB·月、$0.15/千次。每次推送或克隆计 1 次，读文件等每 100 次计 1 次 | 每月含 10 GB·月、100 万次 A 类和 1,000 万次 B 类操作。超出后 $0.015/GB·月，写入等 A 类 $4.50/百万次，读取等 B 类 $0.36/百万次；出网免费 |
+| 项目                                                                                                                                               | Cloudflare Artifacts                                                                                                                                                   | R2 Standard                                                                                                                             |
+| -------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| [Git 限制](https://developers.cloudflare.com/artifacts/platform/limits/) / [对象限制及脚注](https://developers.cloudflare.com/r2/platform/limits/) | 单文件 32 MiB，ZIP 等已压缩文件略低于上限也可能被拒；单次推送 64 MiB、最多 5 万个 Git 对象。Free 每仓 32 MB、账户 100 MB、最多 1,000 仓；Paid 新仓 1 GB、账户默认 1 TB | 单次上传约 4.995 GiB，分片后单对象约 4.995 TiB；经 Worker 上传另受请求体限制                                                            |
+| [Artifacts 价格](https://developers.cloudflare.com/artifacts/platform/pricing/) / [R2 价格](https://developers.cloudflare.com/r2/pricing/)         | Free 每日 1,000 次操作；Paid 每月含 1 GB·月和 1 万次操作，超出后 $0.50/GB·月、$0.15/千次。每次推送或克隆计 1 次，读文件等每 100 次计 1 次                              | 每月含 10 GB·月、100 万次 A 类和 1,000 万次 B 类操作。超出后 $0.015/GB·月，写入等 A 类 $4.50/百万次，读取等 B 类 $0.36/百万次；出网免费 |
 
 [R2 已公告调价](https://developers.cloudflare.com/r2/pricing/#r2-pricing)：Standard 按量付费存储将升至 $0.0185/GB·月，新订或重订自 2027-01-01 起，已有订阅自 2027-03-15 起；合同客户按原价至续约。
 

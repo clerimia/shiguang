@@ -11,6 +11,7 @@ import {
   machinePatchSchema,
   mcpServerCreateSchema,
   mcpServerUpdateSchema,
+  memoryContentMdSchema,
   modelConfigUpdateSchema,
   modelDiscoverRequestSchema,
   modelDiscoverResponseSchema,
@@ -25,8 +26,9 @@ import {
 import { z } from "zod";
 import { getHub } from "../../durable/user-hub";
 import { badRequest, notFound } from "../../lib/errors";
-import { SOUL_PATH } from "../../durable/repos/memory";
+import { MAX_AVATAR_BYTES } from "../../services/avatar";
 import { isSafeExternalUrl } from "../../services/link-preview";
+import { requireOwnerCookieSameOrigin } from "../middleware";
 import type { AppEnv } from "../types";
 import { readJson, readQuery } from "../validate";
 
@@ -37,9 +39,7 @@ const generalUpdateSchema = z
     owner_display_name: ownerPreferencesUpdateSchema.shape.display_name,
     font_scale: ownerPreferencesUpdateSchema.shape.font_scale,
     bot_name: botUpdateSchema.shape.name,
-    avatar_url: botUpdateSchema.shape.avatar_url,
-    focus_areas: botUpdateSchema.shape.focus_areas,
-    quiet_mode: botUpdateSchema.shape.quiet_mode,
+    avatar: botUpdateSchema.shape.avatar,
     briefing_time: botUpdateSchema.shape.briefing_time,
     evening_briefing_time: botUpdateSchema.shape.evening_briefing_time,
     timezone: botUpdateSchema.shape.timezone,
@@ -48,7 +48,7 @@ const generalUpdateSchema = z
   .strict();
 
 const soulSaveSchema = z.object({
-  content_md: z.string().max(100_000),
+  content_md: memoryContentMdSchema,
   expected_version: z.number().int().nonnegative(),
 });
 
@@ -195,7 +195,28 @@ settingsRoutes.delete("/moment-capture", async (c) => {
   return c.json(await getHub(c.env).disableMomentCaptureToken());
 });
 
-/* SOUL.md (personality & preferences) */
+/* Owner-uploaded Bot avatar */
+settingsRoutes.post("/avatar", requireOwnerCookieSameOrigin, async (c) => {
+  if (Number(c.req.header("content-length")) > MAX_AVATAR_BYTES + 64 * 1024) {
+    throw badRequest("头像文件不能超过 2 MB");
+  }
+  const form = await c.req.formData().catch(() => null);
+  const file = form?.get("file");
+  if (!form || !(file instanceof File) || form.getAll("file").length !== 1) {
+    throw badRequest("请选择一个头像文件");
+  }
+  if (file.size <= 0) throw badRequest("头像文件为空");
+  if (file.size > MAX_AVATAR_BYTES) throw badRequest("头像文件不能超过 2 MB");
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const uploaded = await getHub(c.env).uploadAvatar({
+    name: file.name,
+    type: file.type,
+    bytes,
+  });
+  return c.json(uploaded, 201);
+});
+
+/* SOUL.md (personality & preferences — owner settings only) */
 settingsRoutes.get("/soul", async (c) => {
   const file = await getHub(c.env).getSoulFile();
   return c.json(file);
@@ -203,11 +224,7 @@ settingsRoutes.get("/soul", async (c) => {
 settingsRoutes.put("/soul", async (c) => {
   const body = await readJson(c, soulSaveSchema);
   await getHub(c.env).getSoulFile();
-  const result = await getHub(c.env).saveMemory({
-    path: SOUL_PATH,
-    content_md: body.content_md,
-    expected_version: body.expected_version,
-  });
+  const result = await getHub(c.env).saveSoul(body);
   if (!result.ok) {
     return c.json(
       { error: { code: "VERSION_CONFLICT", message: "SOUL.md 已被更新" }, file: result.conflict },
@@ -230,18 +247,14 @@ settingsRoutes.put("/general", async (c) => {
   }
   if (
     body.bot_name !== undefined ||
-    body.avatar_url !== undefined ||
-    body.focus_areas !== undefined ||
-    body.quiet_mode !== undefined ||
+    body.avatar !== undefined ||
     body.briefing_time !== undefined ||
     body.evening_briefing_time !== undefined ||
     body.timezone !== undefined
   ) {
     await hub.saveBot({
       ...(body.bot_name !== undefined ? { name: body.bot_name } : {}),
-      ...(body.avatar_url !== undefined ? { avatar_url: body.avatar_url } : {}),
-      ...(body.focus_areas !== undefined ? { focus_areas: body.focus_areas } : {}),
-      ...(body.quiet_mode !== undefined ? { quiet_mode: body.quiet_mode } : {}),
+      ...(body.avatar !== undefined ? { avatar: body.avatar } : {}),
       ...(body.briefing_time !== undefined ? { briefing_time: body.briefing_time } : {}),
       ...(body.evening_briefing_time !== undefined
         ? { evening_briefing_time: body.evening_briefing_time }

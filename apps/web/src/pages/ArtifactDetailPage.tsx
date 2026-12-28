@@ -1,8 +1,20 @@
-import type { ArtifactRevision } from "@shiguang/shared";
+import { isSafeBitmapMime, type ArtifactRevision } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronLeft, Copy, Download, FileText, MoreHorizontal, Quote, Trash2 } from "lucide-react";
+import {
+  ChevronLeft,
+  Copy,
+  Download,
+  ExternalLink,
+  FileText,
+  Link2,
+  Maximize2,
+  MoreHorizontal,
+  Quote,
+  Share2,
+  Trash2,
+} from "lucide-react";
 import { useMemo, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -18,13 +30,42 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { ArtifactShareDialog } from "../components/ArtifactShareDialog";
+import { ArtifactWebPreview } from "../components/ArtifactWebPreview";
 import { Markdown } from "../components/Markdown";
 import { useToast } from "../components/toast";
-import { ConfirmDialog, Spinner } from "../components/ui";
+import { ConfirmDialog, Modal, Spinner } from "../components/ui";
 import { api } from "../lib/api";
 import { mergePendingHandoff, readPendingHandoff, writePendingHandoff } from "../lib/handoff";
 import { DESKTOP_MEDIA_QUERY } from "../lib/shell-actions";
 import { artifactTypeDotClass, artifactTypeLabel, cn, formatBytes, timeAgo } from "../lib/utils";
+
+const isSafeBitmap = (type: string, mime: string): boolean =>
+  type === "file" && isSafeBitmapMime(mime);
+
+const parsePinnedVersion = (
+  search: string,
+): { mode: "latest" } | { mode: "pinned"; version: number } | { mode: "invalid" } => {
+  const params = new URLSearchParams(search);
+  const all = params.getAll("v");
+  if (all.length === 0) return { mode: "latest" };
+  if (all.length > 1) return { mode: "invalid" };
+  const raw = all[0] ?? "";
+  if (!/^[1-9]\d*$/.test(raw)) return { mode: "invalid" };
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) return { mode: "invalid" };
+  return { mode: "pinned", version: parsed };
+};
+
+const getSafeBackTarget = (state: unknown): string => {
+  if (state && typeof state === "object" && "from" in state) {
+    const from = (state as { from?: unknown }).from;
+    if (typeof from === "string" && from.startsWith("/") && !from.startsWith("//")) {
+      return from;
+    }
+  }
+  return "/artifacts";
+};
 
 interface ParsedTable {
   headers: string[];
@@ -110,22 +151,7 @@ const formatJsonSafe = (text: string): string => {
   }
 };
 
-const triggerDownload = (
-  url: string,
-  filename: string,
-  contentText: string | null,
-  mime: string,
-) => {
-  if (contentText !== null && !url) {
-    const blob = new Blob([contentText], { type: mime });
-    const objectUrl = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = objectUrl;
-    link.download = filename;
-    link.click();
-    URL.revokeObjectURL(objectUrl);
-    return;
-  }
+const triggerDownload = (url: string, filename: string) => {
   const link = document.createElement("a");
   link.href = url;
   link.download = filename;
@@ -203,30 +229,124 @@ const DataRenderer = ({ revision }: { revision: ArtifactRevision }) => {
   );
 };
 
+const DownloadOnlyCard = ({
+  revision,
+  downloadUrl,
+}: {
+  revision: ArtifactRevision;
+  downloadUrl: string;
+}) => (
+  <div className="flex flex-wrap items-center justify-between gap-4 py-1">
+    <div className="flex min-w-0 items-center gap-3">
+      <FileText size={20} className="shrink-0 text-muted-foreground" />
+      <div className="min-w-0">
+        <div className="truncate text-[14px] font-medium text-heading">{revision.title}</div>
+        <div className="text-[12px] text-muted-foreground tabular-nums">
+          {revision.mime_type} · {formatBytes(revision.size_bytes)}
+        </div>
+      </div>
+    </div>
+    <Button
+      variant="secondary"
+      size="sm"
+      onClick={() => triggerDownload(downloadUrl, `${revision.title}-v${revision.version}`)}
+    >
+      <Download size={14} /> 下载文件
+    </Button>
+  </div>
+);
+
+const RevisionBody = ({
+  revision,
+  downloadUrl,
+  cacheKeyPrefix,
+  onCopyContent,
+  zoomed = false,
+}: {
+  revision: ArtifactRevision;
+  downloadUrl: string;
+  cacheKeyPrefix: string;
+  onCopyContent: () => void;
+  zoomed?: boolean;
+}) => {
+  if (revision.type === "web") {
+    if (revision.content_text === null) {
+      return <DownloadOnlyCard revision={revision} downloadUrl={downloadUrl} />;
+    }
+    return (
+      <ArtifactWebPreview
+        cacheKey={`${cacheKeyPrefix}:${revision.artifact_id}@${revision.version}`}
+        html={revision.content_text}
+        title={revision.title}
+        className={zoomed ? "h-[72vh] min-h-[420px]" : undefined}
+      />
+    );
+  }
+  if (revision.type === "document") {
+    return <Markdown content={revision.content_text ?? ""} allowRemoteImages={false} />;
+  }
+  if (revision.type === "code") {
+    return (
+      <div className="space-y-2">
+        <div className="flex items-center justify-between">
+          <span className="font-mono text-[11px] text-muted-foreground">
+            {revision.language || revision.mime_type}
+          </span>
+          <Button variant="ghost" size="xs" onClick={onCopyContent}>
+            <Copy size={12} /> 复制
+          </Button>
+        </div>
+        <pre className="overflow-x-auto rounded-xl bg-primary px-4 py-3 font-mono text-[13px] leading-5 text-primary-foreground">
+          {revision.content_text ?? ""}
+        </pre>
+      </div>
+    );
+  }
+  if (revision.type === "data") {
+    return <DataRenderer revision={revision} />;
+  }
+  if (isSafeBitmap(revision.type, revision.mime_type) && downloadUrl) {
+    return (
+      <img
+        src={downloadUrl}
+        alt={revision.title}
+        referrerPolicy="no-referrer"
+        className={cn("rounded-xl object-contain", zoomed ? "max-h-[75vh] w-full" : "max-h-[60vh]")}
+      />
+    );
+  }
+  return <DownloadOnlyCard revision={revision} downloadUrl={downloadUrl} />;
+};
+
 export const ArtifactDetailPage = () => {
   const { id = "" } = useParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const location = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { toast } = useToast();
-  const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [zoomOpen, setZoomOpen] = useState(false);
+
+  const versionState = useMemo(() => parsePinnedVersion(location.search), [location.search]);
+  const pinnedVersion = versionState.mode === "pinned" ? versionState.version : null;
+  const backTarget = getSafeBackTarget(location.state);
 
   const detail = useQuery({
     queryKey: ["artifact", id],
     queryFn: () => api.artifactDetail(id),
-    enabled: Boolean(id),
+    enabled: Boolean(id && versionState.mode !== "invalid"),
   });
 
-  const artifact = detail.data?.artifact;
-  const activeVersion = selectedVersion ?? artifact?.current_version ?? null;
-  const viewingOlder = Boolean(
-    artifact && activeVersion !== null && activeVersion !== artifact.current_version,
-  );
-
   const versionQuery = useQuery({
-    queryKey: ["artifact", id, "version", activeVersion],
-    queryFn: () => api.artifactVersion(id, activeVersion!),
-    enabled: Boolean(id && viewingOlder && activeVersion !== null),
+    queryKey: ["artifact", id, "version", pinnedVersion],
+    queryFn: () => {
+      if (pinnedVersion === null) throw new Error("缺少版本号");
+      return api.artifactVersion(id, pinnedVersion);
+    },
+    enabled: Boolean(id && versionState.mode === "pinned" && pinnedVersion !== null),
+    staleTime: Infinity,
   });
 
   const remove = useMutation({
@@ -234,13 +354,31 @@ export const ArtifactDetailPage = () => {
     onSuccess: async () => {
       setDeleteOpen(false);
       await queryClient.invalidateQueries({ queryKey: ["artifacts"] });
-      toast("产出物已删除", "success");
+      queryClient.removeQueries({ queryKey: ["artifact", id] });
+      toast("交付已删除", "success");
       navigate("/artifacts", { replace: true });
     },
     onError: (error) => toast(error instanceof Error ? error.message : "删除失败", "error"),
   });
 
-  if (detail.isPending) {
+  if (versionState.mode === "invalid") {
+    return (
+      <div className="h-full overflow-y-auto px-4 py-20 text-center md:px-5">
+        <h1 className="text-lg font-medium text-heading">版本号不合法</h1>
+        <Link
+          to="/artifacts"
+          className={cn(buttonVariants({ variant: "secondary", size: "sm" }), "mt-5")}
+        >
+          返回交付列表
+        </Link>
+      </div>
+    );
+  }
+
+  const isPinned = versionState.mode === "pinned";
+  const initialLoading = isPinned ? versionQuery.isPending : detail.isPending;
+
+  if (initialLoading) {
     return (
       <div className="flex h-full items-center justify-center py-20">
         <Spinner className="text-muted-foreground/50" />
@@ -248,33 +386,71 @@ export const ArtifactDetailPage = () => {
     );
   }
 
-  if (detail.isError || !detail.data || !artifact) {
+  if (isPinned && versionQuery.isError) {
     return (
       <div className="h-full overflow-y-auto px-4 py-20 text-center md:px-5">
-        <h1 className="text-lg font-medium text-heading">产出物不存在</h1>
+        <h1 className="text-lg font-medium text-heading">交付版本不存在</h1>
         <Link
           to="/artifacts"
           className={cn(buttonVariants({ variant: "secondary", size: "sm" }), "mt-5")}
         >
-          返回产出物列表
+          返回交付列表
         </Link>
       </div>
     );
   }
 
-  const revision = viewingOlder ? versionQuery.data : detail.data.current_revision;
-  const revisions = detail.data.revisions;
-  const downloadUrl = api.artifactDownloadUrl(
-    artifact.id,
-    activeVersion ?? artifact.current_version,
-  );
-  const canCopy = Boolean(revision?.content_text && artifact.type !== "file");
+  if (!isPinned && (detail.isError || !detail.data?.current_revision)) {
+    return (
+      <div className="h-full overflow-y-auto px-4 py-20 text-center md:px-5">
+        <h1 className="text-lg font-medium text-heading">交付不存在</h1>
+        <Link
+          to="/artifacts"
+          className={cn(buttonVariants({ variant: "secondary", size: "sm" }), "mt-5")}
+        >
+          返回交付列表
+        </Link>
+      </div>
+    );
+  }
+
+  const revision = isPinned ? versionQuery.data : detail.data?.current_revision;
+  if (!revision) {
+    return (
+      <div className="h-full overflow-y-auto px-4 py-20 text-center md:px-5">
+        <h1 className="text-lg font-medium text-heading">交付不存在</h1>
+        <Link
+          to="/artifacts"
+          className={cn(buttonVariants({ variant: "secondary", size: "sm" }), "mt-5")}
+        >
+          返回交付列表
+        </Link>
+      </div>
+    );
+  }
+
+  const headVersion = detail.data?.artifact.current_version ?? null;
+  const revisions = detail.data?.revisions ?? [];
+  const displayedVersion = revision.version;
+  const privatePath = `/artifacts/${encodeURIComponent(id)}?v=${displayedVersion}`;
+  const downloadUrl = revision.download_url || api.artifactDownloadUrl(id, displayedVersion);
+  const canCopyContent = revision.type !== "file" && revision.content_text !== null;
+  const hasNewerHead = isPinned && headVersion !== null && headVersion !== displayedVersion;
 
   const copyContent = async () => {
-    if (!revision?.content_text) return;
+    if (revision.content_text === null) return;
     try {
       await navigator.clipboard.writeText(revision.content_text);
       toast("已复制内容", "success");
+    } catch {
+      toast("复制失败", "error");
+    }
+  };
+
+  const copyPrivateLink = async () => {
+    try {
+      await navigator.clipboard.writeText(`${window.location.origin}${privatePath}`);
+      toast("已复制链接", "success");
     } catch {
       toast("复制失败", "error");
     }
@@ -284,10 +460,10 @@ export const ArtifactDetailPage = () => {
     writePendingHandoff(
       mergePendingHandoff(readPendingHandoff(), [
         {
-          id: artifact.id,
+          id,
           kind: "artifact",
-          preview: artifact.title,
-          version: activeVersion ?? artifact.current_version,
+          preview: revision.title,
+          version: displayedVersion,
         },
       ]),
     );
@@ -300,22 +476,25 @@ export const ArtifactDetailPage = () => {
     <div className="scroll-pad-nav h-full min-h-0 overflow-y-auto px-3 pt-2 sm:px-4">
       <div className="single-col space-y-4">
         <header className="flex flex-wrap items-center justify-between gap-2">
-          <Link
-            to="/artifacts"
+          <button
+            type="button"
             aria-label="返回"
+            onClick={() => navigate(backTarget)}
             className="flex size-9 shrink-0 items-center justify-center rounded-full border border-glass-border bg-white/80 text-foreground shadow-soft backdrop-blur-md transition-colors hover:bg-white"
           >
             <ChevronLeft size={17} />
-          </Link>
+          </button>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
             {revisions.length > 0 && (
               <Select
-                value={String(activeVersion ?? artifact.current_version)}
+                value={String(displayedVersion)}
                 onValueChange={(next) => {
                   const parsed = Number(next);
-                  if (!Number.isNaN(parsed)) {
-                    setSelectedVersion(parsed === artifact.current_version ? null : parsed);
+                  if (Number.isSafeInteger(parsed) && parsed >= 1) {
+                    const nextParams = new URLSearchParams(searchParams);
+                    nextParams.set("v", String(parsed));
+                    setSearchParams(nextParams);
                   }
                 }}
               >
@@ -326,7 +505,7 @@ export const ArtifactDetailPage = () => {
                   {revisions.map((rev) => (
                     <SelectItem key={rev.id} value={String(rev.version)}>
                       v{rev.version}
-                      {rev.version === artifact.current_version ? " 当前" : ""} ·{" "}
+                      {headVersion !== null && rev.version === headVersion ? " 当前" : ""} ·{" "}
                       {timeAgo(rev.created_at)}
                     </SelectItem>
                   ))}
@@ -336,19 +515,44 @@ export const ArtifactDetailPage = () => {
 
             <button
               type="button"
-              aria-label="下载产出物"
-              onClick={() =>
-                triggerDownload(
-                  revision?.download_url || downloadUrl,
-                  artifact.title,
-                  revision?.content_text ?? null,
-                  revision?.mime_type ?? artifact.mime_type,
-                )
-              }
+              aria-label="复制链接"
+              onClick={() => void copyPrivateLink()}
+              className="flex size-9 items-center justify-center rounded-full border border-glass-border bg-white/80 text-foreground shadow-soft backdrop-blur-md transition-colors hover:bg-white"
+            >
+              <Link2 size={15} />
+            </button>
+
+            <a
+              href={privatePath}
+              target="_blank"
+              rel="noreferrer noopener"
+              aria-label="新页打开"
+              className="flex size-9 items-center justify-center rounded-full border border-glass-border bg-white/80 text-foreground shadow-soft backdrop-blur-md transition-colors hover:bg-white"
+            >
+              <ExternalLink size={15} />
+            </a>
+
+            <button
+              type="button"
+              aria-label="放大"
+              onClick={() => setZoomOpen(true)}
+              className="flex size-9 items-center justify-center rounded-full border border-glass-border bg-white/80 text-foreground shadow-soft backdrop-blur-md transition-colors hover:bg-white"
+            >
+              <Maximize2 size={14} />
+            </button>
+
+            <button
+              type="button"
+              aria-label="下载交付"
+              onClick={() => triggerDownload(downloadUrl, `${revision.title}-v${displayedVersion}`)}
               className="flex size-9 items-center justify-center rounded-full border border-glass-border bg-white/80 text-foreground shadow-soft backdrop-blur-md transition-colors hover:bg-white"
             >
               <Download size={15} />
             </button>
+
+            <Button variant="secondary" size="sm" onClick={() => setShareOpen(true)}>
+              <Share2 size={13} /> 公开分享
+            </Button>
 
             <Button variant="brand" size="sm" onClick={quoteToChat}>
               <Quote size={13} /> 引用进对话
@@ -367,7 +571,7 @@ export const ArtifactDetailPage = () => {
                 }
               />
               <DropdownMenuContent align="end">
-                {canCopy && (
+                {canCopyContent && (
                   <DropdownMenuItem value="copy" onSelect={() => void copyContent()}>
                     <Copy /> 复制内容
                   </DropdownMenuItem>
@@ -377,116 +581,97 @@ export const ArtifactDetailPage = () => {
                   variant="destructive"
                   onSelect={() => setDeleteOpen(true)}
                 >
-                  <Trash2 /> 删除产出物
+                  <Trash2 /> 删除交付
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
         </header>
 
-        {viewingOlder && (
+        {isPinned && (
           <div className="flex items-center justify-between gap-2 px-1 text-[12px] text-muted-foreground">
-            <span className="tabular-nums">正在查看 v{activeVersion}</span>
-            <Button variant="ghost" size="xs" onClick={() => setSelectedVersion(null)}>
-              回到最新
-            </Button>
+            <span className="tabular-nums">正在查看 v{displayedVersion}</span>
+            {hasNewerHead && (
+              <Link
+                to={`/artifacts/${encodeURIComponent(id)}`}
+                className="font-medium text-info hover:underline"
+              >
+                切换到最新 v{headVersion}
+              </Link>
+            )}
           </div>
         )}
 
         <article className="today-card rounded-[24px] p-5 wrap-anywhere">
-          <h1 className="text-[18px] leading-7 font-medium text-heading">{artifact.title}</h1>
+          <h1 className="text-[18px] leading-7 font-medium text-heading">{revision.title}</h1>
           <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-muted-foreground tabular-nums">
             <span className="inline-flex items-center gap-1.5">
               <span
                 aria-hidden="true"
-                className={cn("size-1.5 rounded-full", artifactTypeDotClass(artifact.type))}
+                className={cn("size-1.5 rounded-full", artifactTypeDotClass(revision.type))}
               />
-              {artifactTypeLabel(artifact.type)}
+              {artifactTypeLabel(revision.type)}
             </span>
-            <span className="font-mono">v{activeVersion ?? artifact.current_version}</span>
-            <span>更新于 {timeAgo(revision?.created_at ?? artifact.updated_at)}</span>
-            {artifact.task_id && (
+            <span className="font-mono">v{displayedVersion}</span>
+            {revision.language && <span className="font-mono">{revision.language}</span>}
+            <span>{revision.mime_type}</span>
+            <span>{formatBytes(revision.size_bytes)}</span>
+            <span>更新于 {timeAgo(revision.created_at)}</span>
+            {revision.task_id && (
               <Link
-                to={`/tasks/${encodeURIComponent(artifact.task_id)}`}
+                to={`/tasks/${encodeURIComponent(revision.task_id)}`}
                 className="text-info hover:underline"
               >
                 来源任务 ↗
               </Link>
             )}
-            {artifact.source_machine_path && (
-              <span className="font-mono">{artifact.source_machine_path}</span>
+            {revision.source_machine_path && (
+              <span className="font-mono">{revision.source_machine_path}</span>
             )}
           </div>
+          {revision.summary && (
+            <p className="mt-2 text-[13px] leading-5 text-muted-foreground">{revision.summary}</p>
+          )}
 
           <div className="mt-5">
-            {viewingOlder && versionQuery.isPending ? (
-              <div className="flex justify-center py-12">
-                <Spinner className="text-muted-foreground/50" />
-              </div>
-            ) : !revision ? (
-              <p className="py-8 text-center text-sm text-muted-foreground">暂无内容</p>
-            ) : artifact.type === "document" ? (
-              <Markdown content={revision.content_text ?? ""} />
-            ) : artifact.type === "code" ? (
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="font-mono text-[11px] text-muted-foreground">
-                    {artifact.language || revision.mime_type}
-                  </span>
-                  <Button variant="ghost" size="xs" onClick={() => void copyContent()}>
-                    <Copy size={12} /> 复制
-                  </Button>
-                </div>
-                <pre className="overflow-x-auto rounded-xl bg-primary px-4 py-3 font-mono text-[13px] leading-5 text-primary-foreground">
-                  {revision.content_text ?? ""}
-                </pre>
-              </div>
-            ) : artifact.type === "data" ? (
-              <DataRenderer revision={revision} />
-            ) : revision.mime_type.startsWith("image/") &&
-              (revision.download_url || downloadUrl) ? (
-              <img
-                src={revision.download_url || downloadUrl}
-                alt={artifact.title}
-                className="max-h-[60vh] rounded-xl object-contain"
-              />
-            ) : (
-              <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-muted/65 px-4 py-4">
-                <div className="flex min-w-0 items-center gap-3">
-                  <FileText size={20} className="shrink-0 text-muted-foreground" />
-                  <div className="min-w-0">
-                    <div className="truncate text-[14px] font-medium text-heading">
-                      {artifact.title}
-                    </div>
-                    <div className="text-[12px] text-muted-foreground tabular-nums">
-                      {revision.mime_type} · {formatBytes(revision.size_bytes)}
-                    </div>
-                  </div>
-                </div>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() =>
-                    triggerDownload(
-                      revision.download_url || downloadUrl,
-                      artifact.title,
-                      null,
-                      revision.mime_type,
-                    )
-                  }
-                >
-                  <Download size={14} /> 下载文件
-                </Button>
-              </div>
-            )}
+            <RevisionBody
+              revision={revision}
+              downloadUrl={downloadUrl}
+              cacheKeyPrefix="inline"
+              onCopyContent={() => void copyContent()}
+            />
           </div>
         </article>
       </div>
 
+      <Modal
+        open={zoomOpen}
+        onClose={() => setZoomOpen(false)}
+        title={`${revision.title} · v${displayedVersion}`}
+        size="lg"
+      >
+        <RevisionBody
+          revision={revision}
+          downloadUrl={downloadUrl}
+          cacheKeyPrefix="zoom"
+          onCopyContent={() => void copyContent()}
+          zoomed
+        />
+      </Modal>
+
+      <ArtifactShareDialog
+        artifactId={id}
+        title={revision.title}
+        version={displayedVersion}
+        artifactType={revision.type}
+        open={shareOpen}
+        onOpenChange={setShareOpen}
+      />
+
       <ConfirmDialog
         open={deleteOpen}
         onClose={() => setDeleteOpen(false)}
-        title="删除这份产出物？"
+        title="删除这份交付？"
         confirmLabel="删除"
         pending={remove.isPending}
         onConfirm={() => remove.mutate()}

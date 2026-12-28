@@ -58,17 +58,23 @@ memoryRoutes.post("/api/memories/import", async (c) => {
     ...(warning ? { warning } : {}),
   };
   if (options.data.organize && !warning) {
-    try {
-      const task = await hub.organizeImport({
-        name,
-        path: saved.path,
-        imageKey: type.startsWith("image/") ? key : null,
-        automatic: !options.data.folder,
-      });
-      result.task_id = task.id;
-      if (text.length > 14_000) result.warning = "全文已保存，自动整理读取前 1.4 万字";
-    } catch {
-      result.warning = "文件已保存，整理任务启动失败";
+    const model = await hub.getModelConfig();
+    if (model.availability !== "ready") {
+      result.warning = "尚未接通可用模型，文件已保存，暂不自动整理";
+    } else {
+      try {
+        const task = await hub.organizeImport({
+          name,
+          path: saved.path,
+          r2Key: key,
+          imageKey: type.startsWith("image/") ? key : null,
+          automatic: !options.data.folder,
+        });
+        result.task_id = task.id;
+        if (text.length > 14_000) result.warning = "全文已保存，自动整理读取前 1.4 万字";
+      } catch {
+        result.warning = "文件已保存，整理任务启动失败";
+      }
     }
   }
   return c.json(result, 201);

@@ -24,3 +24,12 @@ export const ftsPhrase = (query: string): string =>
     .replaceAll('"', '""')
     .replaceAll(/[^\p{L}\p{N}\s]/gu, " ")
     .trim()}"`;
+
+export const SAFE_BITMAP_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+export type SafeBitmapMime = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+
+export const normalizeMime = (rawMimeType: string): string =>
+  (rawMimeType.split(";", 1)[0] ?? "").trim().toLowerCase();
+
+export const isSafeBitmapMime = (rawMimeType: string): boolean =>
+  SAFE_BITMAP_MIMES.has(normalizeMime(rawMimeType));

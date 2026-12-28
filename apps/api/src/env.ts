@@ -7,6 +7,7 @@ export interface Env {
 
   /* vars */
   AUTH_MODE?: "passcode" | "mock";
+  ALLOW_MOCK_LLM?: string;
   BOT_NAME?: string;
   AGENT_MODEL?: string;
   TIMEZONE?: string;

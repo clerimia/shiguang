@@ -1,12 +1,14 @@
 import {
   modelConfigUpdateSchema,
   type DiscoveredModel,
+  type ModelAvailability,
   type ModelCapabilities,
   type ModelConfig,
   type ModelConfigUpdate,
   type ModelProvider,
   type ModelTier,
   type ModelTierModels,
+  type ModelUnavailableReason,
   type ThinkingLevel,
 } from "@shiguang/shared";
 import {
@@ -29,6 +31,11 @@ import { RadioChipGroup } from "@/components/ui/radio-group";
 import { api, ApiRequestError } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { ApiKeyField, ConnectionActions, KeyStatus } from "./ConnectionFields";
+import {
+  formatRetryAfter,
+  MODEL_AVAILABILITY_META,
+  MODEL_REASON_META,
+} from "../welcome/model-status";
 import { safeFailure } from "./safeFailure";
 import { settingsKeys } from "./sections";
 import { Card, FormRow, LoadingRows, Retry, SectionTitle, Status } from "./SettingsUi";
@@ -54,12 +61,16 @@ const SCENARIO_ROUTES: Array<{ value: ModelTier; label: string }> = [
   { value: "deep", label: "夜间整理" },
 ];
 
-const providers: Array<{ value: ModelProvider; label: string }> = [
+const REAL_PROVIDERS: Array<{ value: ModelProvider; label: string }> = [
   { value: "anthropic", label: "Anthropic" },
   { value: "openai", label: "OpenAI" },
   { value: "openai_compatible", label: "兼容端点" },
-  { value: "mock", label: "Mock" },
 ];
+
+const MOCK_PROVIDER_OPTION: { value: ModelProvider; label: string } = {
+  value: "mock",
+  label: "Mock",
+};
 
 const examples = {
   anthropic: ["https://api.anthropic.com", "claude-sonnet-4-6"],
@@ -137,7 +148,7 @@ function CapabilityLine({
   );
 }
 
-function ModelComboInput({
+export function ModelComboInput({
   ariaLabel,
   placeholder,
   models,
@@ -213,6 +224,45 @@ function ModelComboInput({
   );
 }
 
+function RecoveryBanner({
+  availability,
+  reason,
+  retryAfter,
+  onFocusTarget,
+}: {
+  availability: ModelAvailability;
+  reason?: ModelUnavailableReason;
+  retryAfter?: number;
+  onFocusTarget?: (target: "key" | "model" | "budget") => void;
+}) {
+  if (availability === "ready" && !reason) return null;
+  const meta = reason ? MODEL_REASON_META[reason] : null;
+  const retryText = formatRetryAfter(retryAfter);
+  const availMeta = MODEL_AVAILABILITY_META[availability];
+  return (
+    <div
+      role="status"
+      className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs"
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <Status tone={availMeta.tone}>{meta?.label ?? availMeta.label}</Status>
+        {meta && <span className="text-muted-foreground">{meta.action}</span>}
+        {retryText && <span className="text-muted-foreground tabular-nums">{retryText}</span>}
+      </div>
+      {meta?.focus &&
+        onFocusTarget &&
+        (() => {
+          const focusTarget = meta.focus;
+          return (
+            <Button variant="secondary" size="xs" onClick={() => onFocusTarget(focusTarget)}>
+              {focusTarget === "key" ? "去录入" : focusTarget === "model" ? "换模型" : "调上限"}
+            </Button>
+          );
+        })()}
+    </div>
+  );
+}
+
 function EndpointCard({
   config,
   discovered,
@@ -230,9 +280,14 @@ function EndpointCard({
     null,
   );
   const [discoverError, setDiscoverError] = useState<string | null>(null);
+  const [testFailure, setTestFailure] = useState<{
+    reason?: ModelUnavailableReason;
+    retry_after?: number;
+  } | null>(null);
 
   function change(next: ModelConfigUpdate) {
     setDraft(next);
+    setTestFailure(null);
     setRevision((value) => value + 1);
   }
 
@@ -240,6 +295,9 @@ function EndpointCard({
   const url = draft.base_url ?? config?.base_url ?? "";
   const model = draft.model ?? config?.model ?? "";
   const clear = draft.api_key === "";
+
+  const providerOptions =
+    config?.provider === "mock" ? [...REAL_PROVIDERS, MOCK_PROVIDER_OPTION] : REAL_PROVIDERS;
 
   const matchedModel = discovered.find((item) => item.id === model);
   const shownCapabilities: ModelCapabilities | null = matchedModel
@@ -274,6 +332,18 @@ function EndpointCard({
     if (match) return match.capabilities;
     if (targetModel === config?.model) return config.active_capabilities ?? null;
     return null;
+  };
+
+  const focusTarget = (target: "key" | "model" | "budget") => {
+    const selector =
+      target === "key"
+        ? 'input[aria-label="模型 API Key"]'
+        : target === "model"
+          ? 'input[aria-label="模型名"]'
+          : 'input[aria-label="每日 Token 上限"]';
+    const el = document.querySelector<HTMLInputElement>(selector);
+    el?.focus();
+    el?.scrollIntoView?.({ block: "center" });
   };
 
   const discover = useMutation({
@@ -332,18 +402,30 @@ function EndpointCard({
     label: THINKING_LABELS[level],
   }));
 
+  const effectiveAvailability = testFailure ? "blocked" : (config?.availability ?? "unconfigured");
+  const effectiveReason = testFailure?.reason ?? config?.reason;
+  const effectiveRetryAfter = testFailure?.retry_after ?? config?.retry_after;
+
   return (
     <fieldset
       className="min-w-0 divide-y divide-border"
       disabled={save.isPending}
       inert={save.isPending}
     >
+      {config && (effectiveAvailability !== "ready" || effectiveReason) && (
+        <RecoveryBanner
+          availability={effectiveAvailability}
+          reason={effectiveReason}
+          retryAfter={effectiveRetryAfter}
+          onFocusTarget={focusTarget}
+        />
+      )}
       {config && (
         <FormRow label="提供商">
           <RadioChipGroup
             aria-label="提供商"
             value={provider ?? null}
-            options={providers}
+            options={providerOptions}
             onChange={(next) => {
               if (!next || next === provider) return;
               onDiscovered([]);
@@ -454,13 +536,25 @@ function EndpointCard({
         onSave={() => save.mutate()}
         onTest={
           provider !== "mock" && !clear
-            ? () =>
-                api.testModel({
+            ? async () => {
+                const res = await api.testModel({
                   ...draft,
                   ...(effectiveThinking !== savedThinking
                     ? { thinking_level: effectiveThinking }
                     : {}),
-                })
+                });
+                if (res.ok) {
+                  setTestFailure(null);
+                  void client.invalidateQueries({ queryKey: settingsKeys.model });
+                  void client.invalidateQueries({ queryKey: settingsKeys.usage });
+                } else {
+                  setTestFailure({
+                    reason: res.reason,
+                    retry_after: res.retry_after,
+                  });
+                }
+                return res;
+              }
             : undefined
         }
       />
@@ -580,7 +674,14 @@ export function ModelSettings() {
               config={{ source: "ui", masked_key: null, error: "SECRET_DECRYPT_FAILED" }}
             />
           ) : (
-            config && <KeyStatus config={config} />
+            config && (
+              <div className="flex items-center gap-3">
+                <Status tone={MODEL_AVAILABILITY_META[config.availability].tone}>
+                  {MODEL_AVAILABILITY_META[config.availability].label}
+                </Status>
+                <KeyStatus config={config} />
+              </div>
+            )
           )}
         </SectionTitle>
         <Card>

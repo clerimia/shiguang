@@ -5,6 +5,7 @@ import { emitChatDraft } from "./lib/handoff";
 import { ChatPage } from "./pages/ChatPage";
 import { LoginPage } from "./pages/LoginPage";
 import { MomentStreamPage } from "./pages/MomentStreamPage";
+import { WelcomePage } from "./pages/WelcomePage";
 
 const BriefingPage = lazy(async () => ({
   default: (await import("./pages/BriefingPage")).BriefingPage,
@@ -46,6 +47,7 @@ const RoutineSetupRedirect = () => {
 export const App = () => (
   <Routes>
     <Route path="/login" element={<LoginPage />} />
+    <Route path="/welcome" element={<WelcomePage />} />
     <Route element={<AppLayout />}>
       <Route path="/" element={<MomentStreamPage />} />
       <Route path="/stream" element={<MomentStreamPage />} />

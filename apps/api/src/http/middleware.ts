@@ -92,6 +92,52 @@ export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
   throw unauthorized();
 };
 
+const MUTATING_METHODS = new Set(["POST", "PUT", "DELETE", "PATCH"]);
+
+const isSameOriginOrLoopbackDevProxy = (c: Context<AppEnv>): boolean => {
+  const origin = c.req.header("Origin");
+  const site = c.req.header("Sec-Fetch-Site");
+  const target = new URL(c.req.url);
+  // Vite rewrites the Host header on loopback, not the browser's Fetch Metadata.
+  const devProxy =
+    site === "same-origin" &&
+    ["127.0.0.1", "localhost", "[::1]"].includes(target.hostname) &&
+    /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(origin ?? "");
+  if (site === "cross-site" || site === "same-site") return false;
+  if (origin && origin !== target.origin && !devProxy) return false;
+  return true;
+};
+
+/**
+ * Strictly require a valid owner browser session Cookie (Bearer-only is rejected)
+ * and enforce same-origin Origin / Fetch Metadata checks for share management.
+ */
+export const requireOwnerCookieSameOrigin: MiddlewareHandler<AppEnv> = async (c, next) => {
+  const origin = c.req.header("Origin");
+  if (MUTATING_METHODS.has(c.req.method.toUpperCase()) && !origin) {
+    throw new ApiError(403, "FORBIDDEN", "请使用同源请求");
+  }
+  if (!isSameOriginOrLoopbackDevProxy(c)) {
+    throw new ApiError(403, "FORBIDDEN", "请使用同源请求");
+  }
+
+  const secret = sessionSecret(c);
+  const cookie = getCookie(c, SESSION_COOKIE);
+  if (!cookie) {
+    throw unauthorized("此操作仅允许主人浏览器会话执行");
+  }
+  const session = await verifySessionToken(cookie, secret);
+  if (!session) {
+    throw unauthorized("此操作仅允许主人浏览器会话执行");
+  }
+  const currentVer = await getHub(c.env).currentSessionVersion();
+  if (session.ver !== currentVer) {
+    throw unauthorized("此操作仅允许主人浏览器会话执行");
+  }
+  c.set("session", session);
+  return next();
+};
+
 export const securityHeaders: MiddlewareHandler<AppEnv> = async (c, next) => {
   await next();
   if (c.res.status === 101) return;

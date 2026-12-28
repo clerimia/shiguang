@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src about:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"
+    />
+    <title>Preview</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: transparent;
+      }
+      iframe {
+        width: 100%;
+        height: 100%;
+        border: 0;
+        display: block;
+      }
+    </style>
+  </head>
+  <body>
+    <script>
+      (function () {
+        var CSP_META =
+          "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; media-src 'none'\">";
+        var expectedNonce = window.location.hash ? window.location.hash.slice(1) : "";
+        var expectedOrigin = "";
+        try {
+          expectedOrigin = new URL(window.location.href).origin;
+        } catch (_err) {
+          return;
+        }
+        if (
+          !expectedNonce ||
+          expectedNonce.length < 16 ||
+          !expectedOrigin ||
+          expectedOrigin === "null"
+        ) {
+          return;
+        }
+        var loaded = false;
+        function onMessage(event) {
+          if (loaded) return;
+          if (event.source !== window.parent) return;
+          if (event.origin !== expectedOrigin) return;
+          var data = event.data;
+          if (!data || typeof data !== "object") return;
+          if (data.type !== "shiguang:artifact-preview") return;
+          if (
+            typeof data.nonce !== "string" ||
+            data.nonce.length < 16 ||
+            data.nonce !== expectedNonce
+          ) {
+            return;
+          }
+          if (typeof data.html !== "string") return;
+          loaded = true;
+          window.removeEventListener("message", onMessage);
+          var inner = document.createElement("iframe");
+          inner.setAttribute("sandbox", "allow-scripts");
+          inner.setAttribute("referrerpolicy", "no-referrer");
+          inner.style.width = "100%";
+          inner.style.height = "100%";
+          inner.style.border = "0";
+          inner.style.display = "block";
+          var doctypeMatch = /^\s*(<!doctype\s+html[^>]*>)/i.exec(data.html);
+          inner.srcdoc = doctypeMatch
+            ? doctypeMatch[1] + CSP_META + data.html.slice(doctypeMatch[0].length)
+            : "<!doctype html>" + CSP_META + data.html;
+          document.body.innerHTML = "";
+          document.body.appendChild(inner);
+        }
+        window.addEventListener("message", onMessage);
+        window.parent.postMessage(
+          { type: "shiguang:artifact-preview-ready", nonce: expectedNonce },
+          expectedOrigin,
+        );
+      })();
+    </script>
+  </body>
+</html>

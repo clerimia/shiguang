@@ -17,7 +17,8 @@ import { Input } from "@/components/ui/input";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "../components/toast";
-import { EmptyState, Field, LogoMark, Modal, Spinner, StatusPill } from "../components/ui";
+import { BotAvatar } from "../components/BotAvatar";
+import { EmptyState, Field, Modal, Spinner, StatusPill } from "../components/ui";
 import { api } from "../lib/api";
 import { useBootstrap } from "../lib/auth";
 import { emitChatDraft } from "../lib/handoff";
@@ -211,7 +212,12 @@ export const TasksPage = ({ defaultTab = "activity" }: { defaultTab?: SubTab }) 
 
         <section className="flex flex-col items-center pt-2 pb-5 text-center">
           <div className="relative flex size-[72px] items-center justify-center rounded-full border border-glass-border bg-white shadow-md">
-            <LogoMark size={38} />
+            <BotAvatar
+              avatar={bootstrap.data?.bot.avatar}
+              avatarUrl={bootstrap.data?.bot.avatar_url}
+              name={companionName}
+              size={70}
+            />
             <button
               type="button"
               aria-label="编辑助手资料"

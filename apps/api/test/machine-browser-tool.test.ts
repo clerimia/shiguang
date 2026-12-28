@@ -115,6 +115,7 @@ async function browserMachine(
     const response = await request("/api/tasks", {
       kind: "one_off",
       title: "浏览器操作",
+      ...(role === "server" ? { authorized_machine_ids: [node_id] } : {}),
       prompt: `[mock]${JSON.stringify(directive)}`,
     });
     expect(response.status).toBe(201);
@@ -175,7 +176,7 @@ it("identifies the device and directs the user to release it after handoff, list
   const tool = toolsForSet("task", tools).find((t) => t.name === "machine_browser")!;
   const api = {
     memo: async () => undefined,
-    snapshot: async () => ({ kind: "task", homeId: node_id }),
+    snapshot: async () => ({ kind: "task", homeId: node_id, authorizedMachineIds: [] }),
   } as unknown as ToolExecutionApi;
   for (const action of ["handoff", "list", "snapshot"]) {
     const result = await tool.execute({ action }, api, BACKGROUND_CONTEXT);
@@ -205,7 +206,7 @@ it("rejects browser handoff when view.release is unavailable", async () => {
   const tool = toolsForSet("task", tools).find((t) => t.name === "machine_browser")!;
   const api = {
     memo: async () => undefined,
-    snapshot: async () => ({ kind: "task", homeId: node_id }),
+    snapshot: async () => ({ kind: "task", homeId: node_id, authorizedMachineIds: [] }),
   } as unknown as ToolExecutionApi;
 
   const result = await tool.execute({ action: "handoff" }, api, BACKGROUND_CONTEXT);

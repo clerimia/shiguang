@@ -29,10 +29,38 @@ import {
   withoutInitialSystemMessage,
 } from "@earendil-works/pi-ai/utils/transcript";
 import type { ModelRef } from "@earendil-works/pi-durable";
-import type { ModelTier, ThinkingLevel } from "@shiguang/shared";
+import type { ModelTier, ModelUnavailableReason, ThinkingLevel } from "@shiguang/shared";
 import type { Env } from "../env";
 import { defaultModelsForProvider, lookupPiModel, modelSupportsTemperature } from "./model-catalog";
 import { modelNameFor } from "./profile";
+
+export const isMockAllowed = (env: Pick<Env, "ALLOW_MOCK_LLM">): boolean =>
+  env.ALLOW_MOCK_LLM === "true";
+
+export const isManualFixReason = (reason: ModelUnavailableReason): boolean =>
+  reason === "not_configured" ||
+  reason === "auth_failed" ||
+  reason === "invalid_model" ||
+  reason === "insufficient_balance";
+
+export const defaultMessageForReason = (reason: ModelUnavailableReason): string => {
+  switch (reason) {
+    case "not_configured":
+      return "请先配置模型密钥与服务地址";
+    case "auth_failed":
+      return "模型密钥无效或无权限，请检查后重试";
+    case "invalid_model":
+      return "模型名称不可用或当前账号无权访问";
+    case "insufficient_balance":
+      return "模型服务余额或额度不足，请充值或更换服务商";
+    case "daily_limit":
+      return "已达到今日实例用量上限";
+    case "rate_limited":
+      return "模型服务请求过于频繁，请稍后重试";
+    case "unavailable":
+      return "模型服务暂时不可用，请稍后重试";
+  }
+};
 
 export const MOCK_PROVIDER_ID = "shiguang-mock";
 export const MOCK_MODEL_ID = "mock-1";
@@ -287,22 +315,270 @@ const emitAssistantTurn = (
 
 // Only these fixed markers cross the provider boundary. pi-durable recognizes
 // the retry and context-overflow markers before deciding how to resume.
+export type ModelErrorMarker =
+  | "hold"
+  | "daily_limit"
+  | "billing"
+  | "rate limit"
+  | "server error"
+  | "context_length_exceeded"
+  | "invalid response"
+  | "request rejected";
+
 export class ModelError extends Error {
   constructor(
-    marker:
-      | "hold"
-      | "daily_limit"
-      | "billing"
-      | "rate limit"
-      | "server error"
-      | "context_length_exceeded"
-      | "invalid response"
-      | "request rejected",
+    marker: ModelErrorMarker,
     public usage?: Usage,
+    public reason?: ModelUnavailableReason,
+    public retryAfterSec?: number,
   ) {
     super(marker);
   }
 }
+
+/** Structured failure details carried alongside the fixed `errorMessage` marker. */
+export interface ShiguangErrorMeta {
+  reason: ModelUnavailableReason;
+  retryAfterSec?: number;
+}
+
+const MODEL_REASONS = new Set<string>([
+  "not_configured",
+  "auth_failed",
+  "invalid_model",
+  "insufficient_balance",
+  "daily_limit",
+  "rate_limited",
+  "unavailable",
+]);
+
+export const readAssistantErrorMeta = (
+  message: unknown,
+): { reason?: ModelUnavailableReason; retryAfterSec?: number } | undefined => {
+  if (!message || typeof message !== "object") return undefined;
+  const raw = (message as { shiguangErrorMeta?: unknown }).shiguangErrorMeta;
+  if (!raw || typeof raw !== "object") return undefined;
+  const { reason, retryAfterSec } = raw as { reason?: unknown; retryAfterSec?: unknown };
+  const validReason =
+    typeof reason === "string" && MODEL_REASONS.has(reason)
+      ? (reason as ModelUnavailableReason)
+      : undefined;
+  const validRetry =
+    typeof retryAfterSec === "number" && Number.isFinite(retryAfterSec) && retryAfterSec >= 0
+      ? retryAfterSec
+      : undefined;
+  if (validReason === undefined && validRetry === undefined) return undefined;
+  return {
+    ...(validReason !== undefined ? { reason: validReason } : {}),
+    ...(validRetry !== undefined ? { retryAfterSec: validRetry } : {}),
+  };
+};
+
+export interface ClassifiedProviderFailure {
+  marker: ModelErrorMarker;
+  reason: ModelUnavailableReason;
+  retryAfterSec?: number;
+}
+
+export const inferReasonFromMarker = (
+  marker: string | undefined,
+): ModelUnavailableReason | undefined => {
+  switch (marker) {
+    case "daily_limit":
+      return "daily_limit";
+    case "billing":
+      return "auth_failed";
+    case "rate limit":
+      return "rate_limited";
+    case "server error":
+    case "invalid response":
+    case "request rejected":
+      return "unavailable";
+    default:
+      return undefined;
+  }
+};
+
+export const parseRetryAfterSeconds = (
+  headerValue: string | null | undefined,
+  nowMs = Date.now(),
+): number | undefined => {
+  if (!headerValue) return undefined;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (!Number.isFinite(seconds) || seconds < 0) return undefined;
+    return Math.min(Math.ceil(seconds), 31_536_000);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, Math.ceil((dateMs - nowMs) / 1000));
+  }
+  return undefined;
+};
+
+const readHeaderCaseInsensitive = (
+  headers: Headers | Record<string, string | undefined> | undefined,
+  name: string,
+): string | undefined => {
+  if (!headers) return undefined;
+  if (headers instanceof Headers) return headers.get(name) ?? undefined;
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === target) return value;
+  }
+  return undefined;
+};
+
+const extractStructuredErrorFields = (body: unknown): { codes: string[]; text: string } => {
+  const codes: string[] = [];
+  const messages: string[] = [];
+  let parsed: unknown = body;
+  if (typeof body === "string") {
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      return { codes: [], text: body.slice(0, 2000).toLowerCase() };
+    }
+  }
+  const pushFrom = (obj: unknown) => {
+    if (!obj || typeof obj !== "object") return;
+    const record = obj as Record<string, unknown>;
+    if (typeof record.code === "string") codes.push(record.code.trim().toLowerCase());
+    if (typeof record.type === "string") codes.push(record.type.trim().toLowerCase());
+    if (typeof record.message === "string") messages.push(record.message.slice(0, 1000));
+    if (typeof record.detail === "string") messages.push(record.detail.slice(0, 1000));
+  };
+  if (parsed && typeof parsed === "object") {
+    const record = parsed as Record<string, unknown>;
+    pushFrom(record);
+    pushFrom(record.error);
+  }
+  return {
+    codes,
+    text: `${codes.join(" ")} ${messages.join(" ")}`.toLowerCase(),
+  };
+};
+
+const BALANCE_CODES = new Set([
+  "insufficient_quota",
+  "insufficient_balance",
+  "insufficient_funds",
+  "billing_error",
+  "billing_hard_limit_reached",
+  "credit_balance_exhausted",
+  "credit_balance_too_low",
+  "account_deactivated",
+  "quota_exceeded",
+  "balance_exhausted",
+]);
+
+const AUTH_CODES = new Set([
+  "authentication_error",
+  "invalid_api_key",
+  "permission_error",
+  "unauthorized",
+  "forbidden",
+]);
+
+const INVALID_MODEL_CODES = new Set(["model_not_found", "invalid_model", "model_does_not_exist"]);
+
+const RATE_LIMIT_CODES = new Set([
+  "rate_limit_error",
+  "rate_limit_exceeded",
+  "too_many_requests",
+  "throttling",
+]);
+
+const OVERLOADED_CODES = new Set(["overloaded_error", "service_unavailable", "api_error"]);
+
+/**
+ * Classifies provider HTTP errors into stable `ModelUnavailableReason` values
+ * and `pi-durable` markers without ever echoing raw bodies or secrets.
+ */
+export const classifyProviderFailure = (
+  status: number,
+  body: unknown,
+  headers?: Headers | Record<string, string | undefined>,
+  nowMs = Date.now(),
+): ClassifiedProviderFailure => {
+  const retryAfterSec = parseRetryAfterSeconds(
+    readHeaderCaseInsensitive(headers, "retry-after"),
+    nowMs,
+  );
+  const { codes, text } = extractStructuredErrorFields(body);
+  const hasCode = (set: Set<string>) => codes.some((code) => set.has(code));
+  const withRetry = (base: ClassifiedProviderFailure): ClassifiedProviderFailure =>
+    retryAfterSec !== undefined ? { ...base, retryAfterSec } : base;
+
+  // Check balance/quota exhaustion BEFORE HTTP 429 rate-limit fallback because
+  // OpenAI and compatible gateways routinely return 429 for exhausted quota.
+  if (
+    status === 402 ||
+    hasCode(BALANCE_CODES) ||
+    /insufficient[_ ](?:quota|funds|balance|credits?)|billing[_ ]hard[_ ]limit|credit balance|out of credits?|quota exceeded|exceeded your current quota|available balance|out of budget|monthly usage limit|arrearage|balance (?:is )?(?:too low|insufficient|zero)|余额不足|额度不足|欠费|资源包已用尽/i.test(
+      text,
+    )
+  ) {
+    return withRetry({ marker: "billing", reason: "insufficient_balance" });
+  }
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    hasCode(AUTH_CODES) ||
+    /authentication[_ ]error|invalid[_ -](?:api[_ -]?key|token)|incorrect api key|unauthorized|api key (?:is )?(?:invalid|expired|revoked)|permission denied|forbidden/i.test(
+      text,
+    )
+  ) {
+    return { marker: "billing", reason: "auth_failed" };
+  }
+
+  if (
+    status === 413 ||
+    /context[_ ](?:length|window)[_ ]exceeded|maximum context length|exceeds the context window|prompt (?:is )?too long|request_too_large/i.test(
+      text,
+    )
+  ) {
+    return { marker: "context_length_exceeded", reason: "unavailable" };
+  }
+
+  if (
+    hasCode(INVALID_MODEL_CODES) ||
+    ((status === 400 || status === 404 || status === 422) &&
+      codes.includes("not_found_error") &&
+      /\bmodel\b/i.test(text)) ||
+    ((status === 400 || status === 404 || status === 422) &&
+      /model[_ ](?:not[_ ]found|does[_ ]not[_ ]exist|is[_ ]not[_ ]available|is[_ ]invalid|not[_ ]supported)|unknown model|invalid model|no such model|does not have access to model|model\b[^\n]{0,60}\bnot found|模型不存在|不支持该模型/i.test(
+        text,
+      ))
+  ) {
+    return { marker: "request rejected", reason: "invalid_model" };
+  }
+
+  if (
+    status === 429 ||
+    hasCode(RATE_LIMIT_CODES) ||
+    /rate[_ ]limit|too many requests|requests per minute|tokens per minute|rpm limit|tpm limit|throttl/i.test(
+      text,
+    )
+  ) {
+    return withRetry({ marker: "rate limit", reason: "rate_limited" });
+  }
+
+  if (
+    status === 408 ||
+    status === 425 ||
+    status >= 500 ||
+    status === 529 ||
+    hasCode(OVERLOADED_CODES)
+  ) {
+    return withRetry({ marker: "server error", reason: "unavailable" });
+  }
+
+  return withRetry({ marker: "request rejected", reason: "unavailable" });
+};
 
 // pi-durable reports and skips throwing hooks. Return a replacement body instead
 // and reject it here, before any adapter starts a request.
@@ -313,27 +589,20 @@ export const rejectPayload = (error: unknown) => ({
 const checkPayload = (payload: unknown) => {
   if (!payload || typeof payload !== "object" || !("shiguangBlocked" in payload)) return;
   const reason = payload.shiguangBlocked;
-  throw new ModelError(reason === "hold" || reason === "daily_limit" ? reason : "request rejected");
+  throw new ModelError(
+    reason === "hold" || reason === "daily_limit" ? reason : "request rejected",
+    undefined,
+    reason === "daily_limit" ? "daily_limit" : undefined,
+  );
 };
 
-const providerError = (status: number, detail: string): ModelError => {
-  if (
-    [401, 402, 403].includes(status) ||
-    /insufficient[_ ](?:quota|funds|balance|credits?)|billing|credit balance|quota exceeded|exceeded your current quota|available balance|out of budget|monthly usage limit|authentication[_ ]error|invalid[_ -](?:api[_ -]?key|token)|余额不足|额度不足/i.test(
-      detail,
-    )
-  )
-    return new ModelError("billing");
-  if (
-    status === 413 ||
-    /context[_ ](?:length|window)[_ ]exceeded|maximum context length|exceeds the context window|prompt (?:is )?too long|request_too_large/i.test(
-      detail,
-    )
-  )
-    return new ModelError("context_length_exceeded");
-  if (status === 429) return new ModelError("rate limit");
-  if (status === 408 || status >= 500) return new ModelError("server error");
-  return new ModelError("request rejected");
+const providerError = (
+  status: number,
+  body: unknown,
+  headers?: Headers | Record<string, string | undefined>,
+): ModelError => {
+  const classified = classifyProviderFailure(status, body, headers);
+  return new ModelError(classified.marker, undefined, classified.reason, classified.retryAfterSec);
 };
 
 const readResponse = async <T>(response: Response): Promise<{ data: T; usage: Usage }> => {
@@ -342,7 +611,9 @@ const readResponse = async <T>(response: Response): Promise<{ data: T; usage: Us
   try {
     data = JSON.parse(raw);
   } catch {
-    throw response.ok ? new ModelError("invalid response") : providerError(response.status, raw);
+    throw response.ok
+      ? new ModelError("invalid response", undefined, "unavailable")
+      : providerError(response.status, raw, response.headers);
   }
   const counts = data?.usage;
   const count = (n: unknown) => (typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? n : 0);
@@ -359,11 +630,11 @@ const readResponse = async <T>(response: Response): Promise<{ data: T; usage: Us
     totalTokens: input + output + cacheRead + cacheWrite,
   };
   if (!response.ok || data?.error) {
-    const error = providerError(response.status, raw);
+    const error = providerError(response.status, data, response.headers);
     error.usage = usage;
     throw error;
   }
-  if (!data) throw new ModelError("invalid response", usage);
+  if (!data) throw new ModelError("invalid response", usage, "unavailable");
   return { data: data as T, usage };
 };
 
@@ -394,7 +665,7 @@ const emitStreamError = (
   aborted: boolean,
 ): void => {
   const reason: "aborted" | "error" = aborted ? "aborted" : "error";
-  const message: AssistantMessage = {
+  const message: AssistantMessage & { shiguangErrorMeta?: ShiguangErrorMeta } = {
     role: "assistant",
     content: [],
     api: model.api,
@@ -408,6 +679,14 @@ const emitStreamError = (
         ? error.message
         : "server error",
     timestamp: Date.now(),
+    ...(!aborted && error instanceof ModelError && error.reason !== undefined
+      ? {
+          shiguangErrorMeta: {
+            reason: error.reason,
+            ...(error.retryAfterSec !== undefined ? { retryAfterSec: error.retryAfterSec } : {}),
+          },
+        }
+      : {}),
   };
   stream.push({ type: "error", reason, error: message });
   stream.end(message);
@@ -931,7 +1210,7 @@ export const createLightweightAnthropicProvider = (
         try {
           const apiKey = streamOptions?.apiKey;
           if (!apiKey) {
-            throw new ModelError("billing");
+            throw new ModelError("billing", undefined, "not_configured");
           }
           const collapsed = collapseSystemMessages(context);
           const system = anthropicSystem(collapsed.messages);
@@ -1164,7 +1443,7 @@ export const createLightweightOpenAiProvider = (
         try {
           const apiKey = streamOptions?.apiKey;
           if (!apiKey) {
-            throw new ModelError("billing");
+            throw new ModelError("billing", undefined, "not_configured");
           }
           const collapsed = collapseSystemMessages(context);
           const tools: Tool[] = getCurrentTools(collapsed.messages);
@@ -1297,12 +1576,16 @@ export const createLightweightOpenAiProvider = (
 };
 
 export const isMockEnv = (
-  env: Pick<Env, "LLM_PROVIDER" | "LLM_BASE_URL" | "LLM_API_KEY" | "ANTHROPIC_API_KEY">,
+  env: Pick<
+    Env,
+    "ALLOW_MOCK_LLM" | "LLM_PROVIDER" | "LLM_BASE_URL" | "LLM_API_KEY" | "ANTHROPIC_API_KEY"
+  >,
 ): boolean => {
+  if (!isMockAllowed(env)) return false;
   const provider = env.LLM_PROVIDER?.trim().toLowerCase();
   if (provider === "mock") return true;
   if (
-    (provider === "openai" || env.LLM_BASE_URL?.trim()) &&
+    (provider === "openai" || provider === "openai_compatible" || env.LLM_BASE_URL?.trim()) &&
     env.LLM_API_KEY?.trim() &&
     env.LLM_BASE_URL?.trim()
   ) {
@@ -1315,6 +1598,7 @@ export const isMockEnv = (
 export const resolveModelRef = (
   env: Pick<
     Env,
+    | "ALLOW_MOCK_LLM"
     | "LLM_PROVIDER"
     | "LLM_BASE_URL"
     | "LLM_API_KEY"
@@ -1331,8 +1615,11 @@ export const resolveModelRef = (
     return { provider: MOCK_PROVIDER_ID, modelId: MOCK_MODEL_ID };
   }
   const provider = env.LLM_PROVIDER?.trim().toLowerCase();
+  if (provider === "mock") {
+    throw new ModelError("request rejected", undefined, "not_configured");
+  }
   if (
-    (provider === "openai" || env.LLM_BASE_URL?.trim()) &&
+    (provider === "openai" || provider === "openai_compatible" || env.LLM_BASE_URL?.trim()) &&
     env.LLM_API_KEY?.trim() &&
     env.LLM_BASE_URL?.trim()
   ) {
@@ -1351,10 +1638,13 @@ export const resolveModelRef = (
         defaultModelsForProvider("openai")[tier],
     };
   }
-  return {
-    provider: ANTHROPIC_LIGHT_PROVIDER_ID,
-    modelId: modelNameFor(tier, env),
-  };
+  if (env.ANTHROPIC_API_KEY?.trim()) {
+    return {
+      provider: ANTHROPIC_LIGHT_PROVIDER_ID,
+      modelId: modelNameFor(tier, env),
+    };
+  }
+  throw new ModelError("billing", undefined, "not_configured");
 };
 
 /**
@@ -1363,6 +1653,7 @@ export const resolveModelRef = (
  */
 export const createShiguangModels = (
   envMap: {
+    ALLOW_MOCK_LLM?: string;
     ANTHROPIC_API_KEY?: string;
     LLM_API_KEY?: string;
     LLM_BASE_URL?: string;
@@ -1391,7 +1682,9 @@ export const createShiguangModels = (
     envMap.LLM_MODEL_DEEP,
   ].filter((id): id is string => Boolean(id?.trim()));
 
-  models.setProvider(createMockPiProvider());
+  if (isMockAllowed(envMap)) {
+    models.setProvider(createMockPiProvider());
+  }
   models.setProvider(
     createLightweightAnthropicProvider({
       ...(envMap.LLM_BASE_URL ? { baseUrl: envMap.LLM_BASE_URL } : {}),
@@ -1417,20 +1710,31 @@ export const runtimeRef = (tier: ModelTier): ModelRef => ({
   modelId: tier,
 });
 
+const RUNTIME_MODEL_TEMPLATE: Model<Api> = {
+  id: "balanced",
+  name: "ShiGuang Runtime",
+  api: "shiguang-runtime",
+  provider: RUNTIME_PROVIDER_ID,
+  baseUrl: "http://localhost:0",
+  reasoning: false,
+  input: ["text", "image"],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  contextWindow: 128_000,
+  maxTokens: 4_096,
+};
+
 export function createRuntimeModels(load: () => Promise<Parameters<typeof resolveModelRef>[0]>) {
   const models = createShiguangModels();
-  const template = models.getModel(MOCK_PROVIDER_ID, MOCK_MODEL_ID)!;
   models.getModel = (provider, id) => {
     const known = provider === RUNTIME_PROVIDER_ID ? null : lookupPiModel(id);
     if (known) {
       return { ...known, provider, id };
     }
     return {
-      ...template,
+      ...RUNTIME_MODEL_TEMPLATE,
       provider,
       id,
       name: id,
-      input: ["text", "image"],
     };
   };
   models.streamSimple = (model, context, options) => {
@@ -1442,13 +1746,17 @@ export function createRuntimeModels(load: () => Promise<Parameters<typeof resolv
         const tier =
           model.provider === RUNTIME_PROVIDER_ID
             ? (model.id as ModelTier)
-            : ((["fast", "balanced", "deep"] as const).find(
-                (t) => resolveModelRef(env, t).modelId === model.id,
-              ) ?? "balanced");
+            : ((["fast", "balanced", "deep"] as const).find((t) => {
+                try {
+                  return resolveModelRef(env, t).modelId === model.id;
+                } catch {
+                  return false;
+                }
+              }) ?? "balanced");
         const ref = resolveModelRef(env, tier);
         const registry = createShiguangModels(env);
         const resolved = registry.getModel(ref.provider, ref.modelId);
-        if (!resolved) throw new ModelError("request rejected");
+        if (!resolved) throw new ModelError("request rejected", undefined, "invalid_model");
         const events = registry.streamSimple(resolved, context, options);
         for await (const event of events) stream.push(event);
         stream.end(await events.result());
@@ -1467,6 +1775,7 @@ export const completeMessage = async (
   systemPrompt: string,
   userPrompt: string,
   maxTokens: number,
+  signal?: AbortSignal,
 ): Promise<AssistantMessage> => {
   const model = models.getModel(modelRef.provider, modelRef.modelId);
   if (!model) {
@@ -1478,7 +1787,7 @@ export const completeMessage = async (
       systemPrompt,
       messages: [{ role: "user", content: userPrompt, timestamp: Date.now() }],
     },
-    { maxTokens },
+    { maxTokens, ...(signal ? { signal } : {}) },
   );
 };
 

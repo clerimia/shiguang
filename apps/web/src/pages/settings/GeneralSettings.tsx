@@ -1,8 +1,10 @@
-import type { Bootstrap, NotificationPreferences, PushConfig } from "@shiguang/shared";
+import type { AvatarRef, Bootstrap, NotificationPreferences, PushConfig } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useShortcut } from "@ui-sdk/react/shortcuts";
-import { ChevronDown, Copy } from "lucide-react";
+import { ChevronDown, ChevronRight, Copy } from "lucide-react";
 import { useState } from "react";
+import { Link } from "react-router-dom";
+import { BotAvatar, BotAvatarPicker } from "@/components/BotAvatar";
 import { MemoryConflict, MemoryHistory } from "@/components/MemoryDialogs";
 import { useToast } from "@/components/toast";
 import { ConfirmDialog, Spinner } from "@/components/ui";
@@ -143,30 +145,39 @@ function Notifications() {
   );
 }
 
+const sameAvatar = (a?: AvatarRef | null, b?: AvatarRef | null): boolean =>
+  a?.kind === b?.kind && a?.id === b?.id;
+
 function Profile({ bootstrap }: { bootstrap: Bootstrap }) {
   const { owner, bot } = bootstrap;
   const client = useQueryClient();
   const { toast } = useToast();
   const [display, setDisplay] = useState<string>();
   const [name, setName] = useState<string>();
-  const [quiet, setQuiet] = useState<boolean>();
+  const [avatarDraft, setAvatarDraft] = useState<{
+    avatar: AvatarRef;
+    avatarUrl: string | null;
+  } | null>(null);
   const displayName = (display ?? owner.display_name).trim();
   const assistant = (name ?? bot.name).trim();
+  const currentAvatar = bot.avatar ?? ({ kind: "preset", id: "sky-1" } as const);
+  const activeAvatar = avatarDraft?.avatar ?? currentAvatar;
+  const activeAvatarUrl = avatarDraft ? avatarDraft.avatarUrl : bot.avatar_url;
   const changeDisplay = displayName !== owner.display_name;
   const changeName = assistant !== bot.name;
-  const changeQuiet = quiet !== undefined && quiet !== bot.quiet_mode;
-  const dirty = changeDisplay || changeName || changeQuiet;
+  const changeAvatar = avatarDraft !== null && !sameAvatar(avatarDraft.avatar, bot.avatar);
+  const dirty = changeDisplay || changeName || changeAvatar;
   const save = useMutation({
     mutationFn: () =>
       api.updateGeneralSettings({
         ...(changeDisplay ? { owner_display_name: displayName } : {}),
         ...(changeName ? { bot_name: assistant } : {}),
-        ...(changeQuiet ? { quiet_mode: quiet } : {}),
+        ...(changeAvatar ? { avatar: avatarDraft.avatar } : {}),
       }),
     onSuccess: () => {
       setDisplay(undefined);
       setName(undefined);
-      setQuiet(undefined);
+      setAvatarDraft(null);
       toast("已保存", "success");
     },
     onError: () => toast("资料保存失败", "error"),
@@ -197,13 +208,32 @@ function Profile({ bootstrap }: { bootstrap: Bootstrap }) {
           onChange={(e) => setName(e.target.value)}
         />
       </label>
-      <SwitchRow
-        label="默认保持安静"
-        checked={quiet ?? bot.quiet_mode}
-        disabled={save.isPending}
-        onChange={setQuiet}
-      />
-      <div className="flex justify-end px-4 py-3">
+      <div className="space-y-3 px-4 py-3">
+        <div className="flex items-center justify-between gap-3 text-[14px] text-heading">
+          <span>助手头像</span>
+          <BotAvatar
+            avatar={activeAvatar}
+            avatarUrl={activeAvatarUrl}
+            name={assistant || "拾光"}
+            size={40}
+          />
+        </div>
+        <BotAvatarPicker
+          layout="compact"
+          value={activeAvatar}
+          previewUrl={activeAvatarUrl}
+          disabled={save.isPending}
+          onChange={(avatar, avatarUrl) => setAvatarDraft({ avatar, avatarUrl })}
+        />
+      </div>
+      <div className="flex items-center justify-between gap-3 px-4 py-3">
+        <Link
+          to="/welcome?mode=review"
+          className="inline-flex items-center gap-1 text-[14px] text-accent-foreground hover:underline"
+        >
+          重新进入初见
+          <ChevronRight size={14} aria-hidden="true" />
+        </Link>
         <Button
           variant="brand"
           size="sm"

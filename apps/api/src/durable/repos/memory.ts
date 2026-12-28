@@ -7,12 +7,22 @@ import type {
   MemorySource,
   MemoryTree,
   MemoryWriteOutcome,
+  OnboardingStatus,
 } from "@shiguang/shared";
 import { ftsPhrase, isFtsQueryUsable, newId, toIso } from "@shiguang/shared";
-import { badRequest, notFound } from "../../lib/errors";
-import { markdownTitle, truncate } from "../../lib/text";
+import { ApiError, badRequest, notFound } from "../../lib/errors";
+import { markdownTitle, safeMemoryPath, truncate } from "../../lib/text";
 import { DEFAULT_SOUL_MD } from "../schema";
 import type { SqliteExecutor, SqliteValue } from "../sqlite";
+import {
+  isSeedProfileMd,
+  parseProfileMd,
+  SOURCE_PREFIX,
+  stripSourceAnnotation,
+  validateAgentProfileUpdate,
+} from "./profile-md";
+
+export { isSeedProfileMd } from "./profile-md";
 
 export interface MemoryRow {
   path: string;
@@ -42,17 +52,32 @@ export const PROFILE_PATH = "PROFILE.md";
 export const MEMORY_INDEX_PATH = "MEMORY.md";
 export const SOUL_PATH = "SOUL.md";
 
-export const isProtectedMemory = (path: string) =>
-  path === PROFILE_PATH || path === MEMORY_INDEX_PATH || path === SOUL_PATH;
+const normalizeMemoryPath = (rawPath: string): string => {
+  let normalized = safeMemoryPath(rawPath);
+  while (normalized.startsWith("./")) {
+    normalized = normalized.slice(2);
+  }
+  normalized = normalized.replaceAll("/./", "/");
+  return safeMemoryPath(normalized);
+};
 
-const SOURCE_PREFIX = "<!-- shiguang source:";
+const isInstructionsPath = (path: string): boolean => /^instructions\//i.test(path);
 
-const stripAnnotation = (content: string): string =>
-  content
-    .split("\n")
-    .filter((line) => !line.trimStart().startsWith(SOURCE_PREFIX))
-    .join("\n")
-    .trimEnd();
+export const isProtectedMemory = (path: string): boolean => {
+  const lower = path.toLowerCase();
+  return (
+    lower === PROFILE_PATH.toLowerCase() ||
+    lower === MEMORY_INDEX_PATH.toLowerCase() ||
+    lower === SOUL_PATH.toLowerCase()
+  );
+};
+
+export const isUntouchedProfileSeed = (
+  row: Pick<MemoryRow, "version" | "updated_by" | "content_md"> | null,
+): boolean =>
+  Boolean(
+    row && row.version === 1 && row.updated_by === "system" && isSeedProfileMd(row.content_md),
+  );
 
 export const withSourceAnnotation = (
   content: string,
@@ -60,7 +85,7 @@ export const withSourceAnnotation = (
   runId: string | null,
   now: number,
 ): string => {
-  const body = stripAnnotation(content);
+  const body = stripSourceAnnotation(content);
   const label = runId ? `${actor} · ${runId}` : actor;
   return `${body}\n\n${SOURCE_PREFIX} ${label} at=${new Date(now).toISOString()} -->\n`;
 };
@@ -246,13 +271,18 @@ export const searchMemoryFiles = async (
     path: row.path,
     folder: row.folder,
     title: row.title,
-    snippet: truncate(stripAnnotation(row.content_md), 180),
+    snippet: truncate(stripSourceAnnotation(row.content_md), 180),
     updated_at: toIso(row.updated_at)!,
   }));
 };
 
-export const getMemoryRow = async (db: SqliteExecutor, path: string): Promise<MemoryRow | null> =>
-  (await db.get<MemoryRow>(`SELECT * FROM memory_files WHERE path = ?`, path)) ?? null;
+export const getMemoryRow = async (
+  db: SqliteExecutor,
+  rawPath: string,
+): Promise<MemoryRow | null> => {
+  const path = normalizeMemoryPath(rawPath);
+  return (await db.get<MemoryRow>(`SELECT * FROM memory_files WHERE path = ?`, path)) ?? null;
+};
 
 export const ensureSoulFile = async (db: SqliteExecutor, now: number): Promise<MemoryFile> => {
   const existing = await getMemoryFile(db, SOUL_PATH);
@@ -270,8 +300,9 @@ export const ensureSoulFile = async (db: SqliteExecutor, now: number): Promise<M
 
 export const getMemoryFile = async (
   db: SqliteExecutor,
-  path: string,
+  rawPath: string,
 ): Promise<MemoryFile | null> => {
+  const path = normalizeMemoryPath(rawPath);
   const row = await getMemoryRow(db, path);
   if (!row) return null;
   const revisions = (
@@ -297,10 +328,11 @@ export const getMemoryFile = async (
 
 export const recordMemoryReference = async (
   db: SqliteExecutor,
-  path: string,
+  rawPath: string,
   sourceRunId: string,
   now: number,
 ): Promise<void> => {
+  const path = normalizeMemoryPath(rawPath);
   await db.run(
     `INSERT OR IGNORE INTO memory_references (id, file_path, source_run_id, created_at)
      VALUES (?, ?, ?, ?)`,
@@ -313,8 +345,9 @@ export const recordMemoryReference = async (
 
 export const listMemoryReferences = async (
   db: SqliteExecutor,
-  path: string,
+  rawPath: string,
 ): Promise<MemoryReference[]> => {
+  const path = normalizeMemoryPath(rawPath);
   const rows = await db.all<ReferenceRow>(
     `SELECT file_path, source_run_id, created_at FROM memory_references
       WHERE file_path = ? ORDER BY created_at DESC LIMIT 20`,
@@ -352,6 +385,7 @@ export interface MemoryWriteOp {
   title?: string;
   expected_version?: number | null;
   requireBaselineForExisting?: boolean;
+  onboardingStatus?: OnboardingStatus;
 }
 
 // The caller supplies a transaction covering the file, search index and revision.
@@ -406,17 +440,48 @@ const persistMemoryFile = async (
   return version;
 };
 
+export const saveSoulByOwner = async (
+  db: SqliteExecutor,
+  input: { contentMd: string; expectedVersion: number },
+  now: number,
+): Promise<{ file: MemoryFile } | { conflict: MemoryFile }> => {
+  const row = await getMemoryRow(db, SOUL_PATH);
+  if (!row && input.expectedVersion !== 0) {
+    throw notFound("SOUL.md 不存在");
+  }
+  const written =
+    (row?.version ?? 0) === input.expectedVersion &&
+    (await persistMemoryFile(
+      db,
+      row,
+      { path: SOUL_PATH, content_md: input.contentMd },
+      "user",
+      null,
+      now,
+    ));
+  const file = await getMemoryFile(db, SOUL_PATH);
+  if (!file) throw notFound("SOUL.md 不存在");
+  return written ? { file } : { conflict: file };
+};
+
 export const saveMemoryFileByUser = async (
   db: SqliteExecutor,
   input: { path: string; contentMd: string; expectedVersion: number },
   now: number,
 ): Promise<{ file: MemoryFile } | { conflict: MemoryFile }> => {
-  const { path, expectedVersion } = input;
+  const path = normalizeMemoryPath(input.path);
+  const { expectedVersion } = input;
+  if (path.toLowerCase() === SOUL_PATH.toLowerCase()) {
+    throw new ApiError(403, "SOUL_OWNER_SETTINGS_ONLY", "SOUL.md 仅可在设置 → 通用中修改");
+  }
+  if (path.toLowerCase() === PROFILE_PATH.toLowerCase()) {
+    parseProfileMd(input.contentMd, { strictStructure: true });
+  }
   const row = await getMemoryRow(db, path);
   if (!row) {
     if (expectedVersion !== 0) throw notFound("记忆文件不存在");
     const folder = folderOf(path);
-    if (!folder || /^instructions\//i.test(path) || path.includes("//")) {
+    if (!folder || isInstructionsPath(path) || path.includes("//")) {
       throw badRequest("请在主题文件夹中新建文件");
     }
     if (
@@ -442,13 +507,40 @@ export const writeMemoryFile = async (
   sourceRunId: string | null,
   now: number,
 ): Promise<MemoryWriteOutcome> => {
-  const { path } = op;
+  const path = normalizeMemoryPath(op.path);
+  const normalizedOp: MemoryWriteOp = { ...op, path };
+  const isNonUser = actor !== "user";
+  if (isNonUser && (path.toLowerCase() === SOUL_PATH.toLowerCase() || isInstructionsPath(path))) {
+    throw new ApiError(403, "MEMORY_WRITE_FORBIDDEN", "无权修改该受保护记忆文件");
+  }
+  const isProfile = path.toLowerCase() === PROFILE_PATH.toLowerCase();
+  if (isNonUser && isProfile && op.onboardingStatus === "pending") {
+    throw new ApiError(403, "PROFILE_LOCKED_ONBOARDING", "初见完成前不能自动修改 PROFILE.md");
+  }
   const existing = await getMemoryRow(db, path);
   const expected = op.expected_version ?? null;
+  if (isNonUser && isProfile) {
+    if (expected === null || !existing || expected !== existing.version) {
+      return {
+        status: "conflict",
+        path,
+        version: existing?.version ?? 0,
+        expected_version: expected,
+      };
+    }
+    if (stripSourceAnnotation(existing.content_md) === stripSourceAnnotation(op.content_md)) {
+      return { status: "unchanged", path, version: existing.version };
+    }
+    const validation = validateAgentProfileUpdate(existing.content_md, op.content_md);
+    if (!validation.ok) {
+      throw new ApiError(403, "PROFILE_UPDATE_FORBIDDEN", validation.reason);
+    }
+  }
   const missingBaseline =
     expected === null &&
     existing &&
     (actor === "dreaming" ||
+      actor === "memory_import" ||
       op.requireBaselineForExisting ||
       (actor === "agent" && existing.updated_by === "user"));
   if (missingBaseline || (expected !== null && expected !== existing?.version)) {
@@ -460,13 +552,13 @@ export const writeMemoryFile = async (
     };
   }
   if (
-    actor !== "user" &&
+    isNonUser &&
     existing &&
-    stripAnnotation(existing.content_md) === stripAnnotation(op.content_md)
+    stripSourceAnnotation(existing.content_md) === stripSourceAnnotation(op.content_md)
   ) {
     return { status: "unchanged", path, version: existing.version };
   }
-  const version = await persistMemoryFile(db, existing, op, actor, sourceRunId, now);
+  const version = await persistMemoryFile(db, existing, normalizedOp, actor, sourceRunId, now);
   if (version === null) {
     const current = await getMemoryRow(db, path);
     return { status: "conflict", path, version: current?.version ?? 0, expected_version: expected };
@@ -481,13 +573,14 @@ export type MemoryDeleteOutcome =
 
 export const deleteMemoryFile = async (
   db: SqliteExecutor,
-  path: string,
+  rawPath: string,
   actor: string,
   sourceRunId: string | null,
   now: number,
   expectedVersion: number,
 ): Promise<MemoryDeleteOutcome> => {
-  if (isProtectedMemory(path) || (actor !== "user" && /^instructions\//i.test(path))) {
+  const path = normalizeMemoryPath(rawPath);
+  if (isProtectedMemory(path) || (actor !== "user" && isInstructionsPath(path))) {
     throw badRequest("核心记忆文件不能删除，可以编辑");
   }
   const existing = await getMemoryRow(db, path);

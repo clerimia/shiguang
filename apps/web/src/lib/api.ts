@@ -6,8 +6,10 @@ import type {
   ArtifactListQuery,
   ArtifactListResponse,
   ArtifactRevision,
+  ArtifactShareState,
   ArtifactSummary,
   AuthConfig,
+  AvatarUploadResponse,
   Bootstrap,
   BotUpdate,
   BriefingListResponse,
@@ -19,6 +21,8 @@ import type {
   ChatSendRequest,
   CompanionDiary,
   ConnectionTestResponse,
+  CreateArtifactShareRequest,
+  CreateArtifactShareResponse,
   CreateMomentRequest,
   CreateTagRequest,
   CreateThreadRequest,
@@ -54,6 +58,7 @@ import type {
   MemoryTree,
   ModelConfig,
   ModelConfigUpdate,
+  ModelUnavailableReason,
   ModelDiscoverRequest,
   ModelDiscoverResponse,
   ModelProbeResponse,
@@ -86,6 +91,7 @@ import type {
   TaskDetail,
   TaskListQuery,
   TaskReplyRequest,
+  UpdateArtifactShareRequest,
   UpdateMomentRequest,
   UpdateTagRequest,
   UpdateThreadRequest,
@@ -97,6 +103,8 @@ export class ApiRequestError extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
+    readonly reason?: ModelUnavailableReason,
+    readonly retry_after?: number,
   ) {
     super(message);
     this.name = "ApiRequestError";
@@ -150,12 +158,23 @@ const request = async <T>(path: string, options: RequestOptions = {}): Promise<T
   if (!response.ok) {
     const error =
       data && typeof data === "object"
-        ? (data as { error?: { code?: string; message?: string } }).error
+        ? (
+            data as {
+              error?: {
+                code?: string;
+                message?: string;
+                reason?: ModelUnavailableReason;
+                retry_after?: number;
+              };
+            }
+          ).error
         : undefined;
     throw new ApiRequestError(
       response.status,
       error?.code ?? "REQUEST_FAILED",
       error?.message ?? `请求失败（${response.status}）`,
+      error?.reason,
+      error?.retry_after,
     );
   }
   if (invalidJson) {
@@ -188,7 +207,12 @@ export const api = {
   logout: () => request<SuccessResponse>("/api/auth/logout", { method: "POST" }),
   bootstrap: () => request<Bootstrap>("/api/bootstrap"),
   completeOnboarding: (input: OnboardingCompleteRequest) =>
-    request<SuccessResponse>("/api/onboarding/complete", { method: "POST", body: input }),
+    request<Bootstrap>("/api/onboarding/complete", { method: "POST", body: input }),
+  uploadAvatar: (file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return request<AvatarUploadResponse>("/api/settings/avatar", { method: "POST", body: form });
+  },
 
   /* Push & Notifications */
   pushConfig: () => request<PushConfig>("/api/push/config"),
@@ -316,6 +340,7 @@ export const api = {
     request<ArtifactListResponse>(
       `/api/artifacts${qs({
         type: params.type,
+        category: params.category,
         task_id: params.task_id,
         q: params.q,
         cursor: params.cursor,
@@ -339,6 +364,28 @@ export const api = {
     `/api/artifacts/${encodeURIComponent(id)}/versions/${version}/download`,
   deleteArtifact: (id: string) =>
     request<SuccessResponse>(`/api/artifacts/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  getArtifactShare: (id: string) =>
+    request<ArtifactShareState>(`/api/artifacts/${encodeURIComponent(id)}/share`, {
+      cache: "no-store",
+    }),
+  createArtifactShare: (id: string, body: CreateArtifactShareRequest) =>
+    request<CreateArtifactShareResponse>(`/api/artifacts/${encodeURIComponent(id)}/share`, {
+      method: "POST",
+      cache: "no-store",
+      body,
+    }),
+  updateArtifactShare: (id: string, body: UpdateArtifactShareRequest) =>
+    request<ArtifactShareState>(`/api/artifacts/${encodeURIComponent(id)}/share`, {
+      method: "PUT",
+      cache: "no-store",
+      body,
+    }),
+  deleteArtifactShare: (id: string, bindingId: string) =>
+    request<ArtifactShareState>(`/api/artifacts/${encodeURIComponent(id)}/share`, {
+      method: "DELETE",
+      cache: "no-store",
+      headers: { "If-Match": bindingId },
+    }),
 
   /* Memory */
   memoryTree: () => request<MemoryTree>("/api/memories"),

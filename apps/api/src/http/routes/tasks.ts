@@ -11,6 +11,7 @@ import { isValidCron } from "../../lib/cron";
 import { badRequest, notFound } from "../../lib/errors";
 import type { AppEnv } from "../types";
 import { readJson, readQuery } from "../validate";
+import { rpcFailureResponse } from "./rpc-result";
 
 export const taskRoutes = new Hono<AppEnv>();
 
@@ -25,8 +26,9 @@ taskRoutes.post("/api/tasks", async (c) => {
   if (body.kind === "routine" && body.crons?.some((expr) => !isValidCron(expr))) {
     throw badRequest("cron 表达式无效");
   }
-  const task = await getHub(c.env).createTask(body);
-  return c.json(task, 201);
+  const result = await getHub(c.env).createTask(body);
+  if (!result.ok) return rpcFailureResponse(result);
+  return c.json(result.data, 201);
 });
 
 taskRoutes.get("/api/tasks/:id", async (c) => {
@@ -52,7 +54,9 @@ taskRoutes.delete("/api/tasks/:id", async (c) => {
 
 taskRoutes.post("/api/tasks/:id/reply", async (c) => {
   const body = await readJson(c, taskReplySchema);
-  return c.json(await getHub(c.env).replyToTask(c.req.param("id"), body), 202);
+  const result = await getHub(c.env).replyToTask(c.req.param("id"), body);
+  if (!result.ok) return rpcFailureResponse(result);
+  return c.json(result.data, 202);
 });
 
 taskRoutes.post("/api/tasks/:id/cancel", async (c) => {
@@ -61,8 +65,9 @@ taskRoutes.post("/api/tasks/:id/cancel", async (c) => {
 });
 
 taskRoutes.post("/api/tasks/:id/run", async (c) => {
-  const run = await getHub(c.env).runTaskNow(c.req.param("id"));
-  return c.json({ run }, 202);
+  const result = await getHub(c.env).runTaskNow(c.req.param("id"));
+  if (!result.ok) return rpcFailureResponse(result);
+  return c.json({ run: result.data }, 202);
 });
 
 taskRoutes.get("/api/profile", async (c) => c.json(await getHub(c.env).readProfileSettings()));

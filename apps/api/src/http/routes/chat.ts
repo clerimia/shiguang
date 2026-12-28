@@ -10,6 +10,7 @@ import { z } from "zod";
 import { getHub } from "../../durable/user-hub";
 import type { AppEnv } from "../types";
 import { readJson, readQuery } from "../validate";
+import { rpcFailureResponse } from "./rpc-result";
 
 const historyQuerySchema = z.object({
   cursor: z.string().optional(),
@@ -34,7 +35,9 @@ chatRoutes.get("/api/chat/history", async (c) => {
 
 chatRoutes.post("/api/chat/send", async (c) => {
   const body = await readJson(c, chatSendSchema);
-  return c.json(await getHub(c.env).sendChat(body), 202);
+  const result = await getHub(c.env).sendChat(body);
+  if (!result.ok) return rpcFailureResponse(result);
+  return c.json(result.data, 202);
 });
 
 chatRoutes.get("/api/chat/search", async (c) => {

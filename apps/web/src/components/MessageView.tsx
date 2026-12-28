@@ -1,4 +1,9 @@
-import type { ArtifactRevision, MessagePart, OutboxMessage } from "@shiguang/shared";
+import {
+  isSafeBitmapMime,
+  type ArtifactRevision,
+  type MessagePart,
+  type OutboxMessage,
+} from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUp,
@@ -11,7 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
@@ -34,8 +39,10 @@ import { useToast } from "./toast";
 import { Spinner, StatusPill } from "./ui";
 
 const TextPart = ({ part }: { part: Extract<MessagePart, { type: "text" }> }) => {
+  const location = useLocation();
+  const from = `${location.pathname}${location.search}`;
   const sources = part.source_moment_ids ?? [];
-  const artifacts = part.source_artifact_ids ?? [];
+  const artifacts = part.source_artifact_refs ?? [];
   return (
     <div className="min-w-0">
       <Markdown content={part.text} className="text-[15px] leading-[22px]" />
@@ -49,14 +56,18 @@ const TextPart = ({ part }: { part: Extract<MessagePart, { type: "text" }> }) =>
               来源 {sources.length > 1 ? `+${sources.length - 1}` : ""}
             </Link>
           )}
-          {artifacts.length > 0 && (
+          {artifacts.map((ref, idx) => (
             <Link
-              to={`/artifacts/${encodeURIComponent(artifacts[0]!)}`}
+              key={`${ref.artifact_id}@${ref.version}`}
+              to={`/artifacts/${encodeURIComponent(ref.artifact_id)}?v=${ref.version}`}
+              state={{ from }}
               className="hover:text-foreground hover:underline"
             >
-              引用产出物 {artifacts.length > 1 ? `+${artifacts.length - 1}` : ""}
+              {artifacts.length === 1
+                ? `引用交付 v${ref.version}`
+                : `交付 ${idx + 1} v${ref.version}`}
             </Link>
-          )}
+          ))}
         </div>
       )}
     </div>
@@ -64,8 +75,11 @@ const TextPart = ({ part }: { part: Extract<MessagePart, { type: "text" }> }) =>
 };
 
 const TaskStatusPart = ({ part }: { part: Extract<MessagePart, { type: "task_status" }> }) => {
+  const location = useLocation();
+  const from = `${location.pathname}${location.search}`;
   const showStatus = part.status === "running" || part.status === "waiting";
   const href = `/tasks/${encodeURIComponent(part.task_id)}`;
+  const artifactRef = part.artifact_ref;
   return (
     <div className="space-y-1.5 py-0.5">
       <Link
@@ -102,12 +116,13 @@ const TaskStatusPart = ({ part }: { part: Extract<MessagePart, { type: "task_sta
           <span className="truncate">来自任务：{part.title} · 继续追问</span>
           <ChevronRight size={11} className="shrink-0" />
         </Link>
-        {part.artifact_id && (
+        {artifactRef && (
           <Link
-            to={`/artifacts/${encodeURIComponent(part.artifact_id)}`}
+            to={`/artifacts/${encodeURIComponent(artifactRef.artifact_id)}?v=${artifactRef.version}`}
+            state={{ from }}
             className="inline-flex items-center gap-1 text-[11px] text-info transition-colors hover:underline"
           >
-            查看产出物
+            查看交付 v{artifactRef.version}
             <ChevronRight size={11} className="shrink-0" />
           </Link>
         )}
@@ -124,12 +139,13 @@ const ArtifactPartPreview = ({
   title?: string;
 }) => {
   if (!rev) return null;
-  if (rev.mime_type.startsWith("image/") && rev.download_url) {
+  if (rev.type === "file" && isSafeBitmapMime(rev.mime_type) && rev.download_url) {
     return (
       <div className="px-3.5 pb-3">
         <img
           src={rev.download_url}
-          alt={title ?? "产出物图片"}
+          alt={title ?? "交付图片"}
+          referrerPolicy="no-referrer"
           className="max-h-48 rounded-xl object-contain"
         />
       </div>
@@ -153,36 +169,40 @@ const ArtifactPartPreview = ({
 
 const ArtifactPart = ({ part }: { part: Extract<MessagePart, { type: "artifact" }> }) => {
   const [open, setOpen] = useState(false);
-  const detail = useQuery({
-    queryKey: ["artifact", part.artifact_id],
-    queryFn: () => api.artifactDetail(part.artifact_id),
-    staleTime: 30_000,
+  const location = useLocation();
+  const from = `${location.pathname}${location.search}`;
+  const revisionQuery = useQuery({
+    queryKey: ["artifact", part.artifact_id, "version", part.version],
+    queryFn: () => api.artifactVersion(part.artifact_id, part.version),
+    staleTime: Infinity,
     enabled: open,
   });
-  const current = open ? detail.data?.artifact : undefined;
-  const summary = current?.summary ?? part.summary;
-  const href = `/artifacts/${encodeURIComponent(part.artifact_id)}`;
+  const rev = open ? revisionQuery.data : undefined;
+  const title = rev?.title ?? part.title;
+  const summary = rev ? rev.summary : part.summary;
+  const href = `/artifacts/${encodeURIComponent(part.artifact_id)}?v=${part.version}`;
   return (
     <div className="rounded-2xl bg-muted/65 transition-colors">
       <div className="flex items-start gap-2 pr-2">
         <Link
           to={href}
+          state={{ from }}
           className="group flex min-w-0 flex-1 items-start gap-2.5 px-3.5 py-3 hover:opacity-90"
         >
           <span
             aria-hidden="true"
             className={cn(
               "mt-[7px] size-2 shrink-0 rounded-full",
-              artifactTypeDotClass(current?.type ?? part.artifact_type),
+              artifactTypeDotClass(rev?.type ?? part.artifact_type),
             )}
           />
           <div className="min-w-0 flex-1">
             <div className="flex items-baseline gap-2">
               <span className="truncate text-[14px] leading-5 font-medium text-heading group-hover:text-brand">
-                {current?.title ?? part.title}
+                {title}
               </span>
               <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
-                v{current?.current_version ?? part.version}
+                v{part.version}
               </span>
             </div>
             {summary && (
@@ -204,15 +224,14 @@ const ArtifactPart = ({ part }: { part: Extract<MessagePart, { type: "artifact" 
         </CollapsibleTrigger>
         <CollapsiblePanel>
           {open &&
-            (detail.isPending ? (
+            (revisionQuery.isPending ? (
               <div className="flex items-center gap-2 px-3.5 py-2 text-xs text-muted-foreground">
                 <Spinner className="size-3.5" /> 加载中…
               </div>
+            ) : revisionQuery.isError ? (
+              <div className="px-3.5 pb-3 text-xs text-destructive">加载失败</div>
             ) : (
-              <ArtifactPartPreview
-                rev={detail.data?.current_revision}
-                title={current?.title ?? part.title}
-              />
+              <ArtifactPartPreview rev={rev} title={title} />
             ))}
         </CollapsiblePanel>
       </Collapsible>
@@ -582,7 +601,7 @@ export const messagePreview = (message: OutboxMessage): string => {
     if (part.type === "task_status") {
       return `${part.title} · ${firstLine(part.summary, 50)}`;
     }
-    if (part.type === "artifact") return `产出物：${part.title}`;
+    if (part.type === "artifact") return `交付：${part.title}`;
     if (part.type === "approval_request") return `待确认：${part.action_summary || part.tool_name}`;
     if (part.type === "briefing") {
       return part.highlights[0] ?? (part.period === "evening" ? "晚间简报" : "早间简报");

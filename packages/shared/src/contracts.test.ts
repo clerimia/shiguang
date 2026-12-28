@@ -1,27 +1,42 @@
 import { describe, expect, it } from "vitest";
 import {
   accountSettingsSchema,
+  apiErrorSchema,
   approvalResolveSchema,
   approvalSchema,
+  artifactCategorySchema,
   artifactDetailSchema,
+  artifactListQuerySchema,
   artifactPartSchema,
+  artifactRefSchema,
+  artifactShareRecordSchema,
+  artifactShareStateSchema,
   artifactSummarySchema,
+  artifactTypeSchema,
+  AVATAR_PRESET_IDS,
+  avatarRefSchema,
+  avatarUploadResponseSchema,
   bootstrapSchema,
   botSchema,
   botUpdateSchema,
   briefingGenerateRequestSchema,
   briefingListResponseSchema,
+  briefingNotificationFor,
   briefingPeriodSchema,
   briefingPreferenceUpdateSchema,
   capabilitiesConfigSchema,
   capabilityTestSchema,
   chatSendSchema,
+  createArtifactShareResponseSchema,
+  createArtifactShareSchema,
   createMomentSchema,
   createTaskSchema,
   dailyBriefingSchema,
+  dedupeArtifactRefs,
   defaultNotificationPreferences,
   discoveredModelSchema,
   executionProfileSchema,
+  generalSettingsSchema,
   inspectorOverviewSchema,
   MACHINE_PROTOCOL_VERSION,
   machineHeartbeatSchema,
@@ -36,13 +51,19 @@ import {
   memorySearchQuerySchema,
   memoryWriteOutcomeSchema,
   messagePartSchema,
+  modelAvailabilitySchema,
   modelCapabilitiesSchema,
   modelConfigSchema,
   modelConfigUpdateSchema,
   modelDiscoverRequestSchema,
   modelDiscoverResponseSchema,
+  modelTestResponseSchema,
   modelTierModelsSchema,
+  modelUnavailableReasonSchema,
+  notificationCategory,
   notificationFor,
+  onboardingCompleteSchema,
+  onboardingStatusSchema,
   outboxMessageSchema,
   outboxTargetChannelSchema,
   overlapPolicySchema,
@@ -60,10 +81,15 @@ import {
   momentSchema,
   momentListQuerySchema,
   tagSchema,
+  taskDetailSchema,
+  taskStatusPartSchema,
+  textPartSchema,
   threadDetailSchema,
   threadSummarySchema,
   taskEffortSchema,
+  updateArtifactShareSchema,
   updateMomentSchema,
+  userMessageSchema,
   taskReplySchema,
   taskRunSchema,
   taskRunStatusSchema,
@@ -88,7 +114,7 @@ const lineage = {
 };
 
 describe("shared contracts (single-user v1)", () => {
-  it("validates single-user bootstrap and bot schemas", () => {
+  it("validates single-user bootstrap, bot, general settings, and onboarding contracts (RFC-0007)", () => {
     const parsed = bootstrapSchema.parse({
       owner: {
         display_name: "小明",
@@ -98,19 +124,182 @@ describe("shared contracts (single-user v1)", () => {
       bot: {
         name: "拾光",
         avatar_url: null,
-        focus_areas: ["写作", "效率"],
-        quiet_mode: true,
+        avatar: { kind: "preset", id: "sky-1" },
         briefing_time: "07:30",
         created_at: now,
         updated_at: now,
       },
+      onboarding_status: "completed",
       needs_onboarding: false,
       server_time: now,
     });
     expect(parsed.bot.evening_briefing_time).toBe("21:00");
     expect(parsed.bot.timezone).toBe("Asia/Shanghai");
+    expect(parsed.onboarding_status).toBe("completed");
+    expect(onboardingStatusSchema.safeParse("pending").success).toBe(true);
+    expect(onboardingStatusSchema.safeParse("skipped").success).toBe(true);
+    expect(onboardingStatusSchema.safeParse("unknown").success).toBe(false);
+
+    // Strictly reject removed fields (focus_areas, quiet_mode, avatar_url on update)
+    expect(
+      botSchema.safeParse({
+        name: "拾光",
+        avatar_url: null,
+        focus_areas: ["写作"],
+        briefing_time: "07:30",
+        created_at: now,
+        updated_at: now,
+      }).success,
+    ).toBe(false);
+    expect(
+      botSchema.safeParse({
+        name: "拾光",
+        avatar_url: null,
+        quiet_mode: true,
+        briefing_time: "07:30",
+        created_at: now,
+        updated_at: now,
+      }).success,
+    ).toBe(false);
     expect(botUpdateSchema.safeParse({ evening_briefing_time: "21:30" }).success).toBe(true);
     expect(botUpdateSchema.safeParse({ evening_briefing_time: "25:00" }).success).toBe(false);
+    expect(botUpdateSchema.safeParse({ focus_areas: ["写作"] }).success).toBe(false);
+    expect(botUpdateSchema.safeParse({ quiet_mode: false }).success).toBe(false);
+    expect(botUpdateSchema.safeParse({ avatar_url: "https://example.com/a.png" }).success).toBe(
+      false,
+    );
+    expect(botUpdateSchema.safeParse({ avatar: { kind: "upload", id: "av_123" } }).success).toBe(
+      true,
+    );
+    expect(
+      generalSettingsSchema.safeParse({
+        owner_display_name: "小明",
+        bot_name: "拾光",
+        avatar_url: null,
+        avatar: null,
+        briefing_time: "07:30",
+        evening_briefing_time: "21:00",
+        timezone: "Asia/Shanghai",
+        font_scale: "normal",
+        notifications: defaultNotificationPreferences,
+      }).success,
+    ).toBe(true);
+    expect(
+      generalSettingsSchema.safeParse({
+        owner_display_name: "小明",
+        bot_name: "拾光",
+        avatar_url: null,
+        focus_areas: [],
+        briefing_time: "07:30",
+        evening_briefing_time: "21:00",
+        timezone: "Asia/Shanghai",
+        font_scale: "normal",
+        notifications: defaultNotificationPreferences,
+      }).success,
+    ).toBe(false);
+    expect(
+      generalSettingsSchema.safeParse({
+        owner_display_name: "小明",
+        bot_name: "拾光",
+        avatar_url: null,
+        quiet_mode: true,
+        briefing_time: "07:30",
+        evening_briefing_time: "21:00",
+        timezone: "Asia/Shanghai",
+        font_scale: "normal",
+        notifications: defaultNotificationPreferences,
+      }).success,
+    ).toBe(false);
+
+    // Avatar presets & upload response
+    expect(AVATAR_PRESET_IDS.length).toBeGreaterThanOrEqual(12);
+    expect(AVATAR_PRESET_IDS.some((id) => id.startsWith("sky-"))).toBe(true);
+    expect(AVATAR_PRESET_IDS.some((id) => id.startsWith("warm-"))).toBe(true);
+    expect(avatarRefSchema.safeParse({ kind: "preset", id: "sky-1", extra: 1 }).success).toBe(
+      false,
+    );
+    expect(avatarRefSchema.safeParse({ kind: "upload", id: "av_1" }).success).toBe(true);
+    expect(
+      avatarUploadResponseSchema.safeParse({ id: "av_1", avatar_url: "/api/settings/avatar/av_1" })
+        .success,
+    ).toBe(true);
+
+    // Onboarding discriminated union
+    expect(onboardingCompleteSchema.safeParse({ action: "skip" }).success).toBe(true);
+    expect(onboardingCompleteSchema.safeParse({ action: "skip", bot_name: "拾光" }).success).toBe(
+      false,
+    );
+    expect(
+      onboardingCompleteSchema.safeParse({
+        action: "complete",
+        user_display_name: "小明",
+        bot_name: "拾光",
+        avatar: { kind: "preset", id: "sky-1" },
+        profile: {
+          mode: "initialize",
+          expected_version: 1,
+          content_md: "# 我对你的了解\n",
+        },
+      }).success,
+    ).toBe(true);
+    expect(
+      onboardingCompleteSchema.safeParse({
+        action: "complete",
+        user_display_name: "小明",
+        bot_name: "拾光",
+        avatar: { kind: "upload", id: "av_1" },
+        profile: { mode: "preserve" },
+      }).success,
+    ).toBe(true);
+    // Reject extra secrets, tickets, or removed fields on onboarding complete
+    expect(
+      onboardingCompleteSchema.safeParse({
+        action: "complete",
+        user_display_name: "小明",
+        bot_name: "拾光",
+        avatar: { kind: "preset", id: "sky-1" },
+        profile: { mode: "preserve" },
+        api_key: "sk-secret",
+      }).success,
+    ).toBe(false);
+    expect(
+      onboardingCompleteSchema.safeParse({
+        action: "complete",
+        user_display_name: "小明",
+        bot_name: "拾光",
+        avatar: { kind: "preset", id: "sky-1" },
+        profile: { mode: "preserve" },
+        pairing_code: "pair_ticket",
+      }).success,
+    ).toBe(false);
+    expect(
+      onboardingCompleteSchema.safeParse({
+        action: "complete",
+        user_display_name: "小明",
+        bot_name: "拾光",
+        avatar: { kind: "preset", id: "sky-1" },
+        profile: { mode: "initialize", expected_version: 0, content_md: "" },
+      }).success,
+    ).toBe(false);
+    expect(
+      onboardingCompleteSchema.safeParse({
+        action: "complete",
+        user_display_name: "小明",
+        bot_name: "拾光",
+        avatar: { kind: "preset", id: "sky-1" },
+        profile: { mode: "preserve", content_md: "should-fail" },
+      }).success,
+    ).toBe(false);
+    expect(
+      onboardingCompleteSchema.safeParse({
+        action: "complete",
+        user_display_name: "  ",
+        bot_name: "拾光",
+        avatar: { kind: "preset", id: "sky-1" },
+        profile: { mode: "preserve" },
+      }).success,
+    ).toBe(false);
+
     expect(
       accountSettingsSchema.safeParse({ auth_mode: "passcode", session_version: 1 }).success,
     ).toBe(true);
@@ -249,19 +438,36 @@ describe("shared contracts (single-user v1)", () => {
     expect(wsFrameSchema.safeParse({ type: "moments.updated" }).success).toBe(true);
   });
 
-  it("validates Chat send with text, moment handoff, thread handoff, or artifact references", () => {
+  it("validates Chat send with text, moment handoff, thread handoff, or versioned artifact refs", () => {
     expect(chatSendSchema.safeParse({}).success).toBe(false);
     expect(chatSendSchema.safeParse({ text: "   " }).success).toBe(false);
     expect(chatSendSchema.safeParse({ text: "整理一下" }).success).toBe(true);
     expect(chatSendSchema.safeParse({ handoff_moment_ids: ["mom_1"] }).success).toBe(true);
     expect(chatSendSchema.safeParse({ handoff_thread_ids: ["thr_1"] }).success).toBe(true);
-    expect(chatSendSchema.safeParse({ artifact_ids: ["art_1"] }).success).toBe(true);
+    expect(
+      chatSendSchema.safeParse({ artifact_refs: [{ artifact_id: "art_1", version: 2 }] }).success,
+    ).toBe(true);
     expect(chatSendSchema.safeParse({ text: "飞书消息", channel: "feishu" }).success).toBe(true);
+    expect(
+      userMessageSchema.safeParse({
+        id: "um_1",
+        session_id: "main",
+        content: "看这个",
+        referenced_artifact_refs: [{ artifact_id: "art_1", version: 1 }],
+        turn_id: "turn_1",
+        created_at: now,
+      }).success,
+    ).toBe(true);
   });
 
   it("accepts all 7 message part types including artifact and generic approval_request, degrading unknown types to text", () => {
     const parts = [
-      { type: "text", text: "你好", source_moment_ids: ["mom_1"], source_artifact_ids: ["art_1"] },
+      {
+        type: "text",
+        text: "你好",
+        source_moment_ids: ["mom_1"],
+        source_artifact_refs: [{ artifact_id: "art_1", version: 1 }],
+      },
       {
         type: "task_status",
         task_id: "task_1",
@@ -269,6 +475,7 @@ describe("shared contracts (single-user v1)", () => {
         title: "调研 VPS 磁盘",
         status: "running",
         summary: "推进中",
+        artifact_ref: { artifact_id: "art_1", version: 2 },
       },
       {
         type: "artifact",
@@ -310,6 +517,23 @@ describe("shared contracts (single-user v1)", () => {
     for (const part of parts) {
       expect(messagePartSchema.safeParse(part).success).toBe(true);
     }
+    expect(
+      taskStatusPartSchema.parse({
+        type: "task_status",
+        task_id: "task_1",
+        title: "完成",
+        status: "done",
+        summary: "ok",
+        artifact_ref: { artifact_id: "art_1", version: 3 },
+      }).artifact_ref,
+    ).toEqual({ artifact_id: "art_1", version: 3 });
+    expect(
+      textPartSchema.parse({
+        type: "text",
+        text: "引用",
+        source_artifact_refs: [{ artifact_id: "art_1", version: 1 }],
+      }).source_artifact_refs,
+    ).toEqual([{ artifact_id: "art_1", version: 1 }]);
     expect(
       questionPartSchema.parse({
         type: "question",
@@ -355,8 +579,13 @@ describe("shared contracts (single-user v1)", () => {
 
   it("validates unified Task (one_off & routine) and TaskRun contracts", () => {
     expect(
-      createTaskSchema.safeParse({ kind: "one_off", title: "查资料", prompt: "帮我调研 MCP" })
-        .success,
+      createTaskSchema.safeParse({
+        kind: "one_off",
+        title: "查资料",
+        prompt: "帮我调研 MCP",
+        source_artifact_refs: [{ artifact_id: "art_1", version: 1 }],
+        authorized_machine_ids: ["node_1"],
+      }).success,
     ).toBe(true);
     expect(
       createTaskSchema.safeParse({ kind: "routine", title: "早报", prompt: "总结" }).success,
@@ -387,15 +616,21 @@ describe("shared contracts (single-user v1)", () => {
         effort: "high",
         target_channel: "web",
         fire_at: null,
+        authorized_machine_ids: ["node_1"],
       }).success,
     ).toBe(true);
     expect(taskReplySchema.parse({ text: "顺便加价格对比" })).toEqual({
       text: "顺便加价格对比",
       strategy: "steer",
     });
-    expect(taskReplySchema.parse({ text: "完成后补充摘要", strategy: "enqueue" }).strategy).toBe(
-      "enqueue",
-    );
+    expect(
+      taskReplySchema.parse({
+        text: "完成后补充摘要",
+        strategy: "enqueue",
+        source_artifact_refs: [{ artifact_id: "art_1", version: 2 }],
+        authorized_machine_ids: ["node_1"],
+      }).strategy,
+    ).toBe("enqueue");
 
     const trigger = taskTriggerSchema.parse({
       id: "trg_1",
@@ -464,7 +699,7 @@ describe("shared contracts (single-user v1)", () => {
       turn_id: "turn_1",
       origin_message_id: null,
       conclusion: null,
-      artifact_ids: ["art_1"],
+      artifact_refs: [{ artifact_id: "art_1", version: 2 }],
       has_unseen_result: false,
       started_at: now,
       completed_at: null,
@@ -472,11 +707,92 @@ describe("shared contracts (single-user v1)", () => {
     });
     expect(run.status).toBe("waiting");
     expect(run.conversation_id).toBe(42);
+    expect(run.artifact_refs).toEqual([{ artifact_id: "art_1", version: 2 }]);
+    expect(
+      taskDetailSchema.safeParse({
+        task,
+        runs: [run],
+        latest_steps: [],
+        artifacts: [
+          {
+            id: "arev_1",
+            artifact_id: "art_1",
+            version: 1,
+            title: "初稿",
+            type: "document",
+            mime_type: "text/markdown",
+            language: null,
+            summary: "摘要",
+            base_version: null,
+            r2_key: null,
+            download_url: "/api/artifacts/art_1/versions/1/download",
+            size_bytes: 12,
+            sha256: "abc",
+            change_note: "",
+            task_id: "task_1",
+            run_id: "run_1",
+            source_machine_path: null,
+            created_at: now,
+          },
+        ],
+        messages: [],
+        user_messages: [],
+      }).success,
+    ).toBe(true);
   });
 
-  it("validates Artifact, ArtifactRevision, and publishArtifactInput", () => {
+  it("validates Artifact, ArtifactRevision, ArtifactRef deduping, category filter, and share schemas (RFC-0008)", () => {
+    expect(artifactTypeSchema.safeParse("web").success).toBe(true);
+    expect(artifactCategorySchema.safeParse("image").success).toBe(true);
+    expect(artifactCategorySchema.safeParse("code").success).toBe(false);
+
+    // Ref validation & deduping
+    expect(artifactRefSchema.safeParse({ artifact_id: "art_1", version: 1 }).success).toBe(true);
+    expect(
+      artifactRefSchema.safeParse({ artifact_id: "art_1", version: 1, extra: true }).success,
+    ).toBe(false);
+    expect(artifactRefSchema.safeParse({ artifact_id: "art_1", version: 0 }).success).toBe(false);
+    expect(
+      artifactRefSchema.safeParse({ artifact_id: "art_1", version: Number.MAX_SAFE_INTEGER + 1 })
+        .success,
+    ).toBe(false);
+    expect(
+      dedupeArtifactRefs([
+        { artifact_id: "art_1", version: 1 },
+        { artifact_id: "art_1", version: 2 },
+        { artifact_id: "art_1", version: 1 },
+        { artifact_id: "art_2", version: 1 },
+      ]),
+    ).toEqual([
+      { artifact_id: "art_1", version: 1 },
+      { artifact_id: "art_1", version: 2 },
+      { artifact_id: "art_2", version: 1 },
+    ]);
+
+    // List query mutual exclusion
+    expect(artifactListQuerySchema.safeParse({ type: "web" }).success).toBe(true);
+    expect(artifactListQuerySchema.safeParse({ category: "image" }).success).toBe(true);
+    expect(artifactListQuerySchema.safeParse({ type: "web", category: "web" }).success).toBe(false);
+
+    // Publish input XOR & revision baseline rules
     expect(
       publishArtifactInputSchema.safeParse({ title: "空内容", type: "document" }).success,
+    ).toBe(false);
+    expect(
+      publishArtifactInputSchema.safeParse({
+        title: "双来源",
+        type: "file",
+        content_text: "hi",
+        source_machine_path: "outputs/chart.png",
+      }).success,
+    ).toBe(false);
+    expect(
+      publishArtifactInputSchema.safeParse({
+        title: "空文本加路径",
+        type: "file",
+        content_text: "",
+        source_machine_path: "outputs/chart.png",
+      }).success,
     ).toBe(false);
     expect(
       publishArtifactInputSchema.safeParse({
@@ -487,9 +803,59 @@ describe("shared contracts (single-user v1)", () => {
     ).toBe(true);
     expect(
       publishArtifactInputSchema.safeParse({
+        title: "交互网页",
+        type: "web",
+        content_text: "<!doctype html><html></html>",
+      }).success,
+    ).toBe(true);
+    expect(
+      publishArtifactInputSchema.safeParse({
         title: "导出图",
         type: "file",
         source_machine_path: "outputs/chart.png",
+      }).success,
+    ).toBe(true);
+    expect(
+      publishArtifactInputSchema.safeParse({
+        title: "新建不允许基线",
+        type: "document",
+        content_text: "x",
+        base_version: 1,
+      }).success,
+    ).toBe(false);
+    expect(
+      publishArtifactInputSchema.safeParse({
+        title: "新建不允许预期头",
+        type: "document",
+        content_text: "x",
+        expected_current_version: 1,
+      }).success,
+    ).toBe(false);
+    expect(
+      publishArtifactInputSchema.safeParse({
+        artifact_id: "art_1",
+        title: "修订缺基线",
+        type: "document",
+        content_text: "x",
+      }).success,
+    ).toBe(false);
+    expect(
+      publishArtifactInputSchema.safeParse({
+        artifact_id: "art_1",
+        base_version: 1,
+        title: "修订缺预期头",
+        type: "document",
+        content_text: "x",
+      }).success,
+    ).toBe(false);
+    expect(
+      publishArtifactInputSchema.safeParse({
+        artifact_id: "art_1",
+        base_version: 1,
+        expected_current_version: 2,
+        title: "修订合法",
+        type: "document",
+        content_text: "x",
       }).success,
     ).toBe(true);
 
@@ -514,7 +880,12 @@ describe("shared contracts (single-user v1)", () => {
         id: "arev_2",
         artifact_id: "art_1",
         version: 2,
+        title: "部署脚本",
+        type: "code",
         mime_type: "text/x-shellscript",
+        language: "bash",
+        summary: "自动备份脚本",
+        base_version: 1,
         content_text: "#!/usr/bin/env bash\necho ok\n",
         r2_key: null,
         download_url: "/api/artifacts/art_1/versions/2/download",
@@ -531,7 +902,12 @@ describe("shared contracts (single-user v1)", () => {
           id: "arev_2",
           artifact_id: "art_1",
           version: 2,
+          title: "部署脚本",
+          type: "code",
           mime_type: "text/x-shellscript",
+          language: "bash",
+          summary: "自动备份脚本",
+          base_version: 1,
           r2_key: null,
           download_url: "/api/artifacts/art_1/versions/2/download",
           size_bytes: 512,
@@ -545,6 +921,7 @@ describe("shared contracts (single-user v1)", () => {
       ],
     });
     expect(detail.current_revision.version).toBe(2);
+    expect(detail.current_revision.base_version).toBe(1);
     expect(
       artifactPartSchema.safeParse({
         type: "artifact",
@@ -554,6 +931,37 @@ describe("shared contracts (single-user v1)", () => {
         version: 2,
       }).success,
     ).toBe(true);
+
+    // Share schemas
+    const shareRecord = artifactShareRecordSchema.parse({
+      version: 2,
+      binding_id: "bind_1",
+      updated_at: now,
+    });
+    expect(
+      artifactShareStateSchema.parse({ share_epoch: 1, share: shareRecord }).share?.version,
+    ).toBe(2);
+    expect(artifactShareStateSchema.parse({ share_epoch: 0, share: null }).share).toBeNull();
+    expect(
+      createArtifactShareSchema.safeParse({ version: 2, expected_share_epoch: 0 }).success,
+    ).toBe(true);
+    expect(
+      createArtifactShareSchema.safeParse({ version: 2, expected_share_epoch: 0, extra: 1 })
+        .success,
+    ).toBe(false);
+    expect(
+      createArtifactShareResponseSchema.safeParse({
+        share_epoch: 1,
+        share: shareRecord,
+        share_path: "/share/tok_abc",
+      }).success,
+    ).toBe(true);
+    expect(updateArtifactShareSchema.safeParse({ version: 3, binding_id: "bind_1" }).success).toBe(
+      true,
+    );
+    expect(
+      updateArtifactShareSchema.safeParse({ version: 3, binding_id: "bind_1", token: "x" }).success,
+    ).toBe(false);
   });
 
   it("validates generic Approval and Capabilities settings (Feishu, MCP, Skills, VPS Machine, Search)", () => {
@@ -716,7 +1124,7 @@ describe("shared contracts (single-user v1)", () => {
     ).toBe(true);
   });
 
-  it("preserves morning/evening Dual Briefing & notifications including Artifact proactive alerts", () => {
+  it("preserves morning/evening Dual Briefing & independent notifications including versioned Artifact links", () => {
     expect(briefingPeriodSchema.safeParse("morning").success).toBe(true);
     expect(briefingPeriodSchema.safeParse("evening").success).toBe(true);
     expect(briefingPeriodSchema.safeParse("noon").success).toBe(false);
@@ -737,8 +1145,6 @@ describe("shared contracts (single-user v1)", () => {
       botSchema.parse({
         name: "拾光",
         avatar_url: null,
-        focus_areas: [],
-        quiet_mode: true,
         briefing_time: "07:30",
         created_at: now,
         updated_at: now,
@@ -762,36 +1168,92 @@ describe("shared contracts (single-user v1)", () => {
       period: "evening",
     });
 
+    expect(
+      wsFrameSchema.safeParse({
+        type: "briefing.updated",
+        date: "2026-12-20",
+        period: "evening",
+        notify: true,
+      }).success,
+    ).toBe(true);
+
     const prefs = { ...defaultNotificationPreferences, enabled: true };
-    const eveningNotice = notificationFor(
-      {
-        id: "out_evening",
-        target_channel: "chat",
-        channel: "web",
-        parts: [
-          {
-            type: "briefing",
-            date: "2026-12-20",
-            period: "evening",
-            highlights: ["今日复盘"],
-            pending_reminders: [],
-          },
-        ],
-        lineage: {
-          ...lineage,
-          trigger_type: "system",
-          trigger_source: "evening_briefing",
-        },
-        notified: true,
-        dispatch_status: "pending",
-        created_at: now,
-      },
-      prefs,
-    );
-    expect(eveningNotice).toMatchObject({
-      body: "晚间简报已送达",
-      url: "/briefing?period=evening",
+    // Independent briefing notifications
+    expect(
+      briefingNotificationFor({ date: "2026-12-20", period: "morning", notify: true }, prefs),
+    ).toEqual({
+      title: "拾光",
+      body: "早间简报已送达",
+      tag: "briefing:2026-12-20:morning",
+      url: "/briefing?date=2026-12-20&period=morning",
     });
+    expect(
+      briefingNotificationFor({ date: "2026-12-20", period: "evening", notify: true }, prefs),
+    ).toEqual({
+      title: "拾光",
+      body: "晚间简报已送达",
+      tag: "briefing:2026-12-20:evening",
+      url: "/briefing?date=2026-12-20&period=evening",
+    });
+    expect(
+      briefingNotificationFor({ date: "2026-12-20", period: "evening", notify: false }, prefs),
+    ).toBeNull();
+    expect(
+      briefingNotificationFor(
+        { date: "2026-12-20", period: "morning", notify: true },
+        { ...prefs, enabled: false },
+      ),
+    ).toBeNull();
+    expect(
+      briefingNotificationFor(
+        { date: "2026-12-20", period: "morning", notify: true },
+        { ...prefs, categories: { ...prefs.categories, briefing: false } },
+      ),
+    ).toBeNull();
+
+    // Briefing outbox parts no longer trigger notifications
+    const briefingOutbox = {
+      id: "out_evening",
+      target_channel: "chat" as const,
+      channel: "web" as const,
+      parts: [
+        {
+          type: "briefing" as const,
+          date: "2026-12-20",
+          period: "evening" as const,
+          highlights: ["今日复盘"],
+          pending_reminders: [],
+        },
+      ],
+      lineage: {
+        ...lineage,
+        trigger_type: "system" as const,
+        trigger_source: "evening_briefing",
+      },
+      notified: true,
+      dispatch_status: "pending" as const,
+      created_at: now,
+    };
+    expect(notificationCategory(briefingOutbox)).toBeNull();
+    expect(notificationFor(briefingOutbox, prefs)).toBeNull();
+
+    // Onboarding welcome is visible in chat but never notifies
+    const onboardingWelcome = {
+      id: "out_welcome",
+      target_channel: "chat" as const,
+      channel: "web" as const,
+      parts: [{ type: "text" as const, text: "你好，初次见面。" }],
+      lineage: {
+        ...lineage,
+        trigger_type: "system" as const,
+        trigger_source: "onboarding",
+      },
+      notified: true,
+      dispatch_status: "pending" as const,
+      created_at: now,
+    };
+    expect(notificationCategory(onboardingWelcome)).toBeNull();
+    expect(notificationFor(onboardingWelcome, prefs)).toBeNull();
 
     const artifactNotice = notificationFor(
       {
@@ -804,7 +1266,7 @@ describe("shared contracts (single-user v1)", () => {
             artifact_id: "art_42",
             title: "调研报告",
             artifact_type: "document",
-            version: 1,
+            version: 3,
           },
         ],
         lineage: {
@@ -820,7 +1282,7 @@ describe("shared contracts (single-user v1)", () => {
     );
     expect(artifactNotice).toMatchObject({
       body: "你有一条新提醒",
-      url: "/artifacts/art_42",
+      url: "/artifacts/art_42?v=3",
     });
   });
 
@@ -988,8 +1450,25 @@ describe("shared contracts (single-user v1)", () => {
       base_url: "https://api.anthropic.com",
       model: "claude-sonnet-4-6",
       daily_token_budget: null,
+      availability: "unverified",
     });
     expect(cfg.tier_models).toEqual({ fast: "", balanced: "", deep: "" });
+    expect(cfg.availability).toBe("unverified");
+
+    expect(modelAvailabilitySchema.safeParse("ready").success).toBe(true);
+    expect(modelAvailabilitySchema.safeParse("blocked").success).toBe(true);
+    expect(modelAvailabilitySchema.safeParse("offline").success).toBe(false);
+    for (const reason of [
+      "not_configured",
+      "auth_failed",
+      "invalid_model",
+      "insufficient_balance",
+      "daily_limit",
+      "rate_limited",
+      "unavailable",
+    ]) {
+      expect(modelUnavailableReasonSchema.safeParse(reason).success).toBe(true);
+    }
 
     const cfgWithCaps = modelConfigSchema.parse({
       configured: true,
@@ -999,6 +1478,9 @@ describe("shared contracts (single-user v1)", () => {
       base_url: "https://api.anthropic.com",
       model: "claude-sonnet-4-6",
       daily_token_budget: 100_000,
+      availability: "blocked",
+      reason: "rate_limited",
+      retry_after: 30,
       tier_models: {
         fast: "claude-haiku-4-5",
         balanced: "claude-sonnet-4-6",
@@ -1008,6 +1490,28 @@ describe("shared contracts (single-user v1)", () => {
     });
     expect(cfgWithCaps.active_capabilities?.context_window).toBe(200_000);
     expect(cfgWithCaps.tier_models.deep).toBe("claude-opus-4-6");
+    expect(cfgWithCaps.reason).toBe("rate_limited");
+    expect(cfgWithCaps.retry_after).toBe(30);
+    expect(
+      modelTestResponseSchema.safeParse({
+        ok: false,
+        latency_ms: 120,
+        model: "claude-sonnet-4-6",
+        reason: "auth_failed",
+        retry_after: 0,
+        error: "invalid key",
+      }).success,
+    ).toBe(true);
+    expect(
+      apiErrorSchema.safeParse({
+        error: {
+          code: "MODEL_UNAVAILABLE",
+          message: "rate limited",
+          reason: "rate_limited",
+          retry_after: 60,
+        },
+      }).success,
+    ).toBe(true);
     expect(cfg.thinking_level).toBeNull();
     expect(
       modelConfigUpdateSchema.safeParse({

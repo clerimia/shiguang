@@ -5,7 +5,8 @@ SESSION_SECRET=replace-with-32-random-bytes
 BOT_NAME=拾光
 TIMEZONE=Asia/Shanghai
 
-# Leave empty to run the deterministic mock model locally.
+# Explicit local-only opt-in. Never enable this in production.
+ALLOW_MOCK_LLM=true
 ANTHROPIC_API_KEY=
 # Optional OpenAI-compatible gateway (e.g. DeepSeek, Kimi, GLM).
 LLM_PROVIDER=mock

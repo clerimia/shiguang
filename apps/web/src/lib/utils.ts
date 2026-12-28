@@ -156,6 +156,8 @@ export const statusVariant = (status: string): StatusVariant => {
 
 export const artifactTypeLabel = (type: string): string => {
   switch (type) {
+    case "web":
+      return "网页";
     case "document":
       return "文档";
     case "code":
@@ -171,6 +173,8 @@ export const artifactTypeLabel = (type: string): string => {
 
 export const artifactTypeDotClass = (type: string): string => {
   switch (type) {
+    case "web":
+      return "bg-info";
     case "document":
       return "bg-brand";
     case "code":

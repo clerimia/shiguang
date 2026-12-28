@@ -29,12 +29,37 @@ describe("Task machine targeting", () => {
   it("keeps server selection explicit, and does not replace an unavailable pinned Home", () => {
     expect(TOOL_SETS.task).toContain("device_list");
     expect(TOOL_SETS.channel_root).not.toContain("device_list");
-    expect(taskMachine([server, home], home.id, undefined, "exec")).toBe(home);
-    expect(taskMachine([server], null, server.id, "exec")).toBe(server);
-    expect(() => taskMachine([server], null, undefined, "exec")).toThrow();
-    expect(() => taskMachine([server, home], "old_home", undefined, "write")).toThrow();
-    expect(() => taskMachine([server, home], home.id, server.id, "read")).toThrow();
-    expect(() => taskMachine([server, home], home.id, "", "exec")).toThrow();
+    expect(
+      taskMachine([server, home], { homeId: home.id, authorizedMachineIds: [] }, undefined, "exec"),
+    ).toBe(home);
+    expect(
+      taskMachine([server], { homeId: null, authorizedMachineIds: [server.id] }, server.id, "exec"),
+    ).toBe(server);
+    expect(() =>
+      taskMachine([server], { homeId: null, authorizedMachineIds: [] }, server.id, "exec"),
+    ).toThrow();
+    expect(() =>
+      taskMachine([server], { homeId: null, authorizedMachineIds: [] }, undefined, "exec"),
+    ).toThrow();
+    expect(() =>
+      taskMachine(
+        [server, home],
+        { homeId: "old_home", authorizedMachineIds: [] },
+        undefined,
+        "write",
+      ),
+    ).toThrow();
+    expect(() =>
+      taskMachine(
+        [server, home],
+        { homeId: home.id, authorizedMachineIds: [server.id] },
+        server.id,
+        "read",
+      ),
+    ).toThrow();
+    expect(() =>
+      taskMachine([server, home], { homeId: home.id, authorizedMachineIds: [] }, "", "exec"),
+    ).toThrow();
   });
   it("applies policy to the chosen device rather than the preferred one", () => {
     expect(machineApproval(server, "exec", "df -h")).toBeNull();

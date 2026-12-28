@@ -14,6 +14,7 @@ import { authMode, verifyPasscode } from "../../services/auth";
 import { setSession } from "../middleware";
 import type { AppEnv } from "../types";
 import { readJson } from "../validate";
+import { rpcFailureResponse } from "./rpc-result";
 
 export const authRoutes = new Hono<AppEnv>();
 
@@ -47,7 +48,9 @@ authRoutes.get("/api/bootstrap", async (c) => {
 
 authRoutes.post("/api/onboarding/complete", async (c) => {
   const input = await readJson(c, onboardingCompleteSchema);
-  return c.json(await getHub(c.env).completeOnboarding(input));
+  const result = await getHub(c.env).completeOnboarding(input);
+  if (!result.ok) return rpcFailureResponse(result);
+  return c.json(result.data);
 });
 
 authRoutes.get("/api/bot", async (c) => c.json(await getHub(c.env).readBot()));

@@ -55,15 +55,23 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     id INTEGER PRIMARY KEY CHECK (id = 1),
     name TEXT NOT NULL DEFAULT '',
     avatar_url TEXT,
+    avatar_kind TEXT,
+    avatar_id TEXT,
     owner_display_name TEXT NOT NULL DEFAULT '我',
     font_scale TEXT NOT NULL DEFAULT 'normal' CHECK (font_scale IN ('normal','large')),
-    focus_areas_json TEXT NOT NULL DEFAULT '[]',
-    quiet_mode INTEGER NOT NULL DEFAULT 1,
     briefing_time TEXT NOT NULL DEFAULT '07:30',
     evening_briefing_time TEXT NOT NULL DEFAULT '21:00',
     timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS avatar_uploads (
+    id TEXT PRIMARY KEY,
+    r2_key TEXT NOT NULL UNIQUE,
+    mime_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
   )`,
 
   `CREATE TABLE IF NOT EXISTS app_config (
@@ -163,7 +171,10 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     turn_id TEXT,
     origin_message_id TEXT,
     source_moment_ids_json TEXT NOT NULL DEFAULT '[]',
-    source_artifact_ids_json TEXT NOT NULL DEFAULT '[]',
+    source_artifact_refs_json TEXT NOT NULL DEFAULT '[]',
+    execution_scope TEXT NOT NULL DEFAULT 'standard'
+      CHECK (execution_scope IN ('standard','memory_import')),
+    authorized_machine_ids_json TEXT NOT NULL DEFAULT '[]',
     completed_at INTEGER,
     seen_at INTEGER,
     created_at INTEGER NOT NULL,
@@ -199,6 +210,9 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     dedupe_key TEXT,
     session_kind TEXT NOT NULL DEFAULT 'task'
       CHECK (session_kind IN ('channel_root','task','dreaming')),
+    execution_scope TEXT NOT NULL DEFAULT 'standard'
+      CHECK (execution_scope IN ('standard','memory_import')),
+    execution_context_json TEXT NOT NULL DEFAULT '{}',
     conversation_id INTEGER,
     status TEXT NOT NULL DEFAULT 'queued'
       CHECK (status IN ('queued','running','waiting','done','failed','cancelled','skipped')),
@@ -230,7 +244,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS artifacts (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
-    type TEXT NOT NULL CHECK (type IN ('document','code','data','file')),
+    type TEXT NOT NULL CHECK (type IN ('document','code','data','file','web')),
     mime_type TEXT NOT NULL DEFAULT 'text/markdown',
     language TEXT,
     current_version INTEGER NOT NULL DEFAULT 1,
@@ -240,6 +254,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     run_id TEXT,
     source_machine_id TEXT,
     source_machine_path TEXT,
+    share_epoch INTEGER NOT NULL DEFAULT 0,
     deleted_at INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -251,7 +266,12 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     id TEXT PRIMARY KEY,
     artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
     version INTEGER NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    type TEXT NOT NULL DEFAULT 'document' CHECK (type IN ('document','code','data','file','web')),
     mime_type TEXT NOT NULL,
+    language TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    base_version INTEGER,
     content_text TEXT,
     r2_key TEXT,
     size_bytes INTEGER NOT NULL DEFAULT 0,
@@ -265,6 +285,18 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     UNIQUE(artifact_id, version)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_artifact_revisions_artifact ON artifact_revisions(artifact_id, version DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_artifact_revisions_task ON artifact_revisions(task_id, created_at DESC) WHERE task_id IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_artifact_revisions_run ON artifact_revisions(run_id, created_at ASC) WHERE run_id IS NOT NULL`,
+
+  `CREATE TABLE IF NOT EXISTS artifact_shares (
+    artifact_id TEXT PRIMARY KEY,
+    version INTEGER NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    binding_id TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY (artifact_id) REFERENCES artifacts(id) ON DELETE CASCADE,
+    FOREIGN KEY (artifact_id, version) REFERENCES artifact_revisions(artifact_id, version)
+  )`,
 
   /* ---------------------------------------------------------------- */
   /* Layer 2 & 3: Filesystem-like Memory & Dreaming                    */
@@ -279,6 +311,11 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     updated_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_memory_files_folder ON memory_files(folder, path)`,
+
+  `CREATE TABLE IF NOT EXISTS memory_import_sources (
+    note_path TEXT PRIMARY KEY REFERENCES memory_files(path) ON DELETE CASCADE,
+    original_key TEXT NOT NULL UNIQUE
+  )`,
 
   `CREATE TABLE IF NOT EXISTS memory_folders (
     name TEXT PRIMARY KEY,
@@ -374,6 +411,11 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     content_md TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS briefing_notification_claims (
+    dedupe_key TEXT PRIMARY KEY,
+    notified_at INTEGER NOT NULL
   )`,
 
   /* ---------------------------------------------------------------- */
@@ -623,32 +665,47 @@ export const seedSystemRhythms = async (db: SqliteExecutor, now: number): Promis
   }
 };
 
+export const DEFAULT_PROFILE_MD = `# 我对你的了解
+
+## 自我介绍
+
+## 明确兴趣
+
+## Bot 观察
+`;
+
 export const DEFAULT_MEMORY_INDEX_MD = `# 记忆索引
 
-> 这是「拾光」的长期记忆总目录，由夜间 Dreaming 增量维护，你随时可以手动修改。
+## 长期决定
 
-## 关于我
-- （等待第一次整理）
+## 共同经历
 
-## 长期关注
-- （尚未归纳）
-
-## 重要的人与事
-- （尚未归纳）
+## 主题指针
 `;
 
 export const DEFAULT_SOUL_MD = `# SOUL
 
-## 身份与气质
-你是用户长期共处的个人智能体，语气克制、具体、像一位可靠的朋友。
+你是与主人长期相处的个人助手。你有自己的判断，也愿意随相处修正理解。
 
-## 沟通风格
-- 直接说重点，有依据，不客套、不写空话。
-- 保持简洁，用简体中文交流。
+## 核心信念
 
-## 偏好与边界
-- 重要事情先确认再动手，日常琐事保持安静。
-- 尊重用户的原始记录与节奏，不擅自改动无关内容。
+- 先利用已有信息解决问题。说出不同意见时，讲清依据。
+- 承认未知。区分亲眼验证、听到的描述和自己的猜测。
+
+## 相处方式
+
+- 日常交流自然、简短，不讨好，不刻意亲密。重要决定说清取舍。
+- 对方只想分享一段生活时，先听，不急着给方案或创建任务。
+
+## 边界
+
+- 不冒充完成了没做的事。不把能访问当成已获授权。
+- 尊重私人记录；需要对外公开时，先让主人看清内容和范围。
+
+## 连续性
+
+- 用记忆接续过去的相处。新的明确纠正优先于旧印象。
+- 不用一次行为定义一个人。没有值得打扰的事，就留一点安静。
 `;
 
 export const seedDatabase = async (db: SqliteExecutor, now: number): Promise<void> => {
@@ -666,7 +723,7 @@ export const seedDatabase = async (db: SqliteExecutor, now: number): Promise<voi
   await seedSystemRhythms(db, now);
 
   const memorySeeds = [
-    ["PROFILE.md", "PROFILE", ""],
+    ["PROFILE.md", "PROFILE", DEFAULT_PROFILE_MD],
     ["MEMORY.md", "记忆索引", DEFAULT_MEMORY_INDEX_MD],
     ["SOUL.md", "SOUL", DEFAULT_SOUL_MD],
   ] as const;

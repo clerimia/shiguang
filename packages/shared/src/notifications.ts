@@ -1,4 +1,4 @@
-import type { NotificationPreferences, OutboxMessage } from "./contracts";
+import type { BriefingPeriod, NotificationPreferences, OutboxMessage } from "./contracts";
 
 type Category = keyof NotificationPreferences["categories"];
 
@@ -9,15 +9,29 @@ export interface NotificationPayload {
   url: string;
 }
 
+export function briefingNotificationFor(
+  event: { date: string; period: BriefingPeriod; notify: boolean },
+  preferences: NotificationPreferences,
+): NotificationPayload | null {
+  if (!event.notify || !preferences.enabled || !preferences.categories.briefing) return null;
+  return {
+    title: "拾光",
+    body: event.period === "evening" ? "晚间简报已送达" : "早间简报已送达",
+    tag: `briefing:${event.date}:${event.period}`,
+    url: `/briefing?date=${event.date}&period=${event.period}`,
+  };
+}
+
 export function notificationCategory(message: OutboxMessage): Category | null {
   const { trigger_type, trigger_source } = message.lineage;
   if (
     !message.notified ||
     trigger_source === "stream" ||
+    trigger_source === "onboarding" ||
     message.target_channel.startsWith("setup:")
   )
     return null;
-  if (message.parts.some((part) => part.type === "briefing")) return "briefing";
+  if (message.parts.some((part) => part.type === "briefing")) return null;
   if (trigger_type === "dreaming") return null;
   const approval = message.parts.find((part) => part.type === "approval_request");
   if (approval) return approval.status === "pending" ? "approval" : null;
@@ -37,9 +51,8 @@ export function notificationCategory(message: OutboxMessage): Category | null {
   return null;
 }
 
-const bodies: Record<Category, string> = {
+const bodies: Record<Exclude<Category, "briefing">, string> = {
   approval: "有一项操作等待你确认",
-  briefing: "今日简报已送达",
   proactive: "你有一条新提醒",
 };
 
@@ -49,26 +62,19 @@ export function notificationFor(
 ): NotificationPayload | null {
   if (!preferences.enabled) return null;
   const category = notificationCategory(message);
-  if (!category || !preferences.categories[category]) return null;
-  const briefing = message.parts.find((part) => part.type === "briefing");
-  const isEveningBriefing = category === "briefing" && briefing?.period === "evening";
+  if (!category || category === "briefing" || !preferences.categories[category]) return null;
   const artifact = message.parts.find((part) => part.type === "artifact");
   const taskId = message.target_channel.startsWith("task:")
     ? message.target_channel.slice(5)
     : null;
   return {
     title: "拾光",
-    body: isEveningBriefing ? "晚间简报已送达" : bodies[category],
+    body: bodies[category],
     tag: "shiguang-" + message.id,
-    url:
-      category === "briefing"
-        ? isEveningBriefing
-          ? "/briefing?period=evening"
-          : "/briefing"
-        : artifact
-          ? "/artifacts/" + encodeURIComponent(artifact.artifact_id)
-          : taskId
-            ? "/tasks/" + encodeURIComponent(taskId)
-            : "/chat",
+    url: artifact
+      ? `/artifacts/${encodeURIComponent(artifact.artifact_id)}?v=${artifact.version}`
+      : taskId
+        ? "/tasks/" + encodeURIComponent(taskId)
+        : "/chat",
   };
 }

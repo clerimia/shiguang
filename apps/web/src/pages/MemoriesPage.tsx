@@ -1,5 +1,6 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  BookOpen,
   ChevronLeft,
   FileUp,
   Folder,
@@ -13,7 +14,7 @@ import {
 } from "lucide-react";
 import { useShortcut } from "@ui-sdk/react/shortcuts";
 import { useEffect, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { Navigate, useNavigate, useSearchParams } from "react-router-dom";
 import { memoryFolderNameSchema, type MemoryFile, type MemoryFolder } from "@shiguang/shared";
 import { Button } from "@/components/ui/button";
 import {
@@ -36,6 +37,7 @@ import { useShellActions } from "../lib/shell-actions";
 import { shortPath, stripMarkdownPreview, timeAgo } from "../lib/utils";
 
 const PROFILE_PATH = "PROFILE.md";
+const MEMORY_INDEX_PATH = "MEMORY.md";
 
 const CircleIconButton = ({
   label,
@@ -151,6 +153,7 @@ const ProfileCard = ({ title, onOpen }: { title: string; onOpen: () => void }) =
   const queryKey = ["memory", PROFILE_PATH] as const;
   const profile = useQuery({ queryKey, queryFn: () => api.memoryFile(PROFILE_PATH) });
   const [draft, setDraft] = useState<{ content: string; version: number } | null>(null);
+  const [conflictOpen, setConflictOpen] = useState(false);
   const client = useQueryClient();
   const { toast } = useToast();
   const save = useMutation({
@@ -161,11 +164,13 @@ const ProfileCard = ({ title, onOpen }: { title: string; onOpen: () => void }) =
       setDraft(null);
       toast("已保存", "success");
     },
-    onError: (error) => {
+    onError: async (error) => {
       if (error instanceof ApiRequestError && error.status === 409) {
-        void profile.refetch();
-        toast("档案已更新，取消编辑可查看最新版", "error");
-      } else toast(error.message, "error");
+        await profile.refetch();
+        setConflictOpen(true);
+      } else {
+        toast(error.message, "error");
+      }
     },
   });
   const file = profile.data;
@@ -230,6 +235,11 @@ const ProfileCard = ({ title, onOpen }: { title: string; onOpen: () => void }) =
           {profile.isPending ? <Spinner /> : stripMarkdownPreview(body, 320) || "暂无内容"}
         </button>
       )}
+      <MemoryConflict
+        open={conflictOpen}
+        onClose={() => setConflictOpen(false)}
+        onReload={() => setDraft(null)}
+      />
     </section>
   );
 };
@@ -272,6 +282,10 @@ const MemoryHomeView = ({
               <Plus size={18} />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="max-w-[calc(100vw-2rem)]">
+              <DropdownMenuItem onSelect={() => onOpenFile(MEMORY_INDEX_PATH)}>
+                <BookOpen />
+                记忆索引
+              </DropdownMenuItem>
               <DropdownMenuItem onSelect={() => setCreating(true)}>
                 <FolderPlus />
                 新建文件夹
@@ -450,9 +464,7 @@ export const MemoriesPage = () => {
   const [params, setParams] = useSearchParams();
   const requestedPath = params.get("path");
   const path =
-    requestedPath === "MEMORY.md" ||
-    requestedPath === "SOUL.md" ||
-    requestedPath?.startsWith("instructions/")
+    requestedPath?.startsWith("instructions/") || requestedPath === "SOUL.md"
       ? null
       : requestedPath;
   const bootstrap = useBootstrap();
@@ -486,7 +498,7 @@ export const MemoriesPage = () => {
     setParams(next, { replace: true });
   };
   const dirty = Boolean(file && content !== memoryBody(file.content_md));
-  const protectedFile = path === PROFILE_PATH;
+  const protectedFile = path === PROFILE_PATH || path === MEMORY_INDEX_PATH;
 
   useEffect(() => {
     setEditVersion(null);
@@ -505,8 +517,7 @@ export const MemoriesPage = () => {
     else setParams({ path: nextPath }, { replace: false });
   };
 
-  const backTargetFolder =
-    fromFolder || (file && file.folder && file.path !== PROFILE_PATH ? file.folder : "");
+  const backTargetFolder = fromFolder || (file && file.folder && !protectedFile ? file.folder : "");
 
   const navigateBackFromFile = () => {
     if (backTargetFolder) {
@@ -580,6 +591,10 @@ export const MemoriesPage = () => {
     },
   );
 
+  if (requestedPath === "SOUL.md") {
+    return <Navigate to="/settings?section=general#soul" replace />;
+  }
+
   const folders = tree.data?.folders ?? [];
 
   if (!path && folderParam) {
@@ -606,6 +621,13 @@ export const MemoriesPage = () => {
       />
     );
   }
+
+  const fileHeading =
+    path === PROFILE_PATH
+      ? title
+      : path === MEMORY_INDEX_PATH
+        ? "记忆索引"
+        : file?.title || shortPath(path);
 
   return (
     <div className="scroll-pad-nav h-full min-h-0 overflow-y-auto px-3 pt-2 sm:px-4">
@@ -684,9 +706,7 @@ export const MemoriesPage = () => {
 
         {file && (
           <div className="today-card p-5 wrap-anywhere">
-            <h1 className="text-[18px] leading-7 font-medium text-heading">
-              {protectedFile ? title : file.title || shortPath(file.path)}
-            </h1>
+            <h1 className="text-[18px] leading-7 font-medium text-heading">{fileHeading}</h1>
             {diffRun && !linkedRevision && !fileQuery.isFetching && (
               <p className="text-sm text-muted-foreground">最近版本中找不到这次变更</p>
             )}
