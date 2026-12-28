@@ -58,7 +58,7 @@ pnpm format         # Prettier
 ```
 
 - 本地环境变量在 `apps/api/.dev.vars`（已 gitignore）：passcode/mock 模式需要 `APP_PASSCODE`、`SESSION_SECRET`；离线 Web Push 可选配置 `VAPID_PUBLIC_KEY`、`VAPID_PRIVATE_KEY`、`VAPID_SUBJECT`（未配时自动降级为仅前台 `Notification API`）。
-- 模型与外部能力（Tavily、飞书个人私聊、MCP/Skills 与 VPS Machine）支持在「设置」页内加密配置并热生效，未配置时平滑回退 `.dev.vars`；当前无密钥会回退 Mock；[上线目标](docs/arch/FIRST-MEETING.md)禁止生产 Mock，缺失或失效时引导修复。
+- 模型与外部能力（Tavily、飞书个人私聊、MCP/Skills 与 VPS Machine）支持在「设置」页内加密配置并热生效，未配置时读取环境配置。Mock 只在本地开发或测试显式设置 `ALLOW_MOCK_LLM=true` 时可用；没有可用的真实模型时，引导修复，不自动回退 Mock。
 - 本地数据在仓库根目录 `.wrangler/`（已 gitignore），删除即可重置。
 - 开发地址：<http://localhost:5173>；API：<http://127.0.0.1:8787>。
 

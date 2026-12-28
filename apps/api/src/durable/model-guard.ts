@@ -9,11 +9,11 @@ import {
   readAssistantErrorMeta,
 } from "../agent/pi-providers";
 import { localDayRange } from "../lib/time";
+import { MODEL_OUTAGE_STATE_KEY as STATE } from "../services/runtime-config";
 import { accrueUsage, recordRunTrace, tokensInRange } from "./repos/tasks";
 import { deleteSetting, getSetting, getSettingNumber, setSetting } from "./repos/settings";
 import type { SqliteDatabase, SqliteExecutor } from "./sqlite";
 
-const STATE = "model_outage_state";
 const INTERVAL = 5 * 60_000;
 const MAX_BACKOFF = 30 * 60_000;
 const WINDOW = 6 * 60 * 60_000;

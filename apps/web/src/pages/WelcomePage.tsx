@@ -1,4 +1,4 @@
-import type { AvatarRef, Bootstrap } from "@shiguang/shared";
+import type { AvatarRef, Bootstrap, OnboardingCompleteRequest } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronLeft } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -82,12 +82,14 @@ function WelcomeFlow({ bootstrap, isReview }: { bootstrap: Bootstrap; isReview: 
   const [modelReadyOnce, setModelReadyOnce] = useState(false);
   const [hasMachineConn, setHasMachineConn] = useState(false);
 
-  const [profileMode, setProfileMode] = useState<"initialize" | "preserve">("initialize");
-  const [profileInitialized, setProfileInitialized] = useState(false);
+  const [profileBaseline, setProfileBaseline] = useState<{
+    version: number;
+    mode: "initialize" | "preserve";
+  } | null>(null);
   const [profileManualMd, setProfileManualMd] = useState<string | null>(null);
   const [profileEditing, setProfileEditing] = useState(false);
   const [profileEditError, setProfileEditError] = useState("");
-  const [profileConflict, setProfileConflict] = useState<string | null>(null);
+  const [profileConflict, setProfileConflict] = useState(false);
   const [upstreamChangedSinceManual, setUpstreamChangedSinceManual] = useState(false);
 
   const [skipDialogOpen, setSkipDialogOpen] = useState(false);
@@ -109,16 +111,30 @@ function WelcomeFlow({ bootstrap, isReview }: { bootstrap: Bootstrap; isReview: 
     queryKey: ["memory", "PROFILE.md"],
     queryFn: () => api.memoryFile("PROFILE.md"),
     enabled: isReview || step >= 6,
+    retry: false,
   });
 
-  const serverProfile = profileQuery.data;
-  const serverIsSeed = isUntouchedSeedProfile(serverProfile);
+  const serverProfile =
+    profileQuery.isSuccess && profileQuery.fetchStatus === "idle" ? profileQuery.data : undefined;
+  const serverMode = isUntouchedSeedProfile(serverProfile) ? "initialize" : "preserve";
+  const profileNeedsReview =
+    profileConflict ||
+    Boolean(
+      serverProfile &&
+      profileBaseline &&
+      (serverProfile.version !== profileBaseline.version || serverMode !== profileBaseline.mode),
+    );
 
   useEffect(() => {
-    if (isReview || profileInitialized || !serverProfile) return;
-    setProfileMode(serverIsSeed ? "initialize" : "preserve");
-    setProfileInitialized(true);
-  }, [isReview, profileInitialized, serverProfile, serverIsSeed]);
+    if (isReview || profileBaseline || !serverProfile) return;
+    setProfileBaseline({ version: serverProfile.version, mode: serverMode });
+  }, [isReview, profileBaseline, serverProfile, serverMode]);
+
+  useEffect(() => {
+    if (!isReview && step === 7 && profileNeedsReview) {
+      setVisited((prev) => prev.slice(0, -1));
+    }
+  }, [isReview, profileNeedsReview, step]);
 
   const generatedProfileMd = useMemo(
     () => buildProfileDraftMd({ bio, interests }),
@@ -129,6 +145,12 @@ function WelcomeFlow({ bootstrap, isReview }: { bootstrap: Bootstrap; isReview: 
     () => parseProfileDraftMd(activeProfileMd),
     [activeProfileMd],
   );
+
+  const profileCanContinue =
+    Boolean(serverProfile) &&
+    profileBaseline !== null &&
+    !profileNeedsReview &&
+    (profileBaseline.mode === "preserve" || parsedProfilePreview.ok);
 
   const displayOwner = ownerName.trim() || "你";
   const displayBot = botName.trim() || "拾光";
@@ -207,23 +229,14 @@ function WelcomeFlow({ bootstrap, isReview }: { bootstrap: Bootstrap; isReview: 
   });
 
   const complete = useMutation({
-    mutationFn: async () => {
-      const profilePayload =
-        profileMode === "initialize" && serverProfile && isUntouchedSeedProfile(serverProfile)
-          ? {
-              mode: "initialize" as const,
-              expected_version: serverProfile.version,
-              content_md: activeProfileMd,
-            }
-          : { mode: "preserve" as const };
-      return api.completeOnboarding({
+    mutationFn: (profile: Extract<OnboardingCompleteRequest, { action: "complete" }>["profile"]) =>
+      api.completeOnboarding({
         action: "complete",
         user_display_name: ownerName.trim(),
         bot_name: displayBot,
         avatar,
-        profile: profilePayload,
-      });
-    },
+        profile,
+      }),
     onSuccess: async (updated) => {
       clearStoredInstallationId();
       queryClient.setQueryData(["bootstrap"], updated);
@@ -234,11 +247,10 @@ function WelcomeFlow({ bootstrap, isReview }: { bootstrap: Bootstrap; isReview: 
       ]);
       navigate("/chat", { replace: true });
     },
-    onError: async (err) => {
+    onError: (err) => {
       if (err instanceof ApiRequestError && err.status === 409 && err.code === "VERSION_CONFLICT") {
-        await profileQuery.refetch();
-        setProfileConflict("PROFILE.md 已被其他操作更新");
-        goBackToStep(6);
+        setProfileConflict(true);
+        void profileQuery.refetch();
         return;
       }
       toast(err instanceof Error ? err.message : "保存失败", "error");
@@ -335,8 +347,7 @@ function WelcomeFlow({ bootstrap, isReview }: { bootstrap: Bootstrap; isReview: 
       pushStep(6);
       return;
     }
-    if (step === 6) {
-      if (!isReview && profileMode === "initialize" && !parsedProfilePreview.ok) return;
+    if (step === 6 && (isReview || profileCanContinue)) {
       pushStep(7);
       return;
     }
@@ -345,7 +356,16 @@ function WelcomeFlow({ bootstrap, isReview }: { bootstrap: Bootstrap; isReview: 
         navigate("/settings?section=general", { replace: true });
         return;
       }
-      complete.mutate();
+      if (!profileCanContinue || !profileBaseline) return;
+      complete.mutate(
+        profileBaseline.mode === "initialize"
+          ? {
+              mode: "initialize",
+              expected_version: profileBaseline.version,
+              content_md: activeProfileMd,
+            }
+          : { mode: "preserve" },
+      );
     }
   };
 
@@ -368,7 +388,7 @@ function WelcomeFlow({ bootstrap, isReview }: { bootstrap: Bootstrap; isReview: 
     complete.isPending ||
     skipAll.isPending ||
     (step === 0 && !ownerName.trim()) ||
-    (step === 6 && !isReview && profileMode === "initialize" && !parsedProfilePreview.ok);
+    (step >= 6 && !isReview && !profileCanContinue);
 
   return (
     <div className="today-panel flex min-h-dvh flex-col rounded-none text-foreground">
@@ -606,36 +626,24 @@ function WelcomeFlow({ bootstrap, isReview }: { bootstrap: Bootstrap; isReview: 
               {ownerName.trim() ? `${displayOwner}，` : ""}这是我刚认识的你。
             </h1>
 
-            {profileConflict && (
+            {!isReview && profileNeedsReview && (
               <div
                 role="alert"
                 className="mt-4 flex flex-wrap items-center justify-between gap-2 text-sm"
               >
-                <Status tone="error">{profileConflict}</Status>
-                <div className="flex flex-wrap gap-2">
-                  {serverProfile && isUntouchedSeedProfile(serverProfile) && (
-                    <Button
-                      variant="secondary"
-                      size="xs"
-                      onClick={() => {
-                        setProfileMode("initialize");
-                        setProfileConflict(null);
-                      }}
-                    >
-                      重新核对
-                    </Button>
-                  )}
+                <Status tone="error">PROFILE.md 已被其他操作更新</Status>
+                {serverProfile && (
                   <Button
                     variant="secondary"
                     size="xs"
                     onClick={() => {
-                      setProfileMode("preserve");
-                      setProfileConflict(null);
+                      setProfileBaseline({ version: serverProfile.version, mode: serverMode });
+                      setProfileConflict(false);
                     }}
                   >
-                    保留现有画像
+                    {serverMode === "initialize" ? "重新核对" : "保留现有画像"}
                   </Button>
-                </div>
+                )}
               </div>
             )}
 
@@ -644,14 +652,14 @@ function WelcomeFlow({ bootstrap, isReview }: { bootstrap: Bootstrap; isReview: 
                 <div className="flex justify-center py-6">
                   <Spinner />
                 </div>
-              ) : isReview || profileMode === "preserve" ? (
+              ) : isReview || profileBaseline?.mode === "preserve" ? (
                 <>
                   <div className="flex items-center justify-between gap-2">
                     <h2 className="text-[18px] font-medium text-heading">我对你的了解</h2>
                     {!isReview && <Status tone="info">将保留已有画像</Status>}
                   </div>
                   <p className="text-sm leading-6 whitespace-pre-wrap text-foreground">
-                    {serverProfile?.content_md.trim() || "暂无内容"}
+                    {profileQuery.data?.content_md.trim() || "暂无内容"}
                   </p>
                   <Link
                     to="/memories?path=PROFILE.md"
@@ -770,6 +778,21 @@ function WelcomeFlow({ bootstrap, isReview }: { bootstrap: Bootstrap; isReview: 
             )}
           </section>
         )}
+
+        {step >= 6 &&
+          profileQuery.fetchStatus === "idle" &&
+          !profileQuery.isPending &&
+          !serverProfile && (
+            <div
+              role="alert"
+              className="mt-4 flex flex-wrap items-center justify-between gap-2 text-sm"
+            >
+              <Status tone="error">无法读取 PROFILE.md</Status>
+              <Button variant="secondary" size="xs" onClick={() => void profileQuery.refetch()}>
+                重试
+              </Button>
+            </div>
+          )}
       </main>
 
       <footer className="mx-auto w-full max-w-[540px] px-6 pt-2 pb-[max(2.5rem,calc(env(safe-area-inset-bottom)+1.5rem))] text-center">
@@ -797,7 +820,9 @@ function WelcomeFlow({ bootstrap, isReview }: { bootstrap: Bootstrap; isReview: 
           onClick={advance}
           className="flex min-h-[54px] w-full items-center justify-center gap-2 rounded-full bg-white text-[16px] font-medium text-heading shadow-soft transition-colors hover:bg-modal-surface disabled:cursor-default disabled:opacity-48"
         >
-          {complete.isPending && <Spinner />}
+          {(complete.isPending || (!isReview && step >= 6 && profileQuery.isFetching)) && (
+            <Spinner />
+          )}
           {primaryLabel}
         </button>
       </footer>

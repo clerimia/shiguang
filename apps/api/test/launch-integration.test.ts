@@ -13,10 +13,12 @@ import {
   type MachineRpcRequest,
 } from "@shiguang/shared";
 import { createShiguangExtension, type ShiguangHost } from "../src/agent/pi-extension";
+import { recoverUnsubmittedMemoryImports } from "../src/durable/repos/memory-imports";
 import { getHub } from "../src/durable/user-hub";
 import type { Env } from "../src/env";
 import { app } from "../src/http/app";
 import { issueSessionToken, SESSION_COOKIE } from "../src/lib/session";
+import { resolveRuntimeModel } from "../src/services/runtime-config";
 import { sha256Hex } from "../src/lib/secrets";
 
 const bindings = env as unknown as Env;
@@ -227,7 +229,7 @@ describe("Architecture §7 Counterexamples + RFC-0007/0008 Integration", () => {
       method: "PUT",
       body: { provider: "mock", api_key: "" },
     });
-    const r2Key = "media/owner/imports/test-missing.md";
+    const r2Key = `media/owner/imports/${crypto.randomUUID()}.md`;
     await bindings.MEDIA.put(r2Key, "hello", { httpMetadata: { contentType: "text/markdown" } });
     const note = await hub.importMemory({
       name: "test-missing.md",
@@ -269,6 +271,80 @@ describe("Architecture §7 Counterexamples + RFC-0007/0008 Integration", () => {
       );
       expect(runAfter?.status).toBe("failed");
       expect(runAfter?.conversation_id).toBeNull();
+    });
+  });
+
+  it("refuses a different import original and recovers only unsubmitted import runs", async () => {
+    await loginCookie();
+    const hub = getHub(bindings);
+    const originalKey = `media/owner/imports/${crypto.randomUUID()}.md`;
+    const otherKey = `media/owner/imports/${crypto.randomUUID()}.md`;
+    await bindings.MEDIA.put(originalKey, "first");
+    await bindings.MEDIA.put(otherKey, "second");
+    const note = await hub.importMemory({
+      name: "recovery-original.md",
+      key: originalKey,
+      folder: "life",
+      text: "持久导入记录",
+      warning: undefined,
+    });
+    await runInDurableObject(hub, async (instance, state) => {
+      await expect(
+        instance.organizeImport({
+          name: "recovery-original.md",
+          path: note.path,
+          r2Key: otherKey,
+          imageKey: null,
+          automatic: true,
+        }),
+      ).rejects.toThrow(/不匹配/);
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      const now = Date.now();
+      for (const [id, conversation, key] of [
+        ["import_claimed", null, originalKey],
+        ["import_linked", 998, otherKey],
+        ["import_submitted", 999, originalKey],
+      ] as const) {
+        await db.run(
+          `INSERT INTO tasks (id, kind, title, prompt, status, source, source_channel, origin_channel, target_channel, effort, execution_scope, created_at, updated_at)
+           VALUES (?, 'one_off', '整理', 'organize', 'running', 'user_request', 'web', 'web', 'web', 'medium', 'memory_import', ?, ?)`,
+          id,
+          now,
+          now,
+        );
+        await db.run(
+          `INSERT INTO task_runs (id, task_id, session_kind, execution_scope, execution_context_json, status, conversation_id, trigger_type, trigger_source, source_channel, target_channel, planned_at, started_at, updated_at)
+           VALUES (?, ?, 'task', 'memory_import', ?, 'running', ?, 'background_task', 'memory_import', 'web', 'web', ?, ?, ?)`,
+          id,
+          id,
+          JSON.stringify({ note_path: note.path, r2_key: key }),
+          conversation,
+          now,
+          now,
+          now,
+        );
+      }
+      expect(
+        await recoverUnsubmittedMemoryImports(
+          db,
+          async (id, requestId) => id === 999 && requestId === "task-run:import_submitted",
+          now,
+        ),
+      ).toBe(true);
+      const states = () =>
+        db.all<{ id: string; status: string; conversation_id: number | null }>(
+          `SELECT id, status, conversation_id FROM task_runs WHERE id LIKE 'import_%' ORDER BY id`,
+        );
+      expect(await states()).toEqual([
+        { id: "import_claimed", status: "queued", conversation_id: null },
+        { id: "import_linked", status: "queued", conversation_id: null },
+        { id: "import_submitted", status: "running", conversation_id: 999 },
+      ]);
+      await instance.tickScheduler();
+      const after = await states();
+      expect(after[0]?.conversation_id).not.toBeNull();
+      expect(after[1]).toEqual({ id: "import_linked", status: "failed", conversation_id: null });
+      expect(after[2]).toEqual({ id: "import_submitted", status: "running", conversation_id: 999 });
     });
   });
 
@@ -803,26 +879,27 @@ describe("Architecture §7 Counterexamples + RFC-0007/0008 Integration", () => {
   it("RFC-0007: onboarding:welcome is visible in chat history yet never classified for foreground or push notification", async () => {
     const cookie = await loginCookie();
     const hub = getHub(bindings);
-    await runInDurableObject(hub, async (instance) => {
+    await runInDurableObject(hub, async (instance, state) => {
       await instance.bootstrap();
-      const [bot, profile, soul] = await Promise.all([
+      const [bot, profile, soul, model] = await Promise.all([
         instance.readBot(),
         instance.memoryFile("PROFILE.md"),
         instance.memoryFile("SOUL.md"),
+        resolveRuntimeModel(new DurableObjectSqliteDatabase(state.storage), bindings),
       ]);
-      await (
-        instance as unknown as {
-          runOnboardingWelcomeOnce(snapshot: {
-            botName: string;
-            botUpdatedAt: string;
-            ownerName: string;
-            profileVersion: number;
-            profileMd: string;
-            soulVersion: number;
-            soulMd: string;
-          }): Promise<void>;
-        }
-      ).runOnboardingWelcomeOnce({
+      const welcome = instance as unknown as {
+        runOnboardingWelcomeOnce(snapshot: {
+          botName: string;
+          botUpdatedAt: string;
+          ownerName: string;
+          profileVersion: number;
+          profileMd: string;
+          soulVersion: number;
+          soulMd: string;
+          modelFingerprint: string;
+        }): Promise<void>;
+      };
+      const snapshot = {
         botName: bot.name,
         botUpdatedAt: bot.updated_at,
         ownerName: "林夏",
@@ -830,7 +907,13 @@ describe("Architecture §7 Counterexamples + RFC-0007/0008 Integration", () => {
         profileMd: profile?.content_md ?? "",
         soulVersion: soul?.version ?? 0,
         soulMd: soul?.content_md ?? "",
-      });
+      };
+      await welcome.runOnboardingWelcomeOnce({ ...snapshot, modelFingerprint: "stale" });
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      expect(
+        await db.get("SELECT id FROM outbox WHERE run_answer_id = 'onboarding:welcome'"),
+      ).toBeUndefined();
+      await welcome.runOnboardingWelcomeOnce({ ...snapshot, modelFingerprint: model.fingerprint });
     });
 
     const history = chatHistoryResponseSchema.parse(

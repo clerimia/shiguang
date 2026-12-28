@@ -6,10 +6,12 @@ import {
   createTaskRow,
   createTaskRunRow,
   deleteTaskRow,
+  getTaskRow,
   getTaskRunRow,
   listTaskRunRows,
   listTasks,
   parseExecutionContext,
+  updateTaskRow,
   updateTaskRunStatus,
 } from "../src/durable/repos/tasks";
 import { publishArtifactRecord } from "../src/durable/repos/artifacts";
@@ -547,6 +549,106 @@ describe("RFC-0004 TaskScheduler (Timer -> Inbox -> Scheduler)", () => {
     });
   });
 
+  it.each([
+    ["once", []],
+    ["cron", ["node_at_enqueue"]],
+  ] as const)(
+    "freezes %s run authorization without artifact refs and changes it only on explicit reply",
+    async (kind, initialIds) => {
+      const stub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
+      await runInDurableObject(stub, async (instance, state) => {
+        await instance.bootstrap();
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        const task = await createTaskRow(
+          db,
+          {
+            kind: "routine",
+            title: "Scheduled task",
+            prompt: "Initial instruction",
+            authorizedMachineIds: [...initialIds],
+          },
+          BASE_NOW,
+        );
+        await createTriggerRow(
+          db,
+          {
+            taskId: task.id,
+            ...(kind === "once"
+              ? { triggerKind: kind, fireAt: BASE_NOW }
+              : { triggerKind: kind, cronExpr: "0 * * * *", nextFireAt: BASE_NOW }),
+            timezone: "UTC",
+          },
+          BASE_NOW,
+        );
+
+        let gateChecks = 0;
+        const started: Array<{ ids: string[] | undefined; prompt: string }> = [];
+        const scheduler = new TaskScheduler({
+          db,
+          now: () => BASE_NOW,
+          getModelGate: async () => {
+            // tick, drain entry, then immediately after reading the queued run.
+            if (++gateChecks === 3) await beforeClaim();
+            return { status: "ready" };
+          },
+          executeTaskRun: async (run, taskRow) => {
+            started.push({
+              ids: parseExecutionContext(run.execution_context_json).authorized_machine_ids,
+              prompt: taskRow.prompt,
+            });
+          },
+          cancelActiveRunsForTask: async () => undefined,
+        });
+        expect(await scheduler.tickTriggers()).toMatchObject({ enqueued: 1 });
+        const [queued] = await listTaskRunRows(db, task.id);
+        const frozenIds = async () =>
+          parseExecutionContext((await getTaskRunRow(db, queued!.id))!.execution_context_json)
+            .authorized_machine_ids;
+        const taskIds = async () =>
+          JSON.parse((await getTaskRow(db, task.id))!.authorized_machine_ids_json);
+        expect(await frozenIds()).toEqual(initialIds);
+
+        // Changing the rule for future runs must not leak into the already queued run.
+        await updateTaskRow(db, task.id, { authorized_machine_ids: ["node_for_future"] }, BASE_NOW);
+        expect(
+          await instance.replyToTask(task.id, { text: "Continue", strategy: "steer" }),
+        ).toMatchObject({ ok: true });
+        expect(await frozenIds()).toEqual(initialIds);
+        expect(await taskIds()).toEqual(["node_for_future"]);
+
+        expect(
+          await instance.replyToTask(task.id, {
+            text: "Use another node",
+            strategy: "steer",
+            authorized_machine_ids: ["node_from_reply"],
+          }),
+        ).toMatchObject({ ok: true });
+        expect(await frozenIds()).toEqual(["node_from_reply"]);
+        expect(await taskIds()).toEqual(["node_from_reply"]);
+
+        const beforeClaim = async () => {
+          expect(
+            await instance.replyToTask(task.id, {
+              text: "Use no servers",
+              strategy: "steer",
+              authorized_machine_ids: [],
+            }),
+          ).toMatchObject({ ok: true });
+          expect(await frozenIds()).toEqual([]);
+          expect(await taskIds()).toEqual([]);
+          await updateTaskRow(
+            db,
+            task.id,
+            { authorized_machine_ids: ["node_for_future"] },
+            BASE_NOW,
+          );
+        };
+        expect(await scheduler.drainQueue()).toMatchObject({ started: 1 });
+        expect(started).toEqual([{ ids: [], prompt: expect.stringContaining("Use no servers") }]);
+      });
+    },
+  );
+
   it("freezes observed_heads, source_artifact_refs, and authorized_machine_ids at enqueue for scheduled routines", async () => {
     const stub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
     await runInDurableObject(stub, async (instance, state) => {
@@ -620,6 +722,13 @@ describe("RFC-0004 TaskScheduler (Timer -> Inbox -> Scheduler)", () => {
         now + 1000,
       );
 
+      expect(
+        await instance.replyToTask(task.id, {
+          text: "Continue from the same version",
+          strategy: "steer",
+          source_artifact_refs: [{ artifact_id: v1.artifact.id, version: 1 }],
+        }),
+      ).toMatchObject({ ok: true });
       expect(await scheduler.drainQueue()).toMatchObject({ started: 1 });
       expect(dequeuedCtx).toEqual({
         source_artifact_refs: [{ artifact_id: v1.artifact.id, version: 1 }],

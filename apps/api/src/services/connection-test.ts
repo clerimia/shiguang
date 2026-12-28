@@ -11,12 +11,14 @@ import {
   isMockAllowed,
   resolveModelRef,
 } from "../agent/pi-providers";
-import type { SqliteExecutor } from "../durable/sqlite";
+import { getConfigRow } from "../durable/repos/settings";
+import type { SqliteDatabase } from "../durable/sqlite";
 import type { Env } from "../env";
 import {
+  MODEL_OUTAGE_STATE_KEY,
   recordModelVerification,
   resolveRuntimeModel,
-  type ClearModelOutageHook,
+  type ModelVerificationResult,
 } from "./runtime-config";
 
 async function timed(
@@ -43,9 +45,33 @@ async function timed(
 
 export interface TestModelConfigOptions {
   recordVerification?: boolean;
-  now?: number;
-  onVerified?: ClearModelOutageHook;
+  now?: number | (() => number);
+  onRecorded?: (result: ModelVerificationResult) => Promise<void>;
   fetchImpl?: typeof fetch;
+}
+
+const MAX_PROBE_RESPONSE_BYTES = 8_192;
+
+async function readProbeBody(body: ReadableStream<Uint8Array>) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let remaining = MAX_PROBE_RESPONSE_BYTES;
+  let text = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return { text: text + decoder.decode(), truncated: false };
+      if (value.byteLength > remaining) {
+        text += decoder.decode(value.subarray(0, remaining));
+        void reader.cancel().catch(() => undefined);
+        return { text, truncated: true };
+      }
+      text += decoder.decode(value, { stream: true });
+      remaining -= value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 const redactKey = (message: string, apiKey: string | undefined): string => {
@@ -54,16 +80,21 @@ const redactKey = (message: string, apiKey: string | undefined): string => {
 };
 
 export async function testModelConfig(
-  db: SqliteExecutor,
+  db: SqliteDatabase,
   env: Env,
   input: ModelConfigUpdate,
   options: TestModelConfigOptions = {},
 ): Promise<ModelTestResponse> {
   const start = Date.now();
-  const now = options.now ?? Date.now();
-  let resolved: Awaited<ReturnType<typeof resolveRuntimeModel>>;
+  const { now: timeSource } = options;
+  const clock = typeof timeSource === "function" ? timeSource : () => timeSource ?? Date.now();
+  const now = clock();
+  let observation;
   try {
-    resolved = await resolveRuntimeModel(db, env, input, false, now);
+    observation = await db.transaction(async (tx) => ({
+      model: await resolveRuntimeModel(tx, env, input, false, now),
+      outage: await getConfigRow(tx, MODEL_OUTAGE_STATE_KEY),
+    }));
   } catch (err) {
     return {
       ok: false,
@@ -74,7 +105,7 @@ export async function testModelConfig(
     };
   }
 
-  const { view, modelEnv, apiKey } = resolved;
+  const { view, modelEnv, apiKey } = observation.model;
   const finish = async (result: {
     ok: boolean;
     detail?: string;
@@ -91,19 +122,9 @@ export async function testModelConfig(
       ...(result.reason !== undefined ? { reason: result.reason } : {}),
       ...(result.retry_after !== undefined ? { retry_after: result.retry_after } : {}),
     };
-    if (options.recordVerification !== false && !(view.provider === "mock" && isMockAllowed(env))) {
-      await recordModelVerification(
-        db,
-        env,
-        input,
-        {
-          ok: response.ok,
-          ...(response.reason !== undefined ? { reason: response.reason } : {}),
-          ...(response.retry_after !== undefined ? { retry_after: response.retry_after } : {}),
-        },
-        now,
-        options.onVerified,
-      );
+    if (options.recordVerification !== false && view.provider !== "mock" && view.configured) {
+      const recorded = await recordModelVerification(db, env, observation, result, clock());
+      if (recorded) await options.onRecorded?.(result);
     }
     return response;
   };
@@ -130,18 +151,20 @@ export async function testModelConfig(
   let capturedStatus = 0;
   let capturedHeaders: Headers | undefined;
   let capturedBody = "";
+  let truncated = false;
   const baseFetch: typeof fetch =
     options.fetchImpl ?? ((requestInput, init) => globalThis.fetch(requestInput, init));
   const capturingFetch: typeof fetch = async (requestInput, init) => {
     const res = await baseFetch(requestInput, init);
     capturedStatus = res.status;
     capturedHeaders = res.headers;
-    try {
-      capturedBody = (await res.clone().text()).slice(0, 8_192);
-    } catch {
-      capturedBody = "";
-    }
-    return res;
+    if (!res.body) return res;
+    ({ text: capturedBody, truncated } = await readProbeBody(res.body));
+    return new Response(capturedBody, {
+      status: res.status,
+      statusText: res.statusText,
+      headers: res.headers,
+    });
   };
 
   try {
@@ -162,18 +185,15 @@ export async function testModelConfig(
         maxTokens: 1,
         signal: AbortSignal.timeout(15_000),
         fetch: capturingFetch,
-        onResponse: (response) => {
-          capturedStatus = response.status;
-        },
       },
     );
 
-    if (capturedStatus >= 300) {
+    if (capturedStatus >= 300 || reply.stopReason === "error") {
       const classified = classifyProviderFailure(
-        capturedStatus,
+        capturedStatus || 200,
         capturedBody,
         capturedHeaders,
-        now,
+        clock(),
       );
       return finish({
         ok: false,
@@ -185,31 +205,7 @@ export async function testModelConfig(
       });
     }
 
-    if (reply.stopReason === "error") {
-      if (capturedStatus > 0 || capturedBody) {
-        const classified = classifyProviderFailure(
-          capturedStatus || 200,
-          capturedBody,
-          capturedHeaders,
-          now,
-        );
-        return finish({
-          ok: false,
-          reason: classified.reason,
-          ...(classified.retryAfterSec !== undefined
-            ? { retry_after: classified.retryAfterSec }
-            : {}),
-          error: defaultMessageForReason(classified.reason),
-        });
-      }
-      return finish({
-        ok: false,
-        reason: "unavailable",
-        error: defaultMessageForReason("unavailable"),
-      });
-    }
-
-    if (reply.stopReason !== "stop" && reply.stopReason !== "length") {
+    if (truncated || (reply.stopReason !== "stop" && reply.stopReason !== "length")) {
       return finish({
         ok: false,
         reason: "unavailable",

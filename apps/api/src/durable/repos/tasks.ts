@@ -18,7 +18,7 @@ import type {
 } from "@shiguang/shared";
 import { dedupeArtifactRefs, newId, toIso } from "@shiguang/shared";
 import { nextRunAt } from "../../lib/cron";
-import type { SqliteExecutor, SqliteValue } from "../sqlite";
+import type { SqliteDatabase, SqliteExecutor, SqliteValue } from "../sqlite";
 import { listTriggersByTaskMap, listTriggersForTask, mapTaskTrigger } from "./triggers";
 
 export type ExecutionScope = "standard" | "memory_import";
@@ -208,14 +208,13 @@ export const parseExecutionContext = (raw: string | null | undefined): TaskRunEx
     }
   }
   if (Array.isArray(record.source_artifact_refs)) {
-    const refs = parseArtifactRefs(JSON.stringify(record.source_artifact_refs));
-    if (refs.length > 0) ctx.source_artifact_refs = refs;
+    ctx.source_artifact_refs = parseArtifactRefs(JSON.stringify(record.source_artifact_refs));
   }
   const heads = parseObservedHeads(record.observed_heads);
   if (heads) ctx.observed_heads = heads;
+  // An empty array is a frozen decision, not a missing execution context.
   if (Array.isArray(record.authorized_machine_ids)) {
-    const ids = parseStringList(JSON.stringify(record.authorized_machine_ids));
-    if (ids.length > 0) ctx.authorized_machine_ids = ids;
+    ctx.authorized_machine_ids = parseStringList(JSON.stringify(record.authorized_machine_ids));
   }
   return ctx;
 };
@@ -247,12 +246,12 @@ const normalizeExecutionContext = (
   } else if (typeof ctx.home_id === "string" && ctx.home_id.trim()) {
     normalized.home_id = ctx.home_id.trim();
   }
-  if (ctx.source_artifact_refs && ctx.source_artifact_refs.length > 0) {
+  if (ctx.source_artifact_refs !== undefined) {
     normalized.source_artifact_refs = dedupeArtifactRefs(ctx.source_artifact_refs);
   }
   const heads = parseObservedHeads(ctx.observed_heads);
   if (heads) normalized.observed_heads = heads;
-  if (ctx.authorized_machine_ids && ctx.authorized_machine_ids.length > 0) {
+  if (ctx.authorized_machine_ids !== undefined) {
     normalized.authorized_machine_ids = parseStringList(JSON.stringify(ctx.authorized_machine_ids));
   }
   return normalized;
@@ -870,6 +869,26 @@ export const enqueueTaskRunIdempotent = async (
   }
   return { inserted: changed > 0, run: (await getTaskRunRow(db, id))! };
 };
+
+export const skipClaimedTaskRun = async (
+  db: SqliteDatabase,
+  runId: string,
+  reason: string,
+  now: number,
+): Promise<boolean> =>
+  db.transaction(async (tx) => {
+    const changed = await tx.runCounted(
+      `UPDATE task_runs SET status = 'skipped', skip_reason = ?, completed_at = ?, updated_at = MAX(updated_at, ?)
+      WHERE id = ? AND status = 'running' AND conversation_id IS NULL`,
+      reason,
+      now,
+      now,
+      runId,
+    );
+    if (changed === 0) return false;
+    await projectTaskRun(tx, runId);
+    return true;
+  });
 
 export const markTaskRunSkipped = async (
   db: SqliteExecutor,

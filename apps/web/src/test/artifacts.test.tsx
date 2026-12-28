@@ -899,6 +899,92 @@ describe("Artifacts RFC-0008", () => {
     await vi.waitFor(() => expect(deleteIfMatch).toBe("sbind_2"));
   });
 
+  it.each([
+    { method: "POST", label: "确认公开 v2", recoveredAction: "撤销公开" },
+    { method: "PUT", label: "更新为 v2", recoveredAction: "撤销公开" },
+    { method: "DELETE", label: "撤销公开", recoveredAction: "确认公开 v2" },
+  ])(
+    "reconciles share state after a lost $method response before enabling writes",
+    async ({ method, label, recoveredAction }) => {
+      const originalShare = { version: 1, binding_id: "sbind_1", updated_at: now };
+      let serverState: ArtifactShareState = {
+        share_epoch: 1,
+        share: method === "POST" ? null : originalShare,
+      };
+      const calls: string[] = [];
+      let reads = 0;
+      let resolveRefresh!: (response: Response) => void;
+      const refresh = new Promise<Response>((resolve) => {
+        resolveRefresh = resolve;
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn<typeof fetch>(async (input, init) => {
+          if (String(input) !== "/api/artifacts/art_web/share") return jsonResponse({}, 404);
+          const actualMethod = init?.method ?? "GET";
+          calls.push(actualMethod);
+          if (actualMethod === "GET") {
+            reads += 1;
+            return reads === 2 ? refresh : jsonResponse(serverState);
+          }
+          serverState = {
+            share_epoch: 2,
+            share:
+              method === "DELETE" ? null : { ...originalShare, version: 2, binding_id: "sbind_2" },
+          };
+          throw new TypeError("分享响应丢失");
+        }),
+      );
+
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <ToastProvider>
+              <ArtifactShareDialog
+                artifactId="art_web"
+                title="交互网页"
+                version={2}
+                artifactType="web"
+                open
+                onOpenChange={() => undefined}
+              />
+            </ToastProvider>
+          </QueryClientProvider>,
+        );
+      });
+
+      const button = (text: string) =>
+        [...document.body.querySelectorAll("button")].find(
+          (element) => element.textContent?.trim() === text,
+        );
+      const expectWritesDisabled = () => {
+        for (const action of method === "POST" ? [label] : ["更新为 v2", "撤销公开"]) {
+          expect(button(action)?.disabled).toBe(true);
+        }
+      };
+
+      await vi.waitFor(() => expect(button(label)?.disabled).toBe(false));
+      await act(async () => button(label)!.click());
+      await vi.waitFor(() => expect(document.body.textContent).toContain("分享响应丢失"));
+      expect(calls).toEqual(["GET", method, "GET"]);
+      expectWritesDisabled();
+
+      await act(async () =>
+        resolveRefresh(jsonResponse({ error: { message: "读取分享状态失败" } }, 503)),
+      );
+      await vi.waitFor(() => expect(button("重试")).toBeTruthy());
+      expectWritesDisabled();
+      await act(async () => button(label)!.click());
+      expect(calls).toEqual(["GET", method, "GET"]);
+
+      await act(async () => button("重试")!.click());
+      await vi.waitFor(() => expect(button(recoveredAction)?.disabled).toBe(false));
+      expect(button(label)).toBeUndefined();
+      expect(document.body.querySelector('input[aria-label="一次性公开链接"]')).toBeNull();
+      expect(calls).toEqual(["GET", method, "GET", "GET"]);
+    },
+  );
+
   it("sends artifact_refs in ChatPage and preserves draft + handoff on 503 MODEL_UNAVAILABLE", async () => {
     const sentBodies: unknown[] = [];
     writePendingHandoff([

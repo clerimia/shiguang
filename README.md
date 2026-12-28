@@ -69,7 +69,7 @@ cp apps/api/.dev.vars.example apps/api/.dev.vars   # PowerShell 用 Copy-Item
 pnpm dev
 ```
 
-打开 <http://localhost:5173>，输入 `APP_PASSCODE` 登录。登录后可在「设置 → 模型」配置真实模型。**当前实现无密钥时会自动回退 Mock，不符合生产要求。** 全屏初见、生产禁用 Mock、交付的隔离网页预览与公开分享均为上线目标，不能据此认定已可用。
+打开 <http://localhost:5173>，输入 `APP_PASSCODE` 登录。复制的示例配置显式启用本地 Mock；需要真实模型时，将 `ALLOW_MOCK_LLM` 改为 `false` 或移除，再在初见或「设置 → 模型」连接并验证真实服务。生产环境不要设置 `ALLOW_MOCK_LLM=true`。没有可用模型仍可记录、编辑记忆和查看历史，不会自动得到模拟回复。
 
 > 本地数据在 `.wrangler/`（已 gitignore）。发布前仅支持用当前结构初始化空库，不自动升级已有开发库。若已有本地数据，请先备份并换用新的开发数据目录；浏览器离线队列也不会自动导入。
 

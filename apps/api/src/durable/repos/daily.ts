@@ -92,6 +92,32 @@ export const getBriefing = async (
   return row ? mapBriefing(row) : null;
 };
 
+const briefingContent = (briefing: UpsertBriefingInput): string =>
+  JSON.stringify([
+    briefing.title,
+    briefing.summary,
+    briefing.sections,
+    briefing.highlights,
+    briefing.pending_reminders,
+  ]);
+
+export const isNewBriefingContent = (
+  previous: DailyBriefing | null,
+  next: UpsertBriefingInput,
+): boolean => !previous || briefingContent(previous) !== briefingContent(next);
+
+export const claimBriefingNotification = async (
+  db: SqliteExecutor,
+  date: string,
+  period: BriefingPeriod,
+  now: number,
+): Promise<boolean> =>
+  (await db.runCounted(
+    `INSERT OR IGNORE INTO briefing_notification_claims (dedupe_key, notified_at) VALUES (?, ?)`,
+    `briefing:${date}:${period}`,
+    now,
+  )) === 1;
+
 export const upsertBriefing = async (
   db: SqliteExecutor,
   input: UpsertBriefingInput,

@@ -192,10 +192,10 @@ import { callMcpTool, listMcpTools, testMcpServer } from "../services/mcp";
 import { IMPORT_KEY_PATTERN, isValidMomentMediaKey, r2MediaStore } from "../services/media";
 import { sendWebPush, vapidConfig } from "../services/push";
 import {
-  clearModelOutageOnVerifiedSave,
   disableMomentCaptureToken,
   getMomentCaptureSettings,
   readDailyTokenBudget,
+  readModelTestRetryAt,
   resolveFeishuConfig,
   resolveRuntimeModel,
   resolveSearchConfig,
@@ -256,7 +256,10 @@ import {
   updateChannelEventStatus,
 } from "./repos/channels";
 import {
+  claimBriefingNotification,
+  getBriefing,
   getDiary,
+  isNewBriefingContent,
   listBriefings as listBriefingRows,
   listDiaries as listDiaryRows,
   updateDiary,
@@ -297,6 +300,12 @@ import {
   writeMemoryFile,
   type MemoryRow,
 } from "./repos/memory";
+import {
+  bindMemoryImport,
+  getMemoryImportSource,
+  memoryImportRequestId,
+  recoverUnsubmittedMemoryImports,
+} from "./repos/memory-imports";
 import { parseProfileMd, readProfileSummary } from "./repos/profile-md";
 import {
   appendOutboxMessageIdempotent,
@@ -357,7 +366,6 @@ import {
   listUnacknowledgedCompletedTasks,
   mapTaskRun,
   markTaskRunCallbackDelivered,
-  markTaskRunSkipped,
   markTaskSeen,
   parseArtifactRefs,
   parseExecutionContext,
@@ -367,6 +375,7 @@ import {
   reopenTaskRun,
   reopenWaitingRun,
   setTaskRunConversationId,
+  skipClaimedTaskRun,
   startTurn,
   statusSummary,
   updateTaskRow,
@@ -705,8 +714,28 @@ export class UserHub extends DurableObject<Env> {
       });
 
       await this.ensureChannelRoot("web");
+      const hasQueuedImports = await recoverUnsubmittedMemoryImports(
+        this.db,
+        async (id, requestId) =>
+          Boolean(
+            await piStorage.submissionByRequest(
+              id as ConversationId,
+              requestId,
+              BACKGROUND_CONTEXT,
+            ),
+          ),
+        this.now(),
+      );
       await this.syncAlarm();
       this.harness.resume();
+      if (hasQueuedImports) {
+        this.ctx.waitUntil(
+          this.ready.then(async () => {
+            await this.scheduler.drainQueue();
+            await this.syncAlarm();
+          }),
+        );
+      }
     });
   }
 
@@ -737,8 +766,7 @@ export class UserHub extends DurableObject<Env> {
       return { status: "manual_fix", reason };
     }
     const retryAfterMs =
-      guardStatus.retryAfterMs ??
-      (resolved.view.retry_after !== undefined ? resolved.view.retry_after * 1000 : undefined);
+      resolved.view.retry_after !== undefined ? resolved.view.retry_after * 1000 : undefined;
     return {
       status: "transient_block",
       reason,
@@ -759,11 +787,7 @@ export class UserHub extends DurableObject<Env> {
     if (resolved.view.availability === "ready") {
       return resolved;
     }
-    const retryAfter =
-      resolved.view.retry_after ??
-      (guardStatus.retryAfterMs !== undefined
-        ? Math.ceil(guardStatus.retryAfterMs / 1000)
-        : undefined);
+    const retryAfter = resolved.view.retry_after;
     if (resolved.view.availability === "unverified") {
       const reason = resolved.view.reason ?? "not_configured";
       throw new ModelUnavailableApiError(
@@ -835,9 +859,11 @@ export class UserHub extends DurableObject<Env> {
         const wake = wakeSnapshot ?? this.harness?.wake() ?? { active: false };
         const isActive = overrideActive ?? wake.active;
         const piHeartbeat = isActive ? now + 60_000 : undefined;
+        const modelTestRetryAt = await readModelTestRetryAt(this.db);
         const candidates = [
           piHeartbeat,
           wake.at,
+          modelTestRetryAt !== undefined && modelTestRetryAt > now ? modelTestRetryAt : undefined,
           await this.guard.nextProbe(),
           await nextTriggerFireAt(this.db),
           await nextPendingApprovalExpiryAt(this.db),
@@ -1020,7 +1046,11 @@ export class UserHub extends DurableObject<Env> {
     profileMd: string;
     soulVersion: number;
     soulMd: string;
+    modelFingerprint: string;
   }): Promise<void> {
+    const resolved = await resolveRuntimeModel(this.db, this.env, {}, false, this.now());
+    if (resolved.fingerprint !== snapshot.modelFingerprint) return;
+    const welcomeModels = createRuntimeModels(async () => resolved.modelEnv);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15_000);
     let reply;
@@ -1038,20 +1068,27 @@ export class UserHub extends DurableObject<Env> {
         truncate(snapshot.profileMd, 1500).replaceAll("</profile_data>", "<\\/profile_data>"),
         "</profile_data>",
       ].join("\n");
-      reply = await Promise.race([
-        completeMessage(this.models, runtimeRef("fast"), system, "请向我打第一声招呼。", 256),
-        new Promise<null>((_, reject) => {
-          controller.signal.addEventListener("abort", () => reject(new Error("timeout")), {
-            once: true,
-          });
-        }),
-      ]);
+      reply = await completeMessage(
+        welcomeModels,
+        runtimeRef("fast"),
+        system,
+        "请向我打第一声招呼。",
+        256,
+        controller.signal,
+      );
     } catch {
       return;
     } finally {
       clearTimeout(timer);
     }
-    if (!reply || reply.stopReason === "error" || reply.stopReason === "aborted") {
+    const latestModel = await resolveRuntimeModel(this.db, this.env, {}, false, this.now());
+    if (latestModel.fingerprint !== snapshot.modelFingerprint) return;
+    if (
+      !reply ||
+      controller.signal.aborted ||
+      reply.stopReason === "error" ||
+      reply.stopReason === "aborted"
+    ) {
       if (reply) {
         await this.guard
           .observe(reply, "onboarding_welcome", readAssistantErrorMeta(reply))
@@ -1069,7 +1106,7 @@ export class UserHub extends DurableObject<Env> {
       .trim();
     if (!text) return;
 
-    // Re-check invariants: zero user messages on chat:web and unchanged bot/profile/soul versions.
+    // Re-check chat activity and all the inputs used for the one-time welcome.
     const webRoot = await getChannelRoot(this.db, "web");
     if (webRoot) {
       const existingUserMsgs = await this.readUserMessages(
@@ -1080,12 +1117,14 @@ export class UserHub extends DurableObject<Env> {
       );
       if (existingUserMsgs.length > 0) return;
     }
-    const [currentBot, currentProfile, currentSoul] = await Promise.all([
+    const [currentBot, currentProfile, currentSoul, currentModel] = await Promise.all([
       getBotProfile(this.db),
       getMemoryFile(this.db, PROFILE_PATH),
       getMemoryFile(this.db, SOUL_PATH),
+      resolveRuntimeModel(this.db, this.env, {}, false, this.now()),
     ]);
     if (
+      currentModel.fingerprint !== snapshot.modelFingerprint ||
       currentBot.updated_at !== snapshot.botUpdatedAt ||
       (currentProfile?.version ?? 0) !== snapshot.profileVersion ||
       (currentSoul?.version ?? 0) !== snapshot.soulVersion
@@ -1158,7 +1197,9 @@ export class UserHub extends DurableObject<Env> {
     if ((await getOnboardingState(this.db)).status !== "pending") return this.bootstrap();
     await validateAndResolveAvatarRef(this.db, req.avatar);
     const gate = await this.getModelGate();
-    const welcomeDecision = gate.status === "ready" ? "claimed" : "suppressed";
+    const model =
+      gate.status === "ready" ? await resolveRuntimeModel(this.db, this.env, {}, false, now) : null;
+    const welcomeDecision = model?.view.availability === "ready" ? "claimed" : "suppressed";
 
     const txResult = await this.db.transaction(async (tx) => {
       const state = await getOnboardingState(tx);
@@ -1213,6 +1254,7 @@ export class UserHub extends DurableObject<Env> {
           profileMd: profileFile?.content_md ?? "",
           soulVersion: soulFile?.version ?? 0,
           soulMd: soulFile?.content_md ?? "",
+          modelFingerprint: model?.fingerprint ?? "",
         },
       };
     });
@@ -2191,16 +2233,9 @@ export class UserHub extends DurableObject<Env> {
     const now = this.now();
     const gate = await this.getModelGate();
     if (gate.status !== "ready") {
-      await markTaskRunSkipped(this.db, run.id, gate.reason, now);
-      await this.db.run(
-        `UPDATE task_runs SET status = 'skipped', skip_reason = ?, completed_at = ?, updated_at = ?
-          WHERE id = ? AND status = 'running' AND conversation_id IS NULL`,
-        gate.reason,
-        now,
-        now,
-        run.id,
-      );
-      await this.syncTaskParts(task.id);
+      if (await skipClaimedTaskRun(this.db, run.id, gate.reason, now)) {
+        await this.syncTaskParts(task.id);
+      }
       return;
     }
 
@@ -2222,7 +2257,7 @@ export class UserHub extends DurableObject<Env> {
     await this.startWorkerConversation(run, task, {
       isScheduled,
       prompt: scheduledInput(task.prompt || task.title, run.planned_at, now),
-      requestId: run.dedupe_key ?? `task-run:${run.id}`,
+      requestId: memoryImportRequestId(run),
     });
   }
 
@@ -2269,12 +2304,12 @@ export class UserHub extends DurableObject<Env> {
         );
         return;
       }
-      const note = await getMemoryFile(this.db, normalizedPath);
-      if (!note) {
+      const originalKey = await getMemoryImportSource(this.db, normalizedPath);
+      if (originalKey !== rawR2Key || (rawImgKey !== null && rawImgKey !== originalKey)) {
         await this.failRunWithoutStart(
           persistedRun,
           taskRow,
-          "导入整理笔记不存在，已拒绝启动",
+          "导入整理笔记与原件引用不匹配，已拒绝启动",
           now,
         );
         return;
@@ -2289,35 +2324,20 @@ export class UserHub extends DurableObject<Env> {
         );
         return;
       }
-      if (rawImgKey !== null) {
-        if (!IMPORT_KEY_PATTERN.test(rawImgKey)) {
-          await this.failRunWithoutStart(
-            persistedRun,
-            taskRow,
-            "导入整理图片引用不合法，已拒绝启动",
-            now,
-          );
-          return;
-        }
-        const imgHead =
-          rawImgKey === rawR2Key ? head : await this.env.MEDIA.head(rawImgKey).catch(() => null);
-        if (!imgHead) {
-          await this.failRunWithoutStart(
-            persistedRun,
-            taskRow,
-            "导入整理图片对象不存在，已拒绝启动",
-            now,
-          );
-          return;
-        }
+      if (rawImgKey !== null && !head.httpMetadata?.contentType?.startsWith("image/")) {
+        await this.failRunWithoutStart(
+          persistedRun,
+          taskRow,
+          "导入整理图片对象类型不匹配，已拒绝启动",
+          now,
+        );
+        return;
       }
       importPath = normalizedPath;
       importImageKey = rawImgKey;
     }
 
-    const frozenArtifactRefs = dedupeArtifactRefs(
-      execCtx.source_artifact_refs ?? parseArtifactRefs(taskRow.source_artifact_refs_json),
-    );
+    const frozenArtifactRefs = dedupeArtifactRefs(execCtx.source_artifact_refs ?? []);
     const frozenObservedHeads: Record<string, number> = { ...(execCtx.observed_heads ?? {}) };
     const artifactItems: Array<{ artifact: ArtifactSummary; revision: ArtifactRevision }> = [];
     for (const ref of frozenArtifactRefs) {
@@ -2331,11 +2351,16 @@ export class UserHub extends DurableObject<Env> {
         );
         return;
       }
-      artifactItems.push(found);
-      // Preserve frozen observed head; never overwrite with a newer head!
-      if (!(ref.artifact_id in frozenObservedHeads)) {
-        frozenObservedHeads[ref.artifact_id] = found.artifact.current_version;
+      if (!Object.hasOwn(frozenObservedHeads, ref.artifact_id)) {
+        await this.failRunWithoutStart(
+          persistedRun,
+          taskRow,
+          `缺少引用交付的冻结版本（${ref.artifact_id}），任务未启动`,
+          now,
+        );
+        return;
       }
+      artifactItems.push(found);
     }
 
     const {
@@ -2350,14 +2375,7 @@ export class UserHub extends DurableObject<Env> {
           ? (execCtx.home_id ?? null)
           : liveHomeId;
     const frozenAuthorizedMachineIds =
-      scope === "memory_import"
-        ? []
-        : parseStringList(
-            JSON.stringify(
-              execCtx.authorized_machine_ids ??
-                parseStringList(taskRow.authorized_machine_ids_json),
-            ),
-          );
+      scope === "memory_import" ? [] : (execCtx.authorized_machine_ids ?? []);
 
     if (scope === "memory_import") {
       agentChange.tools = agentChange.tools.filter((tool) =>
@@ -2466,8 +2484,8 @@ export class UserHub extends DurableObject<Env> {
     }
     return {
       home_id: homeIdAtEnqueue,
-      ...(authorizedMachineIds.length > 0 ? { authorized_machine_ids: authorizedMachineIds } : {}),
-      ...(sourceRefs.length > 0 ? { source_artifact_refs: sourceRefs } : {}),
+      authorized_machine_ids: authorizedMachineIds,
+      source_artifact_refs: sourceRefs,
       ...(Object.keys(observedHeads).length > 0 ? { observed_heads: observedHeads } : {}),
       ...(overrides?.extraContext ?? {}),
     };
@@ -2922,11 +2940,6 @@ export class UserHub extends DurableObject<Env> {
     }
 
     const now = this.now();
-    // Cross-channel steering redirect: update callback target to the caller's channel.
-    if (input.callerChannel !== row.target_channel) {
-      await updateTaskTargetChannel(this.db, id, input.callerChannel, now);
-    }
-
     const runRows = await listTaskRunRows(this.db, id);
     const runRow =
       (row.latest_run_id ? runRows.find((r) => r.id === row.latest_run_id) : undefined) ??
@@ -2944,7 +2957,93 @@ export class UserHub extends DurableObject<Env> {
       };
     }
 
-    // Update target_channel on active run so waiting cards & callbacks follow the redirect.
+    const resolvedArtifacts = await this.resolveStrictArtifactRefs(input.priorArtifactRefs);
+
+    // Case 1: Queued run — merge instructions and frozen inputs atomically before claim.
+    if (runRow.status === "queued") {
+      return this.db.transaction(async (tx) => {
+        const task = await getTaskRow(tx, id);
+        const run = await getTaskRunRow(tx, runRow.id);
+        if (
+          !task ||
+          task.status === "cancelled" ||
+          task.latest_run_id !== row.latest_run_id ||
+          run?.status !== "queued"
+        ) {
+          return {
+            ok: false,
+            status: task?.status ?? null,
+            runId: task?.latest_run_id ?? null,
+            submissionId: null,
+            mode: "blocked",
+            note: "任务排队状态已变化，请重试",
+          };
+        }
+        const execCtx = parseExecutionContext(run.execution_context_json);
+        const explicitIds =
+          input.authorizedMachineIds === undefined
+            ? undefined
+            : parseStringList(JSON.stringify(input.authorizedMachineIds));
+        const nextObservedHeads = { ...(execCtx.observed_heads ?? {}) };
+        for (const [aid, head] of Object.entries(resolvedArtifacts.observedHeads)) {
+          if (!(aid in nextObservedHeads)) nextObservedHeads[aid] = head;
+        }
+        const nextExecCtx: TaskRunExecutionContext = {
+          ...execCtx,
+          source_artifact_refs: dedupeArtifactRefs([
+            ...(execCtx.source_artifact_refs ?? []),
+            ...resolvedArtifacts.refs,
+          ]),
+          ...(Object.keys(nextObservedHeads).length > 0
+            ? { observed_heads: nextObservedHeads }
+            : {}),
+          authorized_machine_ids: explicitIds ?? execCtx.authorized_machine_ids ?? [],
+        };
+        const prompt = [task.prompt, `[补充指令] ${input.message}`].filter(Boolean).join("\n\n");
+        const taskRefs =
+          resolvedArtifacts.refs.length > 0
+            ? JSON.stringify(
+                dedupeArtifactRefs([
+                  ...parseArtifactRefs(task.source_artifact_refs_json),
+                  ...resolvedArtifacts.refs,
+                ]),
+              )
+            : null;
+        await tx.run(
+          `UPDATE tasks SET prompt = ?, target_channel = ?,
+           source_artifact_refs_json = COALESCE(?, source_artifact_refs_json),
+           authorized_machine_ids_json = COALESCE(?, authorized_machine_ids_json),
+           updated_at = MAX(updated_at, ?) WHERE id = ?`,
+          prompt,
+          input.callerChannel,
+          taskRefs,
+          explicitIds === undefined ? null : JSON.stringify(explicitIds),
+          now,
+          id,
+        );
+        await tx.run(
+          `UPDATE task_runs SET execution_context_json = ?, target_channel = ?,
+           updated_at = MAX(updated_at, ?) WHERE id = ?`,
+          JSON.stringify(nextExecCtx),
+          input.callerChannel,
+          now,
+          run.id,
+        );
+        return {
+          ok: true,
+          status: "queued",
+          runId: run.id,
+          submissionId: null,
+          mode: "updated_queued",
+          note: "已更新排队中的任务指令（尚未执行）",
+        };
+      });
+    }
+
+    // Cross-channel steering redirects waiting cards and callbacks to the caller.
+    if (input.callerChannel !== row.target_channel) {
+      await updateTaskTargetChannel(this.db, id, input.callerChannel, now);
+    }
     if (input.callerChannel !== runRow.target_channel) {
       await this.db.run(
         `UPDATE task_runs SET target_channel = ?, updated_at = MAX(updated_at, ?) WHERE id = ?`,
@@ -2952,58 +3051,6 @@ export class UserHub extends DurableObject<Env> {
         now,
         runRow.id,
       );
-    }
-
-    const resolvedArtifacts = await this.resolveStrictArtifactRefs(input.priorArtifactRefs);
-
-    // Case 1: Queued run — merge instruction, refs and explicit machine scope before it starts.
-    if (runRow.status === "queued") {
-      const mergedPrompt = [row.prompt, `[补充指令] ${input.message}`].filter(Boolean).join("\n\n");
-      const mergedRefs = dedupeArtifactRefs([
-        ...parseArtifactRefs(row.source_artifact_refs_json),
-        ...resolvedArtifacts.refs,
-      ]);
-      const nextAuthorized =
-        input.authorizedMachineIds !== undefined
-          ? parseStringList(JSON.stringify(input.authorizedMachineIds))
-          : parseStringList(row.authorized_machine_ids_json);
-      const execCtx = parseExecutionContext(runRow.execution_context_json);
-      const nextObservedHeads: Record<string, number> = { ...(execCtx.observed_heads ?? {}) };
-      for (const [aid, head] of Object.entries(resolvedArtifacts.observedHeads)) {
-        if (!(aid in nextObservedHeads)) nextObservedHeads[aid] = head;
-      }
-      const nextExecCtx: TaskRunExecutionContext = {
-        ...execCtx,
-        ...(mergedRefs.length > 0 ? { source_artifact_refs: mergedRefs } : {}),
-        ...(Object.keys(nextObservedHeads).length > 0 ? { observed_heads: nextObservedHeads } : {}),
-        ...(nextAuthorized.length > 0 ? { authorized_machine_ids: nextAuthorized } : {}),
-      };
-      await updateTaskRow(
-        this.db,
-        id,
-        {
-          prompt: mergedPrompt,
-          source_artifact_refs: mergedRefs,
-          ...(input.authorizedMachineIds !== undefined
-            ? { authorized_machine_ids: nextAuthorized }
-            : {}),
-        },
-        now,
-      );
-      await this.db.run(
-        `UPDATE task_runs SET execution_context_json = ?, updated_at = MAX(updated_at, ?) WHERE id = ?`,
-        JSON.stringify(nextExecCtx),
-        now,
-        runRow.id,
-      );
-      return {
-        ok: true,
-        status: "queued",
-        runId: runRow.id,
-        submissionId: null,
-        mode: "updated_queued",
-        note: "已更新排队中的任务指令（尚未执行）",
-      };
     }
 
     if (runRow.conversation_id === null) {
@@ -3253,6 +3300,7 @@ export class UserHub extends DurableObject<Env> {
         null,
         this.now(),
       );
+      await bindMemoryImport(tx, path, input.key);
       return (await getMemoryFile(tx, path))!;
     });
   }
@@ -3270,11 +3318,9 @@ export class UserHub extends DurableObject<Env> {
     if (!IMPORT_KEY_PATTERN.test(input.r2Key)) {
       throw badRequest("导入原件引用不合法");
     }
-    if (input.imageKey && !IMPORT_KEY_PATTERN.test(input.imageKey)) {
-      throw badRequest("导入图片引用不合法");
+    if (input.imageKey !== null && input.imageKey !== input.r2Key) {
+      throw badRequest("导入图片必须引用同一原件");
     }
-    const existingNote = await getMemoryFile(this.db, notePath);
-    if (!existingNote) throw notFound("导入笔记不存在");
     const folder = notePath.split("/")[0] ?? "";
     const prompt = [
       `用 memory_read 读取导入笔记 ${notePath}。${input.imageKey ? "识别随附图片中的事实。" : ""}`,
@@ -3289,6 +3335,9 @@ export class UserHub extends DurableObject<Env> {
     const now = this.now();
     const turnId = newId("turn");
     const { taskRow, runRow } = await this.db.transaction(async (tx) => {
+      if ((await getMemoryImportSource(tx, notePath)) !== input.r2Key) {
+        throw badRequest("导入整理笔记与原件引用不匹配");
+      }
       const createdTask = await createTaskRow(
         tx,
         {
@@ -3542,7 +3591,8 @@ export class UserHub extends DurableObject<Env> {
     targetDate: string,
     period: BriefingPeriod,
     now: number,
-  ): Promise<{ briefing: DailyBriefing; bot: Bot }> {
+    scheduled = false,
+  ): Promise<{ briefing: DailyBriefing; notify: boolean }> {
     const resolved = await this.assertModelReady();
     const [bot, preference, recentMomentsRes, tasks, routines, memoryIndexRow, profileSummary] =
       await Promise.all([
@@ -3590,8 +3640,16 @@ export class UserHub extends DurableObject<Env> {
       }
       throw err;
     }
-    const briefing = await upsertBriefing(this.db, generated, now);
-    return { briefing, bot };
+    return this.db.transaction(async (tx) => {
+      const previous = scheduled ? await getBriefing(tx, targetDate, period) : null;
+      const briefing = await upsertBriefing(tx, generated, now);
+      const notify =
+        scheduled &&
+        hasBriefingContent(briefing) &&
+        isNewBriefingContent(previous, generated) &&
+        (await claimBriefingNotification(tx, briefing.date, briefing.period, now));
+      return { briefing, notify };
+    });
   }
 
   async generateBriefing(
@@ -3619,26 +3677,7 @@ export class UserHub extends DurableObject<Env> {
   }
 
   private async skipRunningSystemRun(run: TaskRunRow, reason: string, now: number): Promise<void> {
-    const changed = await this.db.runCounted(
-      `UPDATE task_runs SET status = 'skipped', skip_reason = ?, completed_at = ?, updated_at = ?
-        WHERE id = ? AND status = 'running'`,
-      reason,
-      now,
-      now,
-      run.id,
-    );
-    if (changed > 0) {
-      await this.db.run(
-        `UPDATE tasks
-            SET status = 'skipped',
-                completed_at = ?,
-                updated_at = MAX(updated_at, ?)
-          WHERE id = ? AND latest_run_id = ?`,
-        now,
-        now,
-        run.task_id,
-        run.id,
-      );
+    if (await skipClaimedTaskRun(this.db, run.id, reason, now)) {
       await this.syncTaskParts(run.task_id);
     }
   }
@@ -3652,7 +3691,7 @@ export class UserHub extends DurableObject<Env> {
     const targetDate = localDateKey(this.timezone, now);
     let result;
     try {
-      result = await this.generateBriefingFor(targetDate, period, now);
+      result = await this.generateBriefingFor(targetDate, period, now, true);
     } catch (err) {
       const reason =
         err instanceof ModelUnavailableApiError ? err.reason : ("unavailable" as const);
@@ -3669,7 +3708,7 @@ export class UserHub extends DurableObject<Env> {
       }
       return;
     }
-    const { briefing } = result;
+    const { briefing, notify } = result;
     await recordRunConclusion(
       this.db,
       run.id,
@@ -3679,16 +3718,6 @@ export class UserHub extends DurableObject<Env> {
     await updateTaskRunStatus(this.db, run.id, "done", now);
 
     // Independent briefing notification: never insert briefing messages into chat outbox.
-    let notify = false;
-    if (hasBriefingContent(briefing)) {
-      const dedupeKey = `briefing:${briefing.date}:${briefing.period}`;
-      const claimed = await this.db.runCounted(
-        `INSERT OR IGNORE INTO briefing_notification_claims (dedupe_key, notified_at) VALUES (?, ?)`,
-        dedupeKey,
-        now,
-      );
-      notify = claimed === 1;
-    }
     await this.broadcast({
       type: "briefing.updated",
       date: briefing.date,
@@ -3852,23 +3881,22 @@ export class UserHub extends DurableObject<Env> {
 
   async saveModelConfig(input: ModelConfigUpdate): Promise<ModelConfig> {
     await this.ready;
-    const { view } = await resolveRuntimeModel(this.db, this.env, input, true, this.now());
+    await resolveRuntimeModel(this.db, this.env, input, true, this.now());
     await this.syncDailyBudget();
-    await clearModelOutageOnVerifiedSave(view, async () => {
-      await this.guard.clearOutage();
-    });
     await this.syncAlarm();
-    return view;
+    return this.getModelConfig();
   }
 
   async testModel(input: ModelConfigUpdate = {}): Promise<ModelTestResponse> {
     await this.ready;
     return testModelConfig(this.db, this.env, input, {
       recordVerification: true,
-      now: this.now(),
-      onVerified: async () => {
-        await this.guard.clearOutage();
+      now: this.now,
+      onRecorded: async ({ ok }) => {
         await this.syncAlarm();
+        if (ok) {
+          this.ctx.waitUntil(this.scheduler.drainQueue().then(() => this.syncAlarm()));
+        }
       },
     });
   }

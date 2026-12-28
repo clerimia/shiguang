@@ -55,12 +55,14 @@ export const ArtifactShareDialog = ({
   });
 
   const handleMutationError = (error: unknown) => {
-    if (error instanceof ApiRequestError && error.status === 409) {
-      setActionError("分享状态已变化，请确认最新状态后再操作");
-      void shareQuery.refetch();
-      return;
-    }
-    setActionError(error instanceof Error ? error.message : "操作失败");
+    setActionError(
+      error instanceof ApiRequestError && error.status === 409
+        ? "分享状态已变化，请确认最新状态后再操作"
+        : error instanceof Error
+          ? error.message
+          : "操作失败",
+    );
+    void shareQuery.refetch();
   };
 
   const createMutation = useMutation({
@@ -131,6 +133,7 @@ export const ArtifactShareDialog = ({
   const state = shareQuery.data;
   const activeShare = state?.share ?? null;
   const busy = createMutation.isPending || updateMutation.isPending || revokeMutation.isPending;
+  const actionsDisabled = busy || !shareQuery.isSuccess || shareQuery.fetchStatus !== "idle";
   const fullOneTimeUrl =
     oneTimeLink && activeShare && oneTimeLink.bindingId === activeShare.binding_id
       ? `${window.location.origin}${oneTimeLink.sharePath}`
@@ -163,7 +166,7 @@ export const ArtifactShareDialog = ({
           {state && !activeShare && (
             <Button
               variant="brand"
-              disabled={busy || shareQuery.isFetching}
+              disabled={actionsDisabled}
               onClick={() => createMutation.mutate(state.share_epoch)}
             >
               {createMutation.isPending ? <Spinner /> : null} 确认公开 v{version}
@@ -172,7 +175,7 @@ export const ArtifactShareDialog = ({
           {state && activeShare && activeShare.version !== version && (
             <Button
               variant="brand"
-              disabled={busy || shareQuery.isFetching}
+              disabled={actionsDisabled}
               onClick={() => updateMutation.mutate(activeShare.binding_id)}
             >
               {updateMutation.isPending ? <Spinner /> : null} 更新为 v{version}
@@ -193,7 +196,12 @@ export const ArtifactShareDialog = ({
             <p className="text-destructive">
               {shareQuery.error instanceof Error ? shareQuery.error.message : "读取分享状态失败"}
             </p>
-            <Button variant="secondary" size="sm" onClick={() => void shareQuery.refetch()}>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={shareQuery.fetchStatus !== "idle"}
+              onClick={() => void shareQuery.refetch()}
+            >
               <RefreshCw size={13} /> 重试
             </Button>
           </div>
@@ -236,7 +244,7 @@ export const ArtifactShareDialog = ({
               <Button
                 variant="outline"
                 size="xs"
-                disabled={busy}
+                disabled={actionsDisabled}
                 className="text-destructive hover:bg-danger-soft hover:text-destructive"
                 onClick={() => revokeMutation.mutate(activeShare.binding_id)}
               >

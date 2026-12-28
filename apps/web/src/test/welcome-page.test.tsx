@@ -87,10 +87,13 @@ const setInputValue = async (input: HTMLInputElement | HTMLTextAreaElement, valu
   });
 };
 
-const clickButton = async (label: string, scope: ParentNode = document.body) => {
-  const btn = [...scope.querySelectorAll<HTMLElement>("button,a")].find(
+const findButton = (label: string, scope: ParentNode) =>
+  [...scope.querySelectorAll<HTMLButtonElement>("button,a")].find(
     (el) => el.getAttribute("aria-label") === label || el.textContent?.trim() === label,
   );
+
+const clickButton = async (label: string, scope: ParentNode = document.body) => {
+  const btn = findButton(label, scope);
   expect(btn, `button "${label}"`).toBeTruthy();
   await act(async () => {
     btn!.click();
@@ -384,7 +387,8 @@ describe("WelcomePage 8-screen flow", () => {
     await clickButton("以后再说", container);
     await vi.waitFor(() => expect(container.textContent).toContain("喜欢安静写作。"));
 
-    // Screen 8 -> complete
+    // Screen 8 -> complete after the profile refresh.
+    await vi.waitFor(() => expect(findButton("继续", container)?.disabled).toBe(false));
     await clickButton("继续", container);
     await vi.waitFor(() => expect(container.textContent).toContain("我们从今天开始吧。"));
     await clickButton("开始", container);
@@ -476,6 +480,120 @@ describe("WelcomePage 8-screen flow", () => {
     });
   });
 
+  const openProfilePreview = async () => {
+    await renderWelcome();
+    await vi.waitFor(() => expect(container.textContent).toContain("我怎么称呼你？"));
+    await clickButton("继续", container);
+    await clickButton("继续", container);
+    await clickButton("继续", container);
+    await clickButton("摄影", container);
+    await clickButton("继续", container);
+    await clickButton("以后再说", container);
+  };
+
+  const mockProfileOnboarding = (readProfile: () => Promise<Response>) => {
+    const completeOnboarding = vi.fn<(body: unknown) => Response>(() =>
+      jsonResponse(makeBootstrap("completed")),
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url = String(input);
+        if (url === "/api/bootstrap") return jsonResponse(makeBootstrap("pending"));
+        if (url === "/api/settings/model")
+          return jsonResponse(makeModel({ availability: "ready" }));
+        if (url === "/api/settings/capabilities/machines") return jsonResponse({ items: [] });
+        if (url.startsWith("/api/memories/file")) return readProfile();
+        if (url === "/api/onboarding/complete" && init?.method === "POST")
+          return completeOnboarding(JSON.parse(String(init.body)));
+        return jsonResponse({}, 404);
+      }),
+    );
+    return completeOnboarding;
+  };
+
+  it("blocks onboarding while PROFILE is loading or failed and keeps the draft on retry", async () => {
+    let resolveProfile!: (response: Response) => void;
+    const firstRead = new Promise<Response>((resolve) => {
+      resolveProfile = resolve;
+    });
+    const readProfile = vi
+      .fn()
+      .mockReturnValueOnce(firstRead)
+      .mockImplementation(async () => jsonResponse(makeProfile()));
+    const completeOnboarding = mockProfileOnboarding(readProfile);
+
+    await openProfilePreview();
+    expect(readProfile).toHaveBeenCalledTimes(1);
+    expect(findButton("继续", container)?.disabled).toBe(true);
+    await clickButton("继续", container);
+    expect(container.textContent).not.toContain("我们从今天开始吧。");
+
+    await act(async () => resolveProfile(jsonResponse({}, 503)));
+    await vi.waitFor(() => expect(container.textContent).toContain("无法读取 PROFILE.md"));
+    expect(findButton("继续", container)?.disabled).toBe(true);
+    expect(container.textContent).toContain("摄影");
+    expect(completeOnboarding).not.toHaveBeenCalled();
+
+    await clickButton("重试", container);
+    await vi.waitFor(() => expect(findButton("继续", container)?.disabled).toBe(false));
+    await clickButton("继续", container);
+    await clickButton("开始", container);
+    await vi.waitFor(() => expect(completeOnboarding).toHaveBeenCalledTimes(1));
+    expect(completeOnboarding).toHaveBeenCalledWith(
+      expect.objectContaining({
+        profile: {
+          mode: "initialize",
+          expected_version: 1,
+          content_md: expect.stringContaining("摄影"),
+        },
+      }),
+    );
+  });
+
+  it("requires explicit preserve when a newer PROFILE is read after draft review", async () => {
+    const currentProfile = makeProfile({
+      version: 2,
+      content_md: "另一端写入",
+      updated_by: "user",
+    });
+    let resolveRefresh!: (response: Response) => void;
+    const refresh = new Promise<Response>((resolve) => {
+      resolveRefresh = resolve;
+    });
+    const completeOnboarding = mockProfileOnboarding(
+      vi
+        .fn(async () => jsonResponse(makeProfile()))
+        .mockReturnValueOnce(Promise.resolve(jsonResponse(makeProfile())))
+        .mockReturnValueOnce(refresh),
+    );
+
+    await openProfilePreview();
+    await vi.waitFor(() => expect(container.textContent).toContain("直接编辑内容"));
+    await clickButton("继续", container);
+    expect(container.textContent).toContain("我们从今天开始吧。");
+
+    await act(async () => {
+      void queryClient.invalidateQueries({ queryKey: ["memory", "PROFILE.md"] });
+    });
+    await vi.waitFor(() => expect(findButton("开始", container)?.disabled).toBe(true));
+    await clickButton("开始", container);
+    await act(async () => resolveRefresh(jsonResponse(currentProfile)));
+    await vi.waitFor(() => expect(container.textContent).toContain("PROFILE.md 已被其他操作更新"));
+    expect(container.textContent).toContain("摄影");
+    expect(findButton("继续", container)?.disabled).toBe(true);
+    expect(completeOnboarding).not.toHaveBeenCalled();
+
+    await clickButton("保留现有画像", container);
+    expect(container.textContent).toContain(currentProfile.content_md);
+    await clickButton("继续", container);
+    await clickButton("开始", container);
+    await vi.waitFor(() => expect(completeOnboarding).toHaveBeenCalledTimes(1));
+    expect(completeOnboarding).toHaveBeenCalledWith(
+      expect.objectContaining({ profile: { mode: "preserve" } }),
+    );
+  });
+
   it("keeps draft on 409 VERSION_CONFLICT and supports switching to preserve mode", async () => {
     let profileVersion = 1;
     let profileContent = DEFAULT_PROFILE_SEED_MD;
@@ -540,6 +658,7 @@ describe("WelcomePage 8-screen flow", () => {
 
     await vi.waitFor(() => expect(container.textContent).toContain("PROFILE.md 已被其他操作更新"));
     expect(container.textContent).toContain("摄影");
+    await vi.waitFor(() => expect(findButton("保留现有画像", container)).toBeTruthy());
     await clickButton("保留现有画像", container);
     await clickButton("继续", container);
     await clickButton("开始", container);

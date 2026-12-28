@@ -1,6 +1,7 @@
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
+import { createShiguangExtension, ShiguangSessionMetaDoc } from "../src/agent/pi-extension";
 import { publishArtifact } from "../src/durable/artifact-publication";
 import { getArtifactDetail, getArtifactRevision } from "../src/durable/repos/artifacts";
 import type { Env } from "../src/env";
@@ -33,6 +34,101 @@ const withPublisher = async (
 };
 
 describe("artifact publication", () => {
+  it("enforces the task tool's frozen head before publication without pinning the base to that head", async () => {
+    const hub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
+    await runInDurableObject(hub, async (instance, state) => {
+      await instance.bootstrap();
+      const input = { title: "Synthetic", type: "document" } as const;
+      const first = await instance.publishArtifact({ ...input, content_text: "v1" });
+      const id = first.artifact.id;
+      const revision = { ...input, artifact_id: id, base_version: 1 };
+      const meta = {
+        ...ShiguangSessionMetaDoc.definition.initial(),
+        kind: "task",
+        taskId: "task_synthetic",
+        runId: "run_queued",
+        sourceArtifactRefs: [{ artifact_id: id, version: 1 }],
+        observedArtifactHeads: { [id]: 1 },
+      };
+      await instance.publishArtifact({
+        ...revision,
+        expected_current_version: 1,
+        content_text: "v2",
+      });
+
+      const host = instance["createHost"]();
+      const publish = vi.spyOn(host, "publishArtifact");
+      const machineNodes = vi.spyOn(host, "machineNodes");
+      const tool = createShiguangExtension(host).tools!.find(
+        ({ name }) => name === "publish_artifact",
+      )!;
+      const buffer = { runKey: "0", parts: [] };
+      const api = {
+        snapshot: async (doc: unknown) => (doc === ShiguangSessionMetaDoc ? meta : null),
+        commit: vi.fn(async (write: (tx: { doc: () => unknown }) => Promise<void>) =>
+          write({ doc: () => buffer }),
+        ),
+        now: () => 0,
+      } as unknown as Parameters<typeof tool.execute>[1];
+
+      // Refreshing the model-supplied expected version is not allowed, even when it matches the live head.
+      const changed = await tool.execute(
+        {
+          ...revision,
+          type: "file",
+          expected_current_version: 2,
+          source_machine_path: "draft.bin",
+        },
+        api,
+        {} as never,
+      );
+      expect(changed).toMatchObject({
+        isError: true,
+        output: [{ text: expect.stringContaining("v1") }],
+      });
+      expect(machineNodes).not.toHaveBeenCalled();
+      expect(
+        await tool.execute(
+          { ...revision, expected_current_version: 2, content_text: "silently refreshed" },
+          api,
+          {} as never,
+        ),
+      ).toMatchObject({ isError: true });
+      expect(publish).not.toHaveBeenCalled();
+
+      const stale = await tool.execute(
+        { ...revision, expected_current_version: 1, content_text: "stale" },
+        api,
+        {} as never,
+      );
+      expect(stale).toMatchObject({
+        isError: true,
+        output: [{ text: expect.stringContaining("v2") }],
+      });
+      expect(api.commit).not.toHaveBeenCalled();
+
+      // A new run that observed v2 may branch from the older, referenced v1.
+      meta.observedArtifactHeads = { [id]: 2 };
+      meta.runId = "run_fresh";
+      const branched = await tool.execute(
+        { ...revision, expected_current_version: 2, content_text: "based on v1" },
+        api,
+        {} as never,
+      );
+      expect(branched.isError).toBeUndefined();
+      expect(publish).toHaveBeenLastCalledWith(
+        expect.objectContaining({ baseVersion: 1, expectedCurrentVersion: 2 }),
+      );
+      expect(buffer).toMatchObject({ publishedArtifactRefs: [{ artifact_id: id, version: 3 }] });
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      expect((await getArtifactRevision(db, id, 3))?.revision).toMatchObject({
+        base_version: 1,
+        task_id: meta.taskId,
+        run_id: meta.runId,
+      });
+    });
+  });
+
   it("retains a referenced upload if the transaction acknowledgement is lost", async () => {
     await withPublisher(async (deps) => {
       const commit = deps.db.transaction.bind(deps.db);

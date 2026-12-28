@@ -24,7 +24,7 @@ import {
 } from "../src/agent/pi-providers";
 import { ModelGuard } from "../src/durable/model-guard";
 import { initializeSchema, seedDatabase } from "../src/durable/schema";
-import { setSetting } from "../src/durable/repos/settings";
+import { getConfigRow, getSetting, setSetting } from "../src/durable/repos/settings";
 import {
   createTaskRow,
   createTaskRunRow,
@@ -43,8 +43,8 @@ import { TaskScheduler, type ModelGate } from "../src/durable/task-scheduler";
 import type { Env } from "../src/env";
 import { testModelConfig } from "../src/services/connection-test";
 import {
-  clearModelOutageOnVerifiedSave,
-  recordModelVerification,
+  MODEL_OUTAGE_STATE_KEY,
+  readModelTestRetryAt,
   resolveRuntimeModel,
 } from "../src/services/runtime-config";
 
@@ -69,6 +69,25 @@ const makeEnv = (overrides: Partial<Env> = {}): Env =>
     TIMEZONE: "Asia/Shanghai",
     ...overrides,
   }) as Env;
+
+const makeOpenAiEnv = () =>
+  makeEnv({
+    LLM_PROVIDER: "openai_compatible",
+    LLM_BASE_URL: "https://model.test/v1",
+    LLM_API_KEY: "synthetic-key",
+    LLM_MODEL: "gpt-4o-mini",
+  });
+
+const successfulModelResponse = () =>
+  Response.json({
+    id: "chatcmpl_1",
+    model: "gpt-4o-mini",
+    choices: [{ finish_reason: "stop", message: { content: "1" } }],
+    usage: { prompt_tokens: 1, completion_tokens: 1 },
+  });
+
+const modelFailureResponse = (status: number, code: string, headers?: HeadersInit) =>
+  Response.json({ error: { code } }, { status, ...(headers ? { headers } : {}) });
 
 const makeMessage = (
   stopReason: AssistantMessage["stopReason"],
@@ -199,40 +218,26 @@ describe("Verification fingerprinting and draft test isolation", () => {
       expect(afterDraftFail.view.availability).toBe("unverified");
       expect(afterDraftFail.view.reason).toBeUndefined();
 
-      // Test matching saved config -> marks ready and invokes clearOutage hook.
-      let cleared = 0;
+      await setSetting(db, MODEL_OUTAGE_STATE_KEY, JSON.stringify({ since: NOW }), NOW);
+      let recorded = 0;
       const okTest = await testModelConfig(
         db,
         env,
         {},
         {
           now: NOW + 1000,
-          onVerified: async () => {
-            cleared++;
+          onRecorded: async () => {
+            recorded++;
+            expect(await getSetting(db, MODEL_OUTAGE_STATE_KEY)).toBeNull();
           },
-          fetchImpl: async () =>
-            new Response(
-              JSON.stringify({
-                id: "chatcmpl_1",
-                model: "gpt-4o-mini",
-                choices: [{ finish_reason: "stop", message: { content: "1" } }],
-                usage: { prompt_tokens: 1, completion_tokens: 1 },
-              }),
-              { status: 200, headers: { "content-type": "application/json" } },
-            ),
+          fetchImpl: async () => successfulModelResponse(),
         },
       );
       expect(okTest.ok).toBe(true);
-      expect(cleared).toBe(1);
+      expect(recorded).toBe(1);
 
       const ready = await resolveRuntimeModel(db, env);
       expect(ready.view.availability).toBe("ready");
-      expect(
-        await clearModelOutageOnVerifiedSave(ready.view, async () => {
-          cleared++;
-        }),
-      ).toBe(true);
-      expect(cleared).toBe(2);
 
       // Draft test overriding model does NOT overwrite saved ready state.
       const draftSuccess = await testModelConfig(
@@ -273,15 +278,18 @@ describe("Verification fingerprinting and draft test isolation", () => {
       );
       expect(modelChanged.view.availability).toBe("unverified");
 
-      // Explicit recordModelVerification respects guardState overlay when queried.
-      const rec = await recordModelVerification(
+      // A live budget block takes precedence over the connection-test cooldown.
+      const failed = await testModelConfig(
         db,
         env,
         {},
-        { ok: false, reason: "rate_limited", retry_after: 45 },
-        NOW + 4000,
+        {
+          now: NOW + 4000,
+          fetchImpl: async () =>
+            modelFailureResponse(429, "rate_limit_error", { "Retry-After": "45" }),
+        },
       );
-      expect(rec.persisted).toBe(true);
+      expect(failed).toMatchObject({ ok: false, reason: "rate_limited", retry_after: 45 });
       const blockedView = await resolveRuntimeModel(db, env, {}, false, NOW + 4000);
       expect(blockedView.view.availability).toBe("blocked");
       expect(blockedView.view.reason).toBe("rate_limited");
@@ -293,6 +301,343 @@ describe("Verification fingerprinting and draft test isolation", () => {
       });
       expect(dailyView.view.availability).toBe("blocked");
       expect(dailyView.view.reason).toBe("daily_limit");
+    }));
+});
+
+describe("Connection-test concurrency and recovery", () => {
+  it.each([true, false])("ignores a stale result after replacing the saved model (ok=%s)", (ok) =>
+    withDb(async (db) => {
+      const env = makeOpenAiEnv();
+      const outage = JSON.stringify({ since: NOW + 1000, reason: "auth_failed" });
+      let replacement;
+      let recorded = false;
+      let requestedModel;
+      const response = await testModelConfig(
+        db,
+        env,
+        {},
+        {
+          now: NOW,
+          onRecorded: async () => {
+            recorded = true;
+          },
+          fetchImpl: async (_input, init) => {
+            requestedModel = JSON.parse(String(init?.body)).model;
+            await resolveRuntimeModel(db, env, { model: "gpt-4o" }, true, NOW + 1000);
+            replacement = await getConfigRow(db, "model_config");
+            await setSetting(db, MODEL_OUTAGE_STATE_KEY, outage, NOW + 1000);
+            return ok ? successfulModelResponse() : modelFailureResponse(401, "invalid_api_key");
+          },
+        },
+      );
+      expect(response).toMatchObject({ ok, model: "gpt-4o-mini" });
+      expect(requestedModel).toBe("gpt-4o-mini");
+      expect(recorded).toBe(false);
+      expect(replacement).toBeDefined();
+      expect(await getConfigRow(db, "model_config")).toEqual(replacement);
+      expect(await getSetting(db, MODEL_OUTAGE_STATE_KEY)).toBe(outage);
+      expect((await resolveRuntimeModel(db, env)).view.availability).toBe("unverified");
+    }),
+  );
+
+  it("does not overwrite verification already recorded by an overlapping test", () =>
+    withDb(async (db) => {
+      const env = makeOpenAiEnv();
+      const older = await testModelConfig(
+        db,
+        env,
+        {},
+        {
+          now: NOW,
+          fetchImpl: async () => {
+            const newer = await testModelConfig(
+              db,
+              env,
+              {},
+              {
+                now: NOW + 1000,
+                fetchImpl: async () => successfulModelResponse(),
+              },
+            );
+            expect(newer.ok).toBe(true);
+            return modelFailureResponse(401, "invalid_api_key");
+          },
+        },
+      );
+      expect(older).toMatchObject({ ok: false, reason: "auth_failed" });
+      expect((await resolveRuntimeModel(db, env)).view.availability).toBe("ready");
+    }));
+
+  it("preserves an outage updated while a successful test was in flight", () =>
+    withDb(async (db) => {
+      const env = makeOpenAiEnv();
+      let now = NOW;
+      const oldOutage = JSON.stringify({ since: NOW, reason: "unavailable" });
+      const newOutage = JSON.stringify({ since: NOW, reason: "auth_failed" });
+      await setSetting(db, MODEL_OUTAGE_STATE_KEY, oldOutage, now);
+      const response = await testModelConfig(
+        db,
+        env,
+        {},
+        {
+          now: () => now,
+          fetchImpl: async () => {
+            now += 1000;
+            await setSetting(db, MODEL_OUTAGE_STATE_KEY, newOutage, now);
+            return successfulModelResponse();
+          },
+        },
+      );
+      expect(response.ok).toBe(true);
+      expect(await getSetting(db, MODEL_OUTAGE_STATE_KEY)).toBe(newOutage);
+      const saved = await resolveRuntimeModel(db, env, {}, false, now, {
+        held: true,
+        dailyExhausted: false,
+        reason: "auth_failed",
+      });
+      expect(saved.view).toMatchObject({ availability: "blocked", reason: "auth_failed" });
+    }));
+
+  it("keeps a draft test isolated even if the draft becomes the saved config during the request", () =>
+    withDb(async (db) => {
+      const env = makeOpenAiEnv();
+      const draft = { model: "gpt-4o" };
+      const response = await testModelConfig(db, env, draft, {
+        now: NOW,
+        fetchImpl: async () => {
+          await resolveRuntimeModel(db, env, draft, true, NOW + 1000);
+          return successfulModelResponse();
+        },
+      });
+      expect(response).toMatchObject({ ok: true, model: draft.model });
+      expect((await resolveRuntimeModel(db, env)).view.availability).toBe("unverified");
+    }));
+
+  it("discards a result if the environment's effective model changes without a row update", () =>
+    withDb(async (db) => {
+      const env = makeOpenAiEnv();
+      const response = await testModelConfig(
+        db,
+        env,
+        {},
+        {
+          now: NOW,
+          fetchImpl: async () => {
+            env.LLM_MODEL = "gpt-4o";
+            return successfulModelResponse();
+          },
+        },
+      );
+      expect(response).toMatchObject({ ok: true, model: "gpt-4o-mini" });
+      expect(await getConfigRow(db, "model_config")).toBeNull();
+      expect((await resolveRuntimeModel(db, env)).view).toMatchObject({
+        model: "gpt-4o",
+        availability: "unverified",
+      });
+    }));
+
+  it.each([
+    {
+      verified: true,
+      header: "30",
+      seconds: 30,
+      status: 429,
+      reason: "rate_limited",
+      after: "ready",
+    },
+    {
+      verified: false,
+      header: undefined,
+      seconds: 300,
+      status: 503,
+      reason: "unavailable",
+      after: "unverified",
+    },
+  ])(
+    "expires a $reason cooldown and returns to $after",
+    ({ verified, header, seconds, status, reason, after }) =>
+      withDb(async (db) => {
+        const env = makeOpenAiEnv();
+        let now = NOW;
+        if (verified) {
+          const success = await testModelConfig(
+            db,
+            env,
+            {},
+            {
+              now: () => now,
+              fetchImpl: async () => successfulModelResponse(),
+            },
+          );
+          expect(success.ok).toBe(true);
+        }
+        const guard = new ModelGuard(db, {
+          now: () => now,
+          timezone: "Asia/Shanghai",
+          notify: async () => undefined,
+          recovered: async () => undefined,
+          complete: async () => {
+            throw new Error("connection-test cooldown must not trigger a provider probe");
+          },
+        });
+        const failed = await testModelConfig(
+          db,
+          env,
+          {},
+          {
+            now: () => now,
+            fetchImpl: async () => {
+              now += 2000;
+              return modelFailureResponse(
+                status,
+                reason,
+                header ? { "Retry-After": header } : undefined,
+              );
+            },
+          },
+        );
+        expect(failed).toMatchObject({ ok: false, reason });
+        const retryAt = now + seconds * 1000;
+        const readView = async () => (await resolveRuntimeModel(db, env, {}, false, now)).view;
+        expect(await readView()).toMatchObject({
+          availability: "blocked",
+          reason,
+          retry_after: seconds,
+        });
+        expect(await readModelTestRetryAt(db)).toBe(retryAt);
+        expect(await guard.nextProbe()).toBeUndefined();
+
+        const task = await createTaskRow(
+          db,
+          { kind: "one_off", title: "提醒", prompt: "提醒", status: "scheduled" },
+          now,
+        );
+        await createTriggerRow(
+          db,
+          { taskId: task.id, triggerKind: "once", fireAt: now, timezone: "UTC" },
+          now,
+        );
+        const scheduler = new TaskScheduler({
+          db,
+          now: () => now,
+          getModelGate: async () => {
+            const view = await readView();
+            if (view.availability === "ready") return { status: "ready" };
+            if (view.availability === "unverified") {
+              return { status: "manual_fix", reason: "not_configured" };
+            }
+            return { status: "transient_block", reason: view.reason ?? "unavailable" };
+          },
+          executeTaskRun: async () => undefined,
+          cancelActiveRunsForTask: async () => undefined,
+        });
+        expect((await scheduler.tickTriggers()).enqueued).toBe(1);
+        expect(await scheduler.drainQueue()).toMatchObject({ blocked: true, started: 0 });
+
+        now = retryAt - 1;
+        expect(await readView()).toMatchObject({ availability: "blocked", retry_after: 1 });
+        now = retryAt;
+        const expired = await readView();
+        expect(expired.availability).toBe(after);
+        expect(expired.reason).toBeUndefined();
+        expect(expired.retry_after).toBeUndefined();
+        expect(await guard.probe("alarm")).toBe("healthy");
+        if (verified) {
+          expect(await scheduler.drainQueue()).toMatchObject({ blocked: false, started: 1 });
+        } else {
+          expect(await scheduler.drainQueue()).toMatchObject({
+            blocked: true,
+            skippedManualFix: 1,
+          });
+          await testModelConfig(
+            db,
+            env,
+            {},
+            {
+              now,
+              fetchImpl: async () => successfulModelResponse(),
+            },
+          );
+          expect(await scheduler.drainQueue()).toMatchObject({ blocked: false, started: 0 });
+        }
+      }),
+  );
+
+  it("keeps manual-fix failures blocked after a provider Retry-After has elapsed", () =>
+    withDb(async (db) => {
+      const env = makeOpenAiEnv();
+      expect(
+        (
+          await testModelConfig(
+            db,
+            env,
+            {},
+            {
+              now: NOW,
+              fetchImpl: async () => successfulModelResponse(),
+            },
+          )
+        ).ok,
+      ).toBe(true);
+      const failure = await testModelConfig(
+        db,
+        env,
+        {},
+        {
+          now: NOW + 1000,
+          fetchImpl: async () =>
+            modelFailureResponse(429, "insufficient_quota", { "Retry-After": "15" }),
+        },
+      );
+      expect(failure).toMatchObject({ ok: false, reason: "insufficient_balance" });
+      const view = (
+        await resolveRuntimeModel(db, env, {}, false, NOW + 60_000, {
+          held: false,
+          dailyExhausted: false,
+          reason: "rate_limited",
+          retryAfter: 30,
+        })
+      ).view;
+      expect(view).toMatchObject({ availability: "blocked", reason: "insufficient_balance" });
+      expect(view.retry_after).toBeUndefined();
+      await testModelConfig(
+        db,
+        env,
+        {},
+        {
+          now: NOW + 61_000,
+          fetchImpl: async () => modelFailureResponse(503, "unavailable"),
+        },
+      );
+      expect((await resolveRuntimeModel(db, env, {}, false, NOW + 62_000)).view).toMatchObject({
+        availability: "blocked",
+        reason: "insufficient_balance",
+      });
+      expect(await readModelTestRetryAt(db)).toBeUndefined();
+    }));
+
+  it("cancels a probe body that exceeds the byte limit", () =>
+    withDb(async (db) => {
+      let canceled = false;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("insufficient_quota".padEnd(8193, " ")));
+        },
+        cancel() {
+          canceled = true;
+        },
+      });
+      const response = await testModelConfig(
+        db,
+        makeOpenAiEnv(),
+        {},
+        {
+          now: NOW,
+          fetchImpl: async () => new Response(body, { status: 429 }),
+        },
+      );
+      expect(canceled).toBe(true);
+      expect(response).toMatchObject({ ok: false, reason: "insufficient_balance" });
     }));
 });
 

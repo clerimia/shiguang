@@ -1775,6 +1775,7 @@ export const completeMessage = async (
   systemPrompt: string,
   userPrompt: string,
   maxTokens: number,
+  signal?: AbortSignal,
 ): Promise<AssistantMessage> => {
   const model = models.getModel(modelRef.provider, modelRef.modelId);
   if (!model) {
@@ -1786,7 +1787,7 @@ export const completeMessage = async (
       systemPrompt,
       messages: [{ role: "user", content: userPrompt, timestamp: Date.now() }],
     },
-    { maxTokens },
+    { maxTokens, ...(signal ? { signal } : {}) },
   );
 };
 

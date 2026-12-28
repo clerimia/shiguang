@@ -312,6 +312,11 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_memory_files_folder ON memory_files(folder, path)`,
 
+  `CREATE TABLE IF NOT EXISTS memory_import_sources (
+    note_path TEXT PRIMARY KEY REFERENCES memory_files(path) ON DELETE CASCADE,
+    original_key TEXT NOT NULL UNIQUE
+  )`,
+
   `CREATE TABLE IF NOT EXISTS memory_folders (
     name TEXT PRIMARY KEY,
     created_at INTEGER NOT NULL

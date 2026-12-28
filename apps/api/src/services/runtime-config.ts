@@ -15,7 +15,7 @@ import type {
 import { toIso } from "@shiguang/shared";
 import { extractModelCapabilities, lookupPiModel } from "../agent/model-catalog";
 import { isManualFixReason, isMockAllowed, resolveModelRef } from "../agent/pi-providers";
-import type { SqliteExecutor } from "../durable/sqlite";
+import type { SqliteDatabase, SqliteExecutor } from "../durable/sqlite";
 import { compareAndSetConfig, getConfigRow } from "../durable/repos/settings";
 import type { Env } from "../env";
 import { constantTimeEqual } from "../lib/crypto";
@@ -42,7 +42,8 @@ export interface StoredModelConfig {
   verified_fingerprint?: string | null;
   verified_at?: number | null;
   last_error_reason?: ModelUnavailableReason | null;
-  last_retry_after?: number | null;
+  last_error_fingerprint?: string;
+  last_retry_at?: number;
 }
 
 export interface ModelGuardState {
@@ -51,8 +52,6 @@ export interface ModelGuardState {
   reason?: ModelUnavailableReason;
   retryAfter?: number;
 }
-
-export type ClearModelOutageHook = () => Promise<void>;
 
 export interface ModelVerificationResult {
   ok: boolean;
@@ -75,6 +74,8 @@ export interface StoredFeishuConfig {
 }
 
 const MODEL_KEY = "model_config";
+export const MODEL_OUTAGE_STATE_KEY = "model_outage_state";
+const DEFAULT_TEST_RETRY_MS = 5 * 60_000;
 const SEARCH_KEY = "search_config";
 const FEISHU_KEY = "feishu_config";
 const MOMENT_CAPTURE_KEY = "moment_capture_config";
@@ -168,7 +169,7 @@ async function readJsonConfig<T>(db: SqliteExecutor, key: string) {
   } catch {
     stored = {} as T;
   }
-  return { raw, stored };
+  return { raw, stored, updatedAt: row?.updated_at ?? null };
 }
 
 async function saveJsonConfig(
@@ -267,13 +268,14 @@ const computeAvailability = (params: {
   fingerprint: string;
   stored: StoredModelConfig;
   matchesSaved: boolean;
+  now: number;
   guardState?: ModelGuardState;
 }): {
   availability: ModelAvailability;
   reason?: ModelUnavailableReason;
   retry_after?: number;
 } => {
-  const { env, provider, configured, baseUrl, fingerprint, stored, matchesSaved, guardState } =
+  const { env, provider, configured, baseUrl, fingerprint, stored, matchesSaved, now, guardState } =
     params;
   if (provider === "mock" && isMockAllowed(env)) {
     if (guardState?.dailyExhausted) {
@@ -299,31 +301,37 @@ const computeAvailability = (params: {
     return { availability: "unconfigured", reason: "not_configured" };
   }
   if (matchesSaved) {
+    const testError =
+      stored.last_error_fingerprint === fingerprint ? stored.last_error_reason : null;
+    if (testError && isManualFixReason(testError)) {
+      return { availability: "blocked", reason: testError };
+    }
+    if (guardState?.held && guardState.reason && isManualFixReason(guardState.reason)) {
+      return { availability: "blocked", reason: guardState.reason };
+    }
     if (guardState?.dailyExhausted) {
       return { availability: "blocked", reason: "daily_limit" };
     }
     if (guardState?.held) {
-      const retryAfter = guardState.retryAfter ?? stored.last_retry_after ?? undefined;
       return {
         availability: "blocked",
-        reason: guardState.reason ?? stored.last_error_reason ?? "unavailable",
-        ...(retryAfter !== undefined ? { retry_after: retryAfter } : {}),
+        reason: guardState.reason ?? "unavailable",
+        ...(guardState.retryAfter !== undefined ? { retry_after: guardState.retryAfter } : {}),
       };
     }
-    if (guardState?.retryAfter !== undefined && guardState.retryAfter > 0) {
-      return {
-        availability: "blocked",
-        reason: guardState.reason ?? "rate_limited",
-        retry_after: guardState.retryAfter,
-      };
+    const testRetryAfter =
+      testError && stored.last_retry_at !== undefined && stored.last_retry_at > now
+        ? Math.ceil((stored.last_retry_at - now) / 1000)
+        : 0;
+    const guardRetryAfter = guardState?.retryAfter ?? 0;
+    if (testError && testRetryAfter > 0 && testRetryAfter >= guardRetryAfter) {
+      return { availability: "blocked", reason: testError, retry_after: testRetryAfter };
     }
-    if (stored.last_error_reason) {
+    if (guardRetryAfter > 0) {
       return {
         availability: "blocked",
-        reason: stored.last_error_reason,
-        ...(stored.last_retry_after !== null && stored.last_retry_after !== undefined
-          ? { retry_after: stored.last_retry_after }
-          : {}),
+        reason: guardState?.reason ?? "rate_limited",
+        retry_after: guardRetryAfter,
       };
     }
     if (stored.verified_fingerprint === fingerprint) {
@@ -332,15 +340,6 @@ const computeAvailability = (params: {
   }
   return { availability: "unverified" };
 };
-
-export async function clearModelOutageOnVerifiedSave(
-  view: Pick<ModelConfig, "availability">,
-  clearOutage: ClearModelOutageHook,
-): Promise<boolean> {
-  if (view.availability !== "ready") return false;
-  await clearOutage();
-  return true;
-}
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value && typeof value === "object" && !Array.isArray(value));
@@ -405,7 +404,7 @@ export async function resolveRuntimeModel(
   if (!mockAllowed && input.provider === "mock") {
     throw new ApiError(400, "MOCK_MODEL_FORBIDDEN", "当前环境不允许使用模拟模型");
   }
-  const { raw, stored } = await readJsonConfig<StoredModelConfig>(db, MODEL_KEY);
+  const { raw, stored, updatedAt } = await readJsonConfig<StoredModelConfig>(db, MODEL_KEY);
   const computeEffective = async (
     candidate: StoredModelConfig,
     patch: ModelConfigUpdate,
@@ -554,7 +553,8 @@ export async function resolveRuntimeModel(
       delete resolved.next.verified_fingerprint;
       delete resolved.next.verified_at;
       delete resolved.next.last_error_reason;
-      delete resolved.next.last_retry_after;
+      delete resolved.next.last_error_fingerprint;
+      delete resolved.next.last_retry_at;
     }
     if (resolved.next.provider === "mock" && !mockAllowed) {
       delete resolved.next.provider;
@@ -579,6 +579,7 @@ export async function resolveRuntimeModel(
     fingerprint: resolved.fingerprint,
     stored: stateSource,
     matchesSaved: effectiveMatchesSaved,
+    now,
     guardState,
   });
 
@@ -614,62 +615,90 @@ export async function resolveRuntimeModel(
     apiKey: resolved.secret.value,
     fingerprint: resolved.fingerprint,
     matchesSaved: effectiveMatchesSaved,
+    configVersion: { raw, updatedAt },
     isOfficialEndpoint:
       (resolved.provider === "anthropic" && resolved.baseUrl === ANTHROPIC_OFFICIAL_URL) ||
       (resolved.provider === "openai" && resolved.baseUrl === OPENAI_OFFICIAL_URL),
   };
 }
 
-/**
- * Updates persisted verification metadata ONLY when the tested config's
- * fingerprint matches the currently saved model configuration. Draft overrides
- * never mutate saved verification state.
- */
+/** The tested configuration and outage row observed before contacting the provider. */
+export interface ModelVerificationObservation {
+  model: Pick<
+    Awaited<ReturnType<typeof resolveRuntimeModel>>,
+    "fingerprint" | "matchesSaved" | "configVersion"
+  >;
+  outage: Awaited<ReturnType<typeof getConfigRow>>;
+}
+
 export async function recordModelVerification(
-  db: SqliteExecutor,
+  db: SqliteDatabase,
   env: Env,
-  input: ModelConfigUpdate,
+  { model, outage }: ModelVerificationObservation,
   result: ModelVerificationResult,
   now = Date.now(),
-  onVerified?: ClearModelOutageHook,
-): Promise<{ persisted: boolean; fingerprint: string; savedFingerprint: string }> {
-  const { raw, stored } = await readJsonConfig<StoredModelConfig>(db, MODEL_KEY);
-  const tested = await resolveRuntimeModel(db, env, input, false, now);
-  let savedFingerprint = tested.fingerprint;
-  if (hasConfigOverride(input)) {
-    const saved = await resolveRuntimeModel(db, env, {}, false, now);
-    savedFingerprint = saved.fingerprint;
-  }
-  if (
-    tested.fingerprint !== savedFingerprint ||
-    (tested.provider === "mock" && isMockAllowed(env))
-  ) {
-    return { persisted: false, fingerprint: tested.fingerprint, savedFingerprint };
-  }
-  const next: StoredModelConfig = { ...stored };
-  if (result.ok) {
-    next.verified_fingerprint = tested.fingerprint;
-    next.verified_at = now;
-    delete next.last_error_reason;
-    delete next.last_retry_after;
-  } else {
-    const reason: ModelUnavailableReason = result.reason ?? "unavailable";
-    next.last_error_reason = reason;
-    if (result.retry_after !== undefined) {
-      next.last_retry_after = Math.max(0, Math.floor(result.retry_after));
+): Promise<boolean> {
+  if (!model.matchesSaved) return false;
+
+  return db.transaction(async (tx) => {
+    const { raw, stored, updatedAt } = await readJsonConfig<StoredModelConfig>(tx, MODEL_KEY);
+    if (raw !== model.configVersion.raw || updatedAt !== model.configVersion.updatedAt)
+      return false;
+
+    // Environment-backed settings can change without an edit to the model row.
+    try {
+      const current = await resolveRuntimeModel(tx, env, {}, false, now);
+      if (current.fingerprint !== model.fingerprint) return false;
+    } catch (error) {
+      if (error instanceof ApiError) return false;
+      throw error;
+    }
+
+    const next: StoredModelConfig = { ...stored };
+    delete next.last_retry_at;
+    if (result.ok) {
+      next.verified_fingerprint = model.fingerprint;
+      next.verified_at = now;
+      delete next.last_error_reason;
+      delete next.last_error_fingerprint;
     } else {
-      delete next.last_retry_after;
+      const reason = result.reason ?? "unavailable";
+      if (
+        !isManualFixReason(reason) &&
+        stored.last_error_fingerprint === model.fingerprint &&
+        stored.last_error_reason &&
+        isManualFixReason(stored.last_error_reason)
+      ) {
+        // A transient failure is not evidence that the operator fixed the prior error.
+        return false;
+      }
+      next.last_error_reason = reason;
+      next.last_error_fingerprint = model.fingerprint;
+      if (isManualFixReason(reason)) {
+        delete next.verified_fingerprint;
+        delete next.verified_at;
+      } else {
+        const retryMs =
+          result.retry_after === undefined ? DEFAULT_TEST_RETRY_MS : result.retry_after * 1000;
+        next.last_retry_at = now + retryMs;
+      }
     }
-    if (isManualFixReason(reason)) {
-      delete next.verified_fingerprint;
-      delete next.verified_at;
+    await saveJsonConfig(tx, MODEL_KEY, raw, next, Boolean(next.api_key_enc), now);
+    if (result.ok && outage) {
+      await tx.run(
+        `DELETE FROM app_config WHERE key = ? AND value_json = ? AND updated_at = ?`,
+        MODEL_OUTAGE_STATE_KEY,
+        outage.value_json,
+        outage.updated_at,
+      );
     }
-  }
-  await saveJsonConfig(db, MODEL_KEY, raw, next, Boolean(next.api_key_enc), now);
-  if (result.ok && onVerified) {
-    await onVerified();
-  }
-  return { persisted: true, fingerprint: tested.fingerprint, savedFingerprint };
+    return true;
+  });
+}
+
+export async function readModelTestRetryAt(db: SqliteExecutor): Promise<number | undefined> {
+  const { stored } = await readJsonConfig<StoredModelConfig>(db, MODEL_KEY);
+  return stored.last_retry_at;
 }
 
 export async function readDailyTokenBudget(db: SqliteExecutor, env: Env): Promise<number | null> {

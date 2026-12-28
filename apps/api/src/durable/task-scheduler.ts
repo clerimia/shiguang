@@ -6,6 +6,7 @@ import {
   countRunningTaskRuns,
   enqueueTaskRunIdempotent,
   getTaskRow,
+  getTaskRunRow,
   hasActiveRunForTask,
   listQueuedTaskRuns,
   markTaskRunSkipped,
@@ -127,9 +128,8 @@ const foldAllQueuedTriggerRuns = async (db: SqliteDatabase, now: number): Promis
 const freezeScheduledExecutionContext = async (
   tx: SqliteExecutor,
   task: TaskRow,
-): Promise<TaskRunExecutionContext | undefined> => {
+): Promise<TaskRunExecutionContext> => {
   const sourceRefs = parseArtifactRefs(task.source_artifact_refs_json);
-  if (sourceRefs.length === 0) return undefined;
   const authorizedMachineIds = parseStringList(task.authorized_machine_ids_json);
   const observedHeads: Record<string, number> = {};
   for (const ref of sourceRefs) {
@@ -144,7 +144,7 @@ const freezeScheduledExecutionContext = async (
   }
   return {
     source_artifact_refs: sourceRefs,
-    ...(authorizedMachineIds.length > 0 ? { authorized_machine_ids: authorizedMachineIds } : {}),
+    authorized_machine_ids: authorizedMachineIds,
     ...(Object.keys(observedHeads).length > 0 ? { observed_heads: observedHeads } : {}),
   };
 };
@@ -186,12 +186,6 @@ export class TaskScheduler {
     };
 
     for (const trigger of due) {
-      const task = await getTaskRow(db, trigger.task_id);
-      if (!task) {
-        await advanceTriggerAfterFire(db, trigger.id, null, now, true);
-        continue;
-      }
-
       const graceMs =
         trigger.misfire_grace_ms > 0 ? trigger.misfire_grace_ms : DEFAULT_MISFIRE_GRACE_MS;
 
@@ -204,6 +198,11 @@ export class TaskScheduler {
         const skipReason = isManualFix ? gate.reason : isMisfireExpired ? "misfire" : null;
 
         await db.transaction(async (tx) => {
+          const task = await getTaskRow(tx, trigger.task_id);
+          if (!task) {
+            await advanceTriggerAfterFire(tx, trigger.id, null, now, true);
+            return;
+          }
           const executionContext =
             status === "queued" ? await freezeScheduledExecutionContext(tx, task) : undefined;
           const { inserted } = await enqueueTaskRunIdempotent(
@@ -249,12 +248,12 @@ export class TaskScheduler {
         window = collapseCronWindow(trigger, now);
       } catch {
         await advanceTriggerAfterFire(db, trigger.id, null, now, true);
-        await syncTaskScheduleSummary(db, task.id, now);
+        await syncTaskScheduleSummary(db, trigger.task_id, now);
         continue;
       }
       if (!window) {
         await advanceTriggerAfterFire(db, trigger.id, null, now, true);
-        await syncTaskScheduleSummary(db, task.id, now);
+        await syncTaskScheduleSummary(db, trigger.task_id, now);
         continue;
       }
 
@@ -265,6 +264,11 @@ export class TaskScheduler {
       const dedupeKey = `trigger:${trigger.id}:${window.latestDue}`;
 
       await db.transaction(async (tx) => {
+        const task = await getTaskRow(tx, trigger.task_id);
+        if (!task) {
+          await advanceTriggerAfterFire(tx, trigger.id, null, now, true);
+          return;
+        }
         const executionContext =
           status === "queued" ? await freezeScheduledExecutionContext(tx, task) : undefined;
         const { inserted } = await enqueueTaskRunIdempotent(
@@ -401,14 +405,19 @@ export class TaskScheduler {
         }
       }
 
-      const claimed = await claimQueuedTaskRun(db, run.id, now);
+      const claimed = await db.transaction(async (tx) => {
+        if (!(await claimQueuedTaskRun(tx, run.id, now))) return null;
+        // A reply could have updated both rows after the scheduler first read the queue.
+        const claimedRun = await getTaskRunRow(tx, run.id);
+        const claimedTask = await getTaskRow(tx, run.task_id);
+        return claimedRun && claimedTask ? { run: claimedRun, task: claimedTask } : null;
+      });
       if (!claimed) continue;
 
       if (countsAgainstCap) slots--;
       result.started++;
-      const claimedRun: TaskRunRow = { ...run, status: "running", updated_at: now };
       try {
-        await this.deps.executeTaskRun(claimedRun, task);
+        await this.deps.executeTaskRun(claimed.run, claimed.task);
       } catch (error) {
         const message = error instanceof Error ? error.message : "启动失败";
         await recordRunConclusion(

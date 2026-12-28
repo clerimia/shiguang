@@ -1038,6 +1038,14 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       }
 
       const meta = await readMeta(api, context);
+      const observedHead = artifactId ? meta.observedArtifactHeads?.[artifactId] : undefined;
+      const frozenHead = typeof observedHead === "number" ? observedHead : undefined;
+      if (frozenHead !== undefined && args.expected_current_version !== frozenHead) {
+        return textResult(
+          `发布交付冲突：本次运行冻结的预期头为 v${frozenHead}，不能改为 v${args.expected_current_version}。禁止静默改基线或自动重试，请重新核对后再决定。`,
+          true,
+        );
+      }
       const scope = machineScopeOf(meta);
       if (meta.kind === "channel_root") {
         if (hasSourcePath) {
@@ -1109,7 +1117,6 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
         );
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        const frozenHead = artifactId ? meta.observedArtifactHeads?.[artifactId] : undefined;
         const code = (err as { code?: unknown } | null)?.code;
         if (code === "VERSION_CONFLICT") {
           const hint =
