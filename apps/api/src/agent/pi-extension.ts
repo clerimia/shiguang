@@ -1,24 +1,16 @@
-import type { Context } from "@earendil-works/chord/context";
-import { copyJson, type JsonValue } from "@earendil-works/chord/json";
+import { copyJson } from "@earendil-works/chord/json";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   AssistantEntry,
   CompactionTask,
-  defineDoc,
-  defineEntry,
   defineExtension,
-  defineSignal,
   defineTool,
   GenerationTask,
   hook,
   LiveDoc,
-  section,
   ToolTask,
-  type ConversationId,
   type Extension,
-  type HookApi,
   type JsonObject,
-  type ToolExecutionApi,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
@@ -27,32 +19,23 @@ import type {
   ArtifactRef,
   ArtifactSummary,
   ArtifactType,
-  Bot,
   Channel,
-  CostTier,
   EditableField,
-  MachineNode,
   MachineBrowserInput,
   MachineBrowserResult,
   MachineExecResult,
   MachineListResult,
+  MachineNode,
   MachineReadResult,
   MachineWriteResult,
-  MemoryFileSummary,
-  MemoryWriteOutcome,
   MessageLineage,
   MessagePart,
-  ModelTier,
   OutboxMessage,
   ProductionKind,
   RiskLevel,
   RunConclusion,
   RunOutcome,
-  SessionKind,
-  SkillItem,
-  Moment,
   Task,
-  TaskCallback,
   TaskDetail,
   TaskEffort,
   TaskRun,
@@ -63,175 +46,68 @@ import type {
   TaskUpdateStrategy,
   ToolSet,
   TriggerKind,
-  TriggerType,
 } from "@shiguang/shared";
-import {
-  artifactRefsSchema,
-  artifactTypeSchema,
-  newId,
-  publishArtifactInputSchema,
-} from "@shiguang/shared";
+import { artifactTypeSchema, newId, publishArtifactInputSchema } from "@shiguang/shared";
 import type { ModelGuard } from "../durable/model-guard";
 import type { ApprovalDecision, ApprovalRow } from "../durable/repos/approvals";
 import type { DreamingProgress } from "../durable/repos/dreaming";
-import type { MemoryDeleteOutcome } from "../durable/repos/memory";
-import { isProtectedMemory, MEMORY_INDEX_PATH } from "../durable/repos/memory";
-import { isValidCron, nextRunAt } from "../lib/cron";
-import { safeMemoryPath, truncate } from "../lib/text";
+import { MEMORY_INDEX_PATH } from "../durable/repos/memory";
+import { isValidCron } from "../lib/cron";
+import { truncate } from "../lib/text";
+import {
+  attachImportImage,
+  createMemoryMomentExtension,
+  MEMORY_MOMENT_TOOL_NAMES,
+  type MemoryMomentHost,
+} from "./extensions/memory-moment";
+import {
+  AnchorEntry,
+  ApprovalSignal,
+  artifactVersion,
+  CHANNEL_ROOT_MAX_ARTIFACT_TEXT,
+  extractAssistantText,
+  inputRefsSchema,
+  mutateRunBuffer,
+  previewRuns,
+  priorArtifactRefs,
+  readActiveRunInputs,
+  readMeta,
+  refKey,
+  resolveLineageFromInputs,
+  ShiguangRunBufferDoc,
+  ShiguangSessionMetaDoc,
+  TaskCallbackEntry,
+  textResult,
+  UserInputEntry,
+  VALID_CHANNELS,
+  VALID_EFFORTS,
+  type BufferedConclusion,
+  type ShiguangRunBuffer,
+  type ShiguangSessionMeta,
+  type ShiguangTaskCallbackData,
+  type ShiguangUserInputData,
+} from "./extensions/shared";
 import { browserActions, machineApproval, taskBrowser, taskMachine } from "./machine-target";
 import { rejectPayload } from "./pi-providers";
-import { COST_BUDGETS, MACHINE_TOOL_NAMES, MEMORY_IMPORT_TOOL_NAMES, TOOL_SETS } from "./profile";
-import {
-  buildContextPromptSection,
-  buildCorePromptSection,
-  type ActiveTaskSummary,
-} from "./prompts";
+import { COST_BUDGETS, MACHINE_TOOL_NAMES, TOOL_SETS } from "./profile";
 
-/* ------------------------------------------------------------------ */
-/* Entries, Docs & Generic ApprovalSignal                              */
-/* ------------------------------------------------------------------ */
-
-export interface ShiguangUserInputData {
-  message_id: string;
-  channel: Channel;
-  display: string;
-  turn_id: string;
-  trigger_type: TriggerType;
-  trigger_source: string;
-  origin_message_id: string | null;
-  source_moment_ids: string[];
-  source_artifact_refs: ArtifactRef[];
-  created_at: number;
-  [key: string]: JsonValue;
-}
-
-export const UserInputEntry = defineEntry<ShiguangUserInputData>("shiguang.user_input");
-
-export interface ShiguangTaskCallbackData extends TaskCallback {
-  [key: string]: JsonValue;
-}
-
-export const TaskCallbackEntry = defineEntry<ShiguangTaskCallbackData>("shiguang.task_callback");
-export const AnchorEntry = defineEntry<{ created_at: number }>("shiguang.anchor");
-
-export interface ShiguangSessionMeta extends JsonObject {
-  homeId: string | null;
-  machineRole: MachineNode["role"] | null;
-  sessionId: string;
-  taskId: string;
-  runId: string;
-  kind: SessionKind;
-  source: TaskSource;
-  title: string;
-  channel: string;
-  sourceChannel: Channel;
-  targetChannel: Channel;
-  effort: TaskEffort;
-  isScheduled: boolean;
-  inTimeline: boolean;
-  notifyToTimeline: boolean;
-  turnId: string | null;
-  triggerType: TriggerType;
-  triggerSource: string;
-  originMessageId: string | null;
-  sourceMomentIds: string[];
-  sourceArtifactRefs: ArtifactRef[];
-  dreamingProgress: DreamingProgress | null;
-  routineTaskId: string | null;
-  importPath: string | null;
-  importImageKey: string | null;
-  profileModelTier: ModelTier;
-  profileCostTier: CostTier;
-  toolSet: ToolSet;
-  timezone: string;
-}
-
-export const ShiguangSessionMetaDoc = defineDoc<ShiguangSessionMeta>({
-  kind: "shiguang.session_meta",
-  version: 1,
-  scope: "conversation",
-  history: "latest",
-  fork: "initial",
-  initial: () => ({
-    homeId: null, machineRole:null,
-    sessionId: "main",
-    taskId: "main",
-    runId: "main",
-    kind: "channel_root",
-    source: "user_request",
-    title: "主对话",
-    channel: "chat:web",
-    sourceChannel: "web",
-    targetChannel: "web",
-    effort: "medium",
-    isScheduled: false,
-    inTimeline: true,
-    notifyToTimeline: true,
-    turnId: null,
-    triggerType: "user_message",
-    triggerSource: "chat",
-    originMessageId: null,
-    sourceMomentIds: [],
-    sourceArtifactRefs: [],
-    dreamingProgress: null,
-    routineTaskId: null,
-    importPath: null,
-    importImageKey: null,
-    profileModelTier: "fast",
-    profileCostTier: "standard",
-    toolSet: "channel_root",
-    timezone: "Asia/Shanghai",
-  }),
-  checkpointWhen: () => true,
-});
-
-export interface BufferedConclusion extends JsonObject {
-  kind: ProductionKind;
-  summary: string;
-  user_facing_message: string | null;
-}
-
-export interface ShiguangRunBuffer extends JsonObject {
-  runKey: string;
-  startedAt: number;
-  parts: JsonValue[];
-  conclusion: BufferedConclusion | null;
-  memoryVersions: Record<string, number>;
-  modifiedMemoryPaths: string[];
-  publishedArtifactRefs: ArtifactRef[];
-}
-
-export const ShiguangRunBufferDoc = defineDoc<ShiguangRunBuffer>({
-  kind: "shiguang.run_buffer",
-  version: 1,
-  scope: "conversation",
-  history: "latest",
-  fork: "initial",
-  initial: () => ({
-    runKey: "",
-    startedAt: 0,
-    parts: [],
-    conclusion: null,
-    memoryVersions: {},
-    modifiedMemoryPaths: [],
-    publishedArtifactRefs: [],
-  }),
-  checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 8,
-});
-
-/**
- * Generic HITL approval signal serving high-risk Machine operations
- * and restricted MCP tool calls.
- */
-export const ApprovalSignal = defineSignal({
-  name: "shiguang.approval",
-  version: 2,
-  schema: obj({
-    approved: bool(),
-    edited_params_json: opt(str()),
-    note: opt(str()),
-  }),
-});
+export {
+  AnchorEntry,
+  ApprovalSignal,
+  attachImportImage,
+  createMemoryMomentExtension,
+  MEMORY_MOMENT_TOOL_NAMES,
+  ShiguangRunBufferDoc,
+  ShiguangSessionMetaDoc,
+  TaskCallbackEntry,
+  UserInputEntry,
+  type BufferedConclusion,
+  type MemoryMomentHost,
+  type ShiguangRunBuffer,
+  type ShiguangSessionMeta,
+  type ShiguangTaskCallbackData,
+  type ShiguangUserInputData,
+};
 
 /**
  * Browser human takeover signal. Delivered exactly once on explicit
@@ -250,52 +126,9 @@ export const BrowserHandoffSignal = defineSignal({
 /* Host Adapter Contract (zero Cloudflare dependency)                  */
 /* ------------------------------------------------------------------ */
 
-type MachineBinding=Pick<MachineNode,"id"|"role">;
-export interface ShiguangHost {
-  readImportImage(key: string): Promise<{ type: string; data: string }>;
+type MachineBinding = Pick<MachineNode, "id" | "role">;
+export interface ShiguangHost extends MemoryMomentHost {
   guard: Pick<ModelGuard, "check" | "observe" | "text">;
-  now?: () => number;
-  readRunInputs?: (
-    conversationId: ConversationId,
-    firstEntryId: number | undefined,
-    lastEntryId: number | undefined,
-  ) => Promise<ShiguangUserInputData[]>;
-  getBot(): Promise<Bot>;
-  getSystemMemory(
-    sessionId: string,
-  ): Promise<{ instructions: string; memoryIndex: string;profile?:string;profileVersion?:number; userDisplayName?: string | null }>;
-  getActiveTasks(callerChannel?: Channel): Promise<ActiveTaskSummary[]>;
-  getUnacknowledgedCompletedTasks(channel: Channel, limit?: number): Promise<ActiveTaskSummary[]>;
-  getCapabilitiesSummary(): Promise<{
-    enabledSkills: SkillItem[];
-    mcpServerNames: string[];
-    machineOnline: boolean;
-  }>;
-
-  searchMoments(query: string, limit: number): Promise<Moment[]>;
-  listMemoryFiles(): Promise<MemoryFileSummary[]>;
-  readMemoryFile(
-    path: string,
-    sessionId: string,
-  ): Promise<{ path: string; title: string; content_md: string; version: number } | null>;
-  peekMemoryFile(
-    path: string,
-  ): Promise<{ path: string; title: string; content_md: string; version: number } | null>;
-  writeMemoryFile(input: {
-    path: string;
-    contentMd: string;append?:{section:string;text:string};
-    title?: string;
-    expectedVersion?: number;
-    actor: "agent" | "dreaming" | "import";
-    sourceRunId: string;
-    requireBaselineForExisting?: boolean;
-  }): Promise<MemoryWriteOutcome>;
-  deleteMemoryFile(input: {
-    path: string;
-    expectedVersion: number;
-    actor: "agent" | "dreaming";
-    sourceRunId: string;
-  }): Promise<MemoryDeleteOutcome>;
 
   /* Artifacts */
   publishArtifact(input: {
@@ -325,22 +158,29 @@ export interface ShiguangHost {
 
   /* VPS Machine */
   machineNodes(): Promise<MachineNode[]>;
-  machineBrowser(nodeId: string, input: MachineBrowserInput,binding:MachineBinding): Promise<MachineBrowserResult>;
+  machineBrowser(
+    nodeId: string,
+    input: MachineBrowserInput,
+    binding: MachineBinding,
+  ): Promise<MachineBrowserResult>;
   machineList(input: {
-    nodeId: string;binding:MachineBinding;
+    nodeId: string;
+    binding: MachineBinding;
     path?: string;
     recursive?: boolean;
     maxEntries?: number;
   }): Promise<MachineListResult>;
   machineRead(input: {
-    nodeId: string;binding:MachineBinding;
+    nodeId: string;
+    binding: MachineBinding;
     path: string;
     offset?: number;
     maxBytes?: number;
     encoding?: "utf8" | "base64";
   }): Promise<MachineReadResult>;
   machineWrite(input: {
-    nodeId: string;binding:MachineBinding;
+    nodeId: string;
+    binding: MachineBinding;
     path: string;
     content: string;
     encoding?: "utf8" | "base64";
@@ -348,7 +188,8 @@ export interface ShiguangHost {
     append?: boolean;
   }): Promise<MachineWriteResult>;
   machineExec(input: {
-    nodeId: string;binding:MachineBinding;
+    nodeId: string;
+    binding: MachineBinding;
     command: string;
     cwd?: string;
     timeoutMs?: number;
@@ -562,441 +403,10 @@ export interface ShiguangHost {
 }
 
 /* ------------------------------------------------------------------ */
-/* Helpers                                                             */
+/* Remaining Domain Slices (Artifacts, Machine, MCP, Tasks, Runtime)   */
 /* ------------------------------------------------------------------ */
 
-const previewRuns = (crons: string[], timezone: string): string[] => {
-  const from = new Date();
-  const runs: string[] = [];
-  for (const expression of crons) {
-    let cursor = from;
-    for (let i = 0; i < 3; i += 1) {
-      const next = nextRunAt(expression, cursor, timezone);
-      if (!next) break;
-      runs.push(new Date(next).toISOString());
-      cursor = new Date(next + 1000);
-    }
-  }
-  return runs.sort().slice(0, 3);
-};
-
-const VALID_EFFORTS: readonly TaskEffort[] = ["low", "medium", "high"];
-const VALID_CHANNELS: readonly Channel[] = ["web", "feishu"];
-const CHANNEL_ROOT_MAX_ARTIFACT_TEXT = 3000;
-
-const formatMoments = (entries: Moment[]): string => {
-  if (entries.length === 0) return "没有找到相关记录。";
-  return entries
-    .map((entry) => {
-      const metaParts: string[] = [];
-      if (entry.thread_title) metaParts.push(`线索：${entry.thread_title}`);
-      if (entry.tags.length > 0) metaParts.push(entry.tags.map((t) => `#${t}`).join(" "));
-      const attachParts = entry.attachments.map((a) => {
-        if (a.kind === "link") return `[链接] ${a.title || a.domain || a.url || ""}`.trim();
-        if (a.kind === "audio") {
-          const sec =
-            a.duration_ms !== null ? ` ${Math.max(1, Math.round(a.duration_ms / 1000))}s` : "";
-          return `[语音${sec}]`;
-        }
-        if (a.kind === "file") return `[文件] ${a.filename || a.mime_type || ""}`.trim();
-        return `[图片]`;
-      });
-      const header = `- ${entry.happened_at}${metaParts.length > 0 ? `（${metaParts.join(" · ")}）` : ""}`;
-      const body = truncate(entry.content, 400);
-      const attachLine = attachParts.length > 0 ? `\n  附件：${attachParts.join("；")}` : "";
-      return `${header}\n  ${body}${attachLine}`;
-    })
-    .join("\n");
-};
-
-const textResult = (text: string, isError = false) => ({
-  output: [{ type: "text" as const, text }],
-  ...(isError ? { isError: true as const } : {}),
-});
-
-const extractAssistantText = (message: AssistantMessage | undefined): string => {
-  if (!message) return "";
-  return message.content
-    .filter((block): block is { type: "text"; text: string } => block.type === "text")
-    .map((block) => block.text)
-    .join("\n");
-};
-
-const resolveRunKey = async (
-  api: Pick<ToolExecutionApi, "snapshot" | "conversationId">,
-  context: Context,
-): Promise<string> => {
-  const live = await api.snapshot(LiveDoc, api.conversationId, context);
-  return String(live?.run?.first ?? live?.run?.taskId ?? 0);
-};
-
-const resetBufferForRun = (buf: ShiguangRunBuffer, runKey: string, now: number): void => {
-  if (buf.runKey === runKey) return;
-  buf.runKey = runKey;
-  buf.startedAt = now;
-  buf.parts = [];
-  buf.conclusion = null;
-  buf.memoryVersions = {};
-  buf.modifiedMemoryPaths = [];
-  buf.publishedArtifactRefs = [];
-};
-
-const mutateRunBuffer = async (
-  api: ToolExecutionApi,
-  context: Context,
-  mutator: (buf: ShiguangRunBuffer) => void,
-): Promise<void> => {
-  const runKey = await resolveRunKey(api, context);
-  await api.commit(async (tx) => {
-    const buf = await tx.doc(ShiguangRunBufferDoc, api.conversationId);
-    resetBufferForRun(buf as unknown as ShiguangRunBuffer, runKey, api.now());
-    mutator(buf as unknown as ShiguangRunBuffer);
-  }, context);
-};
-
-export const attachImportImage = (
-  payload: Record<string, unknown>,
-  messages: unknown[],
-  image: { type: string; data: string },
-) => {
-  const index = messages.findIndex(
-    (item) => item && typeof item === "object" && "role" in item && item.role === "user",
-  );
-  const user = messages[index] as { content: string } | undefined;
-  if (typeof user?.content !== "string") throw new Error("缺少附件消息");
-  const block =
-    "system" in payload
-      ? { type: "image", source: { type: "base64", media_type: image.type, data: image.data } }
-      : { type: "image_url", image_url: { url: `data:${image.type};base64,${image.data}` } };
-  const attached = [...messages];
-  attached[index] = { ...user, content: [{ type: "text", text: user.content }, block] };
-  return { ...payload, messages: attached };
-};
-
-const refKey = (ref: ArtifactRef) => `${ref.artifact_id}:${ref.version}`;
-const formatRefs = (refs: ArtifactRef[]) =>
-  refs.map(({ artifact_id, version }) => `${artifact_id} v${version}`).join("、");
-
-const artifactVersion = int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
-const priorArtifactRefs = opt(arr(obj({ artifact_id: str(), version: artifactVersion })));
-const inputRefsSchema = artifactRefsSchema.max(20).optional();
-
-const formatTriggerLines = (
-  inputs: ShiguangUserInputData[],
-  callbacks: ShiguangTaskCallbackData[] = [],
-): string[] => [
-  ...inputs.map((item) => {
-    switch (item.trigger_type) {
-      case "user_message":
-        return item.trigger_source === "task_reply"
-          ? "- 用户在任务线程中追加了指示。"
-          : item.channel === "feishu"
-            ? "- 用户通过飞书私聊发来一条消息。"
-            : "- 用户发来一条主对话消息。";
-      case "moment_handoff":
-        return `- 用户从拾光引用了 ${item.source_moment_ids.length} 条记录，仅以本次附带的内容作为引用。`;
-      case "follow_up_timer":
-        return `- 到期跟进预约：${item.display}。请先核查用户是否已完成，若无价值就不要给用户发消息。`;
-      case "routine_schedule":
-        return "- 定时任务被触发。请执行任务指令；若没有值得打扰用户的事，就不要给用户发消息。";
-      case "dreaming":
-        return "- 夜间 Dreaming 记忆整理已被触发。";
-      default:
-        return `- 触发：${item.trigger_type}`;
-    }
-  }),
-  ...inputs.flatMap((item) =>
-    item.source_artifact_refs?.length
-      ? [`- 引用交付：${formatRefs(item.source_artifact_refs)}`]
-      : [],
-  ),
-  ...callbacks.map(
-    (cb) =>
-      `- 后台任务回执：[${cb.status}] ${cb.title}（${cb.task_id}）：${truncate(cb.summary, 200)}` +
-      (cb.published_artifact_refs?.length
-        ? `，已交付：${formatRefs(cb.published_artifact_refs)}`
-        : ""),
-  ),
-];
-
-const readActiveRunInputs = async (
-  api: Pick<HookApi, "entries">,
-  firstEntryId: number | undefined,
-  lastEntryId: number | undefined,
-  context: Context,
-): Promise<{
-  inputs: ShiguangUserInputData[];
-  callbacks: ShiguangTaskCallbackData[];
-  assistantSteps: number;
-  tokensUsed: number;
-  triggerLines: string[];
-}> => {
-  if (firstEntryId === undefined) {
-    return { inputs: [], callbacks: [], assistantSteps: 0, tokensUsed: 0, triggerLines: [] };
-  }
-  const page = await api.entries(
-    {
-      order: "ascending",
-      minEntryId: firstEntryId as never,
-      ...(lastEntryId !== undefined ? { maxEntryId: lastEntryId as never } : {}),
-    },
-    200,
-    undefined,
-    context,
-  );
-  const inputs: ShiguangUserInputData[] = [];
-  const callbacks: ShiguangTaskCallbackData[] = [];
-  let assistantSteps = 0;
-  let tokensUsed = 0;
-  for (const entry of page.items) {
-    if (UserInputEntry.is(entry)) {
-      inputs.push(entry.data);
-    } else if (TaskCallbackEntry.is(entry)) {
-      callbacks.push(entry.data);
-    } else if (AssistantEntry.is(entry)) {
-      assistantSteps += 1;
-      const msg = entry.model?.[0] as AssistantMessage | undefined;
-      if (msg?.usage) {
-        tokensUsed += msg.usage.totalTokens || msg.usage.input + msg.usage.output;
-      }
-    }
-  }
-  return {
-    inputs,
-    callbacks,
-    assistantSteps,
-    tokensUsed,
-    triggerLines: formatTriggerLines(inputs, callbacks),
-  };
-};
-
-const readMeta = async (
-  read: Pick<HookApi | ToolExecutionApi, "snapshot" | "conversationId">,
-  context: Context,
-): Promise<ShiguangSessionMeta> =>
-  (await read.snapshot(ShiguangSessionMetaDoc, read.conversationId, context)) ??
-  ShiguangSessionMetaDoc.definition.initial();
-
-const resolveLineageFromInputs = (
-  meta: ShiguangSessionMeta,
-  inputs: ShiguangUserInputData[],
-  isFinal: boolean,
-): {
-  lineage: MessageLineage;
-  sourceMomentIds: string[];
-  sourceArtifactRefs: ArtifactRef[];
-  batchedCount: number;
-} => {
-  const last = inputs.at(-1);
-  const sourceMomentIds =
-    inputs.length > 0
-      ? [...new Set(inputs.flatMap((item) => item.source_moment_ids ?? []))]
-      : [...(meta.sourceMomentIds ?? [])];
-  const refs =
-    inputs.length > 0
-      ? inputs.flatMap((item) => item.source_artifact_refs ?? [])
-      : (meta.sourceArtifactRefs ?? []);
-  const sourceArtifactRefs = [...new Map(refs.map((ref) => [refKey(ref), ref])).values()];
-  const sourceChannel: Channel = last?.channel ?? meta.sourceChannel ?? "web";
-  return {
-    lineage: {
-      turn_id: last?.turn_id ?? meta.turnId ?? newId("turn"),
-      trigger_type: last?.trigger_type ?? meta.triggerType,
-      trigger_source: last?.trigger_source ?? meta.triggerSource,
-      origin_message_id: last?.origin_message_id ?? meta.originMessageId,
-      source_channel: sourceChannel,
-      is_final: isFinal,
-    },
-    sourceMomentIds,
-    sourceArtifactRefs,
-    batchedCount: Math.max(1, inputs.length),
-  };
-};
-
-/* ------------------------------------------------------------------ */
-/* Extension Builder                                                   */
-/* ------------------------------------------------------------------ */
-
-export const createShiguangExtension = (host: ShiguangHost): Extension => {
-  const momentSearch = defineTool({
-    name: "moment_search",
-    description: "在拾光时间流中检索一刻及其标签、线索和附件摘要。只读。",
-    replay: "safe",
-    parameters: obj({
-      query: str({ description: "检索关键词" }),
-      limit: opt(int({ minimum: 1, maximum: 20, description: "返回条数，默认 8" })),
-    }),
-    execute: async (args) => {
-      const query = args.query.trim();
-      if (!query) return textResult("query 不能为空。");
-      const entries = await host.searchMoments(query, args.limit ?? 8);
-      return textResult(formatMoments(entries));
-    },
-  });
-
-  const memoryList = defineTool({
-    name: "memory_list",
-    description: "列出当前所有长期记忆 Markdown 文件的路径与标题。",
-    replay: "safe",
-    parameters: obj({}),
-    execute: async () => {
-      const files = await host.listMemoryFiles();
-      if (files.length === 0) return textResult("当前没有记忆文件。");
-      return textResult(files.map((file) => `- ${file.path} · ${file.title}`).join("\n"));
-    },
-  });
-
-  const memoryRead = defineTool({
-    name: "memory_read",
-    description: "读取某个长期记忆 Markdown 文件的全文，包含版本号。",
-    replay: "safe",
-    parameters: obj({ path: str({ description: "记忆文件路径，如 MEMORY.md" }) }),
-    execute: async (args, api, context) => {
-      const meta = await readMeta(api, context);
-      const safe = safeMemoryPath(args.path);
-      const file = await host.readMemoryFile(safe, meta.runId || meta.sessionId);
-      if (!file) return textResult(`记忆文件不存在：${args.path}`);
-      await mutateRunBuffer(api, context, (buf) => {
-        buf.memoryVersions = { ...buf.memoryVersions, [file.path]: file.version };
-      });
-      return textResult(
-        `# ${file.title}（版本 ${file.version}）\n\n${truncate(file.content_md, 14_000)}`,
-      );
-    },
-  });
-
-  const memoryWrite = defineTool({
-    name: "memory_write",
-    description:
-      "主题笔记用 content_md。PROFILE.md 只向 Bot 观察追加，MEMORY.md 只向已有章节追加，均用 append={section,text}，仅记录有来源的事实。先 memory_read 获取版本基线。",
-    parameters: obj({
-      path: str({ description: "文件路径，如 people/mentor.md" }),
-      content_md: opt(str({ description: "完整 Markdown 正文" })),append:opt(obj({section:str(),text:str()})),
-      title: opt(str({ description: "可选标题" })),
-      expected_version: opt(int({ description: "读到该文件时的版本号" })),
-    }),
-    execute: async (args, api, context) => {
-      const meta = await readMeta(api, context);
-      const safe = safeMemoryPath(args.path);
-      if(args.append ? args.content_md!==undefined : !args.content_md?.trim())return textResult('请在正文与追加条目中选择一项。',true);
-      if(meta.source==='memory_import' && isProtectedMemory(safe))return textResult('导入只能整理独立笔记。',true);
-      if (
-        meta.importPath &&
-        (safe === meta.importPath || safe === "SOUL.md" || /^instructions\//i.test(safe))
-      )
-        return textResult("保留原始附件和 SOUL.md，请写入独立笔记。", true);
-      if (meta.kind === "dreaming" && (safe === "SOUL.md" || /^instructions\//i.test(safe))) {
-        return textResult("夜间 Dreaming 禁止修改 SOUL.md 或 instructions/ 下的文件。", true);
-      }
-
-      const runKey = await resolveRunKey(api, context);
-      const existingBuf = await api.snapshot(ShiguangRunBufferDoc, api.conversationId, context);
-      const readVersion =
-        existingBuf && existingBuf.runKey === runKey ? existingBuf.memoryVersions[safe] : undefined;
-      const expectedVersion = args.expected_version ?? readVersion;
-
-      if(args.append && (!isProtectedMemory(safe)||!readVersion||readVersion!==expectedVersion))return textResult('请先读取对应的核心记忆版本。',true);
-      const outcome = await host.writeMemoryFile({
-        path: safe,
-        contentMd: args.content_md??"",...(args.append?{append:args.append}:{}),
-        ...(args.title?.trim() ? { title: args.title.trim() } : {}),
-        ...(expectedVersion !== undefined ? { expectedVersion } : {}),
-        actor: meta.source==="memory_import" ? "import" : meta.kind === "dreaming" ? "dreaming" : "agent",
-        sourceRunId: meta.runId || meta.sessionId,
-        requireBaselineForExisting: meta.kind === "dreaming" || Boolean(meta.importPath),
-      });
-
-      if (outcome.status === "written") {
-        await mutateRunBuffer(api, context, (buf) => {
-          buf.memoryVersions = { ...buf.memoryVersions, [outcome.path]: outcome.version };
-          if (!buf.modifiedMemoryPaths.includes(outcome.path)) {
-            buf.modifiedMemoryPaths = [...buf.modifiedMemoryPaths, outcome.path];
-          }
-          if (meta.kind !== "dreaming") {
-            let merged = false;
-            const nextParts = buf.parts.map((item) => {
-              if (
-                !merged &&
-                typeof item === "object" &&
-                item !== null &&
-                !Array.isArray(item) &&
-                item.type === "memory_update" &&
-                Array.isArray(item.paths)
-              ) {
-                merged = true;
-                const currentPaths = item.paths.filter((p): p is string => typeof p === "string");
-                const nextPaths = currentPaths.includes(outcome.path)
-                  ? currentPaths
-                  : [...currentPaths, outcome.path];
-                return copyJson({ type: "memory_update", paths: nextPaths });
-              }
-              return item;
-            });
-            buf.parts = merged
-              ? nextParts
-              : [...nextParts, copyJson({ type: "memory_update", paths: [outcome.path] })];
-          }
-        });
-        return textResult(`已写入记忆文件 ${outcome.path}（版本 ${outcome.version}）。`);
-      }
-
-      if (outcome.status === "unchanged") {
-        return textResult(`记忆文件 ${outcome.path} 内容未发生变化，未重复写入。`);
-      }
-
-      const current = await host.peekMemoryFile(outcome.path);
-      return textResult(
-        [
-          `写入被拒绝：${
-            outcome.expected_version === null
-              ? "你在本次运行里还没有读过这个文件。"
-              : `你依据的版本是 ${outcome.expected_version}，当前已是版本 ${outcome.version}。`
-          }`,
-          current ? `当前内容：\n${truncate(current.content_md, 4000)}` : "",
-        ]
-          .filter(Boolean)
-          .join("\n"),
-      );
-    },
-  });
-
-  const memoryDelete = defineTool({
-    name: "memory_delete",
-    description: "删除已过时或被合并的长期记忆 Markdown 文件（禁止删除核心文件）。",
-    parameters: obj({
-      path: str(),
-      expected_version: opt(int()),
-    }),
-    execute: async (args, api, context) => {
-      const meta = await readMeta(api, context);
-      const safe = safeMemoryPath(args.path);
-      if (isProtectedMemory(safe) || safe.startsWith("instructions/")) {
-        return textResult(`核心或准则记忆文件禁止删除：${safe}`, true);
-      }
-      const runKey = await resolveRunKey(api, context);
-      const existingBuf = await api.snapshot(ShiguangRunBufferDoc, api.conversationId, context);
-      const readVersion =
-        existingBuf && existingBuf.runKey === runKey ? existingBuf.memoryVersions[safe] : undefined;
-      const expectedVersion = args.expected_version ?? readVersion;
-      if (expectedVersion === undefined) {
-        if (!(await host.peekMemoryFile(safe))) return textResult(`记忆文件不存在：${safe}`);
-        return textResult(`删除被拒绝：请先 memory_read 读取 ${safe} 后再删除。`, true);
-      }
-      const outcome = await host.deleteMemoryFile({
-        path: safe,
-        expectedVersion,
-        actor: meta.kind === "dreaming" ? "dreaming" : "agent",
-        sourceRunId: meta.runId || meta.sessionId,
-      });
-      if (outcome.status === "deleted") return textResult(`已删除记忆文件 ${outcome.path}。`);
-      if (outcome.status === "missing") return textResult(`记忆文件不存在：${outcome.path}`);
-      return textResult(
-        `删除被拒绝：依据版本 ${outcome.expected_version}，当前版本 ${outcome.version}。`,
-        true,
-      );
-    },
-  });
-
+const createRemainingShiguangExtension = (host: ShiguangHost): Extension => {
   /* ---------------------------------------------------------------- */
   /* Artifacts (explicit atomic delivery)                              */
   /* ---------------------------------------------------------------- */
@@ -1064,7 +474,8 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
               await host.machineNodes(),
               meta.homeId,
               args.source_machine_id,
-              "read_artifact_bytes",meta.machineRole,
+              "read_artifact_bytes",
+              meta.machineRole,
             )
           : null;
       const { artifact, isNew } = await host.publishArtifact({
@@ -1218,17 +629,19 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
     }),
     execute: async (args, api, context) => {
       try {
-        const meta=await readMeta(api,context);
+        const meta = await readMeta(api, context);
         const node = taskMachine(
           await host.machineNodes(),
           meta.homeId,
           args.node_id,
-          "list",meta.machineRole,
+          "list",
+          meta.machineRole,
         );
 
         const label = `${node.name} (${node.id})\n`;
         const res = await host.machineList({
-          nodeId: node.id,binding:{id:node.id,role:node.role},
+          nodeId: node.id,
+          binding: { id: node.id, role: node.role },
           path: args.path ?? ".",
           recursive: args.recursive ?? false,
           maxEntries: args.max_entries ?? 200,
@@ -1260,17 +673,19 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
     }),
     execute: async (args, api, context) => {
       try {
-        const meta=await readMeta(api,context);
+        const meta = await readMeta(api, context);
         const node = taskMachine(
           await host.machineNodes(),
           meta.homeId,
           args.node_id,
-          "read",meta.machineRole,
+          "read",
+          meta.machineRole,
         );
 
         const label = `${node.name} (${node.id})\n`;
         const res = await host.machineRead({
-          nodeId: node.id,binding:{id:node.id,role:node.role},
+          nodeId: node.id,
+          binding: { id: node.id, role: node.role },
           path: args.path,
           ...(args.offset !== undefined ? { offset: args.offset } : {}),
           ...(args.max_bytes !== undefined ? { maxBytes: args.max_bytes } : {}),
@@ -1300,18 +715,20 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
     execute: async (args, api, context) => {
       const approvalId = await api.memo<string>("approvalId", context);
       try {
-        const meta=await readMeta(api,context);
+        const meta = await readMeta(api, context);
         const node = taskMachine(
           await host.machineNodes(),
           meta.homeId,
           args.node_id,
-          "write",meta.machineRole,
+          "write",
+          meta.machineRole,
         );
         if (machineApproval(node, "write", args.path) && !approvalId)
           return textResult("设备权限已变化，请重新发起审批。", true);
         const label = `${node.name} (${node.id})\n`;
         const res = await host.machineWrite({
-          nodeId: node.id,binding:{id:node.id,role:node.role},
+          nodeId: node.id,
+          binding: { id: node.id, role: node.role },
           path: args.path,
           content: args.content,
           createDirs: true,
@@ -1344,18 +761,20 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
     execute: async (args, api, context) => {
       const approvalId = await api.memo<string>("approvalId", context);
       try {
-        const meta=await readMeta(api,context);
+        const meta = await readMeta(api, context);
         const node = taskMachine(
           await host.machineNodes(),
           meta.homeId,
           args.node_id,
-          "exec",meta.machineRole,
+          "exec",
+          meta.machineRole,
         );
         if (machineApproval(node, "exec", args.command) && !approvalId)
           return textResult("设备权限已变化，请重新发起审批。", true);
         const label = `${node.name} (${node.id})\n`;
         const res = await host.machineExec({
-          nodeId: node.id,binding:{id:node.id,role:node.role},
+          nodeId: node.id,
+          binding: { id: node.id, role: node.role },
           command: args.command,
           ...(args.cwd ? { cwd: args.cwd } : {}),
           ...(args.timeout_ms !== undefined ? { timeoutMs: args.timeout_ms } : {}),
@@ -2195,81 +1614,6 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
   });
 
   /* ---------------------------------------------------------------- */
-  /* Prompt Sections                                                   */
-  /* ---------------------------------------------------------------- */
-
-  const coreSection = section(
-    "shiguang_core",
-    async (input, context) => {
-      const meta = await readMeta(
-        { snapshot: input.read.snapshot.bind(input.read), conversationId: input.conversationId },
-        context,
-      );
-      const [bot, { instructions, userDisplayName }] = await Promise.all([
-        host.getBot(),
-        host.getSystemMemory(meta.runId || meta.sessionId),
-      ]);
-      return buildCorePromptSection({
-        bot,
-        instructions,
-        userDisplayName,
-        session: {
-          id: meta.sessionId,
-          kind: meta.kind,
-          title: meta.title,
-          status: "running",
-          source: meta.source,
-        },
-      });
-    },
-    { tag: false },
-  );
-
-  const contextSection = section(
-    "shiguang_context",
-    async (input, context) => {
-      const meta = await readMeta(
-        { snapshot: input.read.snapshot.bind(input.read), conversationId: input.conversationId },
-        context,
-      );
-      const [{ memoryIndex,profile,profileVersion }, activeTasks, recentCompletedTasks, caps, live] = await Promise.all([
-        host.getSystemMemory(meta.runId || meta.sessionId),
-        host.getActiveTasks(meta.targetChannel),
-        meta.kind === "channel_root"
-          ? host.getUnacknowledgedCompletedTasks(meta.targetChannel, 8)
-          : Promise.resolve([]),
-        host.getCapabilitiesSummary(),
-        input.read.snapshot(LiveDoc, input.conversationId, context),
-      ]);
-      const runInputs =
-        host.readRunInputs && live?.run?.first !== undefined
-          ? await host.readRunInputs(input.conversationId, live.run.first, undefined)
-          : [];
-      const formattedTriggers = formatTriggerLines(runInputs);
-      return buildContextPromptSection({
-        memoryIndex,profile,profileVersion,
-        activeTasks,
-        recentCompletedTasks,
-        enabledSkills: caps.enabledSkills,
-        mcpServerNames: caps.mcpServerNames,
-        machineOnline: caps.machineOnline,
-        session: {
-          id: meta.sessionId,
-          kind: meta.kind,
-          title: meta.title,
-          status: "running",
-          source: meta.source,
-        },
-        triggerLines:
-          formattedTriggers.length > 0 ? formattedTriggers : [`- 运行触发：${meta.triggerSource}`],
-        now: host.now?.() ?? Date.now(),
-        timezone: meta.timezone,
-      });
-    },
-    { tag: false },
-  );
-
-  /* ---------------------------------------------------------------- */
   /* Machine and MCP HITL Approval Hook (ToolPark + ApprovalSignal) */
   /* ---------------------------------------------------------------- */
 
@@ -2317,24 +1661,20 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
   const toolHooks = hook(ToolTask, {
     beforeTool: async (call, api, context) => {
       const sessionMeta = await readMeta(api, context);
-      if (
-        sessionMeta.source === "memory_import" &&
-        !MEMORY_IMPORT_TOOL_NAMES.includes(call.name as (typeof MEMORY_IMPORT_TOOL_NAMES)[number])
-      ) {
-        return { block: "导入整理任务仅允许记忆读取、列举、受限写入和结果回报" };
-      }
       const machineGate = async () => {
         const args = call.arguments as JsonObject;
         const meta = await readMeta(api, context);
         if (call.name === "machine_browser") {
-          return taskBrowser(await host.machineNodes(), meta.homeId, args,meta.machineRole).approval;
+          return taskBrowser(await host.machineNodes(), meta.homeId, args, meta.machineRole)
+            .approval;
         }
         const method = call.name === "machine_exec" ? "exec" : "write";
         const node = taskMachine(
           await host.machineNodes(),
           meta.homeId,
           typeof args.node_id === "string" ? args.node_id : undefined,
-          method,meta.machineRole,
+          method,
+          meta.machineRole,
         );
         // A parked operation must still wait for its decision if the trust setting changes.
         const risk = machineApproval(
@@ -2509,6 +1849,14 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
 
   const generationHooks = hook(GenerationTask, {
     beforeProviderRequest: async ({ payload }, api, context) => {
+      if (
+        payload &&
+        typeof payload === "object" &&
+        !Array.isArray(payload) &&
+        "shiguangBlocked" in payload
+      ) {
+        return undefined;
+      }
       let meta;
       try {
         meta = await readMeta(api, context);
@@ -2518,37 +1866,11 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       }
       if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
       const maxOutputTokens = COST_BUDGETS[meta.profileCostTier].maxOutputTokens;
-      let record = payload as Record<string, unknown>;
-      if (typeof meta.importPath === "string") {
-        const live = await api.snapshot(LiveDoc, api.conversationId, context);
-        const { inputs } = await readActiveRunInputs(api, live?.run?.first, undefined, context);
-        const importing = inputs.some((item) => item.trigger_source === "memory_import");
-        if (importing && !Array.isArray(record.messages)) {
-          return {
-            payload: {
-              ...record,
-              importPath: meta.importPath,
-              image: Boolean(meta.importImageKey),
-            },
-          };
-        }
-        if (
-          importing &&
-          typeof meta.importImageKey === "string" &&
-          Array.isArray(record.messages)
-        ) {
-          try {
-            const image = await host.readImportImage(meta.importImageKey);
-            record = attachImportImage(record, record.messages, image);
-          } catch (error) {
-            return rejectPayload(error);
-          }
-        }
-      }
+      const record = payload as Record<string, unknown>;
       if (typeof record.max_tokens === "number" && record.max_tokens > maxOutputTokens) {
         return { payload: { ...record, max_tokens: maxOutputTokens } };
       }
-      return record === payload ? undefined : { payload: record };
+      return undefined;
     },
     afterResponse: async (message, api, context) => {
       const meta = await readMeta(api, context);
@@ -2758,13 +2080,8 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
   });
 
   return defineExtension({
-    name: "shiguang",
+    name: "shiguang.core",
     tools: [
-      momentSearch,
-      memoryList,
-      memoryRead,
-      memoryWrite,
-      memoryDelete,
       taskStartTool,
       taskListTool,
       taskGetTool,
@@ -2791,17 +2108,27 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       sendMessageTool,
       reportResultTool,
     ],
-    sections: [coreSection, contextSection],
     hooks: [toolHooks, generationHooks, compactionHooks],
   });
 };
 
+export const createShiguangExtensions = (host: ShiguangHost): Extension[] => [
+  createMemoryMomentExtension(host),
+  createRemainingShiguangExtension(host),
+];
+
+export const createShiguangExtension = (host: ShiguangHost): Extension => {
+  const extensions = createShiguangExtensions(host);
+  return defineExtension({
+    name: "shiguang",
+    tools: extensions.flatMap((ext) => ext.tools ?? []),
+    sections: extensions.flatMap((ext) => ext.sections ?? []),
+    hooks: extensions.flatMap((ext) => ext.hooks ?? []),
+  });
+};
+
 export const ALL_SHIGUANG_TOOL_NAMES = [
-  "moment_search",
-  "memory_list",
-  "memory_read",
-  "memory_write",
-  "memory_delete",
+  ...MEMORY_MOMENT_TOOL_NAMES,
   "task_start",
   "task_list",
   "task_get",

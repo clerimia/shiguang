@@ -778,4 +778,78 @@ describe("Moment Stream backend", () => {
     expect(model).toContain("Spec Doc");
     expect(model).toContain("https://example.com/spec");
   });
+
+  it("never triggers AI on silent moment capture, write-only capture webhook, or link preview, and Chat reference never alters the original moment", async () => {
+    const cookie = await login();
+    const rotated = momentCaptureRotateResponseSchema.parse(
+      await (await api(cookie, "/api/settings/moment-capture/rotate", { method: "POST" })).json(),
+    );
+
+    // 1. Silent moment capture
+    const createdRes = await api(cookie, "/api/moments", {
+      method: "POST",
+      body: {
+        content: "安静记录一条想法 https://example.com/quiet #随想",
+        happened_at: "2026-12-10T09:00:00.000Z",
+      },
+    });
+    expect(createdRes.status).toBe(201);
+    const created = momentSchema.parse(await createdRes.json());
+
+    // 2. Write-only capture webhook
+    const webhookRes = await api("", "/api/moments/capture", {
+      method: "POST",
+      body: {
+        content: "只写捕获的一刻 #外部",
+        url: "https://example.com/capture-only",
+        client_event_id: "evt_silent_webhook_01",
+      },
+      headers: { authorization: `Bearer ${rotated.token}` },
+    });
+    expect(webhookRes.status).toBe(201);
+
+    // 3. Link preview enrichment directly on the DO
+    const linkAttachment = created.attachments.find((a) => a.kind === "link");
+    expect(linkAttachment).toBeTruthy();
+    const stub = bindings.USER_HUB.get(bindings.USER_HUB.idFromName("owner"));
+    await runInDurableObject(stub, async (hub, state) => {
+      await hub.applyMomentLinkPreview(linkAttachment!.id, {
+        title: "Quiet Article",
+        domain: "example.com",
+      });
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      expect(await db.all("SELECT * FROM run_traces")).toEqual([]);
+      expect(await db.all("SELECT * FROM outbox")).toEqual([]);
+      expect(await db.all("SELECT * FROM task_runs WHERE session_kind <> 'channel_root'")).toEqual(
+        [],
+      );
+    });
+
+    const silentHistory = await (
+      await api(cookie, "/api/chat/history")
+    ).json<{ user_messages: unknown[]; messages: unknown[] }>();
+    expect(silentHistory.user_messages).toEqual([]);
+    expect(silentHistory.messages).toEqual([]);
+
+    // 4. Snapshot original moment before referencing it in Chat
+    const beforeList = momentListResponseSchema.parse(
+      await (await api(cookie, "/api/moments")).json(),
+    );
+    const beforeMoment = beforeList.items.find((item) => item.id === created.id)!;
+    expect(beforeMoment).toBeTruthy();
+
+    // Referencing the moment in Chat must never alter the original moment
+    const sendRes = await api(cookie, "/api/chat/send", {
+      method: "POST",
+      body: { handoff_moment_ids: [created.id] },
+    });
+    expect(sendRes.status).toBe(202);
+    await readHandoffInput();
+
+    const afterList = momentListResponseSchema.parse(
+      await (await api(cookie, "/api/moments")).json(),
+    );
+    const afterMoment = afterList.items.find((item) => item.id === created.id)!;
+    expect(afterMoment).toEqual(beforeMoment);
+  });
 });
