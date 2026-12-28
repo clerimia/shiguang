@@ -463,6 +463,7 @@ export const ApprovalPart = ({
       void queryClient.invalidateQueries({ queryKey: ["chat"] });
       void queryClient.invalidateQueries({ queryKey: ["tasks"] });
       void queryClient.invalidateQueries({ queryKey: ["approvals"] });
+      void queryClient.invalidateQueries({ queryKey: ["approval", part.approval_id] });
     },
     onError: (error) => toast(error instanceof Error ? error.message : "提交失败", "error"),
   });

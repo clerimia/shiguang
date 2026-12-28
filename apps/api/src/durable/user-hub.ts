@@ -163,14 +163,20 @@ import { localDateKey } from "../lib/time";
 import { testModelConfig, timed } from "../services/connection-test";
 import { discoverModels } from "../services/model-discovery";
 import {
+  dispatchDueOutbound,
+  dispatchOutboundMessage,
+  enqueueOutboundDelivery,
   feishuChannelAdapter,
   getChannelAdapter,
   getChannelRootSpec,
+  reconcileOutboundDelivery as reconcileOutboundDeliveryCoord,
   resolveOutboxTargetChannel,
   testFeishuConnection,
   type ChannelWebhookRequest,
   type FeishuWebhookEnvelope,
+  type OutboundCoordinatorDeps,
 } from "../channels";
+import { buildTaskTerminalParts } from "../agent/extensions/messaging";
 import { callMcpTool, listMcpTools, testMcpServer } from "../services/mcp";
 import { IMPORT_KEY_PATTERN, isValidMomentMediaKey } from "../services/media";
 import { sendBriefingPush, sendWebPush, vapidConfig } from "../services/push";
@@ -238,12 +244,7 @@ import {
   setSkillEnabled,
   updateMcpServerRow,
 } from "./repos/capabilities";
-import {
-  claimInboundChannelEvent,
-  getLastInboundChannelTarget,
-  recordOutboundChannelEvent,
-  updateChannelEventStatus,
-} from "./repos/channels";
+import { claimInboundChannelEvent, updateChannelEventStatus } from "./repos/channels";
 import {
   getDiary,
   listBriefings as listBriefingRows,
@@ -289,11 +290,16 @@ import {
   appendOutboxMessageIdempotent,
   countPendingOutbox,
   listOutbox,
+  listOutboundDeliveries as listOutboundDeliveryRows,
   listRecentOutbox,
   listTimeline,
   markOutboxSent,
+  nextOutboundRetryAt,
   searchOutboxMessages,
   updateTaskStatusParts,
+  type OutboundDeliveryRecord,
+  type OutboundDeliveryStatus,
+  type OutboundReconcileAction,
 } from "./repos/outbox";
 import {
   deletePushSubscription,
@@ -669,6 +675,7 @@ export class UserHub extends DurableObject<Env> {
           this.modelRetryAt,
           await nextTriggerFireAt(this.db),
           await nextPendingApprovalExpiryAt(this.db),
+          await nextOutboundRetryAt(this.db),
         ].filter((value): value is number => value !== undefined && value !== null && value > 0);
 
         if (candidates.length === 0) {
@@ -1558,23 +1565,53 @@ export class UserHub extends DurableObject<Env> {
     }
   }
 
-  private async dispatchChannelOutbound(channel: Channel, message: OutboxMessage): Promise<void> {
-    const adapter = getChannelAdapter(channel);
-    const secrets =
-      channel === "feishu" ? (await resolveFeishuConfig(this.db, this.env)).secrets : undefined;
-    await adapter.deliverOutbound(message, {
-      secrets,
+  private outboundDeps(): OutboundCoordinatorDeps {
+    return {
+      db: this.db,
+      now: this.now,
+      getFeishuSecrets: async () => (await resolveFeishuConfig(this.db, this.env)).secrets,
+      publicBaseUrl: this.env.PUBLIC_BASE_URL ?? null,
       broadcast: (frame) => this.broadcast(frame),
-      markOutboxSent: (ids) => markOutboxSent(this.db, ids),
       pushOffline: async (msg) => {
         this.ctx.waitUntil(
           this.pushOffline(msg).catch(() => console.warn("Push settings unavailable")),
         );
       },
-      getLastInboundTarget: (ch) => getLastInboundChannelTarget(this.db, ch),
-      recordOutboundEvent: (input) =>
-        recordOutboundChannelEvent(this.db, input, this.now()).then(() => undefined),
-    });
+    };
+  }
+
+  private async dispatchChannelOutbound(
+    channel: Channel,
+    message: OutboxMessage,
+  ): Promise<OutboundDeliveryRecord> {
+    return dispatchOutboundMessage(this.outboundDeps(), channel, message);
+  }
+
+  async listOutboundDeliveries(
+    options: { channel?: Channel; status?: OutboundDeliveryStatus; limit?: number } = {},
+  ): Promise<OutboundDeliveryRecord[]> {
+    await this.ready;
+    return listOutboundDeliveryRows(this.db, options);
+  }
+
+  async dispatchPendingOutbound(channel: Channel = "feishu"): Promise<OutboundDeliveryRecord[]> {
+    await this.ready;
+    const results = await dispatchDueOutbound(this.outboundDeps(), channel, this.now());
+    await this.syncAlarm();
+    return results;
+  }
+
+  async reconcileOutboundDelivery(input: {
+    channel: Channel;
+    outboxId: string;
+    action: OutboundReconcileAction;
+    note?: string | null;
+    supportsDedupe?: boolean;
+  }): Promise<OutboundDeliveryRecord> {
+    await this.ready;
+    const record = await reconcileOutboundDeliveryCoord(this.outboundDeps(), input);
+    await this.syncAlarm();
+    return record;
   }
 
   /* ---------------------------------------------------------------- */
@@ -1690,6 +1727,17 @@ export class UserHub extends DurableObject<Env> {
   async listApprovals(status?: Approval["status"]): Promise<Approval[]> {
     await this.ready;
     return listApprovalRows(this.db, status, 50);
+  }
+
+  async getApproval(approvalId: string): Promise<Approval> {
+    await this.ready;
+    let approval = await getApprovalRow(this.db, approvalId);
+    if (!approval) throw notFound("审批不存在");
+    const now = this.now();
+    if (approval.status === "pending" && approval.expires_at <= now) {
+      approval = (await this.finalizeApproval(approvalId, "expired", now)) ?? approval;
+    }
+    return mapApproval(approval);
   }
 
   private async finalizeApproval(
@@ -3773,6 +3821,7 @@ export class UserHub extends DurableObject<Env> {
     await this.guard.probe();
     await this.scheduler.tickTriggers();
     await this.drainTasks();
+    await dispatchDueOutbound(this.outboundDeps(), "feishu", now);
 
     this.harness.resume();
     await this.syncAlarm();
@@ -3863,6 +3912,31 @@ export class UserHub extends DurableObject<Env> {
 
     // Mixed-tier callback & slot release on background task failure.
     if (run.session_kind === "task" && !suppressed && taskRow) {
+      if (run.target_channel === "feishu") {
+        await this.postMessage({
+          channel: "chat:feishu",
+          sourceChannel: "feishu",
+          parts: buildTaskTerminalParts({
+            taskId: taskRow.id,
+            runId: run.id,
+            title: taskRow.title,
+            status: "failed",
+            summary,
+            targetChannel: "feishu",
+          }),
+          notified: true,
+          isFinal: true,
+          lineage: {
+            turn_id: run.turn_id ?? newId("turn"),
+            trigger_type: run.trigger_type,
+            trigger_source: run.trigger_source,
+            origin_message_id: run.origin_message_id,
+            source_channel: "feishu",
+            is_final: true,
+          },
+          runAnswerId: `task-term:${run.id}:failed`,
+        });
+      }
       await this.deliverTaskCallbackToChannelRoot({
         taskId: taskRow.id,
         runId: run.id,
@@ -3910,10 +3984,11 @@ export class UserHub extends DurableObject<Env> {
     if (inserted) {
       const outboundChannel = resolveOutboxTargetChannel(targetChannel);
       if (outboundChannel === "feishu") {
+        await enqueueOutboundDelivery(this.db, "feishu", message.id, this.now());
         this.ctx.waitUntil(
-          this.dispatchChannelOutbound(outboundChannel, message).catch((err) =>
-            console.warn("[shiguang] feishu reply failed", err),
-          ),
+          this.dispatchChannelOutbound(outboundChannel, message)
+            .then(() => this.syncAlarm())
+            .catch((err) => console.warn("[shiguang] feishu reply failed", err)),
         );
       } else if (outboundChannel) {
         await this.dispatchChannelOutbound(outboundChannel, message);

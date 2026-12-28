@@ -9,6 +9,7 @@ import {
   type ChannelOutboundResult,
   type ChannelWebhookOutcome,
   type ChannelWebhookRequest,
+  type OutboundErrorKind,
 } from "./types";
 
 const encoder = new TextEncoder();
@@ -137,7 +138,36 @@ export interface FeishuSendResult {
   dryRun?: boolean;
   messageId?: string;
   error?: string;
+  httpStatus?: number;
+  feishuCode?: number;
+  retryAfter?: string | null;
+  stage?: "auth" | "send";
+  errorKind?: OutboundErrorKind;
 }
+
+const FEISHU_RATE_LIMIT_CODES = new Set([99991400, 11232]);
+
+const classifyFeishuTransportError = (
+  error: unknown,
+  stage: "auth" | "send",
+): OutboundErrorKind => {
+  if (stage === "auth") return "network_disconnect";
+  if (
+    error instanceof DOMException &&
+    (error.name === "AbortError" || error.name === "TimeoutError")
+  ) {
+    return "timeout";
+  }
+  const name = error instanceof Error ? error.name : "";
+  const message = error instanceof Error ? error.message : String(error);
+  if (/abort|timeout|timed?\s*out/i.test(name) || /timeout|timed?\s*out/i.test(message)) {
+    return "timeout";
+  }
+  if (/ECONNREFUSED|ENOTFOUND|EAI_AGAIN|offline|network\s*disconnect/i.test(message)) {
+    return "network_disconnect";
+  }
+  return "lost_receipt";
+};
 
 const tokenCache = new Map<string, { token: string; expiresAt: number }>();
 
@@ -181,16 +211,43 @@ export const fetchFeishuTenantToken = async (
 export const sendFeishuTextMessage = async (
   secrets: ResolvedFeishuSecrets,
   target: { receiveId: string; receiveIdType: "chat_id" | "open_id"; text: string },
-  options?: { dryRun?: boolean },
+  options?: { dryRun?: boolean; dedupeKey?: string | null },
 ): Promise<FeishuSendResult> => {
   if (!secrets.enabled) {
-    return { ok: false, error: "飞书通道未启用" };
+    return {
+      ok: false,
+      error: "飞书通道未启用",
+      stage: "auth",
+      errorKind: "client_error",
+    };
   }
   if (options?.dryRun || !secrets.appId || !secrets.appSecret) {
     return { ok: true, dryRun: true, messageId: `mock_feishu_${crypto.randomUUID()}` };
   }
+
+  let token: string;
   try {
-    const token = await fetchFeishuTenantToken(secrets.appId, secrets.appSecret);
+    token = await fetchFeishuTenantToken(secrets.appId, secrets.appSecret);
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof Error ? error.message : "飞书鉴权失败",
+      stage: "auth",
+      errorKind: classifyFeishuTransportError(error, "auth"),
+    };
+  }
+
+  const body: Record<string, string> = {
+    receive_id: target.receiveId,
+    msg_type: "text",
+    content: JSON.stringify({ text: target.text }),
+  };
+  const trimmedDedupe = options?.dedupeKey?.trim();
+  if (trimmedDedupe) {
+    body.uuid = trimmedDedupe.slice(0, 50);
+  }
+
+  try {
     const response = await connectorFetch(
       `https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=${target.receiveIdType}`,
       {
@@ -199,25 +256,120 @@ export const sendFeishuTextMessage = async (
           "content-type": "application/json; charset=utf-8",
           authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({
-          receive_id: target.receiveId,
-          msg_type: "text",
-          content: JSON.stringify({ text: target.text }),
-        }),
+        body: JSON.stringify(body),
         signal: AbortSignal.timeout(15_000),
       },
     );
-    const data = (await response.json().catch(() => ({}))) as {
+    const retryAfter = response.headers.get("retry-after");
+    const rawText = await response.text();
+    type FeishuSendBody = {
       code?: number;
       msg?: string;
       data?: { message_id?: string };
     };
-    if (!response.ok || (data.code !== undefined && data.code !== 0)) {
-      return { ok: false, error: data.msg || `飞书发送返回 ${response.status}` };
+    let data: FeishuSendBody | null = null;
+    if (rawText) {
+      try {
+        const parsed: unknown = JSON.parse(rawText);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          data = parsed as FeishuSendBody;
+        }
+      } catch {
+        data = null;
+      }
     }
-    return { ok: true, messageId: data.data?.message_id };
+
+    if (
+      response.status === 429 ||
+      (data?.code !== undefined && FEISHU_RATE_LIMIT_CODES.has(data.code))
+    ) {
+      return {
+        ok: false,
+        httpStatus: response.status,
+        ...(data?.code !== undefined ? { feishuCode: data.code } : {}),
+        retryAfter,
+        stage: "send",
+        errorKind: "rate_limit",
+        error: data?.msg || `飞书限流 ${response.status}`,
+      };
+    }
+
+    if (response.status === 502 || response.status === 504) {
+      return {
+        ok: false,
+        httpStatus: response.status,
+        ...(data?.code !== undefined ? { feishuCode: data.code } : {}),
+        retryAfter,
+        stage: "send",
+        errorKind: "lost_receipt",
+        error: data?.msg || `飞书网关响应异常 ${response.status}`,
+      };
+    }
+
+    if (response.status === 503) {
+      return {
+        ok: false,
+        httpStatus: response.status,
+        ...(data?.code !== undefined ? { feishuCode: data.code } : {}),
+        retryAfter,
+        stage: "send",
+        errorKind: "server_error",
+        error: data?.msg || `飞书服务暂不可用 ${response.status}`,
+      };
+    }
+
+    if (!response.ok) {
+      return {
+        ok: false,
+        httpStatus: response.status,
+        ...(data?.code !== undefined ? { feishuCode: data.code } : {}),
+        retryAfter,
+        stage: "send",
+        errorKind: response.status >= 500 ? "lost_receipt" : "client_error",
+        error: data?.msg || `飞书发送返回 ${response.status}`,
+      };
+    }
+
+    if (!data) {
+      return {
+        ok: false,
+        httpStatus: response.status,
+        stage: "send",
+        errorKind: "lost_receipt",
+        error: "飞书返回成功状态但回执无法解析",
+      };
+    }
+
+    if (data.code !== undefined && data.code !== 0) {
+      return {
+        ok: false,
+        httpStatus: response.status,
+        feishuCode: data.code,
+        stage: "send",
+        errorKind: "client_error",
+        error: data.msg || `飞书返回错误码 ${data.code}`,
+      };
+    }
+
+    const messageId = data.data?.message_id?.trim();
+    if (!messageId) {
+      return {
+        ok: false,
+        httpStatus: response.status,
+        stage: "send",
+        errorKind: "lost_receipt",
+        error: "飞书返回成功状态但缺少 message_id 回执",
+      };
+    }
+
+    return { ok: true, httpStatus: response.status, messageId };
   } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : "飞书发送失败" };
+    return {
+      ok: false,
+      stage: "send",
+      errorKind: classifyFeishuTransportError(error, "send"),
+      error: error instanceof Error ? error.message : "飞书发送失败",
+    };
   }
 };
 
@@ -384,12 +536,17 @@ export const feishuChannelAdapter: ChannelAdapter<ResolvedFeishuSecrets> = {
     if (message.target_channel !== "chat:feishu") {
       return { status: "skipped" };
     }
-    const text = extractOutboxPlainText(message);
+    const text = extractOutboxPlainText(message, { publicBaseUrl: deps.publicBaseUrl });
     if (!text) return { status: "skipped" };
 
     const secrets = deps.secrets;
     if (!secrets) {
-      return { status: "failed", error: "缺少飞书凭据配置" };
+      return {
+        status: "failed",
+        stage: "auth",
+        errorKind: "client_error",
+        error: "缺少飞书凭据配置",
+      };
     }
     const target = await deps.getLastInboundTarget("feishu");
     const receiveId = target?.chat_id || secrets.allowedOpenId;
@@ -404,10 +561,19 @@ export const feishuChannelAdapter: ChannelAdapter<ResolvedFeishuSecrets> = {
         status: "failed",
         error,
       });
-      return { status: "failed", error };
+      return {
+        status: "failed",
+        stage: "auth",
+        errorKind: "client_error",
+        error,
+      };
     }
 
-    const result = await sendFeishuTextMessage(secrets, { receiveId, receiveIdType, text });
+    const result = await sendFeishuTextMessage(
+      secrets,
+      { receiveId, receiveIdType, text },
+      { dedupeKey: deps.dedupeKey },
+    );
     await deps.recordOutboundEvent({
       channel: "feishu",
       externalEventId: message.id,
@@ -423,9 +589,19 @@ export const feishuChannelAdapter: ChannelAdapter<ResolvedFeishuSecrets> = {
         status: "sent",
         externalMessageId: result.messageId ?? null,
         targetId: receiveId,
+        ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
         ...(result.dryRun ? { dryRun: true } : {}),
       };
     }
-    return { status: "failed", targetId: receiveId, error: result.error ?? "飞书发送失败" };
+    return {
+      status: "failed",
+      targetId: receiveId,
+      error: result.error ?? "飞书发送失败",
+      ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
+      ...(result.feishuCode !== undefined ? { providerCode: result.feishuCode } : {}),
+      ...(result.retryAfter !== undefined ? { retryAfter: result.retryAfter } : {}),
+      ...(result.stage ? { stage: result.stage } : {}),
+      ...(result.errorKind ? { errorKind: result.errorKind } : {}),
+    };
   },
 };

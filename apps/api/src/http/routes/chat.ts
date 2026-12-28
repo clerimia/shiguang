@@ -47,6 +47,10 @@ chatRoutes.get("/api/approvals", async (c) => {
   return c.json({ items: await getHub(c.env).listApprovals(query.status) });
 });
 
+chatRoutes.get("/api/approvals/:approvalId", async (c) => {
+  return c.json({ approval: await getHub(c.env).getApproval(c.req.param("approvalId")) });
+});
+
 chatRoutes.post("/api/approvals/:approvalId/resolve", async (c) => {
   const body = await readJson(c, approvalResolveSchema.strict());
   return c.json(await getHub(c.env).resolveApproval(c.req.param("approvalId"), body), 202);
