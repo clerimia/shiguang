@@ -18,7 +18,10 @@ import (
 	"github.com/coder/websocket"
 )
 
-const pingInterval = 30 * time.Second
+const (
+	pingInterval    = 30 * time.Second
+	protocolVersion = 2
+)
 
 func realDir(dir string) (string, error) {
 	abs, err := filepath.Abs(dir)
@@ -114,7 +117,7 @@ func session(parent context.Context, c credentials, root *os.Root, device *visua
 	features := append([]string{}, capabilities...)
 	features = append(features, device.capabilities()...)
 	machine := &machineSession{root: root, credentials: c, maintenance: maintenanceAvailable(), device: device}
-	introduction := object{"type": "hello", "protocolVersion": 2, "hostname": hostname(), "platform": "linux", "nodeVersion": version, "workspace": root.Name()}
+	introduction := object{"type": "hello", "protocolVersion": protocolVersion, "hostname": hostname(), "platform": "linux", "nodeVersion": version, "workspace": root.Name()}
 	if machine.maintenance {
 		features = append(features, "maintenance")
 		introduction["autoUpdate"] = updatesEnabled()

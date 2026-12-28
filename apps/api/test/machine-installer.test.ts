@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildLinuxInstaller } from "../src/services/machine-installer";
+import { buildLinuxInstaller, resolveMachineRelease } from "../src/services/machine-installer";
 
 const config = {
   origin: "https://home.example",
@@ -9,6 +9,27 @@ const config = {
 };
 
 describe("Linux Machine installer", () => {
+  it.each([
+    { MACHINE_RELEASE_VERSION: "latest", MACHINE_RELEASE_PUBLIC_KEY: config.publicKey },
+    { MACHINE_RELEASE_VERSION: "v01.0.0", MACHINE_RELEASE_PUBLIC_KEY: config.publicKey },
+    { MACHINE_RELEASE_VERSION: "v1.0.0-rc1", MACHINE_RELEASE_PUBLIC_KEY: config.publicKey },
+    {
+      MACHINE_RELEASE_VERSION: "v1.0.0",
+      MACHINE_RELEASE_PUBLIC_KEY: config.publicKey,
+      MACHINE_RELEASE_BASE_URL: "https://mirror.example/releases/latest",
+    },
+    {
+      MACHINE_RELEASE_VERSION: "v1.0.0",
+      MACHINE_RELEASE_PUBLIC_KEY: config.publicKey,
+      MACHINE_RELEASE_BASE_URL: "http://mirror.example/releases/v1.0.0",
+    },
+    { MACHINE_RELEASE_VERSION: "v1.0.0", MACHINE_RELEASE_PUBLIC_KEY: "not-a-pem" },
+  ])("rejects untrusted or non-canonical release env %j", (env) => {
+    expect(resolveMachineRelease(env)).toEqual({
+      available: false,
+      installShPath: "/api/machine/install.sh",
+    });
+  });
   it.each([
     { origin: "http://home.example" },
     { origin: "http://localhost.example" },
@@ -125,7 +146,10 @@ curl() {
   while [[ $1 != -o ]]; do shift; done
   [[ $4 == https://mirror.example/releases/v[12].0.0/* ]] || exit 5
   if [[ -f redirect ]]; then printf '302 https://attacker.invalid/bad'; return; fi
-  cp "mirror/$(basename "$4")" "$2"
+  local target_name
+  target_name=$(basename "$4")
+  if [[ ! -f mirror/$target_name ]]; then printf '404 '; return; fi
+  cp "mirror/$target_name" "$2"
   printf '200 '
 }
 id() {
@@ -340,6 +364,29 @@ reject_update
 rm redirect
 reject_update # correctly signed but not the advertised version
 sed -i 's/v1\.0\.0/v2.0.0/g' cli
+release
+# Missing files during update must leave the running service intact.
+for missing in SHA256SUMS SHA256SUMS.sig "$asset"; do
+  mv "mirror/$missing" "mirror/$missing.missing"
+  reject_update
+  mv "mirror/$missing.missing" "mirror/$missing"
+done
+# Manifest omitting the host architecture binary must fail without replacing service.
+(cd mirror && printf '%s  shiguang-machine-linux-amd64\n' "$(sha256sum "$asset" | awk '{print $1}')" > SHA256SUMS)
+sign
+reject_update
+release
+# Unsupported architecture or wrong-arch ELF binary must fail without replacing service.
+saved_arch=$arch
+arch=armv7l
+reject_update
+arch=$saved_arch
+printf '\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00' > "mirror/$asset"
+truncate -s 64 "mirror/$asset"
+(cd mirror && sha256sum "$asset" > SHA256SUMS)
+sign
+reject_update
+[[ $(<out) == *'Release binary architecture mismatch'* ]]
 release
 mv key original-key
 openssl genrsa -out key 2048 2>/dev/null

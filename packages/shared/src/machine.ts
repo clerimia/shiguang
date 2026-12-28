@@ -5,6 +5,15 @@ import { z } from "zod";
 /* ------------------------------------------------------------------ */
 
 export const MACHINE_PROTOCOL_VERSION = 2 as const;
+/** Hello protocol versions this server accepts. Bump the maximum only for a breaking wire change. */
+export const MACHINE_PROTOCOL_MIN_VERSION = 1 as const;
+export const MACHINE_PROTOCOL_MAX_VERSION = MACHINE_PROTOCOL_VERSION;
+/**
+ * Oldest signed Go client this server still dispatches ordinary RPCs to. Older
+ * clients stay connected so the owner can still request a verified update.
+ * The recommended version is the instance's pinned MACHINE_RELEASE_VERSION.
+ */
+export const MACHINE_CLIENT_MINIMUM_VERSION = "v0.1.0";
 export const MACHINE_DEFAULT_EXEC_TIMEOUT_MS = 30_000;
 export const MACHINE_MAX_EXEC_TIMEOUT_MS = 120_000;
 export const MACHINE_DEFAULT_MAX_OUTPUT_BYTES = 65_536;
@@ -54,18 +63,81 @@ export type MachineRiskAssessment = z.infer<typeof machineRiskAssessmentSchema>;
 /* Handshake & Heartbeat                                               */
 /* ------------------------------------------------------------------ */
 
+const knownMethods: ReadonlySet<string> = new Set(machineCapabilityMethodSchema.options);
+
 export const machineHelloSchema = z.object({
   type: z.literal("hello"),
-  protocolVersion: z.union([z.literal(1), z.literal(MACHINE_PROTOCOL_VERSION)]),
+  protocolVersion: z
+    .number()
+    .int()
+    .min(MACHINE_PROTOCOL_MIN_VERSION)
+    .max(MACHINE_PROTOCOL_MAX_VERSION),
   nodeId: z.string().min(1).max(128).optional(),
   hostname: z.string().min(1).max(255),
   platform: z.string().min(1).max(64),
   nodeVersion: z.string().min(1).max(64),
   workspace: z.string().min(1).max(1024),
-  capabilities: z.array(machineCapabilityMethodSchema),
+  // Tolerant reader: an upgraded client may declare methods a rolled-back server
+  // does not know. Drop them instead of refusing the whole connection.
+  capabilities: z
+    .array(z.string().min(1).max(64))
+    .max(64)
+    .transform((list) => list.filter((m): m is MachineRpcMethod => knownMethods.has(m))),
   autoUpdate: z.boolean().optional(),
 });
 export type MachineHello = z.infer<typeof machineHelloSchema>;
+
+/* ------------------------------------------------------------------ */
+/* Client version policy (mirrored by the Go client's releaseNumber)   */
+/* ------------------------------------------------------------------ */
+
+/** Canonical vX.Y.Z only: no prerelease, build metadata, leading zeros or floating tags. */
+export function parseMachineRelease(value: string): [number, number, number] | null {
+  const match = /^v(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/.exec(value);
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+}
+
+const compareRelease = (a: [number, number, number], b: [number, number, number]) =>
+  a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+
+/** Whether a signed client at `current` may move to `offered`. Never downgrades. */
+export function machineReleaseIsNewer(offered: string, current: string): boolean {
+  const next = parseMachineRelease(offered);
+  const now = parseMachineRelease(current);
+  return Boolean(next && now && compareRelease(next, now) > 0);
+}
+
+export type MachineClientStatus = "current" | "update_recommended" | "unsupported" | "unknown";
+export type MachineClientPolicy = { minimum: string; recommended?: string | null };
+
+export function machineClientStatus(
+  nodeVersion: string,
+  policy: MachineClientPolicy = { minimum: MACHINE_CLIENT_MINIMUM_VERSION },
+): MachineClientStatus {
+  const version = parseMachineRelease(nodeVersion);
+  const minimum = parseMachineRelease(policy.minimum);
+  if (!version || !minimum) return "unknown";
+  if (compareRelease(version, minimum) < 0) return "unsupported";
+  const recommended = policy.recommended ? parseMachineRelease(policy.recommended) : null;
+  return recommended && compareRelease(version, recommended) < 0 ? "update_recommended" : "current";
+}
+
+/**
+ * Methods the server may call on this connection. v1 is the Node reference
+ * client; v2 clients below the minimum version are only offered `maintenance`.
+ */
+export function machineHelloMethods(
+  hello: MachineHello,
+  policy: MachineClientPolicy = { minimum: MACHINE_CLIENT_MINIMUM_VERSION },
+): MachineRpcMethod[] {
+  if (hello.protocolVersion === 1) {
+    return MACHINE_V1_METHODS.filter((m) => hello.capabilities.includes(m));
+  }
+  if (machineClientStatus(hello.nodeVersion, policy) === "unsupported") {
+    return hello.capabilities.filter((m) => m === "maintenance");
+  }
+  return [...new Set(hello.capabilities)];
+}
 
 export const machineHeartbeatSchema = z.object({
   type: z.literal("heartbeat"),
