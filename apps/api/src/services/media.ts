@@ -1,3 +1,6 @@
+import { ApiError } from "../lib/errors";
+import { createLogger, redactValue } from "../lib/logger";
+
 export const MOMENT_MEDIA_KEY_PATTERN =
   /^moments\/owner\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:png|jpg|webp|gif|webm|m4a|mp3|ogg|wav|pdf|txt|md|csv|json|zip|docx|xlsx|pptx|doc|xls|ppt)$/;
 
@@ -143,24 +146,60 @@ export interface MediaStore {
     contentType: string,
   ): Promise<void>;
   get(key: string): Promise<{ body: ReadableStream; contentType: string; etag: string } | null>;
+  head(key: string): Promise<{ contentType: string | null } | null>;
   delete(key: string): Promise<void>;
 }
 
+const logR2Failure = (op: string, key: string, startMs: number, error: unknown): never => {
+  createLogger({ correlationId: `r2_${crypto.randomUUID()}` }).error("r2.operation_failed", {
+    durationMs: Date.now() - startMs,
+    errorCategory: "storage_r2",
+    errorCode: "R2_UNAVAILABLE",
+    detail: `r2_${op}_failed`,
+    meta: { op, key, error: redactValue(error) },
+  });
+  throw new ApiError(503, "R2_UNAVAILABLE", "对象存储暂时不可用");
+};
+
 export const r2MediaStore = (bucket: R2Bucket): MediaStore => ({
   async put(key, body, contentType) {
-    await bucket.put(key, body, { httpMetadata: { contentType } });
+    const start = Date.now();
+    try {
+      await bucket.put(key, body, { httpMetadata: { contentType } });
+    } catch (error) {
+      logR2Failure("put", key, start, error);
+    }
   },
   async get(key) {
-    const object = await bucket.get(key);
-    return (
-      object && {
-        body: object.body,
-        contentType: object.httpMetadata?.contentType ?? "application/octet-stream",
-        etag: object.httpEtag,
-      }
-    );
+    const start = Date.now();
+    try {
+      const object = await bucket.get(key);
+      return (
+        object && {
+          body: object.body,
+          contentType: object.httpMetadata?.contentType ?? "application/octet-stream",
+          etag: object.httpEtag,
+        }
+      );
+    } catch (error) {
+      return logR2Failure("get", key, start, error);
+    }
+  },
+  async head(key) {
+    const start = Date.now();
+    try {
+      const head = await bucket.head(key);
+      return head ? { contentType: head.httpMetadata?.contentType ?? null } : null;
+    } catch (error) {
+      return logR2Failure("head", key, start, error);
+    }
   },
   async delete(key) {
-    await bucket.delete(key);
+    const start = Date.now();
+    try {
+      await bucket.delete(key);
+    } catch (error) {
+      logR2Failure("delete", key, start, error);
+    }
   },
 });

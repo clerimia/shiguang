@@ -226,16 +226,31 @@ describe("Ticket #27: Data encryption key separation from SESSION_SECRET and APP
     });
 
     // Feishu webhook & capture webhook both work under rotatedAuthEnv
+    const challengeBody = JSON.stringify({
+      type: "url_verification",
+      token: "verify-tok-6789",
+      challenge: "chal-ok",
+    });
+    const ts = "1700000000";
+    const nonce = "nonce-rot-1";
+    const sigDigest = new Uint8Array(
+      await crypto.subtle.digest(
+        "SHA-256",
+        new TextEncoder().encode(`${ts}${nonce}enc-feishu-abcd${challengeBody}`),
+      ),
+    );
+    const sig = [...sigDigest].map((b) => b.toString(16).padStart(2, "0")).join("");
     const feishuChallenge = await app.request(
       "/api/channels/feishu/webhook",
       {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          type: "url_verification",
-          token: "verify-tok-6789",
-          challenge: "chal-ok",
-        }),
+        headers: {
+          "content-type": "application/json",
+          "x-lark-request-timestamp": ts,
+          "x-lark-request-nonce": nonce,
+          "x-lark-signature": sig,
+        },
+        body: challengeBody,
       },
       rotatedAuthEnv,
     );

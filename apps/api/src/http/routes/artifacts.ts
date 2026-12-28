@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { artifactListQuerySchema, publishArtifactInputSchema } from "@shiguang/shared";
 import { getHub } from "../../durable/user-hub";
 import { badRequest, forbidden, notFound } from "../../lib/errors";
+import { r2MediaStore } from "../../services/media";
 import { safeArtifactFilename, safeDownloadMime } from "../artifact-download";
 import type { AppEnv } from "../types";
 import { readJson, readQuery } from "../validate";
@@ -72,7 +73,7 @@ artifactRoutes.get("/api/artifacts/:id/versions/:version/download", async (c) =>
   const mime = safeDownloadMime(revision.mime_type, "private");
 
   if (revision.r2_key) {
-    const object = await c.env.MEDIA.get(revision.r2_key);
+    const object = await r2MediaStore(c.env.MEDIA).get(revision.r2_key);
     if (!object) throw notFound("产出物文件实体不存在");
     return new Response(object.body, {
       headers: {

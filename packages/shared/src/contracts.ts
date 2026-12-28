@@ -2087,10 +2087,87 @@ export const diaryGenerateRequestSchema = z.object({
 export type DiaryGenerateRequest = z.infer<typeof diaryGenerateRequestSchema>;
 
 /* ------------------------------------------------------------------ */
+/* Health & Observability                                              */
+/* ------------------------------------------------------------------ */
+
+export const healthStateSchema = z.enum(["ok", "degraded", "unknown"]);
+export type HealthState = z.infer<typeof healthStateSchema>;
+
+export const processLivenessResponseSchema = z.object({
+  status: z.literal("ok"),
+  process: z.literal("ok"),
+  version: z.string(),
+  timestamp: isoTimestampSchema,
+});
+export type ProcessLivenessResponse = z.infer<typeof processLivenessResponseSchema>;
+
+export const publicHealthResponseSchema = z.object({
+  status: healthStateSchema,
+  process: z.literal("ok"),
+  dependencies: healthStateSchema,
+  version: z.string(),
+  timestamp: isoTimestampSchema,
+});
+export type PublicHealthResponse = z.infer<typeof publicHealthResponseSchema>;
+
+export const dependencyCheckSchema = z.object({
+  status: healthStateSchema,
+  latency_ms: z.number().int().nonnegative(),
+  error_category: z.string().optional(),
+  detail: z.string().optional(),
+});
+export type DependencyCheck = z.infer<typeof dependencyCheckSchema>;
+
+export const healthDiagnosticEventSchema = z.object({
+  correlation_id: z.string(),
+  timestamp: isoTimestampSchema,
+  event: z.string(),
+  error_category: z.string(),
+  duration_ms: z.number().int().nonnegative(),
+  summary: z.string(),
+});
+export type HealthDiagnosticEvent = z.infer<typeof healthDiagnosticEventSchema>;
+
+export const detailedHealthResponseSchema = publicHealthResponseSchema.extend({
+  correlation_id: z.string(),
+  checks: z.object({
+    sqlite: dependencyCheckSchema,
+    r2: dependencyCheckSchema,
+    model: dependencyCheckSchema.extend({
+      availability: modelAvailabilitySchema.optional(),
+      reason: modelFailureReasonSchema.optional(),
+      circuit_open: z.boolean().optional(),
+    }),
+    scheduler: dependencyCheckSchema.extend({
+      pending_triggers: z.number().int().nonnegative().optional(),
+      running_runs: z.number().int().nonnegative().optional(),
+      alarm_scheduled: z.boolean().optional(),
+    }),
+    backup: dependencyCheckSchema.extend({
+      wired: z.boolean(),
+    }),
+    feishu: dependencyCheckSchema.extend({
+      enabled: z.boolean(),
+    }),
+    machine: dependencyCheckSchema.extend({
+      online_count: z.number().int().nonnegative(),
+      total_count: z.number().int().nonnegative(),
+    }),
+  }),
+  recent_events: z.array(healthDiagnosticEventSchema),
+});
+export type DetailedHealthResponse = z.infer<typeof detailedHealthResponseSchema>;
+
+/* ------------------------------------------------------------------ */
 /* Errors                                                              */
 /* ------------------------------------------------------------------ */
 
 export const apiErrorSchema = z.object({
-  error: z.object({ code: z.string(), message: z.string(), ...modelFailureFields }),
+  error: z.object({
+    code: z.string(),
+    message: z.string(),
+    correlation_id: z.string().optional(),
+    ...modelFailureFields,
+  }),
 });
 export type ApiError = z.infer<typeof apiErrorSchema>;

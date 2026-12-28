@@ -322,6 +322,7 @@ export class ModelGuard {
         await deleteSetting(tx, OUTAGE_NOTICE_KEY);
       }
     });
+    await this.host.recovered(claim);
     return "recovered";
   }
 }
