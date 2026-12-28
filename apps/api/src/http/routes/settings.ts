@@ -291,6 +291,42 @@ settingsRoutes.post("/security/keys/rotate", async (c) => {
   return c.json(await getHub(c.env).rotateDataEncryptionKeys());
 });
 
+const backupTriggerSchema = z
+  .object({
+    kind: z.enum(["daily", "pre_release", "manual"]).optional(),
+    idempotency_key: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict();
+
+settingsRoutes.get("/security/backups", async (c) => {
+  return c.json(await getHub(c.env).getBackupStatus());
+});
+settingsRoutes.post("/security/backups", async (c) => {
+  const raw = await c.req.text();
+  let input: z.infer<typeof backupTriggerSchema> = {};
+  if (raw.trim()) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw badRequest("请求体 JSON 格式无效");
+    }
+    const checked = backupTriggerSchema.safeParse(parsed);
+    if (!checked.success) throw badRequest("备份请求参数无效");
+    input = checked.data;
+  }
+  return c.json(
+    await getHub(c.env).runBackup({
+      kind: input.kind,
+      idempotencyKey: input.idempotency_key,
+    }),
+    201,
+  );
+});
+settingsRoutes.post("/security/backups/:id/verify", async (c) => {
+  return c.json(await getHub(c.env).verifyBackupPoint(c.req.param("id")));
+});
+
 /* SOUL.md (personality & preferences) */
 settingsRoutes.get("/soul", async (c) => {
   const file = await getHub(c.env).getSoulFile();

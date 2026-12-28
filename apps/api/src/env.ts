@@ -3,10 +3,12 @@ import type { UserHub } from "./durable/user-hub";
 export interface Env {
   USER_HUB: DurableObjectNamespace<UserHub>;
   MEDIA: R2Bucket;
+  BACKUP_BUCKET?: R2Bucket;
   ASSETS: Fetcher;
 
   /* vars */
   APP_ENV?: "development" | "test" | "production";
+  APP_VERSION?: string;
   AUTH_MODE?: "passcode" | "mock";
   PUBLIC_SHARE_ENABLED?: string;
   BOT_NAME?: string;

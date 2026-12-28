@@ -1,4 +1,4 @@
-import { UserHub } from "./durable/user-hub";
+import { getHub, UserHub } from "./durable/user-hub";
 import type { Env } from "./env";
 import { app } from "./http/app";
 
@@ -18,5 +18,20 @@ export default {
       return app.fetch(request, env, ctx);
     }
     return env.ASSETS.fetch(request);
+  },
+
+  async scheduled(
+    _controller: ScheduledController,
+    env: Env,
+    ctx: ExecutionContext,
+  ): Promise<void> {
+    if (!env.BACKUP_BUCKET) return;
+    ctx.waitUntil(
+      getHub(env)
+        .runBackup({ kind: "daily" })
+        .catch(() => {
+          // Failure is persisted in backup_registry_state with a redacted error_code.
+        }),
+    );
   },
 } satisfies ExportedHandler<Env>;

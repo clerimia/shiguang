@@ -202,6 +202,15 @@ import {
   resolveRuntimeModel,
 } from "../services/model-runtime";
 import {
+  getBackupStatus,
+  runBackup,
+  verifyBackupPoint,
+  type BackupKind,
+  type BackupPointSummary,
+  type BackupStatusResponse,
+  type BackupVerifyResponse,
+} from "./backup-coordinator";
+import {
   getEncryptionKeyStatus,
   rotateDataEncryptionKeys,
   type EncryptionKeyStatus,
@@ -3689,6 +3698,24 @@ export class UserHub extends DurableObject<Env> {
   async rotateDataEncryptionKeys(): Promise<RotationStateView> {
     await this.ready;
     return rotateDataEncryptionKeys(this.db, this.env, { now: this.now });
+  }
+
+  async getBackupStatus(): Promise<BackupStatusResponse> {
+    await this.ready;
+    return getBackupStatus(this.db, this.env);
+  }
+
+  async runBackup(options: {
+    kind?: BackupKind;
+    idempotencyKey?: string;
+  } = {}): Promise<BackupPointSummary> {
+    await this.ready;
+    return runBackup(this.db, this.env, { ...options, now: this.now });
+  }
+
+  async verifyBackupPoint(backupId: string): Promise<BackupVerifyResponse> {
+    await this.ready;
+    return verifyBackupPoint(this.db, this.env, backupId, this.now);
   }
 
   async getGeneralSettings(): Promise<GeneralSettings> {

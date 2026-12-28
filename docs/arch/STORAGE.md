@@ -158,6 +158,26 @@
      2. 已在轮换完成后生成并校验过至少一份新的全量备份；
      3. 所有由该 `keyId` 加密的历史备份已超出保留期并被销毁，或该 `keyId` 已在桶外离线保管介质中归档至对应历史备份保留期结束。
 
+### 5.2 自动加密备份与独立私有 R2 备份桶
+
+1. **物理隔离与触发独立性**：
+   - 备份写入独立的私有 R2 绑定 `BACKUP_BUCKET`，运行时强校验 `BACKUP_BUCKET` 存在且不得与主媒体桶 `MEDIA` 指向同一绑定（否则直接拒绝并报 `BACKUP_BUCKET_NOT_CONFIGURED` / `BACKUP_BUCKET_NOT_ISOLATED`）。
+   - 生产定时备份通过 Cloudflare Worker `scheduled()` Cron 触发，完全独立于公开 CI 与 GitHub Actions；发布前支持显式触发 `kind: "pre_release"` 恢复点。
+   - Bot 工作区（R2 `agent/` 前缀）、运行日志、`/api/media/*` 与公开 `/share/*` 路由均禁止接触 `BACKUP_BUCKET`。
+2. **一致快照、增量去重与全量加密**：
+   - 每次备份在单次 SQLite 事务内导出现有全部业务/运行时表（跳过 `sqlite_*` 与 FTS5 影子表），并仅采集该快照引用的持久媒体对象（`moment_attachments`、`artifact_revisions`、本地上传头像与导入原件），排除 `agent/` 临时对象。
+   - 数据库快照（`snapshots/<backup_id>.db.enc`）、增量对象（`objects/<keyId>/<plaintext_sha256>.enc`，内容寻址去重）与恢复点清单（`manifests/<backup_id>.json.enc`）均使用 `DATA_ENCRYPTION_KEY` 经 HKDF-SHA256 + AES-256-GCM 独立加密，AAD 绑定 `backup:v1:<keyId>:<objectKey>`。
+   - 加密清单记录 `app_version`、`business_schema_version`、`runtime_schema_version`、所需解密 `key_id` / `object_key_ids`、逐项明密文 SHA-256 校验和与 `manifest_checksum`；所有解密密钥均**严禁**写入备份桶。
+3. **失败保全与幂等重试**：
+   - 上传完成后必须从 `BACKUP_BUCKET` 回读、解密并逐项核验数据库快照、增量对象及清单校验和，全部通过后才记录 `verified_at` 并更新 `latest_verified_id`。
+   - 缺少源对象、密钥不匹配或上传中断均标记为 `failed`（仅记录脱敏错误码），不会覆盖最近有效恢复点；同日 `daily:<YYYY-MM-DD>` 或相同 `idempotency_key` 的重试具备幂等性。
+4. **7/4/3 保留策略与引用计数 GC**：
+   - 仅已校验（`verified`）的恢复点参与保留，保留最近 **7 个日点、4 个周点、3 个月点** 的并集（且始终保留 `latest_verified_id`）。
+   - GC 仅删除没有任何保留恢复点引用的清单、数据库快照与 `objects/*` 副本；仍被其他保留恢复点引用的共享去重副本必须保留。
+5. **同账户丢失风险与操作授权红线**：
+   - **同账户丢失风险（Same-Account Loss Risk）**：若 `BACKUP_BUCKET` 与线上 Worker / DO / `MEDIA` 位于同一 Cloudflare 账户，账户接管、封禁或误删操作可能同时影响主库与备份。运维应定期将已校验的加密备份快照与清单导出至**跨账户或离线存储介质**，并将解密密钥单独保存在桶外离线保管处。
+   - **真实桶与计费授权**：创建真实线上私有 `BACKUP_BUCKET`、启用 Cloudflare Cron Trigger 以及执行可能产生存储/请求费用的真实备份或恢复操作，均需主人明确授权后方可进行。
+
 ---
 
 ## 6. 备选方案与取舍（Alternatives Considered）
