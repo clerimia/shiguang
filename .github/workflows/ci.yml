@@ -319,10 +319,11 @@ jobs:
         with:
           node-version-file: .nvmrc
 
-      - name: Run CI gate and staging guard self-tests
+      - name: Run CI gate, staging guard, and release guard self-tests
         run: |
-          node --test scripts/ci-gate.test.mjs scripts/staging-guard.test.mjs scripts/staging-smoke.test.mjs
+          node --test scripts/ci-gate.test.mjs scripts/staging-guard.test.mjs scripts/staging-smoke.test.mjs scripts/release-guard.test.mjs scripts/release-archive.test.mjs
           node scripts/staging-guard.mjs --mode auto
+          node scripts/release-guard.mjs check-workflow --workflow .github/workflows/release.yml
 
       - name: Verify all required CI jobs succeeded
         env:
