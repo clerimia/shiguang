@@ -30,11 +30,25 @@ function storeSharePayload(payload) {
   });
 }
 
+// Wait for explicit user confirmation before taking control so active tabs never hit mismatched chunks.
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "SKIP_WAITING") {
+    self.skipWaiting();
+  }
+});
+
+// Never wipe IndexedDB offline queues during service worker activation.
+self.addEventListener("activate", (event) => {
+  event.waitUntil(Promise.resolve());
+});
+
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (
     url.origin === self.location.origin &&
-    (url.pathname.startsWith("/api/") || url.pathname.startsWith("/share/"))
+    (url.pathname.startsWith("/api/") ||
+      url.pathname === "/ws" ||
+      url.pathname.startsWith("/share/"))
   ) {
     event.respondWith(fetch(new Request(event.request, { cache: "no-store" })));
     return;
@@ -61,6 +75,7 @@ self.addEventListener("fetch", (event) => {
         return Response.redirect("/stream?shared=1", 303);
       })(),
     );
+    return;
   }
   if (event.request.mode === "navigate" && url.origin === self.location.origin) {
     event.respondWith(
