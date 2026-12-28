@@ -219,7 +219,12 @@ export const listMoments = async (
           ftsPhrase(query),
         ]);
       } catch (error) {
-        console.warn("[shiguang] stream FTS query failed, falling back to LIKE", error);
+        const { createLogger, redactValue } = await import("../../lib/logger");
+        createLogger({ correlationId: `fts_${crypto.randomUUID()}` }).warn("moments.fts_fallback", {
+          errorCategory: "storage_sqlite",
+          detail: "stream FTS query failed, falling back to LIKE",
+          meta: { error: redactValue(error) },
+        });
       }
     }
     if (rows.length === 0) {

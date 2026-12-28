@@ -13,6 +13,7 @@ import {
 } from "@shiguang/shared";
 import { selectMachine } from "../agent/machine-policy";
 import { ApiError, badRequest } from "../lib/errors";
+import type { ErrorCategory, LogLevel } from "../lib/logger";
 import type { SessionPayload } from "../lib/session";
 import { MachineVisualRelay, type ViewAttachment } from "./machine-visual-relay";
 import { listMachines, updateMachineTelemetry } from "./repos/machines";
@@ -50,6 +51,19 @@ const close = (ws: WebSocket, code = 1000) => {
   }
 };
 
+export type MachineRuntimeLogger = (
+  level: LogLevel,
+  event: string,
+  opts: {
+    correlationId?: string;
+    durationMs?: number;
+    errorCategory?: ErrorCategory;
+    errorCode?: string;
+    detail?: string;
+    meta?: Record<string, unknown>;
+  },
+) => void;
+
 /** The DO socket attachments, not this object's memory, are the live device directory. */
 export class MachineRuntime {
   private readonly pending = new Map<string, Pending>();
@@ -60,6 +74,7 @@ export class MachineRuntime {
     private readonly db: SqliteDatabase,
     private readonly now: () => number,
     private readonly broadcast: (frame: WsFrame) => Promise<boolean>,
+    private readonly onEvent?: MachineRuntimeLogger,
   ) {
     this.visualRelay = new MachineVisualRelay(ctx, {
       getControl: (nodeId) => {
@@ -69,6 +84,7 @@ export class MachineRuntime {
         return { epoch, ...(methods ? { methods } : {}) };
       },
       call: (nodeId, method, params, timeoutMs) => this.call(nodeId, method, params, timeoutMs),
+      ...(onEvent ? { onEvent } : {}),
     });
   }
 
@@ -158,11 +174,22 @@ export class MachineRuntime {
     params: MachineRpcParamsMap[M],
     timeoutMs = 35_000,
   ): Promise<MachineRpcResultMap[M]> {
+    const start = Date.now();
+    const id = newId("rpc");
     const socket = this.socket(nodeId);
-    if (!socket) throw new ApiError(503, "MACHINE_OFFLINE", "电脑未连接");
+    if (!socket) {
+      this.onEvent?.("warn", "machine.rpc_failed", {
+        correlationId: id,
+        durationMs: 0,
+        errorCategory: "machine",
+        errorCode: "MACHINE_OFFLINE",
+        detail: `machine_offline:${method}`,
+        meta: { nodeId, method },
+      });
+      throw new ApiError(503, "MACHINE_OFFLINE", "电脑未连接");
+    }
     const { epoch, methods } = link(socket);
     if (!methods?.includes(method)) throw badRequest(`电脑不支持 ${method}`);
-    const id = newId("rpc");
     const request = machineRpcRequestSchema.safeParse({ type: "rpc_request", id, method, params });
     if (!request.success) throw badRequest(`电脑操作参数无效：${method}`);
     if (
@@ -175,13 +202,31 @@ export class MachineRuntime {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        this.onEvent?.("error", "machine.rpc_failed", {
+          correlationId: id,
+          durationMs: Date.now() - start,
+          errorCategory: "machine",
+          errorCode: "MACHINE_TIMEOUT",
+          detail: `machine_timeout:${method}`,
+          meta: { nodeId, method },
+        });
         reject(new ApiError(504, "MACHINE_TIMEOUT", `电脑调用 ${method} 超时，操作结果未知`));
       }, timeoutMs);
       this.pending.set(id, {
         epoch,
         method,
         timer,
-        reject,
+        reject: (err) => {
+          this.onEvent?.("error", "machine.rpc_failed", {
+            correlationId: id,
+            durationMs: Date.now() - start,
+            errorCategory: "machine",
+            errorCode: err instanceof ApiError ? err.code : "MACHINE_RPC_ERROR",
+            detail: `machine_rpc_error:${method}`,
+            meta: { nodeId, method },
+          });
+          reject(err);
+        },
         resolve: (result) => resolve(result as MachineRpcResultMap[M]),
       });
       try {
@@ -189,6 +234,14 @@ export class MachineRuntime {
       } catch (error) {
         clearTimeout(timer);
         this.pending.delete(id);
+        this.onEvent?.("error", "machine.rpc_failed", {
+          correlationId: id,
+          durationMs: Date.now() - start,
+          errorCategory: "machine",
+          errorCode: "MACHINE_SEND_ERROR",
+          detail: `machine_send_error:${method}`,
+          meta: { nodeId, method },
+        });
         reject(error);
       }
     });
@@ -221,6 +274,12 @@ export class MachineRuntime {
         methods,
         autoUpdate: methods.includes("maintenance") ? msg.autoUpdate : undefined,
       } satisfies Connection);
+      this.onEvent?.("info", "machine.connected", {
+        correlationId: nodeId,
+        errorCategory: "none",
+        detail: "machine_connected",
+        meta: { nodeId, protocolVersion: msg.protocolVersion, platform: msg.platform },
+      });
     } else if (!data.version) return close(ws, 4000);
     if (msg.type === "rpc_response") {
       const pending = this.pending.get(msg.id);
@@ -270,6 +329,12 @@ export class MachineRuntime {
     this.visualRelay.closeViews(data.nodeId);
     const now = this.now();
     await updateMachineTelemetry(this.db, data.nodeId, { status: "offline" }, now);
+    this.onEvent?.("warn", "machine.disconnected", {
+      correlationId: data.nodeId,
+      errorCategory: "machine",
+      detail: "machine_disconnected",
+      meta: { nodeId: data.nodeId },
+    });
     await this.broadcast({
       type: "machine.status_update",
       node_id: data.nodeId,

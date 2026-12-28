@@ -58,6 +58,8 @@ import {
   type FeishuConfig,
   type FeishuConfigUpdate,
   type GeneralSettings,
+  type HealthDiagnosticEvent,
+  type HealthState,
   type InspectorOverview,
   type InspectorRuntimeTask,
   machineViewSchema,
@@ -156,6 +158,14 @@ import { MACHINE_BUNDLE_SHA256 } from "../generated/machine-bundle";
 import type { Env } from "../env";
 import { isValidCron, nextRunAt } from "../lib/cron";
 import { ApiError, badRequest, conflict, notFound } from "../lib/errors";
+import {
+  categorizeError,
+  createLogger,
+  redactString,
+  resolveAppVersion,
+  type ErrorCategory,
+  type LogLevel,
+} from "../lib/logger";
 import { decryptSecret, encryptSecret, sha256Hex } from "../lib/secrets";
 import { OWNER_HUB_ID, type SessionPayload } from "../lib/session";
 import { safeMemoryPath, truncate } from "../lib/text";
@@ -485,7 +495,49 @@ export class UserHub extends DurableObject<Env> {
   private readonly handledFailures = new Set<number>();
   private machineRuntime!: MachineRuntime;
   private quiescentWaiters: Array<() => void> = [];
+  private readonly diagnosticEvents: HealthDiagnosticEvent[] = [];
   private readonly ready: Promise<void>;
+
+  private get appVersion(): string {
+    return resolveAppVersion(this.env as unknown as Parameters<typeof resolveAppVersion>[0]);
+  }
+
+  private logHubEvent(
+    level: LogLevel,
+    event: string,
+    opts: {
+      correlationId?: string;
+      durationMs?: number;
+      errorCategory?: ErrorCategory;
+      errorCode?: string;
+      detail?: string;
+      meta?: Record<string, unknown>;
+      recordDiagnostic?: boolean;
+    } = {},
+  ): void {
+    const correlationId = opts.correlationId ?? `hub_${crypto.randomUUID()}`;
+    const logger = createLogger({ correlationId, version: this.appVersion });
+    const entry = logger.log(level, event, {
+      durationMs: opts.durationMs ?? 0,
+      errorCategory: opts.errorCategory ?? "none",
+      ...(opts.errorCode ? { errorCode: opts.errorCode } : {}),
+      ...(opts.detail ? { detail: opts.detail } : {}),
+      ...(opts.meta ? { meta: opts.meta } : {}),
+    });
+    if (opts.recordDiagnostic ?? level !== "info") {
+      this.diagnosticEvents.unshift({
+        correlation_id: entry.correlationId,
+        timestamp: entry.timestamp,
+        event: entry.event,
+        error_category: entry.errorCategory,
+        duration_ms: entry.durationMs,
+        summary: redactString(opts.detail ?? event),
+      });
+      if (this.diagnosticEvents.length > 30) {
+        this.diagnosticEvents.length = 30;
+      }
+    }
+  }
 
   private readonly now = (): number => Date.now() + this.clockOffsetMs;
 
@@ -504,8 +556,13 @@ export class UserHub extends DurableObject<Env> {
 
       this.db = new DurableObjectSqliteDatabase(this.ctx.storage);
       this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
-      this.machineRuntime = new MachineRuntime(this.ctx, this.db, this.now, (frame) =>
-        this.broadcast(frame),
+      this.machineRuntime = new MachineRuntime(
+        this.ctx,
+        this.db,
+        this.now,
+        (frame) => this.broadcast(frame),
+        (level, event, opts) =>
+          this.logHubEvent(level, event, { ...opts, recordDiagnostic: true }),
       );
       const now = this.now();
       await initializeSchema(this.db);
@@ -524,8 +581,25 @@ export class UserHub extends DurableObject<Env> {
         complete: (system, input, maxTokens) =>
           completeMessage(this.models, runtimeRef("balanced"), system, input, maxTokens),
         resolveModel: () => resolveRuntimeModel(this.db,this.env,{},false,this.now()),
-        notify: async () => { await this.syncAlarm(); },
-        recovered: async () => { await this.drainTasks(); await this.syncAlarm(); },
+        notify: async (id, text) => {
+          this.logHubEvent("warn", "model.outage_entered", {
+            correlationId: id,
+            errorCategory: "upstream_model",
+            detail: text,
+            recordDiagnostic: true,
+          });
+          await this.syncAlarm();
+        },
+        recovered: async (since) => {
+          this.logHubEvent("info", "model.recovered", {
+            correlationId: `outage:${since}`,
+            errorCategory: "none",
+            detail: "model_recovered",
+            recordDiagnostic: true,
+          });
+          await this.drainTasks();
+          await this.syncAlarm();
+        },
       });
 
       this.scheduler = new TaskScheduler({
@@ -585,12 +659,20 @@ export class UserHub extends DurableObject<Env> {
             if (!wake.active) this.notifyQuiescent();
             if (!this.harness) return;
             void this.syncAlarm(undefined, wake).catch((error) => {
-              console.error("[shiguang] syncAlarm failed", error);
+              this.logHubEvent("error", "scheduler.alarm_failed", {
+                errorCategory: "storage_sqlite",
+                detail: "syncAlarm failed",
+                meta: { error },
+              });
               this.ctx.abort("Alarm write failed");
             });
           },
           onReport: (report) => {
-            console.error("[shiguang] harness report", report);
+            this.logHubEvent("error", "harness.report", {
+              errorCategory: report.kind === "storage_failed" ? "storage_sqlite" : "internal",
+              detail: report.kind,
+              meta: { report },
+            });
             if (report.kind === "storage_failed") this.notifyQuiescent();
           },
         },
@@ -1442,6 +1524,12 @@ export class UserHub extends DurableObject<Env> {
     await this.ready;
     const { secrets } = await resolveFeishuConfig(this.db, this.env);
     if (!verifyFeishuWebhookToken(payload, secrets)) {
+      this.logHubEvent("warn", "feishu.webhook_rejected", {
+        errorCategory: "auth",
+        errorCode: "INVALID_TOKEN",
+        detail: "feishu_token_invalid",
+        recordDiagnostic: true,
+      });
       return {
         status: 403,
         bodyJson: JSON.stringify({
@@ -1498,13 +1586,15 @@ export class UserHub extends DurableObject<Env> {
         }),
       };
     } catch (err) {
-      await updateChannelEventStatus(
-        this.db,
-        claim.id,
-        "failed",
-        err instanceof Error ? err.message : "dispatch failed",
-        this.now(),
-      );
+      const safeErr = redactString(err instanceof Error ? err.message : "dispatch failed");
+      await updateChannelEventStatus(this.db, claim.id, "failed", safeErr, this.now());
+      this.logHubEvent("error", "feishu.inbound_failed", {
+        correlationId: claim.id,
+        errorCategory: categorizeError(err, "upstream_feishu"),
+        errorCode: "FEISHU_DISPATCH_FAILED",
+        detail: safeErr,
+        recordDiagnostic: true,
+      });
       return {
         status: 500,
         bodyJson: JSON.stringify({
@@ -1518,11 +1608,19 @@ export class UserHub extends DurableObject<Env> {
     if (message.target_channel !== "chat:feishu") return;
     const text = extractOutboxPlainText(message);
     if (!text) return;
+    const start = Date.now();
     const { secrets } = await resolveFeishuConfig(this.db, this.env);
     const target = await getLastInboundChannelTarget(this.db, "feishu");
     const receiveId = target?.chat_id || secrets.allowedOpenId;
     const receiveIdType = target?.chat_id ? "chat_id" : "open_id";
     if (!receiveId) {
+      this.logHubEvent("warn", "feishu.outbound_failed", {
+        correlationId: message.id,
+        durationMs: Math.max(0, Date.now() - start),
+        errorCategory: "config",
+        detail: "missing_feishu_target",
+        recordDiagnostic: true,
+      });
       await recordOutboundChannelEvent(
         this.db,
         {
@@ -1538,6 +1636,7 @@ export class UserHub extends DurableObject<Env> {
       return;
     }
     const result = await sendFeishuTextMessage(secrets, { receiveId, receiveIdType, text });
+    const safeError = result.error ? redactString(result.error) : null;
     await recordOutboundChannelEvent(
       this.db,
       {
@@ -1546,11 +1645,28 @@ export class UserHub extends DurableObject<Env> {
         chatId: receiveId,
         outboxId: message.id,
         status: result.ok ? "sent" : "failed",
-        error: result.error ?? null,
+        error: safeError,
         payload: { dryRun: result.dryRun, messageId: result.messageId },
       },
       this.now(),
     );
+    if (result.ok) {
+      this.logHubEvent("info", "feishu.outbound_sent", {
+        correlationId: message.id,
+        durationMs: Math.max(0, Date.now() - start),
+        errorCategory: "none",
+        detail: result.dryRun ? "feishu_dry_run" : "feishu_sent",
+        recordDiagnostic: true,
+      });
+    } else {
+      this.logHubEvent("error", "feishu.outbound_failed", {
+        correlationId: message.id,
+        durationMs: Math.max(0, Date.now() - start),
+        errorCategory: "upstream_feishu",
+        detail: safeError ?? "feishu_send_failed",
+        recordDiagnostic: true,
+      });
+    }
   }
 
   /* ---------------------------------------------------------------- */
@@ -3089,7 +3205,23 @@ export class UserHub extends DurableObject<Env> {
 
   async probeModel() {
     await this.ready;
+    const start = Date.now();
     const status = await this.guard.probe("manual");
+    this.logHubEvent(
+      status === "failed" || status === "cooldown" ? "warn" : "info",
+      "model.probe",
+      {
+        durationMs: Math.max(0, Date.now() - start),
+        errorCategory:
+          status === "healthy" || status === "recovered"
+            ? "none"
+            : status === "daily_limit"
+              ? "quota"
+              : "upstream_model",
+        detail: status,
+        recordDiagnostic: status === "recovered" || status === "failed" || status === "cooldown",
+      },
+    );
     await this.syncAlarm();
     return { status };
   }
@@ -3498,6 +3630,214 @@ export class UserHub extends DurableObject<Env> {
     };
   }
 
+  async healthDiagnostics() {
+    const sqliteStart = Date.now();
+    let sqlite: { status: HealthState; latency_ms: number; error_category?: string };
+    try {
+      await this.ready;
+      await this.db.get<{ ok: number }>("SELECT 1 AS ok");
+      sqlite = { status: "ok", latency_ms: Math.max(0, Date.now() - sqliteStart) };
+    } catch {
+      return {
+        sqlite: {
+          status: "degraded" as HealthState,
+          latency_ms: Math.max(0, Date.now() - sqliteStart),
+          error_category: "storage_sqlite",
+        },
+        model: { status: "unknown" as HealthState, latency_ms: 0 },
+        scheduler: { status: "unknown" as HealthState, latency_ms: 0 },
+        backup: { status: "unknown" as HealthState, latency_ms: 0, wired: false, detail: "not_wired" },
+        feishu: { status: "unknown" as HealthState, latency_ms: 0, enabled: false },
+        machine: { status: "unknown" as HealthState, latency_ms: 0, online_count: 0, total_count: 0 },
+        recent_events: [...this.diagnosticEvents],
+      };
+    }
+
+    const modelStart = Date.now();
+    let modelCheck: {
+      status: HealthState;
+      latency_ms: number;
+      availability?: "unconfigured" | "unverified" | "ready" | "blocked";
+      reason?:
+        | "not_configured"
+        | "auth_failed"
+        | "invalid_model"
+        | "insufficient_balance"
+        | "daily_limit"
+        | "rate_limited"
+        | "unavailable";
+      circuit_open?: boolean;
+      error_category?: string;
+    };
+    try {
+      const [resolved, held] = await Promise.all([
+        resolveRuntimeModel(this.db, this.env, {}, false, this.now()),
+        this.guard.isHeld(),
+      ]);
+      const view = resolved.view;
+      const status: HealthState =
+        view.provider === "mock" || (view.availability === "ready" && !held)
+          ? "ok"
+          : view.availability === "blocked" || held
+            ? "degraded"
+            : "unknown";
+      const errorCategory =
+        status === "degraded"
+          ? view.reason === "daily_limit" || view.reason === "insufficient_balance"
+            ? "quota"
+            : view.reason === "rate_limited"
+              ? "rate_limit"
+              : view.reason === "auth_failed"
+                ? "auth"
+                : "upstream_model"
+          : status === "unknown" && view.availability === "unconfigured"
+            ? "config"
+            : undefined;
+      modelCheck = {
+        status,
+        latency_ms: Math.max(0, Date.now() - modelStart),
+        availability: view.availability,
+        ...(view.reason ? { reason: view.reason } : {}),
+        circuit_open: held,
+        ...(errorCategory ? { error_category: errorCategory } : {}),
+      };
+    } catch {
+      modelCheck = {
+        status: "degraded",
+        latency_ms: Math.max(0, Date.now() - modelStart),
+        error_category: "upstream_model",
+      };
+    }
+
+    const schedStart = Date.now();
+    let schedulerCheck: {
+      status: HealthState;
+      latency_ms: number;
+      pending_triggers?: number;
+      running_runs?: number;
+      alarm_scheduled?: boolean;
+      error_category?: string;
+    };
+    try {
+      const [trgRow, runRow, alarm] = await Promise.all([
+        this.db.get<{ count: number }>(
+          "SELECT COUNT(*) AS count FROM task_triggers WHERE enabled = 1",
+        ),
+        this.db.get<{ count: number }>(
+          "SELECT COUNT(*) AS count FROM task_runs WHERE status = 'running'",
+        ),
+        this.ctx.storage.getAlarm(),
+      ]);
+      const pendingTriggers = Number(trgRow?.count ?? 0);
+      const runningRuns = Number(runRow?.count ?? 0);
+      const alarmScheduled = alarm !== null;
+      const stalled = pendingTriggers > 0 && !alarmScheduled;
+      schedulerCheck = {
+        status: stalled ? "degraded" : "ok",
+        latency_ms: Math.max(0, Date.now() - schedStart),
+        pending_triggers: pendingTriggers,
+        running_runs: runningRuns,
+        alarm_scheduled: alarmScheduled,
+        ...(stalled ? { error_category: "internal" } : {}),
+      };
+    } catch {
+      schedulerCheck = {
+        status: "degraded",
+        latency_ms: Math.max(0, Date.now() - schedStart),
+        error_category: "storage_sqlite",
+      };
+    }
+
+    const feishuStart = Date.now();
+    let feishuCheck: {
+      status: HealthState;
+      latency_ms: number;
+      enabled: boolean;
+      error_category?: string;
+    };
+    try {
+      const cfg = await resolveFeishuConfig(this.db, this.env);
+      if (cfg.view.enabled) {
+        const last = await this.db.get<{ status: string }>(
+          "SELECT status FROM channel_events WHERE channel = 'feishu' ORDER BY updated_at DESC LIMIT 1",
+        );
+        const status: HealthState =
+          last?.status === "failed" ? "degraded" : last ? "ok" : "unknown";
+        feishuCheck = {
+          status,
+          latency_ms: Math.max(0, Date.now() - feishuStart),
+          enabled: true,
+          ...(status === "degraded" ? { error_category: "upstream_feishu" } : {}),
+        };
+      } else {
+        feishuCheck = {
+          status: "unknown",
+          latency_ms: Math.max(0, Date.now() - feishuStart),
+          enabled: false,
+        };
+      }
+    } catch {
+      feishuCheck = {
+        status: "degraded",
+        latency_ms: Math.max(0, Date.now() - feishuStart),
+        enabled: true,
+        error_category: "upstream_feishu",
+      };
+    }
+
+    const machineStart = Date.now();
+    let machineCheck: {
+      status: HealthState;
+      latency_ms: number;
+      online_count: number;
+      total_count: number;
+      error_category?: string;
+    };
+    try {
+      const nodes = await this.listMachineNodes();
+      const onlineCount = nodes.filter((n) => n.status === "online").length;
+      const enabledCount = nodes.filter((n) => n.enabled).length;
+      const status: HealthState =
+        nodes.length === 0
+          ? "unknown"
+          : onlineCount > 0
+            ? "ok"
+            : enabledCount > 0
+              ? "degraded"
+              : "unknown";
+      machineCheck = {
+        status,
+        latency_ms: Math.max(0, Date.now() - machineStart),
+        online_count: onlineCount,
+        total_count: nodes.length,
+        ...(status === "degraded" ? { error_category: "machine" } : {}),
+      };
+    } catch {
+      machineCheck = {
+        status: "degraded",
+        latency_ms: Math.max(0, Date.now() - machineStart),
+        online_count: 0,
+        total_count: 0,
+        error_category: "machine",
+      };
+    }
+
+    return {
+      sqlite,
+      model: modelCheck,
+      scheduler: schedulerCheck,
+      backup: {
+        status: "unknown" as HealthState,
+        latency_ms: 0,
+        wired: false,
+        detail: "not_wired",
+      },
+      feishu: feishuCheck,
+      machine: machineCheck,
+      recent_events: [...this.diagnosticEvents],
+    };
+  }
+
   /* ---------------------------------------------------------------- */
   /* Push Notifications                                                */
   /* ---------------------------------------------------------------- */
@@ -3541,7 +3881,11 @@ export class UserHub extends DurableObject<Env> {
             await deletePushSubscription(this.db, subscription.endpoint);
           }
         } catch {
-          console.warn("Web Push delivery failed");
+          this.logHubEvent("warn", "push.delivery_failed", {
+            correlationId: message.id,
+            errorCategory: "network",
+            detail: "web_push_failed",
+          });
         }
       }),
     );
@@ -3787,6 +4131,14 @@ export class UserHub extends DurableObject<Env> {
       },
       now,
     );
+    this.logHubEvent("error", "run.failed", {
+      correlationId: run.id,
+      durationMs: Math.max(0, now - run.started_at),
+      errorCategory: limited ? "quota" : isTurnLimit ? "internal" : "upstream_model",
+      errorCode: failure.reason,
+      detail: failure.reason,
+      recordDiagnostic: true,
+    });
 
     // Mixed-tier callback & slot release on background task failure.
     if (run.session_kind === "task" && !suppressed && taskRow) {
@@ -3838,14 +4190,25 @@ export class UserHub extends DurableObject<Env> {
       if (targetChannel === "chat:feishu") {
         this.ctx.waitUntil(
           this.dispatchFeishuOutbound(message).catch((err) =>
-            console.warn("[shiguang] feishu reply failed", err),
+            this.logHubEvent("error", "feishu.outbound_failed", {
+              correlationId: message.id,
+              errorCategory: "upstream_feishu",
+              meta: { error: err },
+              recordDiagnostic: true,
+            }),
           ),
         );
       } else if (await this.broadcast({ type: "outbox.message", message })) {
         await markOutboxSent(this.db, [message.id]);
       } else if (message.notified) {
         this.ctx.waitUntil(
-          this.pushOffline(message).catch(() => console.warn("Push settings unavailable")),
+          this.pushOffline(message).catch(() =>
+            this.logHubEvent("warn", "push.delivery_failed", {
+              correlationId: message.id,
+              errorCategory: "network",
+              detail: "push_settings_unavailable",
+            }),
+          ),
         );
       }
     }

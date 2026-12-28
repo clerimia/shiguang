@@ -6,6 +6,7 @@ import {
   type MachineRpcResultMap,
   type MachineView,
 } from "@shiguang/shared";
+import type { ErrorCategory, LogLevel } from "../lib/logger";
 import type { SessionPayload } from "../lib/session";
 
 export type ViewAttachment = {
@@ -27,6 +28,16 @@ export interface VisualRelayControl {
     params: MachineRpcParamsMap[M],
     timeoutMs?: number,
   ): Promise<MachineRpcResultMap[M]>;
+  onEvent?: (
+    level: LogLevel,
+    event: string,
+    opts: {
+      correlationId?: string;
+      errorCategory?: ErrorCategory;
+      detail?: string;
+      meta?: Record<string, unknown>;
+    },
+  ) => void;
 }
 
 const view = (ws: WebSocket) => ws.deserializeAttachment() as ViewAttachment;
@@ -158,6 +169,12 @@ export class MachineVisualRelay {
       }
       peer.send(raw);
     } catch {
+      this.control.onEvent?.("warn", "machine.visual_relay_closed", {
+        correlationId: data.viewId,
+        errorCategory: "machine",
+        detail: "relay_validation_failed",
+        meta: { nodeId: data.nodeId, viewId: data.viewId, side: data.side },
+      });
       this.closeView(data.viewId);
     }
   }

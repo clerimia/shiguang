@@ -15,6 +15,10 @@ import type { AppEnv } from "./types";
 export const shareManagementPath = "/api/artifacts/:id/share";
 
 const publicRoutes = new Set([
+  "GET /health",
+  "GET /health/live",
+  "GET /api/health",
+  "GET /api/health/live",
   "GET /api/auth/config",
   "POST /api/auth/login",
   "POST /api/channels/feishu/webhook",

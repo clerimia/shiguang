@@ -283,7 +283,12 @@ export const searchMemoryFiles = async (
       params.push(limit);
       rows = await db.all<MemoryRow>(sql, ...params);
     } catch (error) {
-      console.warn("[shiguang] memory FTS search failed, falling back to LIKE", error);
+      const { createLogger, redactValue } = await import("../../lib/logger");
+      createLogger({ correlationId: `fts_${crypto.randomUUID()}` }).warn("memory.fts_fallback", {
+        errorCategory: "storage_sqlite",
+        detail: "memory FTS search failed, falling back to LIKE",
+        meta: { error: redactValue(error) },
+      });
     }
   }
   if (rows.length === 0) {
