@@ -1,4 +1,11 @@
-import { buildProfileMarkdown, type ModelConfigUpdate, type ModelProvider, type OnboardingCompleteRequest, type AvatarSelection, parseProfileMarkdown } from "@shiguang/shared";
+import {
+  buildProfileMarkdown,
+  type ModelConfigUpdate,
+  type ModelProvider,
+  type OnboardingCompleteRequest,
+  type AvatarSelection,
+  parseProfileMarkdown,
+} from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useShortcut } from "@ui-sdk/react/shortcuts";
 import { ChevronLeft, ChevronRight, ImagePlus, Shuffle, Sun } from "lucide-react";
@@ -74,7 +81,11 @@ type Draft = {
   machineRole?: "primary" | "server";
 };
 
-const makeProfile=(draft:Pick<Draft,"interests"|"bio">)=>buildProfileMarkdown({introduction:draft.bio.replace(/[\r\n]+/g," "),interests:draft.interests});
+const makeProfile = (draft: Pick<Draft, "interests" | "bio">) =>
+  buildProfileMarkdown({
+    introduction: draft.bio.replace(/[\r\n]+/g, " "),
+    interests: draft.interests,
+  });
 
 const avatarId = (avatar: AvatarSelection): string => avatar.id;
 
@@ -141,9 +152,20 @@ function WelcomeHeader({
   );
 }
 
-function ModelStep({ onConnected,onContinue }: { onConnected: () => void;onContinue:() => void }) {
+function ModelStep({
+  onConnected,
+  onContinue,
+}: {
+  onConnected: () => void;
+  onContinue: () => void;
+}) {
   const { toast } = useToast();
-  const query = useQuery({ queryKey: settingsKeys.model, queryFn: api.modelConfig, retry: false, enabled: false });
+  const query = useQuery({
+    queryKey: settingsKeys.model,
+    queryFn: api.modelConfig,
+    retry: false,
+    enabled: false,
+  });
   const config = query.data;
   const [provider, setProvider] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
@@ -173,7 +195,12 @@ function ModelStep({ onConnected,onContinue }: { onConnected: () => void;onConti
     },
     onError: (error) => toast(error instanceof Error ? error.message : "连接失败", "error"),
   });
-  if (config?.availability === "ready" && config.configured && config.provider !== "mock" && !query.isError) {
+  if (
+    config?.availability === "ready" &&
+    config.configured &&
+    config.provider !== "mock" &&
+    !query.isError
+  ) {
     return (
       <div className="space-y-6">
         <AvatarMark avatar={{ kind: "preset", id: "11" }} size="small" />
@@ -324,7 +351,23 @@ function ProfileStep({
   });
   useEffect(() => {
     if (!file.data || draft.profileText || draft.profileMode === "preserve") return;
-    setDraft((current)=>({...current,profileVersion:file.data!.version,...(file.data!.updated_by!=="system" ? {profileMode:"preserve" as const,profileText:file.data!.content_md} : (()=>{const p=parseProfileMarkdown(file.data!.content_md);return {bio:p.introduction,interests:p.interests}})())}));
+    setDraft((current) => {
+      if (file.data!.updated_by !== "system") {
+        return {
+          ...current,
+          profileVersion: file.data!.version,
+          profileMode: "preserve" as const,
+          profileText: file.data!.content_md,
+        };
+      }
+      const p = parseProfileMarkdown(file.data!.content_md);
+      return {
+        ...current,
+        profileVersion: file.data!.version,
+        ...(current.bio.trim() ? {} : { bio: p.introduction }),
+        ...(current.interests.length > 0 ? {} : { interests: p.interests }),
+      };
+    });
   }, [file.data, draft.profileMode, draft.profileText, setDraft]);
   const generated = draft.profileText || makeProfile(draft);
   return (
@@ -415,8 +458,17 @@ export function WelcomePage() {
   const screen = steps.at(-1)!;
   const go = (step: number) => setSteps([...steps, step]);
   const checkModel = useMutation({
-    mutationFn: () => queryClient.fetchQuery({ queryKey: settingsKeys.model, queryFn: api.modelConfig, staleTime: 0, retry: false }),
-    onSettled: (config) => go(config?.availability === "ready" && config.provider !== "mock" && config.configured ? 5 : 4),
+    mutationFn: () =>
+      queryClient.fetchQuery({
+        queryKey: settingsKeys.model,
+        queryFn: api.modelConfig,
+        staleTime: 0,
+        retry: false,
+      }),
+    onSettled: (config) =>
+      go(
+        config?.availability === "ready" && config.provider !== "mock" && config.configured ? 5 : 4,
+      ),
   });
   const [avatarGroup, setAvatarGroup] = useState(0);
   const [showImport, setShowImport] = useState(false);
@@ -518,8 +570,8 @@ export function WelcomePage() {
     setUploading(true);
     try {
       const uploaded = await api.uploadAvatar(file);
-      const uploadedId=uploaded.id ?? uploaded.avatar?.id;
-      if(!uploadedId)throw new Error('头像上传未返回引用');
+      const uploadedId = uploaded.id ?? uploaded.avatar?.id;
+      if (!uploadedId) throw new Error("头像上传未返回引用");
       const uploadedUrl = uploaded.url ?? uploaded.avatar?.url;
       setDraft((current) => ({
         ...current,
@@ -542,7 +594,10 @@ export function WelcomePage() {
   const back = () => {
     if (!busy && steps.length > 1) setSteps(steps.slice(0, -1));
   };
-  useShortcut(screen > 0 && !skipPrompt && !showImport ? "escape" : null, back, { allowInInput: true, description: "返回上一步" });
+  useShortcut(screen > 0 && !skipPrompt && !showImport ? "escape" : null, back, {
+    allowInInput: true,
+    description: "返回上一步",
+  });
   if (bootstrap.isPending)
     return (
       <div className="flex min-h-dvh items-center justify-center">

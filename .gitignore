@@ -31,3 +31,9 @@ Thumbs.db
 # local agent settings (machine-specific permissions)
 .claude/settings.local.json
 .eta/
+
+# Playwright E2E
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
