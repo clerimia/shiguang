@@ -174,7 +174,9 @@ describe("Ticket #27: Data encryption key separation from SESSION_SECRET and APP
     const cookie2 = await login(rotatedAuthEnv, "passcode-beta-new");
 
     // All 5 saved credentials still work via HTTP and inside DO under rotated APP_PASSCODE & SESSION_SECRET!
-    const modelView = await (await api(rotatedAuthEnv, cookie2, "/api/settings/model")).json<{
+    const modelView = await (
+      await api(rotatedAuthEnv, cookie2, "/api/settings/model")
+    ).json<{
       configured: boolean;
       source: string;
       masked_key: string | null;
@@ -212,7 +214,9 @@ describe("Ticket #27: Data encryption key separation from SESSION_SECRET and APP
     await runInDurableObject(hub, async (_instance, state) => {
       const db = new DurableObjectSqliteDatabase(state.storage);
       expect((await resolveRuntimeModel(db, rotatedAuthEnv)).apiKey).toBe("sk-model-secret-4567");
-      expect((await resolveSearchConfig(db, rotatedAuthEnv)).apiKey).toBe("tvly-search-secret-8901");
+      expect((await resolveSearchConfig(db, rotatedAuthEnv)).apiKey).toBe(
+        "tvly-search-secret-8901",
+      );
       expect((await resolveFeishuConfig(db, rotatedAuthEnv)).secrets).toMatchObject({
         appSecret: "sec-feishu-2345",
         verificationToken: "verify-tok-6789",
@@ -225,17 +229,32 @@ describe("Ticket #27: Data encryption key separation from SESSION_SECRET and APP
       expect(await verifyMomentCaptureToken(db, rotatedAuthEnv, captureToken)).toBe(true);
     });
 
-    // Feishu webhook & capture webhook both work under rotatedAuthEnv
+    // Feishu webhook (signed with decrypted encrypt_key) & capture webhook both work under rotatedAuthEnv
+    const challengeBody = JSON.stringify({
+      type: "url_verification",
+      token: "verify-tok-6789",
+      challenge: "chal-ok",
+    });
+    const ts = String(Math.floor(Date.now() / 1000));
+    const nonce = "nonce-1";
+    const sigDigest = new Uint8Array(
+      await crypto.subtle.digest(
+        "SHA-256",
+        new TextEncoder().encode(`${ts}${nonce}enc-feishu-abcd${challengeBody}`),
+      ),
+    );
+    const signature = [...sigDigest].map((b) => b.toString(16).padStart(2, "0")).join("");
     const feishuChallenge = await app.request(
       "/api/channels/feishu/webhook",
       {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          type: "url_verification",
-          token: "verify-tok-6789",
-          challenge: "chal-ok",
-        }),
+        headers: {
+          "content-type": "application/json",
+          "x-lark-request-timestamp": ts,
+          "x-lark-request-nonce": nonce,
+          "x-lark-signature": signature,
+        },
+        body: challengeBody,
       },
       rotatedAuthEnv,
     );
@@ -388,7 +407,9 @@ describe("Ticket #27: Data encryption key separation from SESSION_SECRET and APP
 
       // MCP decrypt fails closed instead of returning null
       const mcpRow = await getMcpServerRow(db, mcpCreated.id);
-      await expect(decryptMcpAuthHeader(wrongKeyEnv, mcpRow!.auth_header_enc)).rejects.toMatchObject({
+      await expect(
+        decryptMcpAuthHeader(wrongKeyEnv, mcpRow!.auth_header_enc),
+      ).rejects.toMatchObject({
         status: 409,
         code: "SECRET_DECRYPT_FAILED",
       });
