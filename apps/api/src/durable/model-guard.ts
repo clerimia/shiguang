@@ -108,8 +108,16 @@ export class ModelGuard {
   }
 
   async nextProbe() {
+    return this.nextWake();
+  }
+
+  async nextWake(now?: number): Promise<number | undefined> {
     const state = await readState(this.db);
-    if (state.since === undefined) return undefined;
+    if (state.since === undefined) {
+      return now !== undefined && state.retryAfter !== undefined && state.retryAfter > now
+        ? state.retryAfter
+        : undefined;
+    }
     if (state.reason && isManualFixReason(state.reason)) return undefined;
     return state.nextProbe;
   }

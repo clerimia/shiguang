@@ -13,6 +13,7 @@ import {
   parseArtifactRefs,
   parseStringList,
   recordRunConclusion,
+  requeueClaimedTaskRun,
   skipAllQueuedModelRuns,
   updateTaskRunStatus,
   type TaskRow,
@@ -40,7 +41,10 @@ export interface TaskSchedulerDeps {
   now: () => number;
   getModelGate?: () => Promise<ModelGate>;
   isModelBlocked?: () => Promise<boolean>;
-  executeTaskRun: (run: TaskRunRow, task: TaskRow) => Promise<void>;
+  executeTaskRun: (
+    run: TaskRunRow,
+    task: TaskRow,
+  ) => Promise<void | Extract<ModelGate, { status: "transient_block" }>>;
   cancelActiveRunsForTask: (taskId: string) => Promise<void>;
 }
 
@@ -416,8 +420,9 @@ export class TaskScheduler {
 
       if (countsAgainstCap) slots--;
       result.started++;
+      let deferred;
       try {
-        await this.deps.executeTaskRun(claimed.run, claimed.task);
+        deferred = await this.deps.executeTaskRun(claimed.run, claimed.task);
       } catch (error) {
         const message = error instanceof Error ? error.message : "启动失败";
         await recordRunConclusion(
@@ -428,6 +433,15 @@ export class TaskScheduler {
         );
         await updateTaskRunStatus(db, run.id, "failed", this.deps.now());
         if (countsAgainstCap) slots++;
+        continue;
+      }
+      if (deferred) {
+        await requeueClaimedTaskRun(db, run.id, this.deps.now());
+        result.started--;
+        result.blocked = true;
+        result.blockReason = deferred.reason;
+        // A later wake goes through the normal misfire and overlap checks again.
+        break;
       }
     }
 

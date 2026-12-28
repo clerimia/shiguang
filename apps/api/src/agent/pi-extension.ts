@@ -258,6 +258,12 @@ export const ApprovalSignal = defineSignal({
 /* ------------------------------------------------------------------ */
 
 export interface ShiguangHost {
+  checkImportSource?(input: {
+    runId: string;
+    conversationId: number;
+    path: string | null;
+    imageKey: string | null;
+  }): Promise<void>;
   readImportImage(key: string): Promise<{ type: string; data: string }>;
   guard: Pick<ModelGuard, "check" | "observe" | "text">;
   checkModelReady?: () => Promise<void>;
@@ -1038,6 +1044,13 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       }
 
       const meta = await readMeta(api, context);
+      const frozenBases =
+        artifactId && meta.kind === "task"
+          ? meta.sourceArtifactRefs.filter((ref) => ref.artifact_id === artifactId)
+          : [];
+      if (frozenBases.length > 0 && !frozenBases.some((ref) => ref.version === args.base_version)) {
+        return textResult("发布交付冲突：基线必须匹配本次任务引用的交付版本。", true);
+      }
       const observedHead = artifactId ? meta.observedArtifactHeads?.[artifactId] : undefined;
       const frozenHead = typeof observedHead === "number" ? observedHead : undefined;
       if (frozenHead !== undefined && args.expected_current_version !== frozenHead) {
@@ -2232,11 +2245,27 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
     return null;
   };
 
+  const checkImportSource = async (meta: ShiguangSessionMeta, conversationId: number) => {
+    if (meta.executionScope !== "memory_import" && typeof meta.importPath !== "string") return;
+    if (!host.checkImportSource) throw new Error("导入整理原件不可用");
+    await host.checkImportSource({
+      runId: meta.runId,
+      conversationId,
+      path: meta.importPath ?? null,
+      imageKey: meta.importImageKey ?? null,
+    });
+  };
+
   const toolHooks = hook(ToolTask, {
     beforeTool: async (call, api, context) => {
+      const meta = await readMeta(api, context);
+      try {
+        await checkImportSource(meta, Number(api.conversationId));
+      } catch (error) {
+        return { block: error instanceof Error ? error.message : "导入整理原件不可用" };
+      }
       const machineGate = async () => {
         const args = call.arguments as JsonObject;
-        const meta = await readMeta(api, context);
         const scope = machineScopeOf(meta);
         if (call.name === "machine_browser") {
           return taskBrowser(await host.machineNodes(), scope, args).approval;
@@ -2287,7 +2316,6 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       const approvalId = await api.memo("approvalId", newId("approval"), context);
       const expiresAt = await api.memo("expiresAt", api.now() + 48 * 60 * 60 * 1000, context);
       const state = await api.readSignal(ApprovalSignal, approvalId, context);
-      const meta = await readMeta(api, context);
 
       if (state === undefined) {
         const inserted = await host.createApprovalIfAbsent({
@@ -2418,6 +2446,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
       let meta;
       try {
         meta = await readMeta(api, context);
+        await checkImportSource(meta, Number(api.conversationId));
         if (host.checkModelReady) {
           await host.checkModelReady();
         }

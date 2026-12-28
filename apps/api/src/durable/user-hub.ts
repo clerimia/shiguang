@@ -864,7 +864,7 @@ export class UserHub extends DurableObject<Env> {
           piHeartbeat,
           wake.at,
           modelTestRetryAt !== undefined && modelTestRetryAt > now ? modelTestRetryAt : undefined,
-          await this.guard.nextProbe(),
+          await this.guard.nextWake(now),
           await nextTriggerFireAt(this.db),
           await nextPendingApprovalExpiryAt(this.db),
           await nextDeletedArtifactGcAt(this.db, now),
@@ -2229,10 +2229,11 @@ export class UserHub extends DurableObject<Env> {
     });
   }
 
-  private async executeScheduledRun(run: TaskRunRow, task: TaskRow): Promise<void> {
+  private async executeScheduledRun(run: TaskRunRow, task: TaskRow) {
     const now = this.now();
     const gate = await this.getModelGate();
-    if (gate.status !== "ready") {
+    if (gate.status === "transient_block") return gate;
+    if (gate.status === "manual_fix") {
       if (await skipClaimedTaskRun(this.db, run.id, gate.reason, now)) {
         await this.syncTaskParts(task.id);
       }
@@ -2261,6 +2262,26 @@ export class UserHub extends DurableObject<Env> {
     });
   }
 
+  private async validateMemoryImportSource(execCtx: TaskRunExecutionContext) {
+    const rawNotePath = execCtx.note_path?.trim();
+    const key = execCtx.r2_key?.trim();
+    const imageKey = execCtx.import_image_key?.trim() || null;
+    if (!rawNotePath || !key || !IMPORT_KEY_PATTERN.test(key)) {
+      throw new Error("导入整理原件引用缺失或不合法");
+    }
+    const path = safeMemoryPath(rawNotePath);
+    const originalKey = await getMemoryImportSource(this.db, path);
+    if (originalKey !== key || (imageKey !== null && imageKey !== originalKey)) {
+      throw new Error("导入整理笔记与原件引用不匹配");
+    }
+    const head = await this.env.MEDIA.head(key).catch(() => null);
+    if (!head) throw new Error("导入整理原件对象不存在");
+    if (imageKey !== null && !head.httpMetadata?.contentType?.startsWith("image/")) {
+      throw new Error("导入整理图片对象类型不匹配");
+    }
+    return { path, imageKey };
+  }
+
   private async startWorkerConversation(
     runRow: TaskRunRow,
     taskRow: TaskRow,
@@ -2280,61 +2301,19 @@ export class UserHub extends DurableObject<Env> {
     let importImageKey: string | null = null;
 
     if (scope === "memory_import") {
-      const rawNotePath = execCtx.note_path?.trim();
-      const rawR2Key = execCtx.r2_key?.trim();
-      const rawImgKey = execCtx.import_image_key?.trim() || null;
-      if (!rawNotePath || !rawR2Key || !IMPORT_KEY_PATTERN.test(rawR2Key)) {
-        await this.failRunWithoutStart(
-          persistedRun,
-          taskRow,
-          "导入整理原件引用缺失或不合法，已拒绝启动",
-          now,
-        );
-        return;
-      }
-      let normalizedPath: string;
       try {
-        normalizedPath = safeMemoryPath(rawNotePath);
-      } catch {
+        const source = await this.validateMemoryImportSource(execCtx);
+        importPath = source.path;
+        importImageKey = source.imageKey;
+      } catch (error) {
         await this.failRunWithoutStart(
           persistedRun,
           taskRow,
-          "导入整理笔记路径不合法，已拒绝启动",
+          error instanceof Error ? error.message : "导入整理原件不可用",
           now,
         );
         return;
       }
-      const originalKey = await getMemoryImportSource(this.db, normalizedPath);
-      if (originalKey !== rawR2Key || (rawImgKey !== null && rawImgKey !== originalKey)) {
-        await this.failRunWithoutStart(
-          persistedRun,
-          taskRow,
-          "导入整理笔记与原件引用不匹配，已拒绝启动",
-          now,
-        );
-        return;
-      }
-      const head = await this.env.MEDIA.head(rawR2Key).catch(() => null);
-      if (!head) {
-        await this.failRunWithoutStart(
-          persistedRun,
-          taskRow,
-          "导入整理原件对象不存在，已拒绝启动",
-          now,
-        );
-        return;
-      }
-      if (rawImgKey !== null && !head.httpMetadata?.contentType?.startsWith("image/")) {
-        await this.failRunWithoutStart(
-          persistedRun,
-          taskRow,
-          "导入整理图片对象类型不匹配，已拒绝启动",
-          now,
-        );
-        return;
-      }
-      importPath = normalizedPath;
-      importImageKey = rawImgKey;
     }
 
     const frozenArtifactRefs = dedupeArtifactRefs(execCtx.source_artifact_refs ?? []);
@@ -4753,6 +4732,22 @@ export class UserHub extends DurableObject<Env> {
       guard: this.guard,
       checkModelReady: async () => {
         await this.assertModelReady();
+      },
+      checkImportSource: async ({ runId, conversationId, path, imageKey }) => {
+        const run = await getTaskRunRow(this.db, runId);
+        if (
+          run?.execution_scope !== "memory_import" ||
+          run.status !== "running" ||
+          run.conversation_id !== conversationId
+        ) {
+          throw new Error("导入整理运行已失效");
+        }
+        const source = await this.validateMemoryImportSource(
+          parseExecutionContext(run.execution_context_json),
+        );
+        if (source.path !== path || source.imageKey !== imageKey) {
+          throw new Error("导入整理会话的原件绑定不匹配");
+        }
       },
       readImportImage: async (key) => {
         if (!IMPORT_KEY_PATTERN.test(key)) throw new Error("图片不可用");

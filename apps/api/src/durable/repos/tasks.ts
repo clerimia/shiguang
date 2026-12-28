@@ -870,6 +870,23 @@ export const enqueueTaskRunIdempotent = async (
   return { inserted: changed > 0, run: (await getTaskRunRow(db, id))! };
 };
 
+export const requeueClaimedTaskRun = async (
+  db: SqliteDatabase,
+  runId: string,
+  now: number,
+): Promise<boolean> =>
+  db.transaction(async (tx) => {
+    const changed = await tx.runCounted(
+      `UPDATE task_runs SET status = 'queued', updated_at = MAX(updated_at, ?)
+        WHERE id = ? AND status = 'running' AND conversation_id IS NULL`,
+      now,
+      runId,
+    );
+    if (changed === 0) return false;
+    await projectTaskRun(tx, runId);
+    return true;
+  });
+
 export const skipClaimedTaskRun = async (
   db: SqliteDatabase,
   runId: string,
@@ -886,7 +903,7 @@ export const skipClaimedTaskRun = async (
       runId,
     );
     if (changed === 0) return false;
-    await projectTaskRun(tx, runId);
+    await projectSkippedTaskRun(tx, runId, now);
     return true;
   });
 
@@ -896,7 +913,7 @@ export const markTaskRunSkipped = async (
   reason: string,
   now: number,
 ): Promise<void> => {
-  await db.run(
+  const changed = await db.runCounted(
     `UPDATE task_runs
         SET status = 'skipped', skip_reason = ?, completed_at = ?, updated_at = ?
       WHERE id = ? AND status = 'queued'`,
@@ -905,7 +922,11 @@ export const markTaskRunSkipped = async (
     now,
     runId,
   );
-  // Keep task's active/previous status visible when a trigger run is skipped due to overlap.
+  if (changed > 0) await projectSkippedTaskRun(db, runId, now);
+};
+
+// 'skipped' is a run-only status. Restore the previous snapshot, or leave no active work.
+const projectSkippedTaskRun = async (db: SqliteExecutor, runId: string, now: number) => {
   await db.run(
     `UPDATE tasks
         SET latest_run_id = COALESCE(
@@ -918,7 +939,7 @@ export const markTaskRunSkipped = async (
               (SELECT r.status FROM task_runs r
                 WHERE r.task_id = tasks.id AND r.session_kind = 'task' AND r.status <> 'skipped'
                 ORDER BY r.started_at DESC, r.rowid DESC LIMIT 1),
-              status
+              CASE WHEN kind = 'routine' THEN 'scheduled' ELSE 'cancelled' END
             ),
             updated_at = MAX(updated_at, ?)
       WHERE id = (SELECT task_id FROM task_runs WHERE id = ?)

@@ -110,6 +110,15 @@ describe("artifact publication", () => {
       // A new run that observed v2 may branch from the older, referenced v1.
       meta.observedArtifactHeads = { [id]: 2 };
       meta.runId = "run_fresh";
+      publish.mockClear();
+      expect(
+        await tool.execute(
+          { ...revision, base_version: 2, expected_current_version: 2, content_text: "wrong base" },
+          api,
+          {} as never,
+        ),
+      ).toMatchObject({ isError: true, output: [{ text: expect.stringContaining("基线") }] });
+      expect(publish).not.toHaveBeenCalled();
       const branched = await tool.execute(
         { ...revision, expected_current_version: 2, content_text: "based on v1" },
         api,

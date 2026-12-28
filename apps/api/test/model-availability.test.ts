@@ -879,6 +879,99 @@ describe("ModelGuard manual-fix vs transient outage semantics", () => {
 });
 
 describe("TaskScheduler gating, folding, recovery & Wave 1 task repos", () => {
+  it.each(["resume", "misfire", "overlap", "manual_fix", "cancelled"])(
+    "handles a model gate change after claim: %s",
+    async (outcome) => {
+      const bindings = testEnv as unknown as Env;
+      const stub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
+      await runInDurableObject(stub, async (instance, state) => {
+        await instance.bootstrap();
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        await db.run("UPDATE task_triggers SET enabled = 0, next_fire_at = NULL");
+        const now = Date.now();
+        const task = await createTaskRow(
+          db,
+          { kind: "one_off", title: "retry", prompt: "test" },
+          now,
+        );
+        const trigger = await createTriggerRow(
+          db,
+          {
+            taskId: task.id,
+            triggerKind: "once",
+            fireAt: now,
+            misfireGraceMs: outcome === "misfire" ? 10_000 : 120_000,
+          },
+          now,
+        );
+        const hub = instance as unknown as {
+          getModelGate(): Promise<ModelGate>;
+          guard: ModelGuard;
+          startWorkerConversation(): Promise<void>;
+        };
+        const gate = hub.getModelGate.bind(hub);
+        let checks = 0;
+        let starts = 0;
+        hub.startWorkerConversation = async () => {
+          starts++;
+        };
+        hub.getModelGate = async () => {
+          // Timer, initial drain, and pre-claim gate pass; the execution gate sees the failure.
+          if (++checks === 4) {
+            if (outcome === "manual_fix") return { status: "manual_fix", reason: "auth_failed" };
+            if (outcome === "cancelled") {
+              const [run] = await listTaskRunRows(db, task.id);
+              await db.run("UPDATE task_runs SET status = 'cancelled' WHERE id = ?", run!.id);
+            }
+            await hub.guard.observe(makeMessage("error", "rate limit"), "chat", {
+              reason: "rate_limited",
+              retryAfterSec: 30,
+            });
+          }
+          return gate();
+        };
+        const first = await instance.tickScheduler();
+        const [run] = await listTaskRunRows(db, task.id);
+        expect(starts).toBe(0);
+        if (outcome === "manual_fix") {
+          expect(run).toMatchObject({ status: "skipped", skip_reason: "auth_failed" });
+          return;
+        }
+        if (outcome === "cancelled") {
+          expect(run?.status).toBe("cancelled");
+          return;
+        }
+        expect(first).toMatchObject({ blocked: true, blockReason: "rate_limited", started: 0 });
+        expect(run).toMatchObject({ status: "queued", skip_reason: null, completed_at: null });
+        expect(await getTaskRow(db, task.id)).toMatchObject({
+          status: "queued",
+          latest_run_id: run!.id,
+        });
+        const retryAt = await hub.guard.nextWake(now);
+        expect(retryAt).toBeGreaterThan(now);
+        expect(await state.storage.getAlarm()).toBe(retryAt);
+        expect(await instance.tickScheduler()).toMatchObject({ blocked: true, started: 0 });
+        if (outcome === "overlap") {
+          await createTaskRunRow(
+            db,
+            { taskId: task.id, sessionKind: "task", status: "waiting" },
+            now,
+          );
+        }
+        await instance.advanceClock(31_000);
+        await instance.alarm();
+        expect(await getTriggerRow(db, trigger.id)).toMatchObject({ enabled: 0 });
+        expect(await getTaskRunRow(db, run!.id)).toMatchObject(
+          outcome === "resume"
+            ? { status: "running" }
+            : { status: "skipped", skip_reason: outcome },
+        );
+        expect(starts).toBe(outcome === "resume" ? 1 : 0);
+        expect(await hub.guard.nextWake(now + 31_000)).toBeUndefined();
+      });
+    },
+  );
+
   it("skips manual_fix triggers without backlog and terminates queued runs via skipQueuedModelRuns", () =>
     withDb(async (db) => {
       const now = Date.parse("2026-12-27T01:00:00.000Z");

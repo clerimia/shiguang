@@ -345,6 +345,17 @@ describe("Architecture §7 Counterexamples + RFC-0007/0008 Integration", () => {
       expect(after[0]?.conversation_id).not.toBeNull();
       expect(after[1]).toEqual({ id: "import_linked", status: "failed", conversation_id: null });
       expect(after[2]).toEqual({ id: "import_submitted", status: "running", conversation_id: 999 });
+      const checkImportSource = instance["createHost"]().checkImportSource!;
+      const resumed = {
+        runId: "import_submitted",
+        conversationId: 999,
+        path: note.path,
+        imageKey: null,
+      };
+      await expect(checkImportSource(resumed)).resolves.toBeUndefined();
+      await expect(checkImportSource({ ...resumed, imageKey: otherKey })).rejects.toThrow(/不匹配/);
+      await bindings.MEDIA.delete(originalKey);
+      await expect(checkImportSource(resumed)).rejects.toThrow(/原件对象不存在/);
     });
   });
 
