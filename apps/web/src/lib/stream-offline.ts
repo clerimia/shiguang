@@ -1,10 +1,15 @@
 export {
+  clearPreservedDrafts,
   enqueueOfflineCapture,
   flushOfflineCaptures,
   isLikelyNetworkError,
   listOfflineCaptures,
+  normalizeLegacyPendingMoment,
+  preserveUnsentDrafts,
+  readPreservedDrafts,
   removeOfflineCapture,
   subscribeOfflineCaptures,
   toCreateMomentRequest,
   type PendingMoment,
+  type PreservedDraftSnapshot,
 } from "./moment-stream-store";
