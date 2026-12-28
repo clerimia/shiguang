@@ -102,9 +102,7 @@ export function buildProfileDraftMd(input: {
 
 export function isUntouchedSeedProfile(file?: MemoryFile | null): boolean {
   if (!file) return false;
-  return (
-    file.version === 1 && file.updated_by === "system" && isSeedProfileMd(file.content_md)
-  );
+  return file.version === 1 && file.updated_by === "system" && isSeedProfileMd(file.content_md);
 }
 
 interface ParsedDraftResult {

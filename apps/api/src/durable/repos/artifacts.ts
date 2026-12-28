@@ -497,7 +497,9 @@ export const listArtifacts = async (
   );
   const page = rows.slice(0, limit);
   const lastItem = rows.length > limit ? page[page.length - 1] : undefined;
-  const nextCursor = lastItem ? `${new Date(lastItem.updated_at).toISOString()}|${lastItem.id}` : null;
+  const nextCursor = lastItem
+    ? `${new Date(lastItem.updated_at).toISOString()}|${lastItem.id}`
+    : null;
   return { items: page.map(mapSummary), next_cursor: nextCursor };
 };
 
@@ -613,7 +615,10 @@ export const nextDeletedArtifactGcAt = async (
         AND EXISTS (SELECT 1 FROM artifact_revisions ar WHERE ar.artifact_id = a.id)`,
   );
   if (row?.at === null || row?.at === undefined) return undefined;
-  return Math.max(Number(row.at) + DELETED_ARTIFACT_GC_GRACE_MS, now + DELETED_ARTIFACT_GC_RETRY_MS);
+  return Math.max(
+    Number(row.at) + DELETED_ARTIFACT_GC_GRACE_MS,
+    now + DELETED_ARTIFACT_GC_RETRY_MS,
+  );
 };
 
 export interface ArtifactGcResult {

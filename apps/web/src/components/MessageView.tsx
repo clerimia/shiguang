@@ -1,4 +1,9 @@
-import { isSafeBitmapMime, type ArtifactRevision, type MessagePart, type OutboxMessage } from "@shiguang/shared";
+import {
+  isSafeBitmapMime,
+  type ArtifactRevision,
+  type MessagePart,
+  type OutboxMessage,
+} from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUp,

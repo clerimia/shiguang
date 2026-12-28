@@ -28,10 +28,7 @@ const STAGE_LABELS: Record<MachineInstallationStatus["stage"], string> = {
 };
 
 const awaitingPairing = (stage?: MachineInstallationStatus["stage"]) =>
-  stage === "waiting" ||
-  stage === "checking" ||
-  stage === "downloading" ||
-  stage === "verifying";
+  stage === "waiting" || stage === "checking" || stage === "downloading" || stage === "verifying";
 
 function ResumedInstallationModal({
   id,

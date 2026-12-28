@@ -249,14 +249,16 @@ function RecoveryBanner({
         {meta && <span className="text-muted-foreground">{meta.action}</span>}
         {retryText && <span className="text-muted-foreground tabular-nums">{retryText}</span>}
       </div>
-      {meta?.focus && onFocusTarget && (() => {
-        const focusTarget = meta.focus;
-        return (
-          <Button variant="secondary" size="xs" onClick={() => onFocusTarget(focusTarget)}>
-            {focusTarget === "key" ? "去录入" : focusTarget === "model" ? "换模型" : "调上限"}
-          </Button>
-        );
-      })()}
+      {meta?.focus &&
+        onFocusTarget &&
+        (() => {
+          const focusTarget = meta.focus;
+          return (
+            <Button variant="secondary" size="xs" onClick={() => onFocusTarget(focusTarget)}>
+              {focusTarget === "key" ? "去录入" : focusTarget === "model" ? "换模型" : "调上限"}
+            </Button>
+          );
+        })()}
     </div>
   );
 }

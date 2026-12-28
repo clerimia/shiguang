@@ -199,9 +199,7 @@ export const TaskDetailPage = () => {
     if (!canSend) return;
     const sourceArtifactRefs = dedupeArtifactRefs(
       handoffArtifacts.flatMap((item) =>
-        typeof item.version === "number"
-          ? [{ artifact_id: item.id, version: item.version }]
-          : [],
+        typeof item.version === "number" ? [{ artifact_id: item.id, version: item.version }] : [],
       ),
     );
     sendReply.mutate({ text: reply.trim(), sourceArtifactRefs });
