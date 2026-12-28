@@ -81,22 +81,28 @@ describe("UserHub SQLite schema", () => {
 
   it("uses ordinary searchable tables when the trigram tokenizer is unavailable", async () => {
     const stub = USER_HUB.get(USER_HUB.newUniqueId());
-    await runInDurableObject(stub, async (instance, state) => {
-      await instance.bootstrap();
+    await runInDurableObject(stub, async (_instance, state) => {
+      await state.storage.deleteAll();
       const db = new DurableObjectSqliteDatabase(state.storage);
-      // The constructor already initialized both indexes in this isolated test object.
-      await db.exec(`DROP TABLE moment_fts`);
-      await db.exec(`DROP TABLE memory_fts`);
-      const exec = db.exec.bind(db);
-      const ddl = vi.spyOn(db, "exec").mockImplementation(async (sql) => {
-        if (sql.startsWith("CREATE VIRTUAL TABLE")) throw new Error("no such tokenizer: trigram");
-        await exec(sql);
+      const wrapTx = (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => ({
+        exec: async (sql: string) => {
+          if (sql.startsWith("CREATE VIRTUAL TABLE")) throw new Error("no such tokenizer: trigram");
+          return tx.exec(sql);
+        },
+        run: tx.run.bind(tx),
+        runCounted: tx.runCounted.bind(tx),
+        get: tx.get.bind(tx),
+        all: tx.all.bind(tx),
+      });
+      const proxyDb: typeof db = Object.assign(Object.create(Object.getPrototypeOf(db)), db, {
+        transaction: <T>(
+          cb: (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => Promise<T>,
+        ) => db.transaction((tx) => cb(wrapTx(tx))),
       });
       const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
       try {
-        await initializeSchema(db);
+        await initializeSchema(proxyDb);
       } finally {
-        ddl.mockRestore();
         warn.mockRestore();
       }
       await seedDatabase(db, Date.now());
