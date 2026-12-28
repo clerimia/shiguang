@@ -49,9 +49,15 @@ momentRoutes.get("/api/moments", async (c) => {
 
 momentRoutes.post("/api/moments", async (c) => {
   const body = await readJson(c, createMomentSchema);
-  const { moment, linksToEnrich } = await getHub(c.env).createMoment(body);
-  scheduleLinkEnrichment(c, linksToEnrich);
-  return c.json(moment, 201);
+  const result = await getHub(c.env).createMoment(body);
+  if (result.deleted) {
+    return c.json(
+      { error: { code: "MOMENT_DELETED", message: "记录已删除", id: result.deletedId } },
+      410,
+    );
+  }
+  scheduleLinkEnrichment(c, result.linksToEnrich);
+  return c.json(result.moment, 201);
 });
 
 const MAX_CAPTURE_FILES = 10;
@@ -222,14 +228,18 @@ momentRoutes.post("/api/moments/capture", async (c) => {
         throw badRequest(parsed.error.issues[0]?.message ?? "参数不合法");
       }
 
-      const { moment, linksToEnrich, deduplicated } = await hub.createMoment(parsed.data);
-      if (deduplicated) {
+      const created = await hub.createMoment(parsed.data);
+      if (created.deleted) {
+        await cleanupUploaded();
+        return c.json({ id: created.deletedId, created: false, deleted: true }, 200);
+      }
+      if (created.deduplicated) {
         await cleanupUploaded();
       } else {
         uploadedKeys.length = 0; // The committed Moment now owns these objects.
-        scheduleLinkEnrichment(c, linksToEnrich);
+        scheduleLinkEnrichment(c, created.linksToEnrich);
       }
-      return c.json(moment, 201);
+      return c.json(created.moment, 201);
     } catch (error) {
       await cleanupUploaded();
       throw error;
@@ -241,6 +251,9 @@ momentRoutes.post("/api/moments/capture", async (c) => {
     ...input,
     ...(url ? { attachments: [{ kind: "link", url }] } : {}),
   });
+  if (result.deleted) {
+    return c.json({ id: result.deletedId, created: false, deleted: true }, 200);
+  }
   scheduleLinkEnrichment(c, result.linksToEnrich);
   return c.json({ id: result.moment.id, created: !result.deduplicated }, 201);
 });
@@ -252,7 +265,14 @@ momentRoutes.post("/api/moments/media", async (c) => {
   const { spec } = validateUpload(file);
   const durationMs = readOptionalDurationMs(form?.get("duration_ms") ?? null) ?? null;
   const key = `moments/owner/${crypto.randomUUID()}.${spec.ext}`;
-  await r2MediaStore(c.env.MEDIA).put(key, file.stream(), spec.mimeType);
+  const media = r2MediaStore(c.env.MEDIA);
+  await media.put(key, file.stream(), spec.mimeType);
+  try {
+    await getHub(c.env).registerPendingMomentUpload(key);
+  } catch (error) {
+    await media.delete(key).catch(() => undefined);
+    throw error;
+  }
   return c.json(
     {
       kind: spec.kind,
@@ -319,10 +339,28 @@ momentRoutes.delete("/api/moments/tags/:id", async (c) => {
   return c.json({ ok });
 });
 
+momentRoutes.get("/api/moments/trash", async (c) => {
+  const limitRaw = c.req.query("limit");
+  const limit = limitRaw ? Math.min(Math.max(Number(limitRaw) || 50, 1), 100) : 50;
+  return c.json({ items: await getHub(c.env).listDeletedMoments(limit) });
+});
+
 momentRoutes.get("/api/moments/:id", async (c) => {
   const moment = await getHub(c.env).getMoment(c.req.param("id"));
   if (!moment) throw notFound("记录不存在");
   return c.json(moment);
+});
+
+momentRoutes.post("/api/moments/:id/restore", async (c) => {
+  const result = await getHub(c.env).restoreMoment(c.req.param("id"));
+  if (result.status === "not_found") throw notFound("记录不存在");
+  if (result.status === "expired") {
+    return c.json(
+      { error: { code: "MOMENT_RESTORE_EXPIRED", message: "已超过 30 天恢复期限" } },
+      410,
+    );
+  }
+  return c.json({ moment: result.moment, already_active: result.alreadyActive });
 });
 
 momentRoutes.patch("/api/moments/:id", async (c) => {

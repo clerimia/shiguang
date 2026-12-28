@@ -40,6 +40,7 @@ describe("UserHub SQLite schema", () => {
         "happened_at",
         "id",
         "pinned",
+        "purge_after",
         "thread_id",
         "updated_at",
       ]);
