@@ -31,6 +31,7 @@ import {
   riskDotClass,
   shortPath,
 } from "../lib/utils";
+import { BrowserHandoffView } from "./BrowserHandoffView";
 import { Markdown } from "./Markdown";
 import { useToast } from "./toast";
 import { Spinner, StatusPill } from "./ui";
@@ -583,6 +584,8 @@ const PartView = ({ part, message }: { part: MessagePart; message: OutboxMessage
       );
     case "question":
       return <QuestionPart part={part} />;
+    case "browser_handoff":
+      return <BrowserHandoffView part={part} />;
   }
 };
 
@@ -612,6 +615,7 @@ export const messagePreview = (message: OutboxMessage): string => {
       return part.highlights[0] ?? (part.period === "evening" ? "晚间简报" : "早间简报");
     }
     if (part.type === "question") return firstLine(part.text, 80);
+    if (part.type === "browser_handoff") return `接管浏览器：${part.node_name}`;
   }
   return "（无内容）";
 };

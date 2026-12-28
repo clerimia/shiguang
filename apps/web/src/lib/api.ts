@@ -38,6 +38,8 @@ import type {
   MachineInstallationStatus,
   MachineMaintenance,
   MachineView,
+  MachineViewReleaseRequest,
+  MachineViewReleaseResponse,
   MachineNode,
   MachineNodeUpdateRequest,
   MachinePairing,
@@ -517,10 +519,10 @@ export const api = {
       `/api/settings/capabilities/machines/${encodeURIComponent(id)}/maintenance`,
       { method: "POST", cache: "no-store", body },
     ),
-  machineRelease: (id: string) =>
-    request<{ released: true }>(
+  machineRelease: (id: string, body: MachineViewReleaseRequest = {}) =>
+    request<MachineViewReleaseResponse>(
       `/api/settings/capabilities/machines/${encodeURIComponent(id)}/release`,
-      { method: "POST", cache: "no-store", body: {} },
+      { method: "POST", cache: "no-store", body },
     ),
   machineView: (id: string, view: MachineView) => {
     const url = new URL(

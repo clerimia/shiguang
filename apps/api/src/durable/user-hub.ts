@@ -136,6 +136,7 @@ import { buildDreamingUserPrompt } from "../agent/dreaming";
 import {
   AnchorEntry,
   ApprovalSignal,
+  BrowserHandoffSignal,
   createShiguangExtension,
   ShiguangSessionMetaDoc,
   TaskCallbackEntry,
@@ -245,6 +246,15 @@ import {
   settleApproval,
   type ApprovalDecision,
 } from "./repos/approvals";
+import {
+  createBrowserHandoffIfAbsent,
+  dueBrowserHandoffs,
+  getBrowserHandoff,
+  listWaitingBrowserHandoffsForNode,
+  listWaitingBrowserHandoffsForSession,
+  nextBrowserHandoffExpiryAt,
+  settleBrowserHandoff,
+} from "./repos/browser-handoffs";
 import {
   countArtifacts,
   deleteArtifact as deleteArtifactRow,
@@ -778,6 +788,7 @@ export class UserHub extends DurableObject<Env> {
           await nextPendingApprovalExpiryAt(this.db),
           await nextMomentGcAt(this.db),
           await nextOutboundRetryAt(this.db),
+          await nextBrowserHandoffExpiryAt(this.db),
         ].filter((value): value is number => value !== undefined && value !== null && value > 0);
 
         if (candidates.length === 0) {
@@ -2887,6 +2898,9 @@ export class UserHub extends DurableObject<Env> {
     for (const approval of await listPendingApprovalsForSession(this.db, id)) {
       await this.finalizeApproval(approval.id, "rejected", now);
     }
+    for (const handoff of await listWaitingBrowserHandoffsForSession(this.db, id)) {
+      await settleBrowserHandoff(this.db, handoff.id, "cancelled", now);
+    }
     await this.syncTaskParts(id);
     const updated = await getTaskRow(this.db, id);
     return { cancelledRuns: runRows.length, status: updated?.status ?? "cancelled" };
@@ -3618,10 +3632,63 @@ export class UserHub extends DurableObject<Env> {
     return result;
   }
 
-  async releaseMachineView(id: string) {
+  async releaseMachineView(
+    id: string,
+    handoffId?: string,
+  ): Promise<{ released: true; resumed_handoff_ids: string[] }> {
     await this.ready;
+    const explicit = handoffId ? await getBrowserHandoff(this.db, handoffId) : null;
+    if (handoffId && (!explicit || explicit.node_id !== id)) {
+      throw notFound("浏览器接管记录不存在");
+    }
+    // Always stop owner input BEFORE releasing the device control lock.
     this.machineRuntime.closeViews(id);
-    return this.callMachineRpc("view.release", {}, 10_000, id);
+    await this.callMachineRpc("view.release", {}, 10_000, id);
+    const now = this.now();
+    const candidates = explicit
+      ? explicit.status === "waiting"
+        ? [explicit]
+        : []
+      : await listWaitingBrowserHandoffsForNode(this.db, id);
+    const resumed: string[] = [];
+    for (const candidate of candidates) {
+      if (candidate.expires_at <= now) {
+        await settleBrowserHandoff(this.db, candidate.id, "expired", now);
+        continue;
+      }
+      if (candidate.run_id) {
+        const run = await getTaskRunRow(this.db, candidate.run_id);
+        if (!run || run.status !== "waiting") {
+          await settleBrowserHandoff(this.db, candidate.id, "cancelled", now);
+          continue;
+        }
+      }
+      const settled = await settleBrowserHandoff(this.db, candidate.id, "released", now);
+      if (!settled.changed) continue;
+      if (
+        candidate.run_id &&
+        (await reopenWaitingRun(this.db, candidate.run_id, now)) &&
+        candidate.task_id
+      ) {
+        await this.syncTaskParts(candidate.task_id);
+      }
+      if (candidate.tool_task_id !== null) {
+        const result = await this.harness.signal(
+          candidate.tool_task_id as TaskId,
+          BrowserHandoffSignal,
+          candidate.id,
+          { released: true },
+          BACKGROUND_CONTEXT,
+        );
+        if (result === "delivered") resumed.push(candidate.id);
+      }
+    }
+    if (resumed.length > 0) {
+      await this.syncAlarm(true);
+      this.harness.resume();
+      this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm()));
+    }
+    return { released: true, resumed_handoff_ids: resumed };
   }
 
   async rotateMachineTokenForNode(id: string): Promise<MachineTokenRotateResponse> {
@@ -4305,6 +4372,9 @@ export class UserHub extends DurableObject<Env> {
 
     for (const approval of await dueApprovals(this.db, now)) {
       await this.finalizeApproval(approval.id, "expired", now);
+    }
+    for (const handoff of await dueBrowserHandoffs(this.db, now)) {
+      await settleBrowserHandoff(this.db, handoff.id, "expired", now);
     }
 
     await this.guard.probe();
@@ -5182,6 +5252,28 @@ export class UserHub extends DurableObject<Env> {
       finalizeApproval: (id, status, now, edited) => this.finalizeApproval(id, status, now, edited),
       recordApprovalExecution: (approvalId, result) =>
         recordApprovalExecution(this.db, approvalId, result),
+      createBrowserHandoffIfAbsent: async (input) =>
+        createBrowserHandoffIfAbsent(
+          this.db,
+          {
+            id: input.id,
+            node_id: input.nodeId,
+            node_name: input.nodeName,
+            space_id: input.spaceId,
+            session_id: input.sessionId,
+            task_id: input.taskId,
+            run_id: input.runId,
+            tool_task_id: input.toolTaskId,
+            can_view: input.canView,
+            can_release: input.canRelease,
+            expires_at: input.expiresAt,
+          },
+          this.now(),
+        ),
+      finalizeBrowserHandoff: async (id, status, now) => {
+        const result = await settleBrowserHandoff(this.db, id, status, now);
+        return result.record ? { status: result.record.status } : null;
+      },
       postOutboxMessage: (input) => this.postMessage(input),
       updateRunStatus: (runId, status, now) => updateTaskRunStatus(this.db, runId, status, now),
       saveTaskConclusion: (runId, conclusion, now) =>

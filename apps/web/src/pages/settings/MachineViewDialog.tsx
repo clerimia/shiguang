@@ -32,7 +32,7 @@ export function MachineViewDialog(props: ViewProps) {
   const title = kind === "desktop" ? "远程桌面" : space === "2" ? "临时浏览器画面" : "浏览器画面";
   return (
     <Modal open size="lg" title={`${label} · ${title}`} onClose={onClose}>
-      <ViewSession
+      <MachineViewSessionPanel
         key={effectiveMode}
         {...props}
         mode={effectiveMode}
@@ -42,7 +42,7 @@ export function MachineViewDialog(props: ViewProps) {
   );
 }
 
-function ViewSession({
+export function MachineViewSessionPanel({
   id,
   kind,
   space,
@@ -109,7 +109,7 @@ function ViewSession({
       {interactive && (
         <>
           <form
-            className="flex items-center gap-2"
+            className="flex min-w-0 items-center gap-2"
             onSubmit={(event) => {
               event.preventDefault();
               sendText();
@@ -121,6 +121,7 @@ function ViewSession({
               spellCheck={false}
               maxLength={MAX_TEXT_INPUT_LENGTH}
               required
+              className="min-w-0 flex-1"
               value={text}
               onValueChange={setText}
             />

@@ -709,6 +709,27 @@ export const questionPartSchema = z.object({
 });
 export type QuestionPart = z.infer<typeof questionPartSchema>;
 
+export const browserHandoffStatusSchema = z.enum(["waiting", "released", "cancelled", "expired"]);
+export type BrowserHandoffStatus = z.infer<typeof browserHandoffStatusSchema>;
+
+/** Fixed metadata only: never carries frames, URLs, credentials, or keystrokes. */
+export const browserHandoffPartSchema = z
+  .object({
+    type: z.literal("browser_handoff"),
+    handoff_id: idSchema,
+    node_id: z.string().min(1),
+    node_name: z.string().min(1),
+    space_id: z.union([z.literal(1), z.literal(2)]).default(1),
+    task_id: idSchema.nullable().optional(),
+    run_id: idSchema.nullable().optional(),
+    can_view: z.boolean().default(false),
+    can_release: z.boolean().default(true),
+    status: browserHandoffStatusSchema,
+    expires_at: isoTimestampSchema,
+  })
+  .strict();
+export type BrowserHandoffPart = z.infer<typeof browserHandoffPartSchema>;
+
 const KNOWN_PART_TYPES = [
   "text",
   "task_status",
@@ -717,6 +738,7 @@ const KNOWN_PART_TYPES = [
   "briefing",
   "memory_update",
   "question",
+  "browser_handoff",
 ] as const;
 
 const partUnion = z.discriminatedUnion("type", [
@@ -727,6 +749,7 @@ const partUnion = z.discriminatedUnion("type", [
   briefingPartSchema,
   memoryUpdatePartSchema,
   questionPartSchema,
+  browserHandoffPartSchema,
 ]);
 
 /**
@@ -1769,6 +1792,21 @@ export const machineViewSchema = z
   .strict()
   .refine((v) => v.kind === "browser" || v.space === "1");
 export type MachineView = z.infer<typeof machineViewSchema>;
+
+export const machineViewReleaseRequestSchema = z
+  .object({
+    handoff_id: idSchema.optional(),
+  })
+  .strict();
+export type MachineViewReleaseRequest = z.infer<typeof machineViewReleaseRequestSchema>;
+
+export const machineViewReleaseResponseSchema = z
+  .object({
+    released: z.literal(true),
+    resumed_handoff_ids: z.array(idSchema).optional(),
+  })
+  .strict();
+export type MachineViewReleaseResponse = z.infer<typeof machineViewReleaseResponseSchema>;
 
 export const machineNodeSchema = z.object({
   auto_update: z.boolean().optional(),

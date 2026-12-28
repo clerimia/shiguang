@@ -1400,4 +1400,67 @@ describe("shared contracts (single-user v1)", () => {
     expect(shared.memoryFolderNameSchema.safeParse("SOUL.md").success).toBe(false);
     expect(shared.memoryFolderNameSchema.safeParse("soul.md").success).toBe(false);
   });
+
+  it("validates browser_handoff message part and view release schemas without sensitive fields", async () => {
+    const shared = await import("./index");
+    const now = new Date().toISOString();
+    const part = shared.messagePartSchema.parse({
+      type: "browser_handoff",
+      handoff_id: "bh_1",
+      node_id: "node_1",
+      node_name: "studio",
+      space_id: 2,
+      task_id: "task_1",
+      run_id: "run_1",
+      can_view: true,
+      can_release: true,
+      status: "waiting",
+      expires_at: now,
+    });
+    expect(part).toMatchObject({
+      type: "browser_handoff",
+      handoff_id: "bh_1",
+      node_id: "node_1",
+      space_id: 2,
+      status: "waiting",
+    });
+    expect(
+      shared.browserHandoffPartSchema.safeParse({
+        type: "browser_handoff",
+        handoff_id: "bh_1",
+        node_id: "node_1",
+        node_name: "studio",
+        space_id: 3,
+        status: "waiting",
+        expires_at: now,
+      }).success,
+    ).toBe(false);
+    expect(
+      shared.browserHandoffPartSchema.safeParse({
+        type: "browser_handoff",
+        handoff_id: "bh_1",
+        node_id: "node_1",
+        node_name: "studio",
+        status: "waiting",
+        expires_at: now,
+        url: "https://secret.example/login",
+      }).success,
+    ).toBe(false);
+    expect(shared.machineViewReleaseRequestSchema.parse({})).toEqual({});
+    expect(shared.machineViewReleaseRequestSchema.parse({ handoff_id: "bh_1" })).toEqual({
+      handoff_id: "bh_1",
+    });
+    expect(
+      shared.machineViewReleaseRequestSchema.safeParse({ handoff_id: "bh_1", extra: true }).success,
+    ).toBe(false);
+    expect(shared.machineViewReleaseResponseSchema.parse({ released: true })).toEqual({
+      released: true,
+    });
+    expect(
+      shared.machineViewReleaseResponseSchema.parse({
+        released: true,
+        resumed_handoff_ids: ["bh_1"],
+      }),
+    ).toEqual({ released: true, resumed_handoff_ids: ["bh_1"] });
+  });
 });

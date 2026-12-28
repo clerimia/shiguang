@@ -279,6 +279,27 @@ export const updateApprovalPart = async (
   }
 };
 
+export const updateBrowserHandoffPart = async (
+  db: SqliteExecutor,
+  handoffId: string,
+  status: "released" | "cancelled" | "expired",
+): Promise<void> => {
+  const rows = await db.all<OutboxRow>(
+    `SELECT * FROM outbox WHERE parts_json LIKE '%"browser_handoff"%'`,
+  );
+  for (const row of rows) {
+    const parts = parseParts(row.parts_json);
+    let changed = false;
+    const updated = parts.map((part) => {
+      if (part.type !== "browser_handoff" || part.handoff_id !== handoffId) return part;
+      changed = true;
+      return { ...part, status };
+    });
+    if (!changed) continue;
+    await db.run(`UPDATE outbox SET parts_json = ? WHERE id = ?`, JSON.stringify(updated), row.id);
+  }
+};
+
 export const updateTaskStatusParts = async (
   db: SqliteExecutor,
   taskId: string,
