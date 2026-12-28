@@ -79,7 +79,7 @@ export const TaskDetailPage = () => {
       api.replyTask(id, {
         text: reply.trim(),
         strategy,
-        ...(priorArtifactRefs.length > 0 ? { prior_artifact_refs: priorArtifactRefs } : {}),
+        ...(priorArtifactRefs.length > 0 ? { source_artifact_refs: priorArtifactRefs } : {}),
         client_event_id: crypto.randomUUID(),
       }),
     onSuccess: async () => {
@@ -130,9 +130,11 @@ export const TaskDetailPage = () => {
         ref: { artifact_id: artifact.artifact_id, version: artifact.version } satisfies ArtifactRef,
       }));
     }
-    const summaries = new Map(artifacts.map((artifact) => [artifact.artifact_id, artifact]));
+    const summaries = new Map(
+      artifacts.map((artifact) => [`${artifact.artifact_id}:${artifact.version}`, artifact]),
+    );
     return priorArtifactRefs.flatMap((ref) => {
-      const artifact = summaries.get(ref.artifact_id);
+      const artifact = summaries.get(`${ref.artifact_id}:${ref.version}`);
       return artifact ? [{ artifact, ref }] : [];
     });
   }, [detail.data?.artifacts, priorArtifactRefs]);

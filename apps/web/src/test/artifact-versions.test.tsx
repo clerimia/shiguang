@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ArtifactPreview } from "../components/ArtifactPreview";
 import { clearPendingHandoff, readPendingHandoff } from "../lib/handoff";
 import { ArtifactDetailPage } from "../pages/ArtifactDetailPage";
+import { TaskDetailPage } from "../pages/TaskDetailPage";
+import { ToastProvider } from "../components/toast";
 
 const now = "2026-12-23T06:00:00.000Z";
 const detail: ArtifactDetail = {
@@ -189,5 +191,122 @@ describe("artifact version URLs and web source preview", () => {
     });
     expect(container.querySelector("iframe")).toBeNull();
     expect(container.querySelector("pre")?.textContent).toBe('<script>alert("x")</script>');
+  });
+
+  it("keeps distinct titles per revision on TaskDetailPage and pins download URL on ArtifactDetailPage", async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input) => {
+        const url = String(input);
+        if (url === "/api/tasks/task_ver") {
+          return jsonResponse({
+            task: {
+              id: "task_ver",
+              kind: "one_off",
+              title: "版本对比任务",
+              prompt: "对比两版",
+              status: "done",
+              source: "user_request",
+              source_channel: "web",
+              origin_channel: "web",
+              target_channel: "web",
+              effort: "medium",
+              is_system: false,
+              expected_outputs: [],
+              triggers: [],
+              schedule: null,
+              latest_run_id: "run_ver",
+              latest_conclusion: null,
+              turn_id: null,
+              origin_message_id: null,
+              has_unseen_result: false,
+              created_at: now,
+              updated_at: now,
+            },
+            runs: [
+              {
+                id: "run_ver",
+                task_id: "task_ver",
+                conversation_id: 1,
+                status: "done",
+                trigger_type: "user_message",
+                trigger_source: "chat",
+                source_channel: "web",
+                turn_id: null,
+                origin_message_id: null,
+                conclusion: null,
+                artifact_refs: [
+                  { artifact_id: "web_1", version: 1 },
+                  { artifact_id: "web_1", version: 2 },
+                ],
+                has_unseen_result: false,
+                started_at: now,
+                completed_at: now,
+                updated_at: now,
+              },
+            ],
+            latest_steps: [],
+            artifacts: [
+              { ...detail.revisions[0]!, version: 2, title: "第二版标题" },
+              { ...detail.revisions[1]!, version: 1, title: "第一版标题" },
+            ],
+            messages: [],
+            user_messages: [],
+          });
+        }
+        if (url === "/api/artifacts/web_1") return jsonResponse(detail);
+        if (url === "/api/artifacts/web_1/versions/1") {
+          return jsonResponse({
+            artifact: detail.artifact,
+            revision: { ...detail.current_revision, id: "rev_1", version: 1, title: "第一版标题" },
+          });
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ToastProvider>
+            <MemoryRouter initialEntries={["/tasks/task_ver"]}>
+              <Routes>
+                <Route path="/tasks/:id" element={<TaskDetailPage />} />
+              </Routes>
+            </MemoryRouter>
+          </ToastProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      const v1Link = container.querySelector('a[href="/artifacts/web_1?v=1"]');
+      const v2Link = container.querySelector('a[href="/artifacts/web_1?v=2"]');
+      expect(v1Link?.textContent).toContain("第一版标题");
+      expect(v2Link?.textContent).toContain("第二版标题");
+    });
+
+    await act(async () => {
+      root.unmount();
+      container = document.createElement("div");
+      document.body.appendChild(container);
+      root = createRoot(container);
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ToastProvider>
+            <MemoryRouter initialEntries={["/artifacts/web_1?v=1"]}>
+              <Routes>
+                <Route path="/artifacts/:id" element={<ArtifactDetailPage />} />
+              </Routes>
+            </MemoryRouter>
+          </ToastProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(
+        container.querySelector('a[href="/api/artifacts/web_1/versions/1/download"]'),
+      ).toBeTruthy();
+    });
   });
 });
