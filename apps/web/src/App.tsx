@@ -10,6 +10,9 @@ import { WelcomePage } from "./pages/WelcomePage";
 const BriefingPage = lazy(async () => ({
   default: (await import("./pages/BriefingPage")).BriefingPage,
 }));
+const ApprovalPage = lazy(async () => ({
+  default: (await import("./pages/ApprovalPage")).ApprovalPage,
+}));
 const ArtifactsPage = lazy(async () => ({
   default: (await import("./pages/ArtifactsPage")).ArtifactsPage,
 }));
@@ -57,6 +60,7 @@ export const App = () => (
       <Route path="/artifacts" element={<ArtifactsPage />} />
       <Route path="/artifacts/:id" element={<ArtifactDetailPage />} />
       <Route path="/chat" element={<ChatPage />} />
+      <Route path="/approvals/:approvalId" element={<ApprovalPage />} />
       <Route path="/tasks" element={<TasksPage />} />
       <Route path="/tasks/:id" element={<TaskDetailPage />} />
       <Route path="/routines/setup" element={<RoutineSetupRedirect />} />

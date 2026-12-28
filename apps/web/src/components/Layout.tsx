@@ -297,7 +297,14 @@ export const AppLayout = () => {
 
   if (bootstrap.isPending) return <Splash />;
   if (bootstrap.isError) {
-    if (authErrorStatus(bootstrap.error) === 401) return <Navigate to="/login" replace />;
+    if (authErrorStatus(bootstrap.error) === 401) {
+      const target = `${location.pathname}${location.search}`;
+      const to =
+        target && target !== "/" && !target.startsWith("/login")
+          ? `/login?next=${encodeURIComponent(target)}`
+          : "/login";
+      return <Navigate to={to} replace />;
+    }
     return <BootError onRetry={() => void bootstrap.refetch()} />;
   }
   if (bootstrap.data?.needs_onboarding && location.pathname !== "/welcome") {

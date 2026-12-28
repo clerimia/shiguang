@@ -1,5 +1,6 @@
 export * from "./types";
 export * from "./registry";
+export * from "./outbound";
 export { webChannelAdapter } from "./web";
 export {
   decryptFeishuPayload,

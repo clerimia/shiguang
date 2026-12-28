@@ -14,6 +14,7 @@ export interface Env {
   BOT_NAME?: string;
   AGENT_MODEL?: string;
   TIMEZONE?: string;
+  PUBLIC_BASE_URL?: string;
   VAPID_PUBLIC_KEY?: string;
   VAPID_SUBJECT?: string;
   MACHINE_RELEASE_VERSION?: string;

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { Navigate, useNavigate } from "react-router-dom";
+import { Navigate, useNavigate, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import {
@@ -10,11 +10,13 @@ import {
 } from "@/components/ui/password-input";
 import { Spinner, Wordmark } from "../components/ui";
 import { api } from "../lib/api";
-import { useBootstrap } from "../lib/auth";
+import { safeNextPath, useBootstrap } from "../lib/auth";
 import { clearPendingHandoff } from "../lib/handoff";
 
 export const LoginPage = () => {
   const [passcode, setPasscode] = useState("");
+  const [searchParams] = useSearchParams();
+  const nextPath = safeNextPath(searchParams.get("next"));
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
@@ -39,14 +41,14 @@ export const LoginPage = () => {
           queryFn: () => api.bootstrap(),
         });
       } catch {
-        // Proceed to root where AppLayout handles bootstrap state.
+        // Proceed where AppLayout handles bootstrap state.
       }
-      navigate("/", { replace: true });
+      navigate(nextPath, { replace: true });
     },
   });
 
   if (bootstrap.data) {
-    return <Navigate to="/" replace />;
+    return <Navigate to={nextPath} replace />;
   }
 
   return (

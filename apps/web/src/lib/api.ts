@@ -1,5 +1,6 @@
 import type {
   AcceptedResponse,
+  Approval,
   ApprovalResolveRequest,
   ApprovalSummary,
   ArtifactDetail,
@@ -291,6 +292,8 @@ export const api = {
 
   /* Approvals */
   listApprovals: () => request<{ items: ApprovalSummary[] }>("/api/approvals"),
+  getApproval: (approvalId: string) =>
+    request<{ approval: Approval }>(`/api/approvals/${encodeURIComponent(approvalId)}`),
   resolveApproval: (approvalId: string, input: ApprovalResolveRequest) =>
     request<AcceptedResponse>(`/api/approvals/${encodeURIComponent(approvalId)}/resolve`, {
       method: "POST",

@@ -1,4 +1,16 @@
 import type { Channel, OutboxMessage, UserMessage, WsFrame } from "@shiguang/shared";
+import {
+  formatOutboundMessageText,
+  type FormatOutboundOptions,
+} from "../agent/extensions/messaging";
+
+export type OutboundErrorKind =
+  | "rate_limit"
+  | "network_disconnect"
+  | "timeout"
+  | "lost_receipt"
+  | "server_error"
+  | "client_error";
 
 export interface ChannelRootSpec {
   channel: Channel;
@@ -35,6 +47,8 @@ export type ChannelWebhookOutcome =
 export interface ChannelOutboundDeps<TSecrets = unknown> {
   secrets?: TSecrets;
   dryRun?: boolean;
+  publicBaseUrl?: string | null;
+  dedupeKey?: string | null;
   broadcast: (frame: WsFrame) => Promise<boolean>;
   markOutboxSent: (ids: string[]) => Promise<void>;
   pushOffline: (message: OutboxMessage) => Promise<void>;
@@ -58,6 +72,11 @@ export interface ChannelOutboundResult {
   targetId?: string | null;
   error?: string | null;
   dryRun?: boolean;
+  httpStatus?: number | null;
+  providerCode?: number | null;
+  retryAfter?: string | null;
+  stage?: "auth" | "send";
+  errorKind?: OutboundErrorKind;
 }
 
 /**
@@ -81,19 +100,7 @@ export interface ChannelAdapter<TSecrets = unknown> {
   formatUserMessageBroadcast?: (message: UserMessage) => WsFrame | null;
 }
 
-export const extractOutboxPlainText = (message: OutboxMessage): string =>
-  message.parts
-    .map((part) => {
-      if (part.type === "text") return part.text;
-      if (part.type === "artifact") return `[产出物 v${part.version}] ${part.title}`;
-      if (part.type === "approval_request") {
-        return `[需要审批 · ${part.risk_level}] ${part.action_summary}`;
-      }
-      if (part.type === "task_status") {
-        return `[任务 · ${part.status}] ${part.title}: ${part.summary}`;
-      }
-      if (part.type === "question") return part.text;
-      return "";
-    })
-    .filter(Boolean)
-    .join("\n\n");
+export const extractOutboxPlainText = (
+  message: OutboxMessage,
+  options?: FormatOutboundOptions,
+): string => formatOutboundMessageText(message, options);

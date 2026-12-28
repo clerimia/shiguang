@@ -1,0 +1,479 @@
+import type { Channel, OutboxMessage, WsFrame } from "@shiguang/shared";
+import { getLastInboundChannelTarget } from "../durable/repos/channels";
+import {
+  findOutboxById,
+  getOutboundDelivery,
+  listDueOutboundOutbox,
+  markOutboxSent,
+  upsertOutboundDeliveryState,
+  type OutboundDeliveryRecord,
+  type OutboundDeliveryStatus,
+  type OutboundReconcileAction,
+} from "../durable/repos/outbox";
+import type { SqliteExecutor } from "../durable/sqlite";
+import { notFound } from "../lib/errors";
+import type { ResolvedFeishuSecrets } from "../services/runtime-config";
+import { getChannelAdapter } from "./registry";
+import type { ChannelOutboundResult } from "./types";
+
+export const DEFAULT_OUTBOUND_MAX_ATTEMPTS = 5;
+export const DEFAULT_OUTBOUND_BASE_BACKOFF_MS = 1_000;
+export const DEFAULT_OUTBOUND_MAX_BACKOFF_MS = 60_000;
+const MAX_RETRY_AFTER_MS = 5 * 60_000;
+
+export interface OutboundCoordinatorDeps {
+  db: SqliteExecutor;
+  now: () => number;
+  feishuSecrets?: ResolvedFeishuSecrets;
+  getFeishuSecrets?: () => Promise<ResolvedFeishuSecrets | undefined>;
+  dryRun?: boolean;
+  publicBaseUrl?: string | null;
+  broadcast: (frame: WsFrame) => Promise<boolean>;
+  pushOffline: (message: OutboxMessage) => Promise<void>;
+  defaultSupportsDedupe?: boolean;
+  maxAttempts?: number;
+  baseBackoffMs?: number;
+  maxBackoffMs?: number;
+}
+
+export interface DispatchOutboundOptions {
+  supportsDedupe?: boolean;
+  dedupeKey?: string;
+  forceRetry?: boolean;
+}
+
+export const parseRetryAfterMs = (
+  header: string | null | undefined,
+  now: number,
+): number | null => {
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (!trimmed) return null;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(MAX_RETRY_AFTER_MS, Math.round(seconds * 1_000));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const delta = Math.max(0, dateMs - now);
+    return Math.min(MAX_RETRY_AFTER_MS, delta);
+  }
+  return null;
+};
+
+export const computeBackoffMs = (
+  attemptCount: number,
+  baseMs = DEFAULT_OUTBOUND_BASE_BACKOFF_MS,
+  maxMs = DEFAULT_OUTBOUND_MAX_BACKOFF_MS,
+): number => {
+  const safeAttempt = Math.max(1, Math.floor(attemptCount));
+  return Math.min(maxMs, baseMs * 2 ** (safeAttempt - 1));
+};
+
+export const classifyOutboundFailure = (
+  result: Pick<ChannelOutboundResult, "errorKind" | "httpStatus" | "stage" | "error">,
+  supportsDedupe: boolean,
+): { status: Exclude<OutboundDeliveryStatus, "queued" | "delivered">; errorCode: string } => {
+  if (result.errorKind === "rate_limit" || result.httpStatus === 429) {
+    return { status: "retryable_failed", errorCode: "RATE_LIMITED" };
+  }
+  if (result.stage === "auth") {
+    if (result.errorKind === "client_error") {
+      return { status: "unknown_outcome", errorCode: "CONFIG_OR_AUTH_ERROR" };
+    }
+    return { status: "retryable_failed", errorCode: "AUTH_TRANSIENT" };
+  }
+  if (result.errorKind === "network_disconnect" || result.httpStatus === 503) {
+    return { status: "retryable_failed", errorCode: "NETWORK_DISCONNECT" };
+  }
+  if (result.errorKind === "server_error") {
+    return { status: "retryable_failed", errorCode: "SERVER_UNAVAILABLE" };
+  }
+  if (
+    result.errorKind === "timeout" ||
+    result.errorKind === "lost_receipt" ||
+    result.httpStatus === 502 ||
+    result.httpStatus === 504
+  ) {
+    if (supportsDedupe) {
+      return {
+        status: "retryable_failed",
+        errorCode:
+          result.errorKind === "timeout" ? "TIMEOUT_WITH_DEDUPE" : "LOST_RECEIPT_WITH_DEDUPE",
+      };
+    }
+    return {
+      status: "unknown_outcome",
+      errorCode: result.errorKind === "timeout" ? "TIMEOUT_UNKNOWN" : "LOST_RECEIPT_UNKNOWN",
+    };
+  }
+  if (result.errorKind === "client_error") {
+    return { status: "unknown_outcome", errorCode: "CLIENT_REJECTED" };
+  }
+  return supportsDedupe
+    ? { status: "retryable_failed", errorCode: "TRANSIENT_WITH_DEDUPE" }
+    : { status: "unknown_outcome", errorCode: "UNKNOWN_FAILURE" };
+};
+
+/**
+ * Enqueues an outbound message in the persistent delivery state table before dispatch
+ * so a hard DO restart right after outbox insertion retains a traceable `queued` record.
+ */
+export const enqueueOutboundDelivery = async (
+  db: SqliteExecutor,
+  channel: Channel,
+  outboxId: string,
+  now: number,
+  options?: { supportsDedupe?: boolean; dedupeKey?: string },
+): Promise<OutboundDeliveryRecord> => {
+  const existing = await getOutboundDelivery(db, channel, outboxId);
+  if (existing) return existing;
+  const supportsDedupe = Boolean(options?.supportsDedupe);
+  const dedupeKey = supportsDedupe ? (options?.dedupeKey ?? outboxId).slice(0, 50) : null;
+  return upsertOutboundDeliveryState(
+    db,
+    {
+      channel,
+      outboxId,
+      targetId: null,
+      deliveryStatus: "queued",
+      attemptCount: 0,
+      nextRetryAt: now,
+      supportsDedupe,
+      dedupeKey,
+      lastHttpStatus: null,
+      lastErrorCode: null,
+      lastError: null,
+      externalMessageId: null,
+    },
+    now,
+  );
+};
+
+const resolveSecretsForChannel = async (
+  deps: OutboundCoordinatorDeps,
+  channel: Channel,
+): Promise<ResolvedFeishuSecrets | undefined> => {
+  if (channel !== "feishu") return undefined;
+  if (deps.feishuSecrets) return deps.feishuSecrets;
+  if (deps.getFeishuSecrets) return deps.getFeishuSecrets();
+  return undefined;
+};
+
+/**
+ * Dispatches one Outbox message through its channel adapter with persistent state tracking:
+ * - Already `delivered` -> idempotent no-op.
+ * - `unknown_outcome` without `forceRetry` -> paused for owner reconciliation.
+ * - Without receiver deduplication, persists `unknown_outcome (IN_FLIGHT)` before HTTP send
+ *   so even a hard DO crash mid-request never triggers a blind duplicate send.
+ */
+export const dispatchOutboundMessage = async (
+  deps: OutboundCoordinatorDeps,
+  channel: Channel,
+  message: OutboxMessage,
+  options?: DispatchOutboundOptions,
+): Promise<OutboundDeliveryRecord> => {
+  const now = deps.now();
+  const adapter = getChannelAdapter(channel);
+
+  if (channel === "web") {
+    const res = await adapter.deliverOutbound(message, {
+      broadcast: deps.broadcast,
+      markOutboxSent: (ids) => markOutboxSent(deps.db, ids),
+      pushOffline: deps.pushOffline,
+      getLastInboundTarget: (ch) => getLastInboundChannelTarget(deps.db, ch),
+      recordOutboundEvent: async () => undefined,
+    });
+    return {
+      id: `web:${message.id}`,
+      channel: "web",
+      outbox_id: message.id,
+      target_id: "web",
+      delivery_status: res.status === "sent" ? "delivered" : "queued",
+      attempt_count: 1,
+      next_retry_at: null,
+      supports_dedupe: true,
+      dedupe_key: message.id,
+      last_http_status: null,
+      last_error_code: null,
+      last_error: res.error ?? null,
+      external_message_id: null,
+      reconciled_at: null,
+      reconcile_note: null,
+      created_at: now,
+      updated_at: now,
+    };
+  }
+
+  const existing = await getOutboundDelivery(deps.db, channel, message.id);
+  if (existing?.delivery_status === "delivered") {
+    return existing;
+  }
+  if (existing?.delivery_status === "unknown_outcome" && !options?.forceRetry) {
+    return existing;
+  }
+
+  const supportsDedupe =
+    options?.supportsDedupe ?? existing?.supports_dedupe ?? deps.defaultSupportsDedupe ?? false;
+  const dedupeKey = supportsDedupe
+    ? (existing?.dedupe_key ?? options?.dedupeKey ?? message.id).slice(0, 50)
+    : null;
+  const attemptCount = (existing?.attempt_count ?? 0) + 1;
+  const secrets = await resolveSecretsForChannel(deps, channel);
+  const lastTarget = await getLastInboundChannelTarget(deps.db, channel);
+  const targetId = lastTarget?.chat_id ?? secrets?.allowedOpenId ?? existing?.target_id ?? null;
+
+  // Crash-safe pre-send checkpoint.
+  await upsertOutboundDeliveryState(
+    deps.db,
+    {
+      channel,
+      outboxId: message.id,
+      targetId,
+      deliveryStatus: supportsDedupe ? "queued" : "unknown_outcome",
+      attemptCount,
+      nextRetryAt: null,
+      supportsDedupe,
+      dedupeKey,
+      lastHttpStatus: null,
+      lastErrorCode: supportsDedupe ? null : "IN_FLIGHT",
+      lastError: null,
+      externalMessageId: existing?.external_message_id ?? null,
+      reconciledAt: existing?.reconciled_at ?? null,
+      reconcileNote: existing?.reconcile_note ?? null,
+    },
+    now,
+  );
+
+  const result = await adapter.deliverOutbound(message, {
+    secrets,
+    dryRun: deps.dryRun,
+    publicBaseUrl: deps.publicBaseUrl,
+    dedupeKey,
+    broadcast: deps.broadcast,
+    markOutboxSent: (ids) => markOutboxSent(deps.db, ids),
+    pushOffline: deps.pushOffline,
+    getLastInboundTarget: (ch) => getLastInboundChannelTarget(deps.db, ch),
+    // Authoritative state is persisted exclusively by this coordinator.
+    recordOutboundEvent: async () => undefined,
+  });
+
+  const finishedAt = deps.now();
+  if (result.status === "sent") {
+    await markOutboxSent(deps.db, [message.id]);
+    return upsertOutboundDeliveryState(
+      deps.db,
+      {
+        channel,
+        outboxId: message.id,
+        targetId: result.targetId ?? targetId,
+        deliveryStatus: "delivered",
+        attemptCount,
+        nextRetryAt: null,
+        supportsDedupe,
+        dedupeKey,
+        lastHttpStatus: result.httpStatus ?? 200,
+        lastErrorCode: null,
+        lastError: null,
+        externalMessageId: result.externalMessageId ?? null,
+        reconciledAt: existing?.reconciled_at ?? null,
+        reconcileNote: existing?.reconcile_note ?? null,
+      },
+      finishedAt,
+    );
+  }
+
+  if (result.status === "skipped") {
+    return (
+      (await getOutboundDelivery(deps.db, channel, message.id)) ??
+      (await upsertOutboundDeliveryState(
+        deps.db,
+        {
+          channel,
+          outboxId: message.id,
+          targetId,
+          deliveryStatus: "delivered",
+          attemptCount,
+          nextRetryAt: null,
+          supportsDedupe,
+          dedupeKey,
+          lastHttpStatus: null,
+          lastErrorCode: "EMPTY_SKIPPED",
+          lastError: null,
+          externalMessageId: null,
+        },
+        finishedAt,
+      ))
+    );
+  }
+
+  const maxAttempts = deps.maxAttempts ?? DEFAULT_OUTBOUND_MAX_ATTEMPTS;
+  const classified = classifyOutboundFailure(result, supportsDedupe);
+  if (classified.status === "retryable_failed" && attemptCount < maxAttempts) {
+    const retryAfterMs = parseRetryAfterMs(result.retryAfter, finishedAt);
+    const delayMs =
+      retryAfterMs ??
+      computeBackoffMs(
+        attemptCount,
+        deps.baseBackoffMs ?? DEFAULT_OUTBOUND_BASE_BACKOFF_MS,
+        deps.maxBackoffMs ?? DEFAULT_OUTBOUND_MAX_BACKOFF_MS,
+      );
+    return upsertOutboundDeliveryState(
+      deps.db,
+      {
+        channel,
+        outboxId: message.id,
+        targetId: result.targetId ?? targetId,
+        deliveryStatus: "retryable_failed",
+        attemptCount,
+        nextRetryAt: finishedAt + delayMs,
+        supportsDedupe,
+        dedupeKey,
+        lastHttpStatus: result.httpStatus ?? null,
+        lastErrorCode: classified.errorCode,
+        lastError: result.error ?? "发送失败，等待重试",
+        externalMessageId: null,
+        reconciledAt: existing?.reconciled_at ?? null,
+        reconcileNote: existing?.reconcile_note ?? null,
+      },
+      finishedAt,
+    );
+  }
+
+  return upsertOutboundDeliveryState(
+    deps.db,
+    {
+      channel,
+      outboxId: message.id,
+      targetId: result.targetId ?? targetId,
+      deliveryStatus: "unknown_outcome",
+      attemptCount,
+      nextRetryAt: null,
+      supportsDedupe,
+      dedupeKey,
+      lastHttpStatus: result.httpStatus ?? null,
+      lastErrorCode:
+        classified.status === "retryable_failed" ? "MAX_RETRIES_EXCEEDED" : classified.errorCode,
+      lastError: result.error ?? "发送结果不明，等待核对",
+      externalMessageId: null,
+      reconciledAt: existing?.reconciled_at ?? null,
+      reconcileNote: existing?.reconcile_note ?? null,
+    },
+    finishedAt,
+  );
+};
+
+/**
+ * Sweeps due `queued` and `retryable_failed` outbound deliveries for an external channel.
+ * Never auto-retries `unknown_outcome` or `delivered` rows.
+ */
+export const dispatchDueOutbound = async (
+  deps: OutboundCoordinatorDeps,
+  channel: Channel,
+  now = deps.now(),
+  limit = 20,
+): Promise<OutboundDeliveryRecord[]> => {
+  if (channel === "web") return [];
+  const dueMessages = await listDueOutboundOutbox(deps.db, channel, now, limit);
+  const results: OutboundDeliveryRecord[] = [];
+  for (const message of dueMessages) {
+    const rec = await dispatchOutboundMessage(deps, channel, message);
+    results.push(rec);
+  }
+  return results;
+};
+
+/**
+ * Owner reconciliation for paused `unknown_outcome` (or `retryable_failed`) deliveries.
+ */
+export const reconcileOutboundDelivery = async (
+  deps: OutboundCoordinatorDeps,
+  input: {
+    channel: Channel;
+    outboxId: string;
+    action: OutboundReconcileAction;
+    note?: string | null;
+    supportsDedupe?: boolean;
+  },
+): Promise<OutboundDeliveryRecord> => {
+  const now = deps.now();
+  const message = await findOutboxById(deps.db, input.outboxId);
+  if (!message) throw notFound("出站消息不存在");
+  const existing = await getOutboundDelivery(deps.db, input.channel, input.outboxId);
+
+  if (input.action === "confirm_delivered") {
+    await markOutboxSent(deps.db, [input.outboxId]);
+    return upsertOutboundDeliveryState(
+      deps.db,
+      {
+        channel: input.channel,
+        outboxId: input.outboxId,
+        targetId: existing?.target_id ?? null,
+        deliveryStatus: "delivered",
+        attemptCount: existing?.attempt_count ?? 1,
+        nextRetryAt: null,
+        supportsDedupe: existing?.supports_dedupe ?? false,
+        dedupeKey: existing?.dedupe_key ?? null,
+        lastHttpStatus: existing?.last_http_status ?? null,
+        lastErrorCode: "CONFIRMED_BY_OWNER",
+        lastError: null,
+        externalMessageId: existing?.external_message_id ?? null,
+        reconciledAt: now,
+        reconcileNote: input.note ?? null,
+      },
+      now,
+    );
+  }
+
+  if (input.action === "skip") {
+    return upsertOutboundDeliveryState(
+      deps.db,
+      {
+        channel: input.channel,
+        outboxId: input.outboxId,
+        targetId: existing?.target_id ?? null,
+        deliveryStatus: "unknown_outcome",
+        attemptCount: existing?.attempt_count ?? 0,
+        nextRetryAt: null,
+        supportsDedupe: existing?.supports_dedupe ?? false,
+        dedupeKey: existing?.dedupe_key ?? null,
+        lastHttpStatus: existing?.last_http_status ?? null,
+        lastErrorCode: "SKIPPED_BY_OWNER",
+        lastError: existing?.last_error ?? null,
+        externalMessageId: null,
+        reconciledAt: now,
+        reconcileNote: input.note ?? null,
+      },
+      now,
+    );
+  }
+
+  // action === "retry"
+  const supportsDedupe = input.supportsDedupe ?? existing?.supports_dedupe ?? false;
+  const dedupeKey = supportsDedupe ? (existing?.dedupe_key ?? input.outboxId).slice(0, 50) : null;
+  await upsertOutboundDeliveryState(
+    deps.db,
+    {
+      channel: input.channel,
+      outboxId: input.outboxId,
+      targetId: existing?.target_id ?? null,
+      deliveryStatus: "queued",
+      attemptCount: existing?.attempt_count ?? 0,
+      nextRetryAt: now,
+      supportsDedupe,
+      dedupeKey,
+      lastHttpStatus: existing?.last_http_status ?? null,
+      lastErrorCode: null,
+      lastError: null,
+      externalMessageId: null,
+      reconciledAt: now,
+      reconcileNote: input.note ?? null,
+    },
+    now,
+  );
+  return dispatchOutboundMessage(deps, input.channel, message, {
+    forceRetry: true,
+    supportsDedupe,
+    ...(dedupeKey ? { dedupeKey } : {}),
+  });
+};
