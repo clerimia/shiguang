@@ -1,4 +1,5 @@
-import type { SettingsUsage } from "@shiguang/shared";
+import type { RunOutcome, SettingsUsage } from "@shiguang/shared";
+import { newId } from "@shiguang/shared";
 import { localDateKey, localDayRange } from "../../lib/time";
 import type { SqliteExecutor } from "../sqlite";
 
@@ -71,3 +72,118 @@ export async function readUsage(
     circuit_open: held,
   };
 }
+
+export const tokensInRange = async (
+  db: SqliteExecutor,
+  from: number,
+  until: number,
+): Promise<number> => {
+  const row = await db.get<{ total: number }>(
+    `SELECT COALESCE(SUM(total_tokens), 0) AS total FROM usage_logs WHERE created_at >= ? AND created_at < ?`,
+    from,
+    until,
+  );
+  return Number(row?.total ?? 0);
+};
+
+export const accrueUsage = async (
+  db: SqliteExecutor,
+  input: {
+    runId: string;
+    requestId: string;
+    sessionId: string;
+    source: string;
+    provider?: string;
+    model?: string;
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+  },
+  dayStart: number,
+  now: number,
+): Promise<boolean> => {
+  const inserted = await db.runCounted(
+    `INSERT OR IGNORE INTO usage_logs
+      (id, run_id, request_id, provider, model, input_tokens, output_tokens, total_tokens, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    newId("usg"),
+    input.runId,
+    input.requestId,
+    input.provider ?? "",
+    input.model ?? "",
+    input.inputTokens,
+    input.outputTokens,
+    input.totalTokens,
+    now,
+  );
+  if (!inserted) return false;
+
+  await db.run(
+    `UPDATE run_traces SET id = id || ':' || created_at, outcome = 'silent'
+      WHERE id = ? AND outcome = 'deferred' AND created_at < ?`,
+    input.runId,
+    dayStart,
+  );
+  await db.run(
+    `INSERT INTO run_traces
+      (id, session_id, task_id, run_id, trigger_source, batched_event_count, steps_count, duration_ms, tokens_used, outcome, created_at)
+     VALUES (?, ?, NULL, ?, ?, 1, 1, 0, ?, 'deferred', ?)
+     ON CONFLICT(id) DO UPDATE SET
+       tokens_used = tokens_used + excluded.tokens_used,
+       steps_count = steps_count + 1`,
+    input.runId,
+    input.sessionId,
+    input.runId,
+    input.source,
+    input.totalTokens,
+    now,
+  );
+  return true;
+};
+
+export const recordRunTrace = async (
+  db: SqliteExecutor,
+  input: {
+    id?: string;
+    sessionId: string;
+    taskId?: string | null;
+    runId?: string | null;
+    triggerSource: string;
+    batchedEventCount: number;
+    stepsCount?: number;
+    durationMs: number;
+    tokensUsed: number;
+    outcome: RunOutcome;
+    productionKind?: string | null;
+  },
+  now: number,
+): Promise<string> => {
+  const id = input.id ?? newId("trace");
+  await db.run(
+    `INSERT INTO run_traces
+      (id, session_id, task_id, run_id, trigger_source, batched_event_count, steps_count,
+       duration_ms, tokens_used, outcome, production_kind, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       batched_event_count = excluded.batched_event_count,
+       steps_count = MAX(steps_count, excluded.steps_count),
+       trigger_source = excluded.trigger_source,
+       duration_ms = excluded.duration_ms,
+       outcome = excluded.outcome,
+       production_kind = excluded.production_kind
+     WHERE run_traces.outcome = 'deferred'`,
+    id,
+    input.sessionId,
+    input.taskId ?? null,
+    input.runId ?? null,
+    input.triggerSource,
+    input.batchedEventCount,
+    input.stepsCount ?? 0,
+    input.durationMs,
+    input.tokensUsed,
+    input.outcome,
+    input.productionKind ?? null,
+    now,
+  );
+  return id;
+};

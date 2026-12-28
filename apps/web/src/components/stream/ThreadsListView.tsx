@@ -20,6 +20,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
+import { invalidateStreamQueries } from "@/lib/query-keys";
 import { formatShortMonthDay } from "@/lib/stream-helpers";
 
 export function ThreadsListView({
@@ -54,7 +55,7 @@ export function ThreadsListView({
     onSuccess: async (created) => {
       setCreateOpen(false);
       setCreateTitle("");
-      await queryClient.invalidateQueries({ queryKey: ["stream-threads"] });
+      await invalidateStreamQueries(queryClient);
       toast("已新建线索", "success");
       onOpenThread(created.id);
     },
@@ -65,11 +66,7 @@ export function ThreadsListView({
     mutationFn: ({ id, title }: { id: string; title: string }) => api.updateThread(id, { title }),
     onSuccess: async () => {
       setRenameTarget(null);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["stream-threads"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream-thread"] }),
-      ]);
+      await invalidateStreamQueries(queryClient);
       toast("已重命名", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "重命名失败", "error"),
@@ -79,11 +76,7 @@ export function ThreadsListView({
     mutationFn: (id: string) => api.deleteThread(id),
     onSuccess: async () => {
       setDeleteTarget(null);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["stream-threads"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream-thread"] }),
-      ]);
+      await invalidateStreamQueries(queryClient);
       toast("线索已删除", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "删除失败", "error"),

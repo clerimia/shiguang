@@ -46,13 +46,14 @@ describe("pending handoff", () => {
     expect(readPendingHandoff()).toEqual([]);
   });
 
-  it("merges without duplicates across same kind+id while keeping distinct kinds", () => {
+  it("deduplicates artifact drafts by artifact id and revision", () => {
     const merged = mergePendingHandoff(
       [momentItem("shared"), artifactItem("doc1", 1)],
       [
         { id: "shared", kind: "moment", preview: "dup" },
         threadItem("shared"),
         artifactItem("shared", 3),
+        artifactItem("doc1", 2),
         momentItem("b"),
       ],
     );
@@ -61,8 +62,17 @@ describe("pending handoff", () => {
       artifactItem("doc1", 1),
       threadItem("shared"),
       artifactItem("shared", 3),
+      artifactItem("doc1", 2),
       momentItem("b"),
     ]);
+  });
+
+  it("does not read an artifact draft without an exact revision", () => {
+    sessionStorage.setItem(
+      "shiguang:pending-handoff",
+      JSON.stringify([{ id: "doc1", kind: "artifact", preview: "old" }]),
+    );
+    expect(readPendingHandoff()).toEqual([]);
   });
 
   it("caps the queue at 20 items", () => {

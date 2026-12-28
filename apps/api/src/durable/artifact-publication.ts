@@ -1,25 +1,56 @@
 import {
   MACHINE_MAX_ARTIFACT_BYTES,
   newId,
+  type ArtifactRevision,
+  type ArtifactSummary,
   type MachineReadArtifactBytesParams,
   type MachineReadArtifactBytesResult,
   type PublishArtifactInput,
+  type MachineRole,
   type WsFrame,
 } from "@shiguang/shared";
+import { ApiError } from "../lib/errors";
 import { sha256Hex } from "../lib/secrets";
 import { isArtifactObjectReferenced, publishArtifactRecord } from "./repos/artifacts";
 import type { SqliteDatabase } from "./sqlite";
+
+export type PublishArtifactResult =
+  | { ok: true; artifact: ArtifactSummary; revision: ArtifactRevision; isNew: boolean }
+  | {
+      ok: false;
+      error: "not_found" | "version_conflict" | "forbidden" | "bad_request";
+      message: string;
+      current_version?: number;
+    };
+
+export const toPublishArtifactFailure = (error: unknown): PublishArtifactResult | null => {
+  if (!(error instanceof ApiError)) return null;
+  if (error.status === 404) return { ok: false, error: "not_found", message: error.message };
+  if (error.status === 409) {
+    return {
+      ok: false,
+      error: "version_conflict",
+      message: error.message,
+      ...(error.currentVersion !== undefined ? { current_version: error.currentVersion } : {}),
+    };
+  }
+  if (error.status === 403) return { ok: false, error: "forbidden", message: error.message };
+  if (error.status === 400) return { ok: false, error: "bad_request", message: error.message };
+  return null;
+};
 
 interface PublicationContext {
   db: SqliteDatabase;
   media: Pick<R2Bucket, "put" | "delete">;
   now: number;
+  authorizedMachineId?: string | null;
+  authorizedMachineRole?:MachineRole|null;
   readMachine: (params: MachineReadArtifactBytesParams) => Promise<MachineReadArtifactBytesResult>;
   broadcast: (frame: Extract<WsFrame, { type: "artifact.published" }>) => Promise<boolean>;
 }
 
 export async function publishArtifact(
-  { db, media, now, readMachine, broadcast }: PublicationContext,
+  { db, media, now, authorizedMachineId, authorizedMachineRole, readMachine, broadcast }: PublicationContext,
   input: PublishArtifactInput & { taskId?: string | null; runId?: string | null },
 ) {
   const artifactId = input.artifact_id ?? newId("art");
@@ -28,6 +59,10 @@ export async function publishArtifact(
   let sizeBytes = 0;
   let sha256: string | null = null;
   let r2Key: string | null = null;
+
+  if (input.source_machine_path && contentText===null && authorizedMachineId!==undefined && (!authorizedMachineId || !['primary','server'].includes(authorizedMachineRole??'') || input.source_machine_id!==authorizedMachineId)) {
+    throw new Error("交付来源未获任务设备授权");
+  }
 
   if (input.source_machine_path && contentText === null) {
     const pulled = await readMachine({
@@ -45,7 +80,7 @@ export async function publishArtifact(
         onlyIf: new Headers({ "If-None-Match": "*" }),
         httpMetadata: { contentType: mimeType },
       });
-      if (!uploaded) throw new Error("产出物存储键已存在");
+      if (!uploaded) throw new Error("交付存储键已存在");
       sizeBytes = pulled.sizeBytes;
       sha256 = pulled.sha256;
     } else {
@@ -65,6 +100,12 @@ export async function publishArtifact(
       db,
       {
         artifactId,
+        ...(input.artifact_id != null
+          ? {
+              baseVersion: input.base_version,
+              expectedCurrentVersion: input.expected_current_version,
+            }
+          : {}),
         title: input.title,
         type: input.type,
         mimeType,
@@ -93,6 +134,6 @@ export async function publishArtifact(
     }
     throw error;
   }
-  await broadcast({ type: "artifact.published", artifact: published.artifact });
+  try { await broadcast({ type: "artifact.published", artifact: published.artifact }); } catch { /* Reconnect reloads the committed snapshot. */ }
   return published;
 }

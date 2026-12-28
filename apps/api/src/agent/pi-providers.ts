@@ -31,6 +31,14 @@ import {
 import type { ModelRef } from "@earendil-works/pi-durable";
 import type { ModelTier, ThinkingLevel } from "@shiguang/shared";
 import type { Env } from "../env";
+import {
+  classifyModelFailure,
+  isModelFailureReason,
+  modelFailureFrom,
+  type ModelFailure,
+  type ModelFailureReason,
+  type ModelStatus,
+} from "../services/model-availability";
 import { defaultModelsForProvider, lookupPiModel, modelSupportsTemperature } from "./model-catalog";
 import { modelNameFor } from "./profile";
 
@@ -288,10 +296,11 @@ const emitAssistantTurn = (
 // Only these fixed markers cross the provider boundary. pi-durable recognizes
 // the retry and context-overflow markers before deciding how to resume.
 export class ModelError extends Error {
+  readonly reason: ModelFailureReason;
   constructor(
     marker:
+      | ModelFailureReason
       | "hold"
-      | "daily_limit"
       | "billing"
       | "rate limit"
       | "server error"
@@ -299,50 +308,62 @@ export class ModelError extends Error {
       | "invalid response"
       | "request rejected",
     public usage?: Usage,
+    public retry_after?: number,
   ) {
-    super(marker);
+    super(
+      marker === "rate_limited" ? "rate limit" : marker === "unavailable" ? "server error" : marker,
+    );
+    this.reason = isModelFailureReason(marker)
+      ? marker
+      : modelFailureFrom({ message: marker }).reason;
   }
+}
+
+export function requireModelReady(status: ModelStatus): void {
+  if (status.availability !== "ready")
+    throw new ModelError(status.reason ?? "not_configured", undefined, status.retry_after);
 }
 
 // pi-durable reports and skips throwing hooks. Return a replacement body instead
 // and reject it here, before any adapter starts a request.
-export const rejectPayload = (error: unknown) => ({
-  payload: { shiguangBlocked: error instanceof ModelError ? error.message : "request rejected" },
-});
+export const rejectPayload = (error: unknown) => {
+  if (!(error instanceof ModelError)) return { payload: { shiguangBlocked: "request rejected" } };
+  const failure = modelFailureFrom(error);
+  return {
+    payload: {
+      shiguangBlocked: error.message === "hold" ? "hold" : failure.reason,
+      ...(failure.retry_after !== undefined ? { retry_after: failure.retry_after } : {}),
+    },
+  };
+};
 
 const checkPayload = (payload: unknown) => {
   if (!payload || typeof payload !== "object" || !("shiguangBlocked" in payload)) return;
   const reason = payload.shiguangBlocked;
-  throw new ModelError(reason === "hold" || reason === "daily_limit" ? reason : "request rejected");
+  if (isModelFailureReason(reason))
+    throw new ModelError(reason, undefined, modelFailureFrom(payload).retry_after);
+  throw new ModelError(reason === "hold" ? "hold" : "request rejected");
 };
 
-const providerError = (status: number, detail: string): ModelError => {
+const providerError = (response: Response, body: unknown, raw: string): ModelError => {
   if (
-    [401, 402, 403].includes(status) ||
-    /insufficient[_ ](?:quota|funds|balance|credits?)|billing|credit balance|quota exceeded|exceeded your current quota|available balance|out of budget|monthly usage limit|authentication[_ ]error|invalid[_ -](?:api[_ -]?key|token)|余额不足|额度不足/i.test(
-      detail,
-    )
-  )
-    return new ModelError("billing");
-  if (
-    status === 413 ||
+    response.status === 413 ||
     /context[_ ](?:length|window)[_ ]exceeded|maximum context length|exceeds the context window|prompt (?:is )?too long|request_too_large/i.test(
-      detail,
+      raw,
     )
   )
     return new ModelError("context_length_exceeded");
-  if (status === 429) return new ModelError("rate limit");
-  if (status === 408 || status >= 500) return new ModelError("server error");
-  return new ModelError("request rejected");
+  const failure = classifyModelFailure(response.status, body, response.headers.get("retry-after"));
+  return new ModelError(failure.reason, undefined, failure.retry_after);
 };
 
-const readResponse = async <T>(response: Response): Promise<{ data: T; usage: Usage }> => {
+const readResponse = async <T,>(response: Response): Promise<{ data: T; usage: Usage }> => {
   const raw = await response.text();
   let data;
   try {
     data = JSON.parse(raw);
   } catch {
-    throw response.ok ? new ModelError("invalid response") : providerError(response.status, raw);
+    throw response.ok ? new ModelError("invalid response") : providerError(response, null, raw);
   }
   const counts = data?.usage;
   const count = (n: unknown) => (typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? n : 0);
@@ -359,7 +380,7 @@ const readResponse = async <T>(response: Response): Promise<{ data: T; usage: Us
     totalTokens: input + output + cacheRead + cacheWrite,
   };
   if (!response.ok || data?.error) {
-    const error = providerError(response.status, raw);
+    const error = providerError(response, data, raw);
     error.usage = usage;
     throw error;
   }
@@ -394,7 +415,8 @@ const emitStreamError = (
   aborted: boolean,
 ): void => {
   const reason: "aborted" | "error" = aborted ? "aborted" : "error";
-  const message: AssistantMessage = {
+  const message: AssistantMessage & ModelFailure = {
+    ...modelFailureFrom(error),
     role: "assistant",
     content: [],
     api: model.api,
@@ -419,7 +441,10 @@ const emitStreamError = (
  * replays one tool call per turn before optionally calling `report_result` or
  * emitting a final assistant message.
  */
-export const createMockPiProvider = (): Provider<Api> => {
+export const createMockPiProvider = (
+  env: Pick<Env, "APP_ENV" | "LLM_PROVIDER"> = {},
+): Provider<Api> => {
+  if (!isMockEnv(env)) throw new ModelError("not_configured");
   const model: Model<Api> = {
     id: MOCK_MODEL_ID,
     name: "ShiGuang Deterministic Mock",
@@ -931,7 +956,7 @@ export const createLightweightAnthropicProvider = (
         try {
           const apiKey = streamOptions?.apiKey;
           if (!apiKey) {
-            throw new ModelError("billing");
+            throw new ModelError("not_configured");
           }
           const collapsed = collapseSystemMessages(context);
           const system = anthropicSystem(collapsed.messages);
@@ -1164,7 +1189,7 @@ export const createLightweightOpenAiProvider = (
         try {
           const apiKey = streamOptions?.apiKey;
           if (!apiKey) {
-            throw new ModelError("billing");
+            throw new ModelError("not_configured");
           }
           const collapsed = collapseSystemMessages(context);
           const tools: Tool[] = getCurrentTools(collapsed.messages);
@@ -1297,24 +1322,13 @@ export const createLightweightOpenAiProvider = (
 };
 
 export const isMockEnv = (
-  env: Pick<Env, "LLM_PROVIDER" | "LLM_BASE_URL" | "LLM_API_KEY" | "ANTHROPIC_API_KEY">,
-): boolean => {
-  const provider = env.LLM_PROVIDER?.trim().toLowerCase();
-  if (provider === "mock") return true;
-  if (
-    (provider === "openai" || env.LLM_BASE_URL?.trim()) &&
-    env.LLM_API_KEY?.trim() &&
-    env.LLM_BASE_URL?.trim()
-  ) {
-    return false;
-  }
-  if (env.ANTHROPIC_API_KEY?.trim()) return false;
-  return true;
-};
+  env: Pick<Env, "APP_ENV" | "LLM_PROVIDER" | "LLM_BASE_URL" | "LLM_API_KEY" | "ANTHROPIC_API_KEY">,
+): boolean => env.APP_ENV === "development" && env.LLM_PROVIDER?.trim().toLowerCase() === "mock";
 
 export const resolveModelRef = (
   env: Pick<
     Env,
+    | "APP_ENV"
     | "LLM_PROVIDER"
     | "LLM_BASE_URL"
     | "LLM_API_KEY"
@@ -1331,11 +1345,14 @@ export const resolveModelRef = (
     return { provider: MOCK_PROVIDER_ID, modelId: MOCK_MODEL_ID };
   }
   const provider = env.LLM_PROVIDER?.trim().toLowerCase();
+  if (provider === "mock") throw new ModelError("not_configured");
   if (
-    (provider === "openai" || env.LLM_BASE_URL?.trim()) &&
-    env.LLM_API_KEY?.trim() &&
-    env.LLM_BASE_URL?.trim()
+    provider === "openai" ||
+    provider === "openai_compatible" ||
+    (!provider && env.LLM_API_KEY?.trim())
   ) {
+    if (!env.LLM_API_KEY?.trim() || (provider === "openai_compatible" && !env.LLM_BASE_URL?.trim()))
+      throw new ModelError("not_configured");
     const tierModel =
       tier === "fast"
         ? env.LLM_MODEL_FAST?.trim()
@@ -1351,6 +1368,7 @@ export const resolveModelRef = (
         defaultModelsForProvider("openai")[tier],
     };
   }
+  if (!env.ANTHROPIC_API_KEY?.trim()) throw new ModelError("not_configured");
   return {
     provider: ANTHROPIC_LIGHT_PROVIDER_ID,
     modelId: modelNameFor(tier, env),
@@ -1363,6 +1381,8 @@ export const resolveModelRef = (
  */
 export const createShiguangModels = (
   envMap: {
+    APP_ENV?: Env["APP_ENV"];
+    LLM_PROVIDER?: string;
     ANTHROPIC_API_KEY?: string;
     LLM_API_KEY?: string;
     LLM_BASE_URL?: string;
@@ -1391,7 +1411,7 @@ export const createShiguangModels = (
     envMap.LLM_MODEL_DEEP,
   ].filter((id): id is string => Boolean(id?.trim()));
 
-  models.setProvider(createMockPiProvider());
+  if (isMockEnv(envMap)) models.setProvider(createMockPiProvider(envMap));
   models.setProvider(
     createLightweightAnthropicProvider({
       ...(envMap.LLM_BASE_URL ? { baseUrl: envMap.LLM_BASE_URL } : {}),
@@ -1417,9 +1437,14 @@ export const runtimeRef = (tier: ModelTier): ModelRef => ({
   modelId: tier,
 });
 
-export function createRuntimeModels(load: () => Promise<Parameters<typeof resolveModelRef>[0]>) {
+export function createRuntimeModels(
+  load: () => Promise<Parameters<typeof resolveModelRef>[0] & { MODEL_STATUS?: ModelStatus }>,
+) {
   const models = createShiguangModels();
-  const template = models.getModel(MOCK_PROVIDER_ID, MOCK_MODEL_ID)!;
+  const template = models.getModel(
+    OPENAI_LIGHT_PROVIDER_ID,
+    defaultModelsForProvider("openai").balanced,
+  )!;
   models.getModel = (provider, id) => {
     const known = provider === RUNTIME_PROVIDER_ID ? null : lookupPiModel(id);
     if (known) {
@@ -1438,6 +1463,7 @@ export function createRuntimeModels(load: () => Promise<Parameters<typeof resolv
     queueMicrotask(async () => {
       try {
         const env = await load();
+        if (!isMockEnv(env)) requireModelReady(env.MODEL_STATUS ?? { availability: "unverified" });
         // Older conversations stored a concrete provider/model pair.
         const tier =
           model.provider === RUNTIME_PROVIDER_ID
@@ -1448,7 +1474,7 @@ export function createRuntimeModels(load: () => Promise<Parameters<typeof resolv
         const ref = resolveModelRef(env, tier);
         const registry = createShiguangModels(env);
         const resolved = registry.getModel(ref.provider, ref.modelId);
-        if (!resolved) throw new ModelError("request rejected");
+        if (!resolved) throw new ModelError("invalid_model");
         const events = registry.streamSimple(resolved, context, options);
         for await (const event of events) stream.push(event);
         stream.end(await events.result());
@@ -1470,7 +1496,7 @@ export const completeMessage = async (
 ): Promise<AssistantMessage> => {
   const model = models.getModel(modelRef.provider, modelRef.modelId);
   if (!model) {
-    throw new Error(`Model ${modelRef.provider}/${modelRef.modelId} is not available`);
+    throw new ModelError("invalid_model");
   }
   return models.completeSimple(
     model,

@@ -1,4 +1,19 @@
-import type { OutboxMessage, UserMessage } from "@shiguang/shared";
+import type { ArtifactRef, OutboxMessage, UserMessage } from "@shiguang/shared";
+
+export const artifactRefKey = (ref: ArtifactRef): string => `${ref.artifact_id}:${ref.version}`;
+
+export const dedupeArtifactRefs = (refs: readonly ArtifactRef[] | undefined): ArtifactRef[] => {
+  if (!refs) return [];
+  const seen = new Set<string>();
+  const result: ArtifactRef[] = [];
+  for (const ref of refs) {
+    const key = artifactRefKey(ref);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(ref);
+  }
+  return result;
+};
 
 export type TimelineItem =
   | { kind: "user"; id: string; created_at: string; message: UserMessage }
@@ -23,6 +38,7 @@ export const buildChatTimeline = (
   }
 
   const placed = new Set<string>();
+  const seenAssistants = new Set<string>();
   const seenUsers = new Set<string>();
   const blocks: Array<{ sortTime: number; order: number; items: TimelineItem[] }> = [];
   let seq = 0;
@@ -40,6 +56,8 @@ export const buildChatTimeline = (
     ];
     if (message.turn_id) {
       for (const record of byTurn.get(message.turn_id) ?? []) {
+        if (seenAssistants.has(record.id)) continue;
+        seenAssistants.add(record.id);
         placed.add(record.id);
         items.push({
           kind: "assistant",
@@ -57,7 +75,8 @@ export const buildChatTimeline = (
   }
 
   for (const record of assistantMessages) {
-    if (placed.has(record.id)) continue;
+    if (placed.has(record.id) || seenAssistants.has(record.id)) continue;
+    seenAssistants.add(record.id);
     blocks.push({
       sortTime: Date.parse(record.created_at),
       order: seq++,

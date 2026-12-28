@@ -1,7 +1,7 @@
-import type { BriefingPeriod } from "@shiguang/shared";
+import type { BriefingListResponse, BriefingPeriod } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CalendarDays, Moon, SlidersHorizontal, Sun } from "lucide-react";
-import { useEffect, useState } from "react";
+import { CalendarDays, Moon, RefreshCw, SlidersHorizontal, Sun } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -36,19 +36,13 @@ export const BriefingPage = () => {
   const queryClient = useQueryClient();
   const { toast } = useToast();
 
-  const urlPeriod = parsePeriod(searchParams.get("period"));
-  const [period, setPeriod] = useState<BriefingPeriod>(() => urlPeriod ?? defaultBriefingPeriod());
-  const [selectedDate, setSelectedDate] = useState<string | null>(null);
+  const [defaultPeriod] = useState(defaultBriefingPeriod);
+  const period = parsePeriod(searchParams.get("period")) ?? defaultPeriod;
+  const selectedDate = searchParams.get("date");
+  const activeDateButton = useRef<HTMLButtonElement>(null);
   const [prefOpen, setPrefOpen] = useState(false);
 
   const isEvening = period === "evening";
-
-  useEffect(() => {
-    if (urlPeriod && urlPeriod !== period) {
-      setPeriod(urlPeriod);
-      setSelectedDate(null);
-    }
-  }, [urlPeriod, period]);
 
   const query = useQuery({
     queryKey: ["briefings"],
@@ -72,17 +66,37 @@ export const BriefingPage = () => {
   }, [activePreference, activeTime, prefOpen]);
 
   const periodItems = (data?.items ?? []).filter((item) => (item.period ?? "morning") === period);
-  const activeBriefing =
-    periodItems.find((item) => item.date === selectedDate) ?? periodItems[0] ?? null;
+  const selected = periodItems.find((item) => item.date === selectedDate);
+  const activeBriefing = selected ?? periodItems[0];
 
-  const handlePeriodChange = (next: BriefingPeriod) => {
-    if (next === period) return;
-    setPeriod(next);
-    setSelectedDate(null);
+  useEffect(() => {
+    activeDateButton.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [period, activeBriefing?.date, periodItems.length]);
+
+  const selectBriefing = (next: BriefingPeriod, date?: string) => {
     const updated = new URLSearchParams(searchParams);
     updated.set("period", next);
+    if (date) updated.set("date", date);
+    else updated.delete("date");
     setSearchParams(updated, { replace: true });
   };
+
+  const generate = useMutation({
+    mutationFn: () => api.generateBriefing(selected?.date, period),
+    onSuccess: ({ briefing }) => {
+      queryClient.setQueryData<BriefingListResponse>(["briefings"], (current) => {
+        if (!current) return current;
+        const items = [...current.items];
+        const index = items.findIndex(
+          (item) => item.date === briefing.date && (item.period ?? "morning") === briefing.period,
+        );
+        if (index < 0) items.unshift(briefing);
+        else if (items[index]!.updated_at <= briefing.updated_at) items[index] = briefing;
+        return { ...current, items };
+      });
+      return queryClient.invalidateQueries({ queryKey: ["briefings"] });
+    },
+  });
 
   const savePreference = useMutation({
     mutationFn: async () => {
@@ -120,14 +134,27 @@ export const BriefingPage = () => {
           <h1 className="mt-0.5 text-[18px] leading-6 font-medium text-heading">{periodTitle}</h1>
 
           <div className="absolute top-1 right-0 flex items-center gap-2">
-            <button
-              type="button"
+            <Button
+              variant="secondary"
+              size="icon"
+              aria-label={`生成${periodTitle}`}
+              disabled={query.isPending || generate.isPending}
+              onClick={() =>
+                generate.mutateAsync().catch((error: unknown) => {
+                  toast(error instanceof Error ? error.message : "生成失败", "error");
+                })
+              }
+            >
+              {generate.isPending ? <Spinner /> : <RefreshCw size={15} />}
+            </Button>
+            <Button
+              variant="secondary"
+              size="icon"
               aria-label="内容偏好设置"
               onClick={() => setPrefOpen(true)}
-              className="flex size-9 items-center justify-center rounded-full border border-glass-border bg-white/80 text-foreground shadow-soft backdrop-blur-md transition-colors hover:bg-white"
             >
               <SlidersHorizontal size={15} />
-            </button>
+            </Button>
           </div>
         </header>
 
@@ -137,7 +164,9 @@ export const BriefingPage = () => {
             aria-label="简报时段"
             value={period}
             onValueChange={(value) => {
-              if (value === "morning" || value === "evening") handlePeriodChange(value);
+              if (value === "morning" || value === "evening") {
+                selectBriefing(value, selected?.date);
+              }
             }}
           >
             <SegmentedControlItem value="morning">早间</SegmentedControlItem>
@@ -162,10 +191,14 @@ export const BriefingPage = () => {
             {periodItems.map((item) => {
               const active = activeBriefing?.date === item.date;
               return (
-                <button
+                <Button
                   key={`${item.date}-${item.period}`}
-                  type="button"
-                  onClick={() => setSelectedDate(item.date)}
+                  ref={active ? activeDateButton : undefined}
+                  variant="ghost"
+                  size="sm"
+                  aria-pressed={active}
+                  title={item.date}
+                  onClick={() => selectBriefing(period, item.date)}
                   className={cn(
                     "shrink-0 rounded-full px-3 py-1 text-xs font-medium tabular-nums transition-colors",
                     active
@@ -174,7 +207,7 @@ export const BriefingPage = () => {
                   )}
                 >
                   {formatBriefingDatePill(item.date)}
-                </button>
+                </Button>
               );
             })}
           </div>
@@ -198,7 +231,7 @@ export const BriefingPage = () => {
             {activeBriefing.sections.map((section, idx) => (
               <article
                 key={`${activeBriefing.date}-${activeBriefing.period}-${section.tag}-${idx}`}
-                className="rounded-[24px] bg-white/90 p-5 shadow-lg"
+                className="rounded-[24px] bg-white/90 p-5 wrap-anywhere shadow-lg"
               >
                 <div className="flex items-center gap-1.5 text-[12px] font-medium text-brand">
                   {isEvening ? (

@@ -1,4 +1,4 @@
-import type { TriggerType, UserMessage } from "@shiguang/shared";
+import type { ArtifactRef, TriggerType, UserMessage } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDown,
@@ -33,6 +33,8 @@ import {
   clearPendingHandoff,
   consumeChatDraft,
   emitChatDraft,
+  artifactRefsFromHandoff,
+  handoffItemKey,
   readPendingHandoff,
   subscribeChatDraft,
   subscribePendingHandoff,
@@ -195,29 +197,29 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
       tempId,
       momentIds,
       threadIds,
-      artifactIds,
+      artifactRefs,
     }: {
       content: string;
       tempId: string;
       momentIds: string[];
       threadIds: string[];
-      artifactIds: string[];
+      artifactRefs: ArtifactRef[];
     }) => {
       const result = await api.sendChat({
         ...(content ? { text: content } : {}),
         ...(momentIds.length > 0 ? { handoff_moment_ids: momentIds } : {}),
         ...(threadIds.length > 0 ? { handoff_thread_ids: threadIds } : {}),
-        ...(artifactIds.length > 0 ? { artifact_ids: artifactIds } : {}),
+        ...(artifactRefs.length > 0 ? { artifact_refs: artifactRefs } : {}),
         channel: "web",
         client_event_id: crypto.randomUUID(),
       });
       return { result, tempId };
     },
-    onMutate: ({ content, tempId, momentIds, threadIds, artifactIds }) => {
+    onMutate: ({ content, tempId, momentIds, threadIds, artifactRefs }) => {
       const display =
         content ||
-        (artifactIds.length > 0
-          ? `想和你聊聊这 ${artifactIds.length} 份产出物。`
+        (artifactRefs.length > 0
+          ? `想和你聊聊这 ${artifactRefs.length} 份交付。`
           : threadIds.length > 0
             ? `想和你聊聊这 ${threadIds.length} 条线索。`
             : `想和你聊聊这 ${momentIds.length} 条记录。`);
@@ -287,11 +289,9 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
     const content = text.trim();
     const momentIds = handoffItems.filter((item) => item.kind === "moment").map((item) => item.id);
     const threadIds = handoffItems.filter((item) => item.kind === "thread").map((item) => item.id);
-    const artifactIds = handoffItems
-      .filter((item) => item.kind === "artifact")
-      .map((item) => item.id);
+    const artifactRefs = artifactRefsFromHandoff(handoffItems);
     if (
-      (!content && momentIds.length === 0 && threadIds.length === 0 && artifactIds.length === 0) ||
+      (!content && momentIds.length === 0 && threadIds.length === 0 && artifactRefs.length === 0) ||
       send.isPending
     ) {
       return;
@@ -301,7 +301,7 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
       tempId: `temp_${crypto.randomUUID()}`,
       momentIds,
       threadIds,
-      artifactIds,
+      artifactRefs,
     });
   };
 
@@ -312,9 +312,7 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
   };
 
   const removeHandoffItem = (target: PendingHandoffItem) => {
-    const next = handoffItems.filter(
-      (item) => !(item.kind === target.kind && item.id === target.id),
-    );
+    const next = handoffItems.filter((item) => handoffItemKey(item) !== handoffItemKey(target));
     setHandoffItems(next);
     if (next.length === 0) clearPendingHandoff();
     else writePendingHandoff(next);
@@ -332,7 +330,7 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
             {!shell?.isDesktop && (
               <button
                 type="button"
-                aria-label="产出物"
+                aria-label="交付"
                 onClick={() => navigate("/artifacts")}
                 className="flex size-9 items-center justify-center rounded-full border border-glass-border bg-white/80 text-foreground shadow-soft backdrop-blur-md transition-colors hover:bg-white"
               >
@@ -522,13 +520,13 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
               {handoffItems.map((item) => {
                 const label =
                   item.kind === "artifact"
-                    ? `${item.preview || "产出物"}${item.version ? ` v${item.version}` : ""}`
+                    ? `${item.preview || "交付"}${item.version ? ` v${item.version}` : ""}`
                     : item.kind === "thread"
                       ? `线索 · ${item.preview || "未命名"}`
                       : item.preview || "拾光记录";
                 return (
                   <span
-                    key={`${item.kind}:${item.id}`}
+                    key={handoffItemKey(item)}
                     className="inline-flex max-w-[220px] items-center gap-1 rounded-full bg-secondary/80 px-2.5 py-1 text-xs text-heading"
                   >
                     <span className="truncate">{label}</span>
@@ -604,7 +602,7 @@ export const ChatPane = ({ draftRef }: { draftRef?: React.RefObject<string> }) =
                     navigate("/artifacts");
                   }}
                 >
-                  <Layers /> 查看产出物
+                  <Layers /> 查看交付
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>

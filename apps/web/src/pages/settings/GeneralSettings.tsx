@@ -149,24 +149,20 @@ function Profile({ bootstrap }: { bootstrap: Bootstrap }) {
   const { toast } = useToast();
   const [display, setDisplay] = useState<string>();
   const [name, setName] = useState<string>();
-  const [quiet, setQuiet] = useState<boolean>();
   const displayName = (display ?? owner.display_name).trim();
   const assistant = (name ?? bot.name).trim();
   const changeDisplay = displayName !== owner.display_name;
   const changeName = assistant !== bot.name;
-  const changeQuiet = quiet !== undefined && quiet !== bot.quiet_mode;
-  const dirty = changeDisplay || changeName || changeQuiet;
+  const dirty = changeDisplay || changeName;
   const save = useMutation({
     mutationFn: () =>
       api.updateGeneralSettings({
         ...(changeDisplay ? { owner_display_name: displayName } : {}),
         ...(changeName ? { bot_name: assistant } : {}),
-        ...(changeQuiet ? { quiet_mode: quiet } : {}),
       }),
     onSuccess: () => {
       setDisplay(undefined);
       setName(undefined);
-      setQuiet(undefined);
       toast("已保存", "success");
     },
     onError: () => toast("资料保存失败", "error"),
@@ -197,13 +193,13 @@ function Profile({ bootstrap }: { bootstrap: Bootstrap }) {
           onChange={(e) => setName(e.target.value)}
         />
       </label>
-      <SwitchRow
-        label="默认保持安静"
-        checked={quiet ?? bot.quiet_mode}
-        disabled={save.isPending}
-        onChange={setQuiet}
-      />
       <div className="flex justify-end px-4 py-3">
+        <a
+          className="inline-flex h-7 items-center rounded-full px-2.5 text-xs font-medium text-foreground/75 transition-colors hover:bg-secondary hover:text-foreground"
+          href="/welcome?mode=review"
+        >
+          重新进入初见
+        </a>
         <Button
           variant="brand"
           size="sm"

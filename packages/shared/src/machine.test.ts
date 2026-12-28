@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import samples from "../../../apps/machine/go/testdata/protocol.json";
 import {
   MACHINE_V1_METHODS,
+  machineCapabilityMethodSchema,
   machineHelloSchema,
   machineRpcRequestSchema,
   machineRpcResponseSchema,
@@ -10,6 +11,7 @@ import {
   machineInstallationCreateSchema,
   machineInstallationProgressSchema,
   machineInstallationStatusSchema,
+  machinePairingSchema,
 } from "./contracts";
 
 describe("Linux Machine protocol", () => {
@@ -65,5 +67,31 @@ describe("Linux Machine protocol", () => {
       }).success;
     expect(desktop(1)).toBe(true);
     expect(desktop(2)).toBe(false);
+  });
+  it("rejects pruned non-goal RPC methods and enforces install_sh_path enum on pairing", () => {
+    for (const removed of [
+      "process.start",
+      "process.get",
+      "process.wait",
+      "process.cancel",
+      "process.list",
+      "transfer.put",
+    ]) {
+      expect(machineCapabilityMethodSchema.safeParse(removed).success).toBe(false);
+      expect(
+        machineRpcRequestSchema.safeParse({
+          type: "rpc_request",
+          id: "removed_test",
+          method: removed,
+          params: {},
+        }).success,
+      ).toBe(false);
+    }
+    expect(
+      machinePairingSchema.shape.install_sh_path.safeParse("/api/machine/install-linux.sh").success,
+    ).toBe(true);
+    expect(
+      machinePairingSchema.shape.install_sh_path.safeParse("/api/machine/evil.sh").success,
+    ).toBe(false);
   });
 });

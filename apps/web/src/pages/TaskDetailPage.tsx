@@ -1,4 +1,5 @@
 import type {
+  ArtifactRef,
   OutboxMessage,
   TaskRunStatus,
   TaskUpdateStrategy,
@@ -25,6 +26,8 @@ import { MessageView } from "../components/MessageView";
 import { useToast } from "../components/toast";
 import { ConfirmDialog, Spinner, StatusPill } from "../components/ui";
 import { api } from "../lib/api";
+import { artifactPath } from "../lib/artifact-api";
+import { dedupeArtifactRefs } from "../lib/chat-timeline";
 import {
   artifactTypeDotClass,
   cn,
@@ -63,11 +66,20 @@ export const TaskDetailPage = () => {
     refetchInterval: 6_000,
   });
 
+  const priorArtifactRefs = useMemo<ArtifactRef[]>(
+    () =>
+      dedupeArtifactRefs(
+        (detail.data?.runs ?? []).flatMap((run) => [...(run.artifact_refs ?? [])]),
+      ),
+    [detail.data?.runs],
+  );
+
   const sendReply = useMutation({
     mutationFn: () =>
       api.replyTask(id, {
         text: reply.trim(),
         strategy,
+        ...(priorArtifactRefs.length > 0 ? { prior_artifact_refs: priorArtifactRefs } : {}),
         client_event_id: crypto.randomUUID(),
       }),
     onSuccess: async () => {
@@ -110,6 +122,20 @@ export const TaskDetailPage = () => {
   }, [detail.data]);
 
   const groups = useMemo(() => groupByDay(entries), [entries]);
+  const outputArtifacts = useMemo(() => {
+    const artifacts = detail.data?.artifacts ?? [];
+    if (priorArtifactRefs.length === 0) {
+      return artifacts.map((artifact) => ({
+        artifact,
+        ref: { artifact_id: artifact.artifact_id, version: artifact.version } satisfies ArtifactRef,
+      }));
+    }
+    const summaries = new Map(artifacts.map((artifact) => [artifact.artifact_id, artifact]));
+    return priorArtifactRefs.flatMap((ref) => {
+      const artifact = summaries.get(ref.artifact_id);
+      return artifact ? [{ artifact, ref }] : [];
+    });
+  }, [detail.data?.artifacts, priorArtifactRefs]);
 
   if (detail.isPending) {
     return (
@@ -207,12 +233,12 @@ export const TaskDetailPage = () => {
 
           {artifacts.length > 0 && (
             <section className="mb-6">
-              <h2 className="mb-2.5 pl-1 text-[13px] font-medium text-heading">产出物</h2>
+              <h2 className="mb-2.5 pl-1 text-[13px] font-medium text-heading">交付</h2>
               <div className="divide-y divide-border overflow-hidden rounded-[20px] bg-white/85 shadow-lg">
-                {artifacts.map((artifact) => (
+                {outputArtifacts.map(({ artifact, ref }) => (
                   <Link
-                    key={artifact.id}
-                    to={`/artifacts/${encodeURIComponent(artifact.id)}`}
+                    key={`${ref.artifact_id}:${ref.version}`}
+                    to={artifactPath(ref.artifact_id, ref.version)}
                     className="group flex items-center gap-3 px-4 py-3 transition-colors hover:bg-white"
                   >
                     <span
@@ -226,10 +252,10 @@ export const TaskDetailPage = () => {
                       {artifact.title}
                     </span>
                     <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
-                      v{artifact.current_version}
+                      v{ref.version}
                     </span>
                     <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
-                      {timeAgo(artifact.updated_at)}
+                      {timeAgo(artifact.created_at)}
                     </span>
                     <ChevronRight
                       size={14}

@@ -1,9 +1,11 @@
-import type { ChatHistoryResponse, WsFrame } from "@shiguang/shared";
-import { notificationCategory, wsFrameSchema } from "@shiguang/shared";
+import type { NotificationPreferences } from "@shiguang/shared";
+import { wsFrameSchema } from "@shiguang/shared";
 import { useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "./api";
-import { canNotify, notifyMessage } from "./notifications";
+import { canNotify } from "./notifications";
+import { queryKeys } from "./query-keys";
+import { routeWsFrame } from "./ws-frame-router";
 
 type RealtimeStatus = "connecting" | "online" | "offline";
 
@@ -23,105 +25,19 @@ export const RealtimeProvider = ({ children }: { children: ReactNode }) => {
     let wasOnline = false;
     retryRef.current = 0;
 
-    // The list is filtered, while detail and Chat preview share one live key.
-    // Immutable historical versions below that key must not be refetched.
-    const refreshArtifacts = (ids: string[]) => {
-      if (!ids.length) return;
-      void queryClient.invalidateQueries({ queryKey: ["artifacts"] });
-      for (const id of new Set(ids)) {
-        void queryClient.invalidateQueries({ queryKey: ["artifact", id], exact: true });
-      }
-    };
-
-    const handleFrame = (frame: WsFrame) => {
-      if (frame.type === "ping") return;
-      if (
-        frame.type === "outbox.message" ||
-        frame.type === "message.created" ||
-        frame.type === "approval.created"
-      ) {
-        const message = frame.message;
-        if (message.parts.some((part) => part.type === "memory_update")) {
-          void queryClient.invalidateQueries({ queryKey: ["memories"] });
-          void queryClient.invalidateQueries({ queryKey: ["memory"] });
-        }
-        if (message.parts.some((part) => part.type === "briefing")) {
-          void queryClient.invalidateQueries({ queryKey: ["briefings"] });
-        }
-        refreshArtifacts(
-          message.parts.flatMap((part) => (part.type === "artifact" ? [part.artifact_id] : [])),
-        );
-        if (message.notified) {
-          if (canNotify() && notificationCategory(message)) {
-            void queryClient
-              .fetchQuery({
-                queryKey: ["push"],
-                queryFn: api.pushConfig,
-                staleTime: 0,
-                retry: false,
-              })
-              .then(({ preferences }) => {
-                if (!disposed) return notifyMessage(message, preferences);
-              })
-              .catch(() => {});
-          }
-          queryClient.setQueryData<ChatHistoryResponse>(["chat"], (current) => {
-            if (!current) return current;
-            if (current.messages.some((item) => item.id === message.id)) return current;
-            return { ...current, messages: [...current.messages, message] };
-          });
-        }
-        if (message.target_channel.startsWith("task:")) {
-          const taskId = message.target_channel.slice("task:".length);
-          void queryClient.invalidateQueries({ queryKey: ["task", taskId] });
-        }
-        void queryClient.invalidateQueries({ queryKey: ["tasks"] });
-        return;
-      }
-      if (frame.type === "user_message.created") {
-        queryClient.setQueryData<ChatHistoryResponse>(["chat"], (current) => {
-          if (!current) return current;
-          if (current.user_messages.some((item) => item.id === frame.message.id)) return current;
-          return { ...current, user_messages: [...current.user_messages, frame.message] };
-        });
-        return;
-      }
-      if (frame.type === "approval.resolved") {
-        void queryClient.invalidateQueries({ queryKey: ["chat"] });
-        void queryClient.invalidateQueries({ queryKey: ["tasks"] });
-        void queryClient.invalidateQueries({ queryKey: ["approvals"] });
-        return;
-      }
-      if (frame.type === "task.status_update") {
-        void queryClient.invalidateQueries({ queryKey: ["tasks"] });
-        void queryClient.invalidateQueries({ queryKey: ["task", frame.task_id] });
-        void queryClient.invalidateQueries({ queryKey: ["chat"] });
-        return;
-      }
-      if (frame.type === "artifact.published") {
-        refreshArtifacts([frame.artifact.id]);
-        if (frame.artifact.task_id) {
-          void queryClient.invalidateQueries({ queryKey: ["task", frame.artifact.task_id] });
-        }
-        return;
-      }
-      if (frame.type === "machine.status_update") {
-        void queryClient.invalidateQueries({ queryKey: ["settings", "machine"] });
-        void queryClient.invalidateQueries({ queryKey: ["settings", "overview"] });
-        return;
-      }
-      if (frame.type === "moments.updated") {
-        void queryClient.invalidateQueries({ queryKey: ["stream"] });
-        void queryClient.invalidateQueries({ queryKey: ["stream-threads"] });
-        void queryClient.invalidateQueries({ queryKey: ["stream-tags"] });
-        void queryClient.invalidateQueries({ queryKey: ["stream-thread"] });
-        return;
-      }
-      if (frame.type === "dreaming.completed") {
-        void queryClient.invalidateQueries({ queryKey: ["memories"] });
-        void queryClient.invalidateQueries({ queryKey: ["memory"] });
-        void queryClient.invalidateQueries({ queryKey: ["chat"] });
-      }
+    const notify = (send: (preferences: NotificationPreferences) => Promise<boolean>) => {
+      if (!canNotify()) return;
+      void queryClient
+        .fetchQuery({
+          queryKey: queryKeys.push,
+          queryFn: api.pushConfig,
+          staleTime: 0,
+          retry: false,
+        })
+        .then(({ preferences }) => {
+          if (!disposed) return send(preferences);
+        })
+        .catch(() => {});
     };
 
     const connect = () => {
@@ -145,7 +61,7 @@ export const RealtimeProvider = ({ children }: { children: ReactNode }) => {
         if (disposed) return;
         try {
           const parsed = wsFrameSchema.safeParse(JSON.parse(String(event.data)));
-          if (parsed.success) handleFrame(parsed.data);
+          if (parsed.success) routeWsFrame(parsed.data, { queryClient, notify });
         } catch {
           // Ignore malformed frames.
         }
@@ -154,7 +70,7 @@ export const RealtimeProvider = ({ children }: { children: ReactNode }) => {
         if (disposed) return;
         setStatus("offline");
         if (event.code === 4001 || event.code === 4003) {
-          void queryClient.invalidateQueries({ queryKey: ["bootstrap"] });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.bootstrap });
           return;
         }
         const delay = Math.min(1000 * 2 ** retryRef.current, 15_000);

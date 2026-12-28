@@ -1,5 +1,8 @@
 import type { SqliteExecutor } from "./sqlite";
 import { nextRunAt } from "../lib/cron";
+import { DEFAULT_MEMORY_MD, DEFAULT_PROFILE_MD, DEFAULT_SOUL_MD } from "../services/profile";
+
+export { DEFAULT_MEMORY_MD, DEFAULT_PROFILE_MD, DEFAULT_SOUL_MD };
 
 export const SYSTEM_RHYTHM_SPECS = [
   {
@@ -57,8 +60,6 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     avatar_url TEXT,
     owner_display_name TEXT NOT NULL DEFAULT '我',
     font_scale TEXT NOT NULL DEFAULT 'normal' CHECK (font_scale IN ('normal','large')),
-    focus_areas_json TEXT NOT NULL DEFAULT '[]',
-    quiet_mode INTEGER NOT NULL DEFAULT 1,
     briefing_time TEXT NOT NULL DEFAULT '07:30',
     evening_briefing_time TEXT NOT NULL DEFAULT '21:00',
     timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
@@ -145,7 +146,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     status TEXT NOT NULL DEFAULT 'queued'
       CHECK (status IN ('scheduled','queued','running','waiting','done','failed','cancelled')),
     source TEXT NOT NULL DEFAULT 'user_request'
-      CHECK (source IN ('user_request','agent_delegation','routine_schedule','follow_up_timer','briefing_schedule','dreaming_schedule')),
+      CHECK (source IN ('user_request','agent_delegation','routine_schedule','follow_up_timer','briefing_schedule','dreaming_schedule','memory_import')),
     source_channel TEXT NOT NULL DEFAULT 'web' CHECK (source_channel IN ('web','feishu')),
     origin_channel TEXT NOT NULL DEFAULT 'web',
     target_channel TEXT NOT NULL DEFAULT 'web',
@@ -163,7 +164,11 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     turn_id TEXT,
     origin_message_id TEXT,
     source_moment_ids_json TEXT NOT NULL DEFAULT '[]',
-    source_artifact_ids_json TEXT NOT NULL DEFAULT '[]',
+    source_artifact_refs_json TEXT NOT NULL DEFAULT '[]',
+    authorized_machine_id TEXT,
+    authorized_machine_role TEXT CHECK (authorized_machine_role IN ('primary','server','companion')),
+    memory_import_path TEXT,
+    memory_import_attachment_refs_json TEXT NOT NULL DEFAULT '[]',
     completed_at INTEGER,
     seen_at INTEGER,
     created_at INTEGER NOT NULL,
@@ -181,6 +186,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     fire_at INTEGER,
     timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
     target_channel TEXT NOT NULL DEFAULT 'web' CHECK (target_channel IN ('web','feishu')),
+    authorized_machine_id TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
     overlap_policy TEXT NOT NULL DEFAULT 'skip'
       CHECK (overlap_policy IN ('skip','cancel_previous','allow')),
@@ -206,6 +212,13 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     trigger_source TEXT NOT NULL DEFAULT 'manual',
     source_channel TEXT NOT NULL DEFAULT 'web' CHECK (source_channel IN ('web','feishu')),
     target_channel TEXT NOT NULL DEFAULT 'web' CHECK (target_channel IN ('web','feishu')),
+    authorized_machine_id TEXT,
+    authorized_machine_role TEXT CHECK (authorized_machine_role IN ('primary','server','companion')),
+    memory_import_path TEXT,
+    memory_import_attachment_refs_json TEXT NOT NULL DEFAULT '[]',
+    prior_artifact_refs_json TEXT NOT NULL DEFAULT '[]',
+    artifact_refs_json TEXT NOT NULL DEFAULT '[]',
+    published_artifact_refs_json TEXT NOT NULL DEFAULT '[]',
     planned_at INTEGER,
     skip_reason TEXT,
     notified INTEGER NOT NULL DEFAULT 0,
@@ -230,16 +243,19 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS artifacts (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
-    type TEXT NOT NULL CHECK (type IN ('document','code','data','file')),
+    type TEXT NOT NULL CHECK (type IN ('document','code','data','file','web')),
     mime_type TEXT NOT NULL DEFAULT 'text/markdown',
     language TEXT,
-    current_version INTEGER NOT NULL DEFAULT 1,
+    current_version INTEGER NOT NULL DEFAULT 1
+      CHECK (typeof(current_version) = 'integer' AND current_version BETWEEN 1 AND 9007199254740991),
     size_bytes INTEGER NOT NULL DEFAULT 0,
     summary TEXT NOT NULL DEFAULT '',
     task_id TEXT,
     run_id TEXT,
     source_machine_id TEXT,
     source_machine_path TEXT,
+    share_epoch INTEGER NOT NULL DEFAULT 0
+      CHECK (typeof(share_epoch) = 'integer' AND share_epoch BETWEEN 0 AND 9007199254740991),
     deleted_at INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -250,7 +266,15 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS artifact_revisions (
     id TEXT PRIMARY KEY,
     artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
-    version INTEGER NOT NULL,
+    version INTEGER NOT NULL CHECK (typeof(version) = 'integer' AND version BETWEEN 1 AND 9007199254740991),
+    title TEXT NOT NULL CHECK (length(trim(title)) > 0),
+    type TEXT NOT NULL CHECK (type IN ('document','code','data','file','web')),
+    language TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    base_version INTEGER CHECK (
+      (version = 1 AND base_version IS NULL) OR
+      (typeof(base_version) = 'integer' AND base_version >= 1 AND base_version < version)
+    ),
     mime_type TEXT NOT NULL,
     content_text TEXT,
     r2_key TEXT,
@@ -262,9 +286,22 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     source_machine_id TEXT,
     source_machine_path TEXT,
     created_at INTEGER NOT NULL,
-    UNIQUE(artifact_id, version)
+    UNIQUE(artifact_id, version),
+    FOREIGN KEY (artifact_id, base_version) REFERENCES artifact_revisions(artifact_id, version)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_artifact_revisions_artifact ON artifact_revisions(artifact_id, version DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_artifact_revisions_task ON artifact_revisions(task_id, created_at DESC) WHERE task_id IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_artifact_revisions_run ON artifact_revisions(run_id, created_at) WHERE run_id IS NOT NULL`,
+
+  `CREATE TABLE IF NOT EXISTS artifact_shares (
+    artifact_id TEXT PRIMARY KEY,
+    version INTEGER NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    binding_id TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY (artifact_id, version) REFERENCES artifact_revisions(artifact_id, version) ON DELETE CASCADE
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_artifact_shares_binding ON artifact_shares(binding_id)`,
 
   /* ---------------------------------------------------------------- */
   /* Layer 2 & 3: Filesystem-like Memory & Dreaming                    */
@@ -276,6 +313,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     content_md TEXT NOT NULL,
     version INTEGER NOT NULL DEFAULT 1,
     updated_by TEXT NOT NULL DEFAULT 'agent',
+    is_core INTEGER NOT NULL DEFAULT 0 CHECK (is_core IN (0,1)),
     updated_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_memory_files_folder ON memory_files(folder, path)`,
@@ -290,6 +328,8 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     file_path TEXT NOT NULL,
     prev_md TEXT,
     next_md TEXT,
+    prev_version INTEGER,
+    next_version INTEGER,
     source_run_id TEXT,
     created_at INTEGER NOT NULL
   )`,
@@ -303,6 +343,14 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     created_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_memory_refs_path ON memory_references(file_path, created_at DESC)`,
+  `CREATE TRIGGER IF NOT EXISTS prevent_core_memory_delete
+     BEFORE DELETE ON memory_files
+     WHEN OLD.is_core = 1
+     BEGIN SELECT RAISE(ABORT, 'core memory file cannot be deleted'); END`,
+  `CREATE TRIGGER IF NOT EXISTS prevent_core_memory_rename
+     BEFORE UPDATE OF path ON memory_files
+     WHEN OLD.is_core = 1 AND NEW.path <> OLD.path
+     BEGIN SELECT RAISE(ABORT, 'core memory file cannot be renamed'); END`,
 
   /* ---------------------------------------------------------------- */
   /* Outbox (user-facing timeline, decoupled from pi_* context)        */
@@ -335,6 +383,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     task_id TEXT,
     run_id TEXT,
     tool_task_id INTEGER,
+    authorized_machine_id TEXT,
     tool_name TEXT NOT NULL,
     tool_call_id TEXT NOT NULL DEFAULT '',
     action_summary TEXT NOT NULL DEFAULT '',
@@ -623,34 +672,6 @@ export const seedSystemRhythms = async (db: SqliteExecutor, now: number): Promis
   }
 };
 
-export const DEFAULT_MEMORY_INDEX_MD = `# 记忆索引
-
-> 这是「拾光」的长期记忆总目录，由夜间 Dreaming 增量维护，你随时可以手动修改。
-
-## 关于我
-- （等待第一次整理）
-
-## 长期关注
-- （尚未归纳）
-
-## 重要的人与事
-- （尚未归纳）
-`;
-
-export const DEFAULT_SOUL_MD = `# SOUL
-
-## 身份与气质
-你是用户长期共处的个人智能体，语气克制、具体、像一位可靠的朋友。
-
-## 沟通风格
-- 直接说重点，有依据，不客套、不写空话。
-- 保持简洁，用简体中文交流。
-
-## 偏好与边界
-- 重要事情先确认再动手，日常琐事保持安静。
-- 尊重用户的原始记录与节奏，不擅自改动无关内容。
-`;
-
 export const seedDatabase = async (db: SqliteExecutor, now: number): Promise<void> => {
   await db.run(
     `INSERT OR IGNORE INTO bot_profile (id, created_at, updated_at) VALUES (1, ?, ?)`,
@@ -662,18 +683,23 @@ export const seedDatabase = async (db: SqliteExecutor, now: number): Promise<voi
      VALUES ('session_version', '1', 0, ?)`,
     now,
   );
+  await db.run(
+    `INSERT OR IGNORE INTO app_config (key, value_json, encrypted, updated_at)
+     VALUES ('onboarding_status', '"pending"', 0, ?)`,
+    now,
+  );
 
   await seedSystemRhythms(db, now);
 
   const memorySeeds = [
-    ["PROFILE.md", "PROFILE", ""],
-    ["MEMORY.md", "记忆索引", DEFAULT_MEMORY_INDEX_MD],
+    ["PROFILE.md", "PROFILE", DEFAULT_PROFILE_MD],
+    ["MEMORY.md", "记忆索引", DEFAULT_MEMORY_MD],
     ["SOUL.md", "SOUL", DEFAULT_SOUL_MD],
   ] as const;
   for (const [path, title, contentMd] of memorySeeds) {
     await db.run(
-      `INSERT OR IGNORE INTO memory_files (path, title, content_md, updated_by, updated_at)
-       VALUES (?, ?, ?, 'system', ?)`,
+      `INSERT OR IGNORE INTO memory_files (path, title, content_md, updated_by, is_core, updated_at)
+       VALUES (?, ?, ?, 'system', 1, ?)`,
       path,
       title,
       contentMd,

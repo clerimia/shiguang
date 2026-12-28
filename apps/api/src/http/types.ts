@@ -5,5 +5,7 @@ export interface AppEnv {
   Bindings: Env;
   Variables: {
     session: SessionPayload;
+    sessionAuth: "cookie" | "bearer";
+    renewSession: "yes" | "no";
   };
 }

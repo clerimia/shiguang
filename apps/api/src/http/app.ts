@@ -13,6 +13,7 @@ import { mediaRoutes } from "./routes/media";
 import { memoryRoutes } from "./routes/memories";
 import { pushRoutes } from "./routes/push";
 import { settingsRoutes } from "./routes/settings";
+import { publicShareNotFound, shareRoutes } from "./routes/share";
 import { momentRoutes } from "./routes/moments";
 import { taskRoutes } from "./routes/tasks";
 import type { AppEnv } from "./types";
@@ -36,6 +37,7 @@ app.route("/", pushRoutes);
 app.route("/", settingsRoutes);
 app.route("/", inspectorRoutes);
 app.route("/", mediaRoutes);
+app.route("/", shareRoutes);
 
 app.get("/ws", async (c) => {
   const hub = getHub(c.env);
@@ -44,8 +46,11 @@ app.get("/ws", async (c) => {
   return hub.fetch(request);
 });
 
-app.notFound((c) =>
-  c.json({ error: { code: "NOT_FOUND", message: `接口不存在：${c.req.path}` } }, 404),
-);
+app.notFound((c) => {
+  if (c.req.path === "/share" || c.req.path.startsWith("/share/")) {
+    return publicShareNotFound();
+  }
+  return c.json({ error: { code: "NOT_FOUND", message: `接口不存在：${c.req.path}` } }, 404);
+});
 
 app.onError((error, _c) => errorResponse(error));

@@ -79,7 +79,10 @@ describe("Settings redesign backend", () => {
         method: "PUT",
         headers: { cookie, "content-type": "application/json" },
         body: JSON.stringify({
-          content_md: "# SOUL\n偏爱极简直接的中文回复。",
+          content_md: DEFAULT_SOUL_MD.replace(
+            "## 相处方式",
+            "## 相处方式\n\n偏爱极简直接的中文回复。",
+          ),
           expected_version: soulFile.version,
         }),
       },
@@ -95,7 +98,7 @@ describe("Settings redesign backend", () => {
       {
         method: "PUT",
         headers: { cookie, "content-type": "application/json" },
-        body: JSON.stringify({ content_md: "# stale", expected_version: soulFile.version }),
+        body: JSON.stringify({ content_md: DEFAULT_SOUL_MD, expected_version: soulFile.version }),
       },
       bindings,
     );
@@ -124,8 +127,6 @@ describe("Settings redesign backend", () => {
       bot: {
         name: "拾光",
         avatar_url: null,
-        focus_areas: [],
-        quiet_mode: true,
         briefing_time: "07:30",
         evening_briefing_time: "21:00",
         timezone: "Asia/Shanghai",
@@ -143,6 +144,8 @@ describe("Settings redesign backend", () => {
     });
     expect(core).toContain("## 人格与偏好（SOUL.md）");
     expect(core).toContain("SOUL.md");
+    expect(core).not.toContain("安静偏好");
+    expect(core).not.toContain("默认保持安静");
   });
 
   it("persists thinking_level and wires Anthropic/OpenAI thinking payloads cleanly", async () => {

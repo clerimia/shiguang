@@ -18,6 +18,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "../lib/api";
+import { artifactPath, artifactVersionQuery } from "../lib/artifact-api";
+import { dedupeArtifactRefs } from "../lib/chat-timeline";
 import { emitChatDraft } from "../lib/handoff";
 import { DESKTOP_MEDIA_QUERY } from "../lib/shell-actions";
 import {
@@ -33,13 +35,17 @@ import { Markdown } from "./Markdown";
 import { useToast } from "./toast";
 import { Spinner, StatusPill } from "./ui";
 
+const MODEL_UNAVAILABLE_PATTERN =
+  /模型(?:不可用|认证失败|服务|密钥)|请配置模型|余额不足|额度不足|这次没能完成|今日用量已达上限/i;
+
 const TextPart = ({ part }: { part: Extract<MessagePart, { type: "text" }> }) => {
   const sources = part.source_moment_ids ?? [];
-  const artifacts = part.source_artifact_ids ?? [];
+  const artifactRefs = dedupeArtifactRefs(part.source_artifact_refs);
+  const modelUnavailable = MODEL_UNAVAILABLE_PATTERN.test(part.text);
   return (
     <div className="min-w-0">
       <Markdown content={part.text} className="text-[15px] leading-[22px]" />
-      {(sources.length > 0 || artifacts.length > 0) && (
+      {(sources.length > 0 || artifactRefs.length > 0 || modelUnavailable) && (
         <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
           {sources.length > 0 && (
             <Link
@@ -49,12 +55,20 @@ const TextPart = ({ part }: { part: Extract<MessagePart, { type: "text" }> }) =>
               来源 {sources.length > 1 ? `+${sources.length - 1}` : ""}
             </Link>
           )}
-          {artifacts.length > 0 && (
+          {artifactRefs.length > 0 && (
             <Link
-              to={`/artifacts/${encodeURIComponent(artifacts[0]!)}`}
+              to={artifactPath(artifactRefs[0]!.artifact_id, artifactRefs[0]!.version)}
               className="hover:text-foreground hover:underline"
             >
-              引用产出物 {artifacts.length > 1 ? `+${artifacts.length - 1}` : ""}
+              引用交付 {artifactRefs.length > 1 ? `+${artifactRefs.length - 1}` : ""}
+            </Link>
+          )}
+          {modelUnavailable && (
+            <Link
+              to="/settings?section=model"
+              className="text-info hover:text-foreground hover:underline"
+            >
+              修复模型
             </Link>
           )}
         </div>
@@ -65,7 +79,11 @@ const TextPart = ({ part }: { part: Extract<MessagePart, { type: "text" }> }) =>
 
 const TaskStatusPart = ({ part }: { part: Extract<MessagePart, { type: "task_status" }> }) => {
   const showStatus = part.status === "running" || part.status === "waiting";
+  const modelUnavailable = MODEL_UNAVAILABLE_PATTERN.test(part.summary);
   const href = `/tasks/${encodeURIComponent(part.task_id)}`;
+  const artifactHrefValue = part.artifact_ref
+    ? artifactPath(part.artifact_ref.artifact_id, part.artifact_ref.version)
+    : null;
   return (
     <div className="space-y-1.5 py-0.5">
       <Link
@@ -102,12 +120,21 @@ const TaskStatusPart = ({ part }: { part: Extract<MessagePart, { type: "task_sta
           <span className="truncate">来自任务：{part.title} · 继续追问</span>
           <ChevronRight size={11} className="shrink-0" />
         </Link>
-        {part.artifact_id && (
+        {artifactHrefValue && (
           <Link
-            to={`/artifacts/${encodeURIComponent(part.artifact_id)}`}
+            to={artifactHrefValue}
             className="inline-flex items-center gap-1 text-[11px] text-info transition-colors hover:underline"
           >
-            查看产出物
+            查看交付
+            <ChevronRight size={11} className="shrink-0" />
+          </Link>
+        )}
+        {modelUnavailable && (
+          <Link
+            to="/settings?section=model"
+            className="inline-flex items-center gap-1 text-[11px] text-info transition-colors hover:underline"
+          >
+            修复模型
             <ChevronRight size={11} className="shrink-0" />
           </Link>
         )}
@@ -129,7 +156,7 @@ const ArtifactPartPreview = ({
       <div className="px-3.5 pb-3">
         <img
           src={rev.download_url}
-          alt={title ?? "产出物图片"}
+          alt={title ?? "交付图片"}
           className="max-h-48 rounded-xl object-contain"
         />
       </div>
@@ -154,14 +181,13 @@ const ArtifactPartPreview = ({
 const ArtifactPart = ({ part }: { part: Extract<MessagePart, { type: "artifact" }> }) => {
   const [open, setOpen] = useState(false);
   const detail = useQuery({
-    queryKey: ["artifact", part.artifact_id],
-    queryFn: () => api.artifactDetail(part.artifact_id),
+    ...artifactVersionQuery(part.artifact_id, part.version),
     staleTime: 30_000,
     enabled: open,
   });
-  const current = open ? detail.data?.artifact : undefined;
+  const current = open ? detail.data : undefined;
   const summary = current?.summary ?? part.summary;
-  const href = `/artifacts/${encodeURIComponent(part.artifact_id)}`;
+  const href = artifactPath(part.artifact_id, part.version);
   return (
     <div className="rounded-2xl bg-muted/65 transition-colors">
       <div className="flex items-start gap-2 pr-2">
@@ -182,7 +208,7 @@ const ArtifactPart = ({ part }: { part: Extract<MessagePart, { type: "artifact" 
                 {current?.title ?? part.title}
               </span>
               <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
-                v{current?.current_version ?? part.version}
+                v{part.version}
               </span>
             </div>
             {summary && (
@@ -209,10 +235,7 @@ const ArtifactPart = ({ part }: { part: Extract<MessagePart, { type: "artifact" 
                 <Spinner className="size-3.5" /> 加载中…
               </div>
             ) : (
-              <ArtifactPartPreview
-                rev={detail.data?.current_revision}
-                title={current?.title ?? part.title}
-              />
+              <ArtifactPartPreview rev={detail.data} title={current?.title ?? part.title} />
             ))}
         </CollapsiblePanel>
       </Collapsible>
@@ -582,7 +605,7 @@ export const messagePreview = (message: OutboxMessage): string => {
     if (part.type === "task_status") {
       return `${part.title} · ${firstLine(part.summary, 50)}`;
     }
-    if (part.type === "artifact") return `产出物：${part.title}`;
+    if (part.type === "artifact") return `交付：${part.title}`;
     if (part.type === "approval_request") return `待确认：${part.action_summary || part.tool_name}`;
     if (part.type === "briefing") {
       return part.highlights[0] ?? (part.period === "evening" ? "晚间简报" : "早间简报");

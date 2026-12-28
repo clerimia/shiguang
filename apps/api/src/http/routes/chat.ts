@@ -11,13 +11,13 @@ import { getHub } from "../../durable/user-hub";
 import type { AppEnv } from "../types";
 import { readJson, readQuery } from "../validate";
 
-const historyQuerySchema = z.object({
+const historyQuerySchema = z.strictObject({
   cursor: z.string().optional(),
   limit: z.coerce.number().int().min(1).max(100).optional(),
   channel: channelSchema.optional(),
 });
 
-const searchQuerySchema = chatSearchQuerySchema.extend({
+const searchQuerySchema = chatSearchQuerySchema.strict().extend({
   channel: channelSchema.optional(),
 });
 
@@ -48,6 +48,6 @@ chatRoutes.get("/api/approvals", async (c) => {
 });
 
 chatRoutes.post("/api/approvals/:approvalId/resolve", async (c) => {
-  const body = await readJson(c, approvalResolveSchema);
+  const body = await readJson(c, approvalResolveSchema.strict());
   return c.json(await getHub(c.env).resolveApproval(c.req.param("approvalId"), body), 202);
 });

@@ -15,7 +15,7 @@ import { readJson, readQuery } from "../validate";
 export const taskRoutes = new Hono<AppEnv>();
 
 taskRoutes.get("/api/tasks", async (c) => {
-  const query = readQuery(c, taskListQuerySchema);
+  const query = readQuery(c, taskListQuerySchema.strict());
   const tasks = await getHub(c.env).listTaskItems(query);
   return c.json({ tasks });
 });
@@ -68,6 +68,6 @@ taskRoutes.post("/api/tasks/:id/run", async (c) => {
 taskRoutes.get("/api/profile", async (c) => c.json(await getHub(c.env).readProfileSettings()));
 
 taskRoutes.put("/api/profile", async (c) => {
-  const body = await readJson(c, profileSettingsSchema);
+  const body = await readJson(c, profileSettingsSchema.strict());
   return c.json(await getHub(c.env).saveProfileSettings(body));
 });

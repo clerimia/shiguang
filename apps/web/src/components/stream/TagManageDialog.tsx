@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
+import { invalidateStreamQueries } from "@/lib/query-keys";
 import { normalizeTagName, tagToneClass } from "@/lib/stream-helpers";
 import { cn } from "@/lib/utils";
 
@@ -35,11 +36,7 @@ export function TagManageDialog({
     onSuccess: async (updated, vars) => {
       setEditingId(null);
       onTagRenamed(vars.tag.name, updated.name);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["stream-tags"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream-thread"] }),
-      ]);
+      await invalidateStreamQueries(queryClient);
       toast("标签已更新", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "重命名失败", "error"),
@@ -50,11 +47,7 @@ export function TagManageDialog({
     onSuccess: async (_res, tag) => {
       setDeleteTarget(null);
       onTagDeleted(tag.name);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["stream-tags"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream-thread"] }),
-      ]);
+      await invalidateStreamQueries(queryClient);
       toast("标签已删除", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "删除失败", "error"),

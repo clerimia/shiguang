@@ -1,12 +1,6 @@
-import type {
-  MachineInstallation,
-  MachineInstallationStatus,
-  MachineNode,
-  MachinePairing,
-} from "@shiguang/shared";
-import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { MachineNode } from "@shiguang/shared";
 import { ChevronRight, Copy } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useToast } from "@/components/toast";
 import { ConfirmDialog, Modal, Spinner } from "@/components/ui";
 import { Button } from "@/components/ui/button";
@@ -14,21 +8,22 @@ import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/
 import { Input } from "@/components/ui/input";
 import { RadioChipGroup } from "@/components/ui/radio-group";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
-import { api } from "@/lib/api";
 import {
-  buildInstallCommand,
-  buildSshPushCommand,
-  linuxInstaller,
-  type InstallUser,
-} from "./machineCommands";
+  deriveTicketCommand,
+  formatCountdown,
+  isExistingNodeTicket,
+  ONBOARDING_STAGES,
+  useMachineInstallationSession,
+  useMachineOnlineProbe,
+  type MachineTicket,
+} from "@/lib/machine-onboarding-session";
+import type { InstallUser } from "./machineCommands";
 import { safeFailure } from "./safeFailure";
-import { settingsKeys } from "./sections";
 import { Status, SwitchRow } from "./SettingsUi";
 
-type Ticket = MachineInstallation | MachinePairing;
 type DialogProps = {
   title: string;
-  installation?: Ticket;
+  installation?: MachineTicket;
   error: Error | null;
   nodes: MachineNode[];
   onRetry: () => void;
@@ -84,115 +79,54 @@ function Problem({
   );
 }
 
-const stages = { checking: "检查环境", downloading: "下载程序", verifying: "校验签名" };
-const pollInterval = 2000;
-
-function awaitingPairing(stage: MachineInstallationStatus["stage"]) {
-  return stage === "waiting" || stage in stages;
-}
-
 function Installation({
   ticket,
   nodes,
   onRetry,
   onClose,
-}: Pick<DialogProps, "nodes" | "onRetry" | "onClose"> & { ticket: Ticket }) {
-  const client = useQueryClient();
-  const [now, setNow] = useState(Date.now);
-  const expiresAt = Date.parse(ticket.expires_at);
-  const remaining = Math.max(0, Math.ceil((expiresAt - now) / 1000));
-  const atExpiry = remaining === 0;
-  // A reissued code has no installation ID. Its existing connection cannot prove redemption.
-  const session = "id" in ticket ? ticket : null;
-  const [timedOut, setTimedOut] = useState(false);
-  const poll = useQuery({
-    // A request started before expiry cannot settle the final pairing check.
-    queryKey: ["machine-installation", session?.id, atExpiry],
-    placeholderData: keepPreviousData,
-    queryFn: async ({ signal }) => {
-      if (!session) throw new Error("缺少安装会话");
-      const result = await api.machineInstallationStatus(session.id, signal);
-      if (result.id !== session.id || result.role !== session.role)
-        throw new Error("安装会话不匹配");
-      return result;
-    },
-    enabled: ({ state }) => {
-      if (!session || timedOut || state.status === "error") return false;
-      const stage = state.data?.stage ?? session.stage;
-      return stage === "paired" || (awaitingPairing(stage) && (!atExpiry || !state.data));
-    },
-    refetchInterval: ({ state }) =>
-      state.data?.stage === "paired" || state.dataUpdatedAt + pollInterval < expiresAt
-        ? pollInterval
-        : false,
-    retry: false,
-    gcTime: 0,
-    refetchOnWindowFocus: false,
+}: Pick<DialogProps, "nodes" | "onRetry" | "onClose"> & { ticket: MachineTicket }) {
+  const { phase, remaining, pollError, retryPoll } = useMachineInstallationSession(ticket);
+  const { platform } = deriveTicketCommand({
+    ticket,
+    origin: window.location.origin,
+    mode: "local",
+    target: "",
+    user: "dedicated",
+    browser: false,
+    desktop: false,
   });
-  const status: MachineInstallationStatus | null = poll.data ?? session;
-  const stage = status?.stage ?? "waiting";
-  const nodeId = status?.node_id;
-  const countingDown = awaitingPairing(stage) && !atExpiry;
-  useEffect(() => {
-    if (!countingDown) return;
-    const tick = () => setNow(Date.now());
-    const timer = window.setInterval(tick, 1000);
-    const deadline = window.setTimeout(tick, expiresAt - Date.now());
-    return () => {
-      window.clearInterval(timer);
-      window.clearTimeout(deadline);
-    };
-  }, [countingDown, expiresAt]);
-  useEffect(() => {
-    if (nodeId) void client.invalidateQueries({ queryKey: settingsKeys.overview });
-  }, [client, nodeId, stage]);
-  useEffect(() => {
-    if (stage !== "paired" || timedOut) return;
-    const timer = window.setTimeout(() => setTimedOut(true), 60_000);
-    return () => window.clearTimeout(timer);
-  }, [stage, timedOut]);
 
-  if (stage === "online" && nodeId) {
+  if (phase.kind === "online") {
     return (
       <VerifyConnection
-        nodeId={nodeId}
-        name={nodes.find((node) => node.id === nodeId)?.name}
+        nodeId={phase.nodeId}
+        name={nodes.find((node) => node.id === phase.nodeId)?.name}
         onClose={onClose}
       />
     );
   }
-  const unpairedAtExpiry =
-    atExpiry && awaitingPairing(stage) && (!session || (poll.isSuccess && !poll.isPlaceholderData));
-  if (stage === "failed" || stage === "expired" || unpairedAtExpiry) {
-    return (
-      <Problem
-        message={stage === "failed" ? status?.error || "安装失败" : "配对码已过期"}
-        onRetry={onRetry}
-      />
-    );
+  if (phase.kind === "failed") {
+    return <Problem message={phase.message} onRetry={onRetry} />;
   }
-  let problem = null;
-  if (poll.isError || stage === "online" || timedOut) {
-    problem = (
-      <Problem
-        message={timedOut ? "已配对，设备未上线。请检查主机上的服务。" : "无法获取安装状态"}
-        label="重试"
-        onRetry={() => {
-          setTimedOut(false);
-          void poll.refetch();
-        }}
-      />
-    );
-    if (stage !== "waiting") return problem;
+  if (phase.kind === "expired") {
+    return <Problem message="配对码已过期" onRetry={onRetry} />;
   }
-  if (stage === "paired") return <Status tone="warning">已配对，等待设备上线</Status>;
-  if (stage !== "waiting") {
-    const visible = Object.entries(stages).slice(0, Object.keys(stages).indexOf(stage) + 1);
+  if (phase.kind === "poll_error" && phase.stage !== "waiting") {
+    return <Problem message={phase.message} label="重试" onRetry={retryPoll} />;
+  }
+  if (phase.kind === "paired") {
+    return <Status tone="warning">已配对，等待设备上线</Status>;
+  }
+  if (phase.kind === "progress") {
+    const keys = Object.keys(ONBOARDING_STAGES) as Array<keyof typeof ONBOARDING_STAGES>;
+    const visible = keys.slice(0, keys.indexOf(phase.stage) + 1);
     return (
       <div role="status" className="flex flex-col gap-4">
-        {visible.map(([key, text]) => (
-          <Status key={key} tone={key === stage ? "warning" : "success"}>
-            {key === "verifying" && ticket.install_sh_path !== linuxInstaller ? "校验安装包" : text}
+        {visible.map((key) => (
+          <Status key={key} tone={key === phase.stage ? "warning" : "success"}>
+            {key === "verifying" && !platform.isGoInstaller
+              ? "校验安装包"
+              : ONBOARDING_STAGES[key]}
           </Status>
         ))}
       </div>
@@ -200,10 +134,12 @@ function Installation({
   }
   return (
     <>
-      <div hidden={poll.isError}>
+      <div hidden={pollError}>
         <InstallCommand ticket={ticket} remaining={remaining} />
       </div>
-      {problem}
+      {phase.kind === "poll_error" && (
+        <Problem message={phase.message} label="重试" onRetry={retryPoll} />
+      )}
     </>
   );
 }
@@ -217,14 +153,7 @@ function VerifyConnection({
   name?: string;
   onClose: () => void;
 }) {
-  const test = useQuery({
-    queryKey: ["machine-installation-test", nodeId],
-    queryFn: ({ signal }) => api.testCapability({ capability: "machine", node_id: nodeId }, signal),
-    gcTime: 0,
-    retry: false,
-    staleTime: Infinity,
-    refetchOnWindowFocus: false,
-  });
+  const test = useMachineOnlineProbe(nodeId);
   if (test.isPending || test.isFetching) return <Status tone="warning">测试连接中</Status>;
   if (test.data?.ok !== true) {
     return (
@@ -244,7 +173,7 @@ function VerifyConnection({
   );
 }
 
-function InstallCommand({ ticket, remaining }: { ticket: Ticket; remaining: number }) {
+function InstallCommand({ ticket, remaining }: { ticket: MachineTicket; remaining: number }) {
   const { toast } = useToast();
   const [mode, setMode] = useState<"local" | "ssh">("local");
   const [target, setTarget] = useState("");
@@ -252,39 +181,18 @@ function InstallCommand({ ticket, remaining }: { ticket: Ticket; remaining: numb
   const [confirmRoot, setConfirmRoot] = useState(false);
   const [browser, setBrowser] = useState(false);
   const [desktop, setDesktop] = useState(false);
-  const existing = "node" in ticket;
-  // The deployment's current installer can differ from an existing client's platform.
-  const platform = existing ? ticket.node.platform?.toLowerCase() : "linux";
-  const windows = platform?.startsWith("win");
-  const linux = !platform || platform.startsWith("linux");
-  const installShPath = linux ? ticket.install_sh_path : "/api/machine/install.sh";
-  const go = installShPath === linuxInstaller;
-  const options = {
+
+  const existing = isExistingNodeTicket(ticket);
+  const { command, error, platform } = deriveTicketCommand({
+    ticket,
     origin: window.location.origin,
-    pairingCode: ticket.pairing_code,
-    installShPath,
+    mode,
+    target,
     user,
     browser,
     desktop,
-    replace: existing && linux,
-  };
-  let command = "";
-  let error = "";
-  try {
-    if (mode === "ssh") {
-      const result = buildSshPushCommand({ ...options, target });
-      if (result.ok) command = result.command;
-      else if (target.trim()) error = result.error;
-    } else {
-      command = buildInstallCommand({
-        ...options,
-        os: windows ? "windows" : linux ? "linux" : "macos",
-        installPs1Path: existing ? ticket.install_ps1_path : undefined,
-      });
-    }
-  } catch (cause) {
-    error = cause instanceof Error ? cause.message : "无法生成安装命令";
-  }
+  });
+
   const copy = async () => {
     if (Date.now() >= Date.parse(ticket.expires_at)) return;
     try {
@@ -294,12 +202,10 @@ function InstallCommand({ ticket, remaining }: { ticket: Ticket; remaining: numb
       toast("复制失败", "error");
     }
   };
-  const time = [Math.floor(remaining / 60), remaining % 60]
-    .map((n) => String(n).padStart(2, "0"))
-    .join(":");
+  const time = formatCountdown(remaining);
   return (
     <div className="space-y-4">
-      {!windows && (
+      {!platform.windows && (
         <SegmentedControl<"local" | "ssh">
           aria-label="命令类型"
           value={mode}
@@ -330,7 +236,7 @@ function InstallCommand({ ticket, remaining }: { ticket: Ticket; remaining: numb
         </code>
       )}
       {error && <Status tone="error">{error}</Status>}
-      {go ? (
+      {platform.isGoInstaller ? (
         <>
           <Status tone={user === "root" ? "error" : "muted"}>
             {user === "current"
@@ -383,7 +289,7 @@ function InstallCommand({ ticket, remaining }: { ticket: Ticket; remaining: numb
         </>
       ) : (
         <Status tone="warning">
-          {linux ? "需 Node.js ≥ 22 · 非 root 账号" : "需 Node.js ≥ 22"}
+          {platform.linux ? "需 Node.js ≥ 22 · 非 root 账号" : "需 Node.js ≥ 22"}
         </Status>
       )}
       <div className="flex flex-wrap items-center justify-between gap-2 pt-1">

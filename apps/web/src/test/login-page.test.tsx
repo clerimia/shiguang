@@ -14,8 +14,6 @@ const makeBootstrap = (): Bootstrap => {
     bot: {
       name: "拾光",
       avatar_url: null,
-      focus_areas: [],
-      quiet_mode: true,
       briefing_time: "07:30",
       evening_briefing_time: "21:00",
       timezone: "Asia/Shanghai",
@@ -23,6 +21,8 @@ const makeBootstrap = (): Bootstrap => {
       updated_at: now,
     },
     needs_onboarding: false,
+
+    onboarding_status: "completed",
     server_time: now,
   };
 };

@@ -30,7 +30,8 @@ describe("Task machine targeting", () => {
     expect(TOOL_SETS.task).toContain("device_list");
     expect(TOOL_SETS.channel_root).not.toContain("device_list");
     expect(taskMachine([server, home], home.id, undefined, "exec")).toBe(home);
-    expect(taskMachine([server], null, server.id, "exec")).toBe(server);
+    expect(() => taskMachine([server], null, server.id, "exec")).toThrow();
+    expect(taskMachine([server], server.id, server.id, "exec", "server")).toBe(server);
     expect(() => taskMachine([server], null, undefined, "exec")).toThrow();
     expect(() => taskMachine([server, home], "old_home", undefined, "write")).toThrow();
     expect(() => taskMachine([server, home], home.id, server.id, "read")).toThrow();

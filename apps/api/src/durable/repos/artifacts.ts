@@ -1,12 +1,16 @@
 import type {
+  ArtifactCategory,
   ArtifactDetail,
+  ArtifactRef,
   ArtifactRevision,
   ArtifactRevisionSummary,
   ArtifactSummary,
   ArtifactType,
 } from "@shiguang/shared";
 import { newId, toIso } from "@shiguang/shared";
+import { badRequest, conflict, notFound } from "../../lib/errors";
 import type { SqliteDatabase, SqliteExecutor, SqliteValue } from "../sqlite";
+import { revokeArtifactShareForDeletedArtifact } from "../artifact-shares";
 
 interface ArtifactRow {
   id: string;
@@ -30,6 +34,11 @@ interface ArtifactRevisionRow {
   id: string;
   artifact_id: string;
   version: number;
+  title: string;
+  type: ArtifactType;
+  language: string | null;
+  summary: string;
+  base_version: number | null;
   mime_type: string;
   content_text: string | null;
   r2_key: string | null;
@@ -67,6 +76,11 @@ const mapRevision = (row: ArtifactRevisionRow): ArtifactRevision => ({
   id: row.id,
   artifact_id: row.artifact_id,
   version: Number(row.version),
+  title: row.title,
+  type: row.type,
+  language: row.language,
+  summary: row.summary,
+  base_version: row.base_version,
   mime_type: row.mime_type,
   content_text: row.content_text,
   r2_key: row.r2_key,
@@ -88,6 +102,8 @@ const mapRevisionSummary = (row: ArtifactRevisionRow): ArtifactRevisionSummary =
 
 const defaultMimeForType = (type: ArtifactType): string => {
   switch (type) {
+    case "web":
+      return "text/html";
     case "document":
       return "text/markdown";
     case "code":
@@ -100,7 +116,10 @@ const defaultMimeForType = (type: ArtifactType): string => {
 };
 
 export interface PublishArtifactParams {
+  /** New uploads may already have a server-allocated ID for their R2 key. */
   artifactId?: string;
+  baseVersion?: number;
+  expectedCurrentVersion?: number;
   title: string;
   type: ArtifactType;
   mimeType?: string;
@@ -126,12 +145,42 @@ export const publishArtifactRecord = (
   db.transaction(async (tx) => {
     const id = input.artifactId ?? newId("art");
     const mimeType = input.mimeType?.trim() || defaultMimeForType(input.type);
-    const existing = input.artifactId
-      ? await tx.get<ArtifactRow>(`SELECT * FROM artifacts WHERE id = ? AND deleted_at IS NULL`, id)
-      : undefined;
-    const version = existing ? Number(existing.current_version) + 1 : 1;
-    const taskId = input.taskId ?? existing?.task_id ?? null;
-    const runId = input.runId ?? existing?.run_id ?? null;
+    const { baseVersion, expectedCurrentVersion } = input;
+    const revising = baseVersion !== undefined || expectedCurrentVersion !== undefined;
+    if (
+      revising &&
+      (!input.artifactId ||
+        baseVersion === undefined ||
+        expectedCurrentVersion === undefined ||
+        !Number.isSafeInteger(baseVersion) ||
+        !Number.isSafeInteger(expectedCurrentVersion) ||
+        baseVersion < 1 ||
+        baseVersion > expectedCurrentVersion)
+    ) {
+      throw badRequest("修订需要有效的交付 ID、基线版本和预期当前版本");
+    }
+    const existing = await tx.get<ArtifactRow>("SELECT * FROM artifacts WHERE id = ?", id);
+    if (existing?.deleted_at != null || (revising && !existing)) throw notFound("交付不存在");
+    if (existing) {
+      if (baseVersion === undefined || expectedCurrentVersion === undefined) {
+        throw badRequest("修订必须指定基线版本和预期当前版本");
+      }
+      const base = await tx.get(
+        "SELECT 1 FROM artifact_revisions WHERE artifact_id = ? AND version = ?",
+        id,
+        baseVersion,
+      );
+      if (!base) throw notFound("交付基线不存在");
+      if (existing.current_version !== expectedCurrentVersion) {
+        throw conflict(
+          `交付已更新，当前版本为 v${existing.current_version}`,
+          existing.current_version,
+        );
+      }
+    }
+    const version = existing ? existing.current_version + 1 : 1;
+    const taskId = input.taskId ?? null;
+    const runId = input.runId ?? null;
     const sourcePath = input.sourceMachinePath ?? null;
     const sourceId = sourcePath ? (input.sourceMachineId ?? null) : null;
 
@@ -142,13 +191,13 @@ export const publishArtifactRecord = (
                 size_bytes = ?, summary = ?, task_id = ?, run_id = ?, source_machine_id = ?, source_machine_path = ?,
                 updated_at = ?
           WHERE id = ?`,
-        input.title || existing.title,
-        input.type || existing.type,
+        input.title,
+        input.type,
         mimeType,
-        input.language !== undefined ? input.language : existing.language,
+        input.language ?? null,
         version,
         input.sizeBytes,
-        input.summary ?? existing.summary,
+        input.summary ?? "",
         taskId,
         runId,
         sourceId,
@@ -181,12 +230,18 @@ export const publishArtifactRecord = (
     const revId = newId("arev");
     await tx.run(
       `INSERT INTO artifact_revisions
-        (id, artifact_id, version, mime_type, content_text, r2_key, size_bytes, sha256,
-         change_note, task_id, run_id, source_machine_id, source_machine_path, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, artifact_id, version, title, type, language, summary, base_version,
+         mime_type, content_text, r2_key, size_bytes, sha256, change_note, task_id, run_id,
+         source_machine_id, source_machine_path, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       revId,
       id,
       version,
+      input.title,
+      input.type,
+      input.language ?? null,
+      input.summary ?? "",
+      baseVersion ?? null,
       mimeType,
       input.contentText ?? null,
       input.r2Key ?? null,
@@ -199,6 +254,20 @@ export const publishArtifactRecord = (
       sourcePath,
       now,
     );
+    if (runId) {
+      // Only committed outputs enter the run and its callback, never the input references.
+      await tx.run(
+        `UPDATE task_runs SET
+          artifact_refs_json = json_insert(artifact_refs_json, '$[#]', json_object('artifact_id', ?, 'version', ?)),
+          published_artifact_refs_json = json_insert(published_artifact_refs_json, '$[#]', json_object('artifact_id', ?, 'version', ?))
+         WHERE id = ?`,
+        id,
+        version,
+        id,
+        version,
+        runId,
+      );
+    }
     const artifact = (await tx.get<ArtifactRow>(`SELECT * FROM artifacts WHERE id = ?`, id))!;
     const revision = (await tx.get<ArtifactRevisionRow>(
       `SELECT * FROM artifact_revisions WHERE id = ?`,
@@ -217,6 +286,7 @@ export const listArtifacts = async (
   db: SqliteExecutor,
   filter: {
     type?: ArtifactType;
+    category?: ArtifactCategory;
     taskId?: string;
     q?: string;
     cursor?: string;
@@ -230,8 +300,20 @@ export const listArtifacts = async (
     clauses.push("type = ?");
     params.push(filter.type);
   }
+  if (filter.category) {
+    const image = "lower(mime_type) IN ('image/png', 'image/jpeg', 'image/webp', 'image/gif')";
+    if (filter.category === "image") clauses.push(`(type = 'file' AND ${image})`);
+    else if (filter.category === "file") {
+      clauses.push(`(type = 'code' OR (type = 'file' AND NOT ${image}))`);
+    } else {
+      clauses.push("type = ?");
+      params.push(filter.category);
+    }
+  }
   if (filter.taskId) {
-    clauses.push("task_id = ?");
+    clauses.push(
+      "EXISTS (SELECT 1 FROM artifact_revisions r WHERE r.artifact_id = artifacts.id AND r.task_id = ?)",
+    );
     params.push(filter.taskId);
   }
   if (filter.q?.trim()) {
@@ -276,10 +358,15 @@ export const getArtifactDetail = async (
   );
   if (!row) return null;
   const revRows = await db.all<ArtifactRevisionRow>(
-    `SELECT * FROM artifact_revisions WHERE artifact_id = ? ORDER BY version DESC`,
+    `SELECT id, artifact_id, version, title, type, language, summary, base_version, mime_type,
+            CASE WHEN version = ? THEN content_text END AS content_text,
+            r2_key, size_bytes, sha256, change_note, task_id, run_id, source_machine_id,
+            source_machine_path, created_at
+       FROM artifact_revisions WHERE artifact_id = ? ORDER BY version DESC`,
+    row.current_version,
     id,
   );
-  const current = revRows[0];
+  const current = revRows.find((revision) => revision.version === row.current_version);
   if (!current) return null;
   return {
     artifact: mapSummary(row),
@@ -308,40 +395,50 @@ export const getArtifactRevision = async (
 };
 
 export const deleteArtifact = async (
-  db: SqliteExecutor,
+  db: SqliteDatabase,
   id: string,
   now: number,
-): Promise<boolean> => {
-  const changed = await db.runCounted(
-    `UPDATE artifacts SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
-    now,
-    now,
-    id,
-  );
-  return changed > 0;
-};
+): Promise<boolean> =>
+  db.transaction(async (tx) => {
+    const changed = await tx.runCounted(
+      `UPDATE artifacts SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
+      now,
+      now,
+      id,
+    );
+    if (changed > 0) await revokeArtifactShareForDeletedArtifact(tx, id);
+    return changed > 0;
+  });
 
 export const listArtifactsForTask = async (
   db: SqliteExecutor,
   taskId: string,
-): Promise<ArtifactSummary[]> => {
-  const rows = await db.all<ArtifactRow>(
-    `SELECT * FROM artifacts WHERE task_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC`,
+): Promise<ArtifactRevisionSummary[]> => {
+  const rows = await db.all<ArtifactRevisionRow>(
+    `SELECT r.id, r.artifact_id, r.version, r.title, r.type, r.language, r.summary,
+            r.base_version, r.mime_type, NULL AS content_text, r.r2_key, r.size_bytes,
+            r.sha256, r.change_note, r.task_id, r.run_id, r.source_machine_id,
+            r.source_machine_path, r.created_at
+       FROM artifact_revisions r JOIN artifacts a ON a.id = r.artifact_id
+     WHERE r.task_id = ? AND a.deleted_at IS NULL ORDER BY r.created_at DESC, r.rowid DESC`,
     taskId,
   );
-  return rows.map(mapSummary);
+  return rows.map(mapRevisionSummary);
 };
 
-export const listArtifactIdsForRun = async (
+export const listArtifactRefsForRun = async (
   db: SqliteExecutor,
   runId: string,
-): Promise<string[]> => {
-  const rows = await db.all<{ artifact_id: string }>(
-    `SELECT DISTINCT artifact_id FROM artifact_revisions WHERE run_id = ? ORDER BY created_at ASC`,
+): Promise<ArtifactRef[]> =>
+  db.all<ArtifactRef>(
+    `SELECT r.artifact_id, r.version FROM artifact_revisions r
+      JOIN artifacts a ON a.id = r.artifact_id
+      WHERE r.run_id = ? AND a.deleted_at IS NULL ORDER BY r.created_at, r.rowid`,
     runId,
   );
-  return rows.map((r) => r.artifact_id);
-};
+
+// The existing UserHub import also receives exact revision references.
+export { listArtifactRefsForRun as listArtifactIdsForRun };
 
 export const countArtifacts = async (db: SqliteExecutor): Promise<number> => {
   const row = await db.get<{ count: number }>(

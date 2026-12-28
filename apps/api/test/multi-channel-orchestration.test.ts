@@ -1,3 +1,5 @@
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import { env, reset, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
@@ -6,7 +8,12 @@ import {
   taskDetailSchema,
   type OutboxMessage,
 } from "@shiguang/shared";
-import { ALL_SHIGUANG_TOOL_NAMES, toolsForSet } from "../src/agent/pi-extension";
+import {
+  ALL_SHIGUANG_TOOL_NAMES,
+  createShiguangExtension,
+  toolsForSet,
+  type ShiguangHost,
+} from "../src/agent/pi-extension";
 import { TOOL_SETS, profileForEffort } from "../src/agent/profile";
 import { getHub } from "../src/durable/user-hub";
 import type { Env } from "../src/env";
@@ -121,11 +128,57 @@ describe("RFC-0004 multi-channel orchestration & tool stripping", () => {
     });
   });
 
+  it("passes exact versions to task_update and rejects duplicate references before steering", async () => {
+    const received: Parameters<ShiguangHost["updateTask"]>[1][] = [];
+    const host: Pick<ShiguangHost, "updateTask"> = {
+      updateTask: async (_id, input) => {
+        received.push(input);
+        return {
+          ok: true,
+          status: "running",
+          mode: "steered",
+          note: "ok",
+          runId: "run",
+          submissionId: 1,
+        };
+      },
+    };
+    const tools = createShiguangExtension(host as ShiguangHost).tools!;
+    const tool = toolsForSet("channel_root", tools).find((item) => item.name === "task_update")!;
+    const api = {
+      snapshot: async () => ({ kind: "channel_root", targetChannel: "web" }),
+    } as unknown as ToolExecutionApi;
+    const refs = [1, 2].map((version) => ({ artifact_id: "art_test", version }));
+    const steer = (prior_artifact_refs: typeof refs) =>
+      tool.execute(
+        { task_id: "task", message: "比较两版", prior_artifact_refs },
+        api,
+        BACKGROUND_CONTEXT,
+      );
+    expect(await steer([...refs, refs[0]!])).toMatchObject({ isError: true });
+    expect(received).toEqual([]);
+    await steer(refs);
+    expect(received).toEqual([
+      {
+        message: "比较两版",
+        strategy: "steer",
+        callerChannel: "web",
+        priorArtifactRefs: refs,
+      },
+    ]);
+  });
+
   it("isolates web and feishu root chats while sharing Memory, Artifacts, and Tasks", async () => {
     const cookie = await login();
     const hub = getHub(bindings);
 
-    await hub.sendChat({ text: "只在 Web 出现的专属话题", channel: "web" });
+    const published = await hub.publishArtifact({
+      title: "会话引用",
+      type: "document",
+      content_text: "v1",
+    });
+    const refs = [{ artifact_id: published.artifact.id, version: published.revision.version }];
+    await hub.sendChat({ text: "只在 Web 出现的专属话题", channel: "web", artifact_refs: refs });
     await hub.sendChat({ text: "只在飞书出现的私聊话题", channel: "feishu" });
 
     const webHistory = chatHistoryResponseSchema.parse(
@@ -136,6 +189,13 @@ describe("RFC-0004 multi-channel orchestration & tool stripping", () => {
     );
 
     expect(webHistory.user_messages.map((m) => m.content)).toContain("只在 Web 出现的专属话题");
+    expect(
+      webHistory.user_messages.find((m) => m.content === "只在 Web 出现的专属话题")
+        ?.referenced_artifact_refs,
+    ).toEqual(refs);
+    expect(feishuHistory.user_messages.flatMap((m) => m.referenced_artifact_refs ?? [])).toEqual(
+      [],
+    );
     expect(webHistory.user_messages.map((m) => m.content)).not.toContain("只在飞书出现的私聊话题");
     expect(feishuHistory.user_messages.map((m) => m.content)).toContain("只在飞书出现的私聊话题");
     expect(feishuHistory.user_messages.map((m) => m.content)).not.toContain(
@@ -170,11 +230,19 @@ describe("RFC-0004 multi-channel orchestration & tool stripping", () => {
           prompt: "整理资料",
           target_channel: "feishu",
           effort: "high",
+          source_artifact_refs: refs,
         },
       })
     ).json<{ id: string; target_channel: string; effort: string }>();
     expect(created.target_channel).toBe("feishu");
     expect(created.effort).toBe("high");
+    const detail = taskDetailSchema.parse(
+      await (await api(cookie, "/api/tasks/" + created.id)).json(),
+    );
+    expect(detail.task.source_artifact_refs).toEqual(refs);
+    expect(detail.runs[0]?.prior_artifact_refs).toEqual(refs);
+    expect(detail.runs[0]?.artifact_refs).toEqual([]);
+    expect(detail.artifacts).toEqual([]);
 
     const tasksList = await (
       await api(cookie, "/api/tasks")

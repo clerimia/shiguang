@@ -1,11 +1,19 @@
 import { Hono } from "hono";
 import { artifactListQuerySchema, publishArtifactInputSchema } from "@shiguang/shared";
 import { getHub } from "../../durable/user-hub";
-import { badRequest, notFound } from "../../lib/errors";
+import { badRequest, forbidden, notFound } from "../../lib/errors";
+import { safeArtifactFilename, safeDownloadMime } from "../artifact-download";
 import type { AppEnv } from "../types";
 import { readJson, readQuery } from "../validate";
 
 export const artifactRoutes = new Hono<AppEnv>();
+
+const parseVersion = (value: string) => {
+  if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) {
+    throw badRequest("版本号不合法");
+  }
+  return Number(value);
+};
 
 artifactRoutes.get("/api/artifacts", async (c) => {
   const query = readQuery(c, artifactListQuerySchema);
@@ -14,8 +22,27 @@ artifactRoutes.get("/api/artifacts", async (c) => {
 
 artifactRoutes.post("/api/artifacts", async (c) => {
   const body = await readJson(c, publishArtifactInputSchema);
-  const published = await getHub(c.env).publishArtifact(body);
-  return c.json(published, published.isNew ? 201 : 200);
+  const result = await getHub(c.env).publishArtifactResult(body);
+  if (!result.ok) {
+    if (result.error === "version_conflict") {
+      return c.json(
+        {
+          error: { code: "VERSION_CONFLICT", message: result.message },
+          ...(result.current_version !== undefined
+            ? { current_version: result.current_version }
+            : {}),
+        },
+        409,
+      );
+    }
+    if (result.error === "not_found") throw notFound(result.message);
+    if (result.error === "forbidden") throw forbidden(result.message);
+    throw badRequest(result.message);
+  }
+  return c.json(
+    { artifact: result.artifact, revision: result.revision, isNew: result.isNew },
+    result.isNew ? 201 : 200,
+  );
 });
 
 artifactRoutes.get("/api/artifacts/:id", async (c) => {
@@ -30,28 +57,26 @@ artifactRoutes.delete("/api/artifacts/:id", async (c) => {
 });
 
 artifactRoutes.get("/api/artifacts/:id/versions/:version", async (c) => {
-  const version = Number(c.req.param("version"));
-  if (!Number.isSafeInteger(version) || version < 1) throw badRequest("版本号不合法");
+  const version = parseVersion(c.req.param("version"));
   const found = await getHub(c.env).getArtifactVersion(c.req.param("id"), version);
   if (!found) throw notFound("产出物版本不存在");
   return c.json(found);
 });
 
 artifactRoutes.get("/api/artifacts/:id/versions/:version/download", async (c) => {
-  const version = Number(c.req.param("version"));
-  if (!Number.isSafeInteger(version) || version < 1) throw badRequest("版本号不合法");
+  const version = parseVersion(c.req.param("version"));
   const found = await getHub(c.env).getArtifactVersion(c.req.param("id"), version);
   if (!found) throw notFound("产出物版本不存在");
-  const { artifact, revision } = found;
-  const safeName = artifact.title.replace(/[^\p{L}\p{N}_.-]+/gu, "_").slice(0, 80) || artifact.id;
-  const filename = `${safeName}-v${revision.version}`;
+  const { revision } = found;
+  const filename = safeArtifactFilename(revision.title, revision.version, revision.artifact_id);
+  const mime = safeDownloadMime(revision.mime_type, "private");
 
   if (revision.r2_key) {
     const object = await c.env.MEDIA.get(revision.r2_key);
     if (!object) throw notFound("产出物文件实体不存在");
     return new Response(object.body, {
       headers: {
-        "content-type": object.httpMetadata?.contentType ?? revision.mime_type,
+        "content-type": mime,
         "content-disposition": `attachment; filename="${encodeURIComponent(filename)}"`,
         "x-content-type-options": "nosniff",
         "cache-control": "private, no-store",
@@ -61,7 +86,7 @@ artifactRoutes.get("/api/artifacts/:id/versions/:version/download", async (c) =>
 
   return new Response(revision.content_text ?? "", {
     headers: {
-      "content-type": `${revision.mime_type}; charset=utf-8`,
+      "content-type": mime.startsWith("text/") ? `${mime}; charset=utf-8` : mime,
       "content-disposition": `attachment; filename="${encodeURIComponent(filename)}"`,
       "x-content-type-options": "nosniff",
       "cache-control": "private, no-store",

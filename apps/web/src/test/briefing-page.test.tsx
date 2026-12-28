@@ -1,13 +1,16 @@
 import type { Bootstrap, BriefingListResponse, DiaryListResponse } from "@shiguang/shared";
 import { notifyManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createAgent } from "@ui-sdk/react/agent";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastProvider } from "../components/toast";
+import { api } from "../lib/api";
 import { BriefingPage } from "../pages/BriefingPage";
 
 const now = "2026-12-20T02:00:00.000Z";
+const agent = createAgent();
 
 const makeBootstrap = (): Bootstrap => ({
   owner: {
@@ -18,8 +21,6 @@ const makeBootstrap = (): Bootstrap => ({
   bot: {
     name: "拾光",
     avatar_url: null,
-    focus_areas: [],
-    quiet_mode: true,
     briefing_time: "07:30",
     evening_briefing_time: "21:00",
     timezone: "Asia/Shanghai",
@@ -27,6 +28,8 @@ const makeBootstrap = (): Bootstrap => ({
     updated_at: now,
   },
   needs_onboarding: false,
+
+  onboarding_status: "completed",
   server_time: now,
 });
 
@@ -119,10 +122,12 @@ describe("BriefingPage dual briefings", () => {
     url = "/briefing?period=morning",
     briefings = makeBriefings(),
     diaries = makeDiaries(),
+    generate,
   }: {
     url?: string;
     briefings?: BriefingListResponse;
     diaries?: DiaryListResponse;
+    generate?: () => Response | Promise<Response>;
   } = {}) => {
     const calls: Array<{ path: string; method: string; body?: unknown }> = [];
 
@@ -136,14 +141,13 @@ describe("BriefingPage dual briefings", () => {
 
         if (path === "/api/bootstrap") return jsonResponse(makeBootstrap());
         if (path === "/api/briefings") return jsonResponse(briefings);
+        if (path === "/api/briefings/generate" && method === "POST" && generate) return generate();
         if (path === "/api/diaries") return jsonResponse(diaries);
         if (path === "/api/settings/general" && method === "PUT") {
           return jsonResponse({
             owner_display_name: "小明",
             bot_name: "拾光",
             avatar_url: null,
-            focus_areas: [],
-            quiet_mode: true,
             briefing_time: "07:30",
             evening_briefing_time: "21:45",
             timezone: "Asia/Shanghai",
@@ -240,26 +244,121 @@ describe("BriefingPage dual briefings", () => {
     ).toEqual({ evening_briefing_time: "21:45" });
   });
 
-  it("omits manual generate-briefing buttons in populated and empty states", async () => {
-    await renderPage({ url: "/briefing?period=morning" });
+  it("opens the exact date and period, then follows date and period changes", async () => {
+    const briefings = makeBriefings();
+    const older = {
+      date: "2026-12-19",
+      sections: [{ tag: "回顾", title: "昨天的晚间", items: [] }],
+    };
+    briefings.items.push(
+      { ...briefings.items[0]!, ...older },
+      {
+        ...briefings.items[1]!,
+        date: older.date,
+        sections: [{ tag: "计划", title: "昨天的早间", items: [] }],
+      },
+    );
+    await renderPage({ url: "/briefing?date=2026-12-19&period=evening", briefings });
+    await vi.waitFor(() => expect(container.querySelector("h2")?.textContent).toBe("昨天的晚间"));
+    const select = async (label: string) => {
+      const button = [...container.querySelectorAll<HTMLElement>('button,[role="radio"]')].find(
+        (item) => item.title === label || item.textContent?.trim() === label,
+      );
+      await act(async () => button!.click());
+    };
+    await select("2026-12-20");
+    expect(container.textContent).toContain("今天记下了 2 条片段");
+    await select("2026-12-19");
+    await select("早间");
+    expect(container.textContent).toContain("昨天的早间");
+  });
+
+  it("keeps the returned edition if reloading the list fails and preserves the other period", async () => {
+    const briefings = makeBriefings();
+    const morning = briefings.items[1]!;
+    const generated = {
+      ...morning,
+      sections: [{ ...morning.sections[0]!, title: "刷新的早间计划" }],
+    };
+    const list = vi
+      .spyOn(api, "briefings")
+      .mockResolvedValueOnce(briefings)
+      .mockRejectedValue(new Error("offline"));
+    await renderPage({ generate: () => jsonResponse({ briefing: generated }, 201) });
     await vi.waitFor(() => expect(container.textContent).toContain("推进双简报设计"));
-    expect(container.querySelector('[aria-label="生成早间简报"]')).toBeNull();
-    expect(container.querySelector('[aria-label="生成晚间简报"]')).toBeNull();
-    expect(container.textContent).not.toContain("生成早间简报");
-    expect(container.textContent).not.toContain("生成晚间简报");
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[aria-label="生成早间简报"]')!.click(),
+    );
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(container.textContent).toContain("刷新的早间计划"));
+    const cached = queryClient.getQueryData<BriefingListResponse>(["briefings"]);
+    expect(cached?.items).toHaveLength(2);
+    expect(cached?.items).toContainEqual(briefings.items[0]);
+    expect(cached?.preference).toBe(briefings.preference);
+  });
 
-    await act(async () => root.unmount());
-    root = createRoot(container);
-    queryClient.clear();
+  it("keeps the selected edition on generation failure and blocks duplicate requests", async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    const calls = await renderPage({
+      url: "/briefing?date=2026-12-20&period=morning",
+      generate: () => pending,
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("推进双简报设计"));
+    const button = container.querySelector<HTMLButtonElement>('[aria-label="生成早间简报"]');
+    expect(button).toBeTruthy();
+    await act(async () => {
+      button!.click();
+      button!.click();
+    });
+    await vi.waitFor(() => expect(button!.matches(':disabled,[aria-disabled="true"]')).toBe(true));
+    expect(container.textContent).toContain("推进双简报设计");
+    await act(async () =>
+      finish(jsonResponse({ error: { code: "UNAVAILABLE", message: "模型不可用" } }, 503)),
+    );
+    await vi.waitFor(() => expect(button!.matches(':disabled,[aria-disabled="true"]')).toBe(false));
+    expect(container.textContent).toContain("推进双简报设计");
+    expect(calls.filter((call) => call.method === "POST")).toEqual([
+      {
+        path: "/api/briefings/generate",
+        method: "POST",
+        body: { date: "2026-12-20", period: "morning" },
+      },
+    ]);
+  });
 
-    await renderPage({
+  it("generates a missing evening edition for the server's local day without a chat or diary", async () => {
+    const briefings: BriefingListResponse = { ...makeBriefings(), items: [] };
+    const calls = await renderPage({
       url: "/briefing?period=evening",
-      briefings: { ...makeBriefings(), items: [] },
-      diaries: { items: [] },
+      briefings,
+      generate: () => {
+        const briefing = makeBriefings().items[0]!;
+        briefings.items.push(briefing);
+        return jsonResponse({ briefing }, 201);
+      },
     });
     await vi.waitFor(() => expect(container.textContent).toContain("还没有晚间简报"));
-    expect(container.querySelector('[aria-label="生成晚间简报"]')).toBeNull();
-    expect(container.textContent).not.toContain("生成晚间简报");
+    const labels = agent
+      .snapshot()
+      .filter((item) => !item.offPage)
+      .map((item) => item.label);
+    expect(labels).toContain("生成晚间简报");
+    await act(async () => {
+      const result = await agent.act({ steps: [{ ref: "生成晚间简报", action: "press" }] });
+      expect(result.ok, result.error?.message).toBe(true);
+    });
+    await vi.waitFor(() => expect(container.textContent).toContain("今天记下了 2 条片段"));
+    expect(calls.filter((call) => call.method !== "GET")).toEqual([
+      {
+        path: "/api/briefings/generate",
+        method: "POST",
+        body: { period: "evening" },
+      },
+    ]);
+    expect(calls.some((call) => call.path.startsWith("/api/diaries"))).toBe(false);
     expect(container.textContent).not.toContain("生成当日日记");
     expect(container.textContent).not.toContain("生成今日日记");
   });

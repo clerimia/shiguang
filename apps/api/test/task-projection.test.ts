@@ -11,6 +11,8 @@ import {
   getTaskRow,
   getTaskRunRow,
   listTaskRunRows,
+  mapTaskRun,
+  updateTaskRow,
   markTaskRunSkipped,
   recordRunConclusion,
   reopenTaskRun,
@@ -24,6 +26,7 @@ import {
   syncTaskScheduleSummary,
   updateTriggerRow,
 } from "../src/durable/repos/triggers";
+import { listArtifactRefsForRun, publishArtifactRecord } from "../src/durable/repos/artifacts";
 import type { SqliteDatabase } from "../src/durable/sqlite";
 import type { Env } from "../src/env";
 
@@ -60,6 +63,47 @@ const withRoutine = (
 };
 
 describe("Task projection from the latest Run (RFC-0004)", () => {
+  it("freezes source revisions on enqueue and separates prior, published and cumulative refs", () =>
+    withRoutine(async (db, taskId) => {
+      const input = { title: "交付", type: "document", contentText: "a", sizeBytes: 1 } as const;
+      const first = await publishArtifactRecord(db, input, NOW);
+      const artifactId = first.artifact.id;
+      const append = { ...input, artifactId, baseVersion: 1, expectedCurrentVersion: 1 };
+      const prior = [{ artifact_id: artifactId, version: 1 }];
+      expect(
+        (await updateTaskRow(db, taskId, { source_artifact_refs: prior }, NOW))
+          ?.source_artifact_refs,
+      ).toEqual(prior);
+      const { run } = await enqueueTaskRunIdempotent(db, { taskId, dedupeKey: "pinned" }, NOW);
+      await updateTaskRow(db, taskId, { source_artifact_refs: [] }, NOW + 1);
+      const repeated = await enqueueTaskRunIdempotent(db, { taskId, dedupeKey: "pinned" }, NOW + 1);
+      expect(repeated.inserted).toBe(false);
+      expect(mapTaskRun(repeated.run)).toMatchObject({
+        prior_artifact_refs: prior,
+        artifact_refs: [],
+      });
+      await updateTaskRunStatus(db, run.id, "running", NOW + 2);
+      await publishArtifactRecord(db, { ...append, taskId, runId: run.id }, NOW + 3);
+      await publishArtifactRecord(
+        db,
+        { ...append, taskId, runId: run.id, expectedCurrentVersion: 2 },
+        NOW + 4,
+      );
+      const outputs = [2, 3].map((version) => ({ artifact_id: artifactId, version }));
+      const saved = (await getTaskRunRow(db, run.id))!;
+      expect(mapTaskRun(saved)).toMatchObject({
+        prior_artifact_refs: prior,
+        artifact_refs: outputs,
+      });
+      expect(JSON.parse(saved.published_artifact_refs_json)).toEqual(outputs);
+      expect(await listArtifactRefsForRun(db, run.id)).toEqual(outputs);
+      await updateTaskRunStatus(db, run.id, "done", NOW + 5);
+      expect(await reopenTaskRun(db, run.id, NOW + 6)).toBe(true);
+      const reopened = (await getTaskRunRow(db, run.id))!;
+      expect(JSON.parse(reopened.published_artifact_refs_json)).toEqual([]);
+      expect(mapTaskRun(reopened).artifact_refs).toEqual(outputs);
+    }));
+
   it("keeps execution state separate from advancing, pausing and ending a trigger", () =>
     withRoutine(async (db, taskId, triggerId) => {
       const run = await createTaskRunRow(db, { taskId, sessionKind: "task" }, NOW);

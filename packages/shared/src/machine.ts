@@ -20,17 +20,11 @@ export const MACHINE_V1_METHODS = [
 ] as const;
 export const machineCapabilityMethodSchema = z.enum([
   ...MACHINE_V1_METHODS,
-  "process.start",
-  "process.get",
-  "process.wait",
-  "process.cancel",
-  "process.list",
   "browser",
   "browser.view",
   "view.release",
   "maintenance",
   "desktop.open",
-  "transfer.put",
 ]);
 export type MachineRpcMethod = z.infer<typeof machineCapabilityMethodSchema>;
 
@@ -211,39 +205,6 @@ export const machineViewInputSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("scroll"), delta: z.number().int().min(-1000).max(1000) }).strict(),
 ]);
 const processOwner = z.string().min(1).max(256);
-const processQuery = z
-  .object({
-    owner: processOwner,
-    processId: rpcIdSchema,
-    afterSeq: z.number().int().nonnegative().optional(),
-    waitMs: z.number().int().min(0).max(20_000).optional(),
-  })
-  .strict();
-export const machineProcessStartSchema = z
-  .object({
-    owner: processOwner,
-    idempotencyKey: z.string().min(1).max(256),
-    executable: z.string().min(1).max(1024),
-    argv: z.array(z.string().max(16384)).max(128).optional(),
-    cwd: z.string().max(1024).optional(),
-    timeoutMs: z.number().int().min(100).max(MACHINE_MAX_EXEC_TIMEOUT_MS).optional(),
-  })
-  .strict();
-const processResult = z.object({
-  processId: rpcIdSchema,
-  state: z.enum(["running", "exited", "failed", "timed_out", "cancelled"]),
-  exitCode: z.number().int().nullable(),
-  nextSeq: z.number().int().nonnegative(),
-  truncated: z.boolean(),
-  events: z.array(
-    z.object({
-      seq: z.number().int().nonnegative(),
-      channel: z.enum(["stdout", "stderr"]),
-      data: z.string(),
-    }),
-  ),
-});
-export type MachineProcessResult = z.infer<typeof processResult>;
 const request = <M extends MachineRpcMethod, S extends z.ZodType>(method: M, params: S) =>
   z.object({ type: z.literal("rpc_request"), id: rpcIdSchema, method: z.literal(method), params });
 const params = {
@@ -253,11 +214,6 @@ const params = {
   exec: machineExecParamsSchema,
   stat: machineStatParamsSchema,
   read_artifact_bytes: machineReadArtifactBytesParamsSchema,
-  "process.start": machineProcessStartSchema,
-  "process.get": processQuery,
-  "process.wait": processQuery,
-  "process.cancel": processQuery,
-  "process.list": z.object({ owner: processOwner }).strict(),
   browser: machineBrowserSchema.extend({
     owner: processOwner.optional(),
     userControl: z.boolean().optional(),
@@ -268,13 +224,6 @@ const params = {
   maintenance: z
     .object({ action: z.enum(["update", "uninstall", "enable_updates", "disable_updates"]) })
     .strict(),
-  "transfer.put": z
-    .object({
-      path: z.string().min(1).max(1024),
-      contentBase64: z.string().max(14_000_000),
-      sha256: z.string().regex(/^[a-f0-9]{64}$/),
-    })
-    .strict(),
 } satisfies Record<MachineRpcMethod, z.ZodType>;
 export const machineRpcRequestSchema = z.discriminatedUnion("method", [
   request("list", params["list"]),
@@ -283,17 +232,11 @@ export const machineRpcRequestSchema = z.discriminatedUnion("method", [
   request("exec", params["exec"]),
   request("stat", params["stat"]),
   request("read_artifact_bytes", params["read_artifact_bytes"]),
-  request("process.start", params["process.start"]),
-  request("process.get", params["process.get"]),
-  request("process.wait", params["process.wait"]),
-  request("process.cancel", params["process.cancel"]),
-  request("process.list", params["process.list"]),
   request("browser", params["browser"]),
   request("desktop.open", params["desktop.open"]),
   request("browser.view", params["browser.view"]),
   request("view.release", params["view.release"]),
   request("maintenance", params.maintenance),
-  request("transfer.put", params["transfer.put"]),
 ]);
 export type MachineRpcRequest = z.infer<typeof machineRpcRequestSchema>;
 
@@ -373,21 +316,11 @@ export const machineRpcResultSchemas = {
   exec: machineExecResultSchema,
   stat: machineStatResultSchema,
   read_artifact_bytes: machineReadArtifactBytesResultSchema,
-  "process.start": processResult,
-  "process.get": processResult,
-  "process.wait": processResult,
-  "process.cancel": processResult,
-  "process.list": z.object({ items: z.array(processResult) }),
   browser: machineBrowserResultSchema,
   "desktop.open": z.object({ opened: z.literal(true) }),
   "browser.view": z.object({ opened: z.literal(true) }),
   "view.release": z.object({ released: z.literal(true) }),
   maintenance: z.object({ accepted: z.literal(true) }),
-  "transfer.put": z.object({
-    path: z.string(),
-    bytesWritten: z.number().int().nonnegative(),
-    sha256: z.string(),
-  }),
 } satisfies Record<MachineRpcMethod, z.ZodType>;
 export type MachineRpcResultMap = {
   [M in MachineRpcMethod]: z.infer<(typeof machineRpcResultSchemas)[M]>;
@@ -428,17 +361,11 @@ export const machineRpcSuccessResponseSchema = z.discriminatedUnion("method", [
   response("exec"),
   response("stat"),
   response("read_artifact_bytes"),
-  response("process.start"),
-  response("process.get"),
-  response("process.wait"),
-  response("process.cancel"),
-  response("process.list"),
   response("browser"),
   response("desktop.open"),
   response("browser.view"),
   response("view.release"),
   response("maintenance"),
-  response("transfer.put"),
 ]);
 export type MachineRpcSuccessResponse = z.infer<typeof machineRpcSuccessResponseSchema>;
 

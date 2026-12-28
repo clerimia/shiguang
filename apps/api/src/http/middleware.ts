@@ -1,5 +1,6 @@
 import type { Context, MiddlewareHandler } from "hono";
 import { getCookie, setCookie } from "hono/cookie";
+import { routePath } from "hono/route";
 import { getHub } from "../durable/user-hub";
 import { ApiError, unauthorized } from "../lib/errors";
 import {
@@ -10,6 +11,8 @@ import {
   verifySessionToken,
 } from "../lib/session";
 import type { AppEnv } from "./types";
+
+export const shareManagementPath = "/api/artifacts/:id/share";
 
 const publicRoutes = new Set([
   "GET /api/auth/config",
@@ -48,7 +51,10 @@ export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
   const { path, method } = c.req;
   if (publicRoutes.has(`${method} ${path}`)) return next();
 
+  const shareManagement = routePath(c, -1) === shareManagementPath;
+  const shareWrite = shareManagement && method !== "GET" && method !== "HEAD";
   if (
+    shareWrite ||
     path.startsWith("/api/settings/capabilities/machine") ||
     path === "/api/settings/capabilities/test"
   ) {
@@ -57,10 +63,12 @@ export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
     const target = new URL(c.req.url);
     // Vite rewrites the Host header on loopback, not the browser's Fetch Metadata.
     const devProxy =
+      (!shareWrite || c.env.APP_ENV === "development") &&
       site === "same-origin" &&
       ["127.0.0.1", "localhost", "[::1]"].includes(target.hostname) &&
       /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(origin ?? "");
     if (
+      (shareWrite && (!origin || (site !== undefined && site !== "same-origin"))) ||
       site === "cross-site" ||
       site === "same-site" ||
       (origin && origin !== target.origin && !devProxy)
@@ -74,19 +82,16 @@ export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
   const bearer = c.req.header("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
   const currentVer = await getHub(c.env).currentSessionVersion();
 
-  for (const token of [cookie, bearer]) {
+  // A bearer must never rescue a missing, expired or revoked owner cookie.
+  for (const token of shareManagement ? [cookie] : [cookie, bearer]) {
     const session = await verifySessionToken(token, secret);
     if (!session) continue;
     if (session.ver !== currentVer) continue;
+    const renew = token === cookie && Date.now()-session.iat>=RENEW_AFTER_MS && path!=="/ws" && path!=="/api/auth/logout";
     c.set("session", session);
-    if (
-      token === cookie &&
-      Date.now() - session.iat >= RENEW_AFTER_MS &&
-      path !== "/ws" &&
-      path !== "/api/auth/logout"
-    ) {
-      await setSession(c, session.ver);
-    }
+    c.set("sessionAuth", token === cookie ? "cookie" : "bearer");
+    c.set("renewSession", renew ? "yes" : "no");
+    if (c.var.renewSession === "yes") await setSession(c, session.ver);
     return next();
   }
   throw unauthorized();
@@ -95,6 +100,9 @@ export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
 export const securityHeaders: MiddlewareHandler<AppEnv> = async (c, next) => {
   await next();
   if (c.res.status === 101) return;
+  if (routePath(c, -1) === shareManagementPath) {
+    c.header("x-robots-tag", "noindex, nofollow");
+  }
   if (!c.res.headers.has("cache-control")) {
     c.header("cache-control", "private, no-store");
   }

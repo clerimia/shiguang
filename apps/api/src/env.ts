@@ -6,7 +6,9 @@ export interface Env {
   ASSETS: Fetcher;
 
   /* vars */
+  APP_ENV?: "development" | "test" | "production";
   AUTH_MODE?: "passcode" | "mock";
+  PUBLIC_SHARE_ENABLED?: string;
   BOT_NAME?: string;
   AGENT_MODEL?: string;
   TIMEZONE?: string;

@@ -1,11 +1,10 @@
+import type { ArtifactRef } from "@shiguang/shared";
+
 export type HandoffItemKind = "moment" | "thread" | "artifact";
 
-export interface PendingHandoffItem {
-  id: string;
-  kind: HandoffItemKind;
-  preview: string;
-  version?: number;
-}
+export type PendingHandoffItem =
+  | { id: string; kind: "moment" | "thread"; preview: string }
+  | { id: string; kind: "artifact"; preview: string; version: number };
 
 const STORAGE_KEY = "shiguang:pending-handoff";
 const DRAFT_KEY = "shiguang:chat-draft";
@@ -25,18 +24,48 @@ const isHandoffItem = (value: unknown): value is PendingHandoffItem => {
   if (item.kind !== "moment" && item.kind !== "thread" && item.kind !== "artifact") {
     return false;
   }
-  if (item.version !== undefined && typeof item.version !== "number") return false;
+  if (
+    item.kind === "artifact" &&
+    (typeof item.version !== "number" || !Number.isSafeInteger(item.version) || item.version < 1)
+  )
+    return false;
+  if (item.kind !== "artifact" && item.version !== undefined) return false;
   return true;
 };
 
-const normalizeItem = (item: PendingHandoffItem): PendingHandoffItem => ({
-  id: item.id,
-  kind: item.kind,
-  preview: item.preview,
-  ...(item.version !== undefined ? { version: item.version } : {}),
-});
+const normalizeItem = (item: PendingHandoffItem): PendingHandoffItem =>
+  item.kind === "artifact"
+    ? { id: item.id, kind: item.kind, preview: item.preview, version: item.version }
+    : { id: item.id, kind: item.kind, preview: item.preview };
 
-const itemKey = (item: PendingHandoffItem): string => `${item.kind}:${item.id}`;
+const dedupeItems = (items: readonly PendingHandoffItem[]): PendingHandoffItem[] => {
+  const seen = new Set<string>();
+  const result: PendingHandoffItem[] = [];
+  for (const raw of items) {
+    const item = normalizeItem(raw);
+    const key = handoffItemKey(item);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(item);
+  }
+  return result;
+};
+
+export const handoffItemKey = (item: PendingHandoffItem): string =>
+  item.kind === "artifact" ? `${item.kind}:${item.id}:${item.version}` : `${item.kind}:${item.id}`;
+
+export const artifactRefsFromHandoff = (items: readonly PendingHandoffItem[]): ArtifactRef[] => {
+  const seen = new Set<string>();
+  const refs: ArtifactRef[] = [];
+  for (const item of items) {
+    if (item.kind !== "artifact") continue;
+    const key = `${item.id}:${item.version}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    refs.push({ artifact_id: item.id, version: item.version });
+  }
+  return refs;
+};
 
 export const readPendingHandoff = (): PendingHandoffItem[] => {
   try {
@@ -44,19 +73,20 @@ export const readPendingHandoff = (): PendingHandoffItem[] => {
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(isHandoffItem).map(normalizeItem).slice(0, MAX_ITEMS);
+    return dedupeItems(parsed.filter(isHandoffItem)).slice(0, MAX_ITEMS);
   } catch {
     return [];
   }
 };
 
 export const writePendingHandoff = (items: PendingHandoffItem[]): void => {
+  const normalized = dedupeItems(items);
   if (items.length === 0) {
     sessionStorage.removeItem(STORAGE_KEY);
     notifyHandoff();
     return;
   }
-  sessionStorage.setItem(STORAGE_KEY, JSON.stringify(items.map(normalizeItem).slice(0, MAX_ITEMS)));
+  sessionStorage.setItem(STORAGE_KEY, JSON.stringify(normalized.slice(0, MAX_ITEMS)));
   notifyHandoff();
 };
 
@@ -69,15 +99,7 @@ export const mergePendingHandoff = (
   current: PendingHandoffItem[],
   next: PendingHandoffItem[],
 ): PendingHandoffItem[] => {
-  const seen = new Set(current.map((item) => itemKey(normalizeItem(item))));
-  const merged = current.map(normalizeItem);
-  for (const raw of next) {
-    const item = normalizeItem(raw);
-    const key = itemKey(item);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    merged.push(item);
-  }
+  const merged = dedupeItems([...current, ...next]);
   return merged.slice(0, MAX_ITEMS);
 };
 

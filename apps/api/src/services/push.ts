@@ -1,6 +1,17 @@
-import type { NotificationPayload, PushSubscribeRequest } from "@shiguang/shared";
+import {
+  notificationForBriefing,
+  type BriefingUpdatedEvent,
+  type NotificationPayload,
+  type PushSubscribeRequest,
+} from "@shiguang/shared";
 import type { Env } from "../env";
 import { base64UrlDecode, base64UrlEncode } from "../lib/crypto";
+import {
+  deletePushSubscription,
+  getNotificationPreferences,
+  getPushSubscriptions,
+} from "../durable/repos/push";
+import type { SqliteDatabase } from "../durable/sqlite";
 
 const encoder = new TextEncoder();
 const ecdh = { name: "ECDH", namedCurve: "P-256" };
@@ -118,3 +129,53 @@ export async function sendWebPush(
   void response.body?.cancel().catch(() => {});
   return response.status;
 }
+
+export interface BriefingPushInput {
+  db: SqliteDatabase;
+  env: Env;
+  event: BriefingUpdatedEvent;
+}
+
+export interface BriefingPushResult {
+  sent: number;
+  skipped: boolean;
+}
+
+/** Send the same briefing payload used by the foreground Notification API. */
+export async function sendBriefingPush({
+  db,
+  env,
+  event,
+}: BriefingPushInput): Promise<BriefingPushResult> {
+  try {
+    const preferences = await getNotificationPreferences(db);
+    const payload = notificationForBriefing(event, preferences);
+    if (!payload) return { sent: 0, skipped: true };
+    const config = vapidConfig(env);
+    if (!config) return { sent: 0, skipped: true };
+
+    const subscriptions = await getPushSubscriptions(db);
+    let sent = 0;
+    await Promise.all(
+      subscriptions.map(async (subscription) => {
+        try {
+          const status = await sendWebPush(config, subscription, payload);
+          if (status === 404 || status === 410) {
+            await deletePushSubscription(db, subscription.endpoint);
+            return;
+          }
+          if (status >= 200 && status < 300) sent += 1;
+        } catch {
+          // A failed endpoint must not make the durable publication fail.
+        }
+      }),
+    );
+    return { sent, skipped: false };
+  } catch {
+    // Preference, subscription, and transport failures are advisory. The
+    // briefing row and its WSS event have already been committed separately.
+    return { sent: 0, skipped: true };
+  }
+}
+
+export const sendBriefingNotification = sendBriefingPush;

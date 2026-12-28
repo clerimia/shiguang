@@ -7,6 +7,7 @@ import {
   machineInstallationSchema,
   machineRpcRequestSchema,
   type Approval,
+  taskDetailSchema,
   type MachineRpcRequest,
 } from "@shiguang/shared";
 import { expect, it, onTestFinished } from "vitest";
@@ -114,7 +115,9 @@ async function browserMachine(
     };
     const response = await request("/api/tasks", {
       kind: "one_off",
+      ...(role === "server" ? { authorized_machine_id: node_id } : {}),
       title: "浏览器操作",
+      source_artifact_refs: [],
       prompt: `[mock]${JSON.stringify(directive)}`,
     });
     expect(response.status).toBe(201);
@@ -122,9 +125,10 @@ async function browserMachine(
     return () =>
       expect
         .poll(
-          async () =>
-            (await (await request(`/api/tasks/${id}`)).json<{ task: { status: string } }>()).task
-              .status,
+          async () => {
+            const detail = taskDetailSchema.parse(await (await request(`/api/tasks/${id}`)).json());
+            return detail.task.status;
+          },
           { timeout: 5000 },
         )
         .toBe("done");
@@ -144,6 +148,16 @@ it("does not dispatch a model-requested browser call in the main chat even with 
     args: { node_id, action: "open" },
     report: { kind: "success", summary: "聊天测试", user_facing_message: "聊天测试完成" },
   };
+  expect(
+    (
+      await request("/api/chat/send", {
+        channel: "web",
+        text: `[mock]${JSON.stringify(directive)}`,
+        artifact_ids: [node_id],
+      })
+    ).status,
+  ).toBe(400);
+  expect(calls).toEqual([]);
   expect(
     (
       await request("/api/chat/send", {
@@ -175,7 +189,7 @@ it("identifies the device and directs the user to release it after handoff, list
   const tool = toolsForSet("task", tools).find((t) => t.name === "machine_browser")!;
   const api = {
     memo: async () => undefined,
-    snapshot: async () => ({ kind: "task", homeId: node_id }),
+    snapshot: async () => ({ kind: "task", homeId: node_id, machineRole: "primary" }),
   } as unknown as ToolExecutionApi;
   for (const action of ["handoff", "list", "snapshot"]) {
     const result = await tool.execute({ action }, api, BACKGROUND_CONTEXT);
@@ -205,7 +219,7 @@ it("rejects browser handoff when view.release is unavailable", async () => {
   const tool = toolsForSet("task", tools).find((t) => t.name === "machine_browser")!;
   const api = {
     memo: async () => undefined,
-    snapshot: async () => ({ kind: "task", homeId: node_id }),
+    snapshot: async () => ({ kind: "task", homeId: node_id, machineRole: "primary" }),
   } as unknown as ToolExecutionApi;
 
   const result = await tool.execute({ action: "handoff" }, api, BACKGROUND_CONTEXT);

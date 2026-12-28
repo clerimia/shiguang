@@ -51,21 +51,19 @@ import {
   writePendingHandoff,
   type PendingHandoffItem,
 } from "@/lib/handoff";
-import { consumeSharedPayload } from "@/lib/share-target";
+import {
+  filterAndProjectOfflineEntries,
+  mergeTimelineEntries,
+  momentStreamStore,
+  type PendingMoment,
+} from "@/lib/moment-stream-store";
+import { invalidateStreamQueries, queryKeys } from "@/lib/query-keys";
 import { DESKTOP_MEDIA_QUERY } from "@/lib/shell-actions";
 import {
   dayHeaderWithDate,
   entryPreviewText,
   groupByHappenedDay,
-  normalizeTagName,
 } from "@/lib/stream-helpers";
-import {
-  flushOfflineCaptures,
-  listOfflineCaptures,
-  removeOfflineCapture,
-  subscribeOfflineCaptures,
-  type PendingMoment,
-} from "@/lib/stream-offline";
 import { cn, dayKey, firstLine } from "@/lib/utils";
 
 type ActivePill =
@@ -92,45 +90,6 @@ const isTypingTarget = (target: EventTarget | null): boolean => {
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
   if (target.isContentEditable) return true;
   return Boolean(target.closest('[contenteditable="true"]'));
-};
-
-const offlineToEntry = (item: PendingMoment, threads: ThreadSummary[]): Moment => {
-  const matchedThread = item.thread_id
-    ? threads.find((thread) => thread.id === item.thread_id)
-    : undefined;
-  return {
-    id: `offline_${item.client_event_id}`,
-    content: item.content,
-    thread_id: item.thread_id ?? null,
-    thread_title: matchedThread?.title ?? item.thread_title ?? null,
-    thread_moment_count: matchedThread?.moment_count ?? 0,
-    attachments: item.links.map((link, idx) => ({
-      id: `offline_link_${item.client_event_id}_${idx}`,
-      kind: "link" as const,
-      r2_key: null,
-      url: link.url,
-      filename: null,
-      mime_type: null,
-      size_bytes: null,
-      duration_ms: null,
-      width: null,
-      height: null,
-      title: link.title ?? null,
-      domain: (() => {
-        try {
-          return new URL(link.url).hostname.replace(/^www\./, "");
-        } catch {
-          return link.url;
-        }
-      })(),
-    })),
-    tags: item.tags,
-    pinned: item.pinned,
-    happened_at: item.happened_at,
-    client_event_id: item.client_event_id,
-    created_at: item.created_at,
-    updated_at: item.created_at,
-  };
 };
 
 export const MomentStreamPage = () => {
@@ -180,11 +139,11 @@ export const MomentStreamPage = () => {
   }, [selectedDate]);
 
   const tagsQuery = useQuery({
-    queryKey: ["stream-tags"],
+    queryKey: queryKeys.streamTags,
     queryFn: () => api.listTags(),
   });
   const threadsQuery = useQuery({
-    queryKey: ["stream-threads"],
+    queryKey: queryKeys.streamThreads,
     queryFn: () => api.listThreads(),
   });
 
@@ -234,20 +193,15 @@ export const MomentStreamPage = () => {
 
   // Sync offline captures from IndexedDB and flush on mount / online event
   const reloadOffline = useCallback(async () => {
-    const items = await listOfflineCaptures();
+    const items = await momentStreamStore.listPending();
     setOfflineItems(items);
   }, []);
 
   const triggerFlush = useCallback(async () => {
-    const result = await flushOfflineCaptures((input) => api.createMoment(input));
+    const result = await momentStreamStore.flush((input) => api.createMoment(input));
     await reloadOffline();
     if (result.flushed > 0) {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["stream"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream-threads"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream-tags"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream-thread"] }),
-      ]);
+      await invalidateStreamQueries(queryClient);
       toast(`已同步 ${result.flushed} 条离线记录`, "success");
     }
   }, [queryClient, reloadOffline, toast]);
@@ -255,7 +209,7 @@ export const MomentStreamPage = () => {
   useEffect(() => {
     void reloadOffline();
     void triggerFlush();
-    const unsub = subscribeOfflineCaptures(() => {
+    const unsub = momentStreamStore.subscribe(() => {
       void reloadOffline();
     });
     const onOnline = () => {
@@ -272,7 +226,7 @@ export const MomentStreamPage = () => {
   useEffect(() => {
     if (searchParams.get("shared") !== "1") return;
     let cancelled = false;
-    void consumeSharedPayload().then((payload) => {
+    void momentStreamStore.consumeSharedPayload().then((payload) => {
       if (cancelled) return;
       const next = new URLSearchParams(searchParams);
       next.delete("shared");
@@ -338,35 +292,17 @@ export const MomentStreamPage = () => {
   }, [newSheetOpen]);
 
   // Merge offline pending items matching active filters
-  const visibleOfflineEntries = useMemo(() => {
-    const serverClientIds = new Set(
-      serverEntries.map((entry) => entry.client_event_id).filter(Boolean),
-    );
-    return offlineItems
-      .filter((item) => !serverClientIds.has(item.client_event_id))
-      .filter((item) => {
-        if (pill.kind === "pinned" && !item.pinned) return false;
-        if (pill.kind === "tag" && !item.tags.map(normalizeTagName).includes(pill.name)) {
-          return false;
-        }
-        if (kindFilter === "image" || kindFilter === "audio" || kindFilter === "file") return false;
-        if (kindFilter === "link" && item.links.length === 0) return false;
-        if (selectedDate && dayKey(item.happened_at) !== selectedDate) return false;
-        if (deferredSearch) {
-          const q = deferredSearch.toLowerCase();
-          const hit =
-            item.content.toLowerCase().includes(q) ||
-            item.tags.some((t) => t.toLowerCase().includes(q)) ||
-            item.links.some(
-              (l) =>
-                l.url.toLowerCase().includes(q) || (l.title?.toLowerCase().includes(q) ?? false),
-            );
-          if (!hit) return false;
-        }
-        return true;
-      })
-      .map((item) => ({ item, entry: offlineToEntry(item, threads) }));
-  }, [offlineItems, serverEntries, pill, kindFilter, selectedDate, deferredSearch, threads]);
+  const visibleOfflineEntries = useMemo(
+    () =>
+      filterAndProjectOfflineEntries(offlineItems, serverEntries, threads, {
+        pillKind: pill.kind,
+        activeTag,
+        kindFilter,
+        selectedDate,
+        search: deferredSearch,
+      }),
+    [offlineItems, serverEntries, threads, pill.kind, activeTag, kindFilter, selectedDate, deferredSearch],
+  );
 
   const offlineMap = useMemo(() => {
     const map = new Map<string, PendingMoment>();
@@ -376,10 +312,10 @@ export const MomentStreamPage = () => {
     return map;
   }, [visibleOfflineEntries]);
 
-  const orderedEntries = useMemo(() => {
-    const combined = [...visibleOfflineEntries.map((pair) => pair.entry), ...serverEntries];
-    return combined.sort((a, b) => Date.parse(b.happened_at) - Date.parse(a.happened_at));
-  }, [visibleOfflineEntries, serverEntries]);
+  const orderedEntries = useMemo(
+    () => mergeTimelineEntries(visibleOfflineEntries, serverEntries),
+    [visibleOfflineEntries, serverEntries],
+  );
 
   const selectableIds = useMemo(() => serverEntries.map((entry) => entry.id), [serverEntries]);
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
@@ -424,10 +360,7 @@ export const MomentStreamPage = () => {
   const togglePin = useMutation({
     mutationFn: (entry: Moment) => api.updateMoment(entry.id, { pinned: !entry.pinned }),
     onSuccess: async (updated) => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["stream"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream-thread"] }),
-      ]);
+      await invalidateStreamQueries(queryClient);
       toast(updated.pinned ? "已置顶" : "已取消置顶", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "操作失败", "error"),
@@ -438,12 +371,7 @@ export const MomentStreamPage = () => {
     onSuccess: async (_data, id) => {
       setDeleteTarget(null);
       setSelectedIds((current) => current.filter((item) => item !== id));
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["stream"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream-threads"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream-tags"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream-thread"] }),
-      ]);
+      await invalidateStreamQueries(queryClient);
       toast("已删除", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "删除失败", "error"),
@@ -826,7 +754,10 @@ export const MomentStreamPage = () => {
                               onRetryOffline={offlineItem ? () => void triggerFlush() : undefined}
                               onDiscardOffline={
                                 offlineItem
-                                  ? () => void removeOfflineCapture(offlineItem.client_event_id)
+                                  ? () =>
+                                      void momentStreamStore.removePending(
+                                        offlineItem.client_event_id,
+                                      )
                                   : undefined
                               }
                             />

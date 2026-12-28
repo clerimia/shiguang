@@ -1,12 +1,7 @@
-import type {
-  MachineInstallationCreate,
-  MachineMaintenance,
-  MachineNode,
-  MachineView,
-} from "@shiguang/shared";
+import type { MachineMaintenance, MachineNode, MachineView } from "@shiguang/shared";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ChevronRight, Laptop, Monitor, MoreHorizontal, Plus, Server } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useToast } from "@/components/toast";
 import { ConfirmDialog, Field, Modal, Spinner } from "@/components/ui";
 import { Button } from "@/components/ui/button";
@@ -14,10 +9,12 @@ import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/
 import { Input } from "@/components/ui/input";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { api } from "@/lib/api";
+import { useMachineTicketLauncher } from "@/lib/machine-onboarding-session";
+import { resolveActiveView } from "@/lib/machine-view-session";
+import { invalidateMachineQueries } from "@/lib/query-keys";
 import { MachineViewDialog } from "./MachineViewDialog";
 import { MachineInstallationDialog } from "./MachineInstallationDialog";
 import { safeFailure } from "./safeFailure";
-import { settingsKeys } from "./sections";
 import { Status, SwitchRow } from "./SettingsUi";
 
 const groups = [
@@ -33,8 +30,6 @@ const statusTones = {
   error: "error",
 } as const;
 
-type InstallTarget = MachineInstallationCreate | { node: MachineNode };
-
 export function MachinesCard({ nodes }: { nodes: MachineNode[] }) {
   const [selected, setSelected] = useState<string | null>(null);
   const managed = nodes.find((node) => node.id === selected);
@@ -45,14 +40,8 @@ export function MachinesCard({ nodes }: { nodes: MachineNode[] }) {
       : node.name;
 
   // Mint a code only on an explicit click, never on mount or query invalidation.
-  const install = useMutation({
-    gcTime: 0,
-    mutationFn: async (target: InstallTarget) =>
-      "node" in target
-        ? api.reissueMachinePairing(target.node.id)
-        : api.createMachineInstallation(target),
-  });
-  const target = install.variables;
+  const installer = useMachineTicketLauncher();
+  const target = installer.target;
   return (
     <div className="space-y-8 pt-4">
       {groups.map(({ role, title, add, icon: Icon }) => {
@@ -66,7 +55,7 @@ export function MachinesCard({ nodes }: { nodes: MachineNode[] }) {
                 <Button
                   variant="ghost"
                   className="gap-1 text-sm text-accent-foreground"
-                  onClick={() => install.mutate({ role })}
+                  onClick={() => installer.launch({ role })}
                 >
                   <Plus aria-hidden />
                   {add}
@@ -106,7 +95,7 @@ export function MachinesCard({ nodes }: { nodes: MachineNode[] }) {
           onClose={() => setSelected(null)}
           onPair={() => {
             setSelected(null);
-            install.mutate({ node: managed });
+            installer.launch({ node: managed });
           }}
         />
       )}
@@ -119,11 +108,11 @@ export function MachinesCard({ nodes }: { nodes: MachineNode[] }) {
                 ? "添加专属电脑"
                 : "添加服务器"
           }
-          installation={install.data}
-          error={install.error}
+          installation={installer.installation}
+          error={installer.error}
           nodes={nodes}
-          onRetry={() => install.mutate(target)}
-          onClose={install.reset}
+          onRetry={installer.retry}
+          onClose={installer.close}
         />
       )}
     </div>
@@ -203,10 +192,17 @@ function ManageMachine({
     },
     onSuccess: () => {
       onClose();
-      void client.invalidateQueries({ queryKey: settingsKeys.overview });
+      void invalidateMachineQueries(client);
     },
     onError: (error) => toast(safeFailure(error), "error"),
   });
+  const browserView = capabilities.has("browser.view");
+  const desktopView = capabilities.has("desktop.open");
+  const activeView = resolveActiveView(view, { browserView, desktopView });
+  useEffect(() => {
+    if (view && !activeView) setView(null);
+  }, [view, activeView]);
+
   if (action === "rename") {
     const canSave = name.trim() !== "" && name.trim() !== node.name && !save.isPending;
     return (
@@ -270,28 +266,24 @@ function ManageMachine({
   }
   const roleAction =
     node.role === "companion" ? null : node.role === "primary" ? "server" : "primary";
-  const browserView = capabilities.has("browser.view");
-  const desktopView = capabilities.has("desktop.open");
-  if (view) {
-    if (!(view === "browser" ? browserView : desktopView)) setView(null);
-    else
-      return (
-        <MachineViewDialog
-          id={node.id}
-          label={label}
-          kind={view}
-          space={view === "browser" ? space : "1"}
-          onClose={() => setView(null)}
-          onRelease={
-            canRelease
-              ? () => {
-                  setView(null);
-                  release.mutate();
-                }
-              : undefined
-          }
-        />
-      );
+  if (activeView) {
+    return (
+      <MachineViewDialog
+        id={node.id}
+        label={label}
+        kind={activeView}
+        space={activeView === "browser" ? space : "1"}
+        onClose={() => setView(null)}
+        onRelease={
+          canRelease
+            ? () => {
+                setView(null);
+                release.mutate();
+              }
+            : undefined
+        }
+      />
+    );
   }
   return (
     <Modal open title={label} onClose={onClose}>
@@ -420,7 +412,7 @@ function Maintenance({
       }[action];
       toast(`${label} · ${operation}请求已受理`);
       if (action === "uninstall") onClose();
-      return client.invalidateQueries({ queryKey: settingsKeys.overview });
+      return invalidateMachineQueries(client);
     },
     onError: (error) => toast(safeFailure(error), "error"),
   });

@@ -57,4 +57,25 @@ describe("buildChatTimeline", () => {
     const timeline = buildChatTimeline([u1], [a1Second, a1First]);
     expect(timeline.map((item) => item.id)).toEqual(["u1", "a1-first", "a1-second"]);
   });
+
+  it("deduplicates repeated assistant cards while preserving exact artifact references", () => {
+    const u1 = makeUser("u1", "2026-12-23T08:05:00.000Z", "turn_1");
+    const a1 = {
+      ...makeAssistant("a1", "2026-12-23T08:05:01.000Z", "turn_1"),
+      parts: [
+        {
+          type: "text" as const,
+          text: "v1",
+          source_artifact_refs: [{ artifact_id: "doc1", version: 1 }],
+        },
+      ],
+    };
+    expect(buildChatTimeline([u1], [a1, a1])).toHaveLength(2);
+    const assistant = buildChatTimeline([u1], [a1])[1];
+    expect(assistant?.kind).toBe("assistant");
+    if (assistant?.kind !== "assistant") return;
+    expect(
+      (assistant.message.parts[0] as { source_artifact_refs: unknown }).source_artifact_refs,
+    ).toEqual([{ artifact_id: "doc1", version: 1 }]);
+  });
 });

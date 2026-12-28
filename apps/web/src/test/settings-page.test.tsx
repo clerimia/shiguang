@@ -26,8 +26,6 @@ const bootstrapFixture: Bootstrap = {
   bot: {
     name: "拾光",
     avatar_url: null,
-    focus_areas: [],
-    quiet_mode: true,
     briefing_time: "07:30",
     evening_briefing_time: "21:00",
     timezone: "Asia/Shanghai",
@@ -35,6 +33,8 @@ const bootstrapFixture: Bootstrap = {
     updated_at: now,
   },
   needs_onboarding: false,
+
+  onboarding_status: "completed",
   server_time: now,
 };
 
@@ -64,6 +64,7 @@ const overviewFixture: SettingsOverview = {
   model: {
     config: {
       configured: true,
+      availability: "ready",
       source: "env",
       masked_key: null,
       provider: "mock",
@@ -124,8 +125,6 @@ const overviewFixture: SettingsOverview = {
     owner_display_name: "小明",
     bot_name: "拾光",
     avatar_url: null,
-    focus_areas: [],
-    quiet_mode: true,
     briefing_time: "07:30",
     evening_briefing_time: "21:00",
     timezone: "Asia/Shanghai",
@@ -366,6 +365,7 @@ describe("Single-user 5-group SettingsPage", () => {
   it("replaces tier/cost selectors with dynamic thinking_level and default-collapsed advanced routing", async () => {
     const modelConfigFixture: ModelConfig = {
       configured: true,
+      availability: "ready",
       source: "ui",
       masked_key: "sk-***1234",
       provider: "anthropic",

@@ -23,14 +23,95 @@ import {
   skillUpdateSchema,
 } from "@shiguang/shared";
 import { z } from "zod";
+import { assertMaintenanceConfirm, assertOwnerBrowserInput } from "../../agent/machine-policy";
 import { getHub } from "../../durable/user-hub";
 import { badRequest, notFound } from "../../lib/errors";
-import { SOUL_PATH } from "../../durable/repos/memory";
-import { isSafeExternalUrl } from "../../services/link-preview";
+import {
+  AVATAR_MAX_REQUEST_BYTES,
+  isAvatarOwnedBy,
+  sanitizeAvatar,
+} from "../../services/avatar";
 import type { AppEnv } from "../types";
 import { readJson, readQuery } from "../validate";
 
 export const settingsRoutes = new Hono<AppEnv>().basePath("/api/settings");
+
+const readBoundedAvatarBody = async (request: Request): Promise<Uint8Array> => {
+  const contentLength = request.headers.get("content-length");
+  if (contentLength !== null) {
+    const parsed = Number(contentLength);
+    if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > AVATAR_MAX_REQUEST_BYTES) {
+      throw badRequest("avatar request is too large");
+    }
+  }
+  if (!request.body) return new Uint8Array();
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > AVATAR_MAX_REQUEST_BYTES) {
+        try {
+          await reader.cancel();
+        } catch {
+          /* request rejection is final */
+        }
+        throw badRequest("avatar request is too large");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const body = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return body;
+};
+settingsRoutes.post("/avatar", async (c) => {
+  const body = await readBoundedAvatarBody(c.req.raw);
+  const form = await new Response(body, { headers: c.req.raw.headers })
+    .formData()
+    .catch(() => null);
+  const file = form?.get("file");
+  if (!(file instanceof File)) throw badRequest("缺少 file 字段");
+  let avatar;
+  try {
+    avatar = await sanitizeAvatar(file);
+  } catch (error) {
+    throw badRequest(error instanceof Error ? error.message : "头像文件无效");
+  }
+  const ownerId = c.var.session.sub;
+  const id = crypto.randomUUID();
+  const r2Key = `avatars/${ownerId}/${id}.png`;
+  await c.env.MEDIA.put(r2Key, avatar.bytes, { httpMetadata: { contentType: avatar.mimeType } });
+  return c.json(
+    {
+      id,
+      r2_key: r2Key,
+      url: `/api/media/${r2Key}`,
+      mime_type: avatar.mimeType,
+      size_bytes: avatar.bytes.length,
+      width: avatar.width,
+      height: avatar.height,
+    },
+    201,
+  );
+});
+
+settingsRoutes.delete("/avatar/:id", async (c) => {
+  const ownerId = c.var.session.sub;
+  const key = `avatars/${ownerId}/${c.req.param("id")}.png`;
+  if (!isAvatarOwnedBy(key, ownerId)) throw badRequest("头像引用无效");
+  return c.json({ ok: await getHub(c.env).discardAvatar(key) });
+});
 
 const generalUpdateSchema = z
   .object({
@@ -38,8 +119,6 @@ const generalUpdateSchema = z
     font_scale: ownerPreferencesUpdateSchema.shape.font_scale,
     bot_name: botUpdateSchema.shape.name,
     avatar_url: botUpdateSchema.shape.avatar_url,
-    focus_areas: botUpdateSchema.shape.focus_areas,
-    quiet_mode: botUpdateSchema.shape.quiet_mode,
     briefing_time: botUpdateSchema.shape.briefing_time,
     evening_briefing_time: botUpdateSchema.shape.evening_briefing_time,
     timezone: botUpdateSchema.shape.timezone,
@@ -47,7 +126,7 @@ const generalUpdateSchema = z
   })
   .strict();
 
-const soulSaveSchema = z.object({
+const soulSaveSchema = z.strictObject({
   content_md: z.string().max(100_000),
   expected_version: z.number().int().nonnegative(),
 });
@@ -133,15 +212,12 @@ settingsRoutes.get("/capabilities/machines/installations/:id", async (c) =>
 settingsRoutes.post("/capabilities/machines/:id/maintenance", async (c) => {
   const input = await readJson(c, machineMaintenanceSchema);
   const id = c.req.param("id");
-  if (input.action === "uninstall" && input.confirm !== id) throw badRequest("请确认卸载目标设备");
+  assertMaintenanceConfirm(id, input);
   return c.json(await getHub(c.env).maintainMachine(id, input), 202);
 });
 settingsRoutes.post("/capabilities/machines/:id/browser", async (c) => {
   const input = await readJson(c, machineBrowserSchema);
-  if (input.action === "resume") throw badRequest("请显式交还控制权");
-  if (input.url !== undefined && !isSafeExternalUrl(input.url))
-    throw badRequest("需要有效的公开网页地址");
-  if (input.spaceId && input.spaceId > 2) throw badRequest("无效的浏览器空间");
+  assertOwnerBrowserInput(input);
   return c.json(await getHub(c.env).callMachineRpc("browser", input, 30000, c.req.param("id")));
 });
 settingsRoutes.post("/capabilities/machines/:id/release", async (c) => {
@@ -202,12 +278,7 @@ settingsRoutes.get("/soul", async (c) => {
 });
 settingsRoutes.put("/soul", async (c) => {
   const body = await readJson(c, soulSaveSchema);
-  await getHub(c.env).getSoulFile();
-  const result = await getHub(c.env).saveMemory({
-    path: SOUL_PATH,
-    content_md: body.content_md,
-    expected_version: body.expected_version,
-  });
+  const result=await getHub(c.env).saveSoul(body);
   if (!result.ok) {
     return c.json(
       { error: { code: "VERSION_CONFLICT", message: "SOUL.md 已被更新" }, file: result.conflict },
@@ -231,8 +302,6 @@ settingsRoutes.put("/general", async (c) => {
   if (
     body.bot_name !== undefined ||
     body.avatar_url !== undefined ||
-    body.focus_areas !== undefined ||
-    body.quiet_mode !== undefined ||
     body.briefing_time !== undefined ||
     body.evening_briefing_time !== undefined ||
     body.timezone !== undefined
@@ -240,8 +309,6 @@ settingsRoutes.put("/general", async (c) => {
     await hub.saveBot({
       ...(body.bot_name !== undefined ? { name: body.bot_name } : {}),
       ...(body.avatar_url !== undefined ? { avatar_url: body.avatar_url } : {}),
-      ...(body.focus_areas !== undefined ? { focus_areas: body.focus_areas } : {}),
-      ...(body.quiet_mode !== undefined ? { quiet_mode: body.quiet_mode } : {}),
       ...(body.briefing_time !== undefined ? { briefing_time: body.briefing_time } : {}),
       ...(body.evening_briefing_time !== undefined
         ? { evening_briefing_time: body.evening_briefing_time }

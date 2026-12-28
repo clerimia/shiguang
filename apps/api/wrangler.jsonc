@@ -5,9 +5,13 @@
   "compatibility_date": "2026-11-01",
   "compatibility_flags": ["nodejs_compat"],
   "observability": {
+    // Share tokens are in the path, so query-string redaction is insufficient.
     "enabled": true,
+    "logs": { "enabled": true, "invocation_logs": false },
+    "traces": { "enabled": false },
   },
   "vars": {
+    "PUBLIC_SHARE_ENABLED": "false",
     "AGENT_MODEL": "claude-sonnet-5-5",
     "BOT_NAME": "拾光",
     "TIMEZONE": "Asia/Shanghai",
@@ -33,6 +37,7 @@
     },
   ],
   "assets": {
+    "run_worker_first": ["/share", "/share/*"],
     "directory": "../web/dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",

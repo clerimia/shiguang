@@ -1,48 +1,46 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ModelProbeResponse } from "@shiguang/shared";
-import { emptyUsage, messageText, ModelError } from "../agent/pi-providers";
+import { emptyUsage, messageText, ModelError, requireModelReady } from "../agent/pi-providers";
+import {
+  MODEL_OUTAGE_KEY as STATE,
+  modelFailureFrom,
+  needsModelRepair,
+  outageStatus,
+  readModelOutage as readState,
+  type ModelFailure,
+  type ModelStatus,
+} from "../services/model-availability";
 import { localDayRange } from "../lib/time";
-import { accrueUsage, recordRunTrace, tokensInRange } from "./repos/tasks";
+import { accrueUsage, recordRunTrace, tokensInRange } from "./repos/usage";
 import { deleteSetting, getSetting, getSettingNumber, setSetting } from "./repos/settings";
 import type { SqliteDatabase, SqliteExecutor } from "./sqlite";
 
-const STATE = "model_outage_state";
 const INTERVAL = 5 * 60_000;
 const WINDOW = 6 * 60 * 60_000;
+const DAILY_NOTICE = "model_guard_daily_notice";
+const OUTAGE_NOTICE_KEY = "model_guard_outage_notice";
+const OUTAGE_NOTICE = "我暂时连不上模型，稍后会自动尝试恢复。";
 
-interface Outage {
-  failures: number;
-  since?: number;
-  nextProbe?: number;
-  retryAfter?: number;
+interface GuardModel {
+  view: ModelStatus;
+  verificationId?: string;
+  isCurrent?(tx: SqliteExecutor): Promise<boolean>;
+  recordModelResult?(): Promise<boolean>;
 }
 
-const readState = async (db: SqliteExecutor): Promise<Outage> => {
-  const raw = await getSetting(db, STATE);
-  if (!raw) return { failures: 0 };
-  try {
-    const parsed = JSON.parse(raw) as Partial<Outage>;
-    return {
-      failures:
-        typeof parsed.failures === "number" && Number.isFinite(parsed.failures)
-          ? Math.max(0, Math.floor(parsed.failures))
-          : 0,
-      ...(typeof parsed.since === "number" ? { since: parsed.since } : {}),
-      ...(typeof parsed.nextProbe === "number" ? { nextProbe: parsed.nextProbe } : {}),
-      ...(typeof parsed.retryAfter === "number" ? { retryAfter: parsed.retryAfter } : {}),
-    };
-  } catch {
-    return { failures: 0 };
-  }
-};
-
 interface GuardHost {
+  resolveModel?(): Promise<GuardModel>;
   syncBudget?(): Promise<number | null>;
   now(): number;
   timezone: string;
   notify(id: string, text: string): Promise<void>;
   recovered(since: number): Promise<void>;
   complete(system: string, input: string, maxTokens: number): Promise<AssistantMessage>;
+}
+
+interface ObservationResult {
+  recorded?: boolean;
+  notice?: { id: string; text: string };
 }
 
 export type GuardGeneration = {
@@ -61,11 +59,15 @@ export class ModelGuard {
   ) {}
 
   async isHeld() {
-    return (await readState(this.db)).since !== undefined;
+    const model = await this.host.resolveModel?.();
+    if (model && needsModelRepair(model.view)) return false;
+    return (await readState(this.db, model?.verificationId)).since !== undefined;
   }
 
   async nextProbe() {
-    return (await readState(this.db)).nextProbe;
+    const model = await this.host.resolveModel?.();
+    if (model && (needsModelRepair(model.view) || model.view.reason === "daily_limit")) return;
+    return (await readState(this.db, model?.verificationId)).nextProbe;
   }
 
   private async exhaustedDay(tx: SqliteExecutor, now: number) {
@@ -75,104 +77,175 @@ export class ModelGuard {
     if ((await tokensInRange(tx, start, end)) >= limit) return start;
   }
 
+  private async notifyDailyLimit(now: number): Promise<void> {
+    const [start] = localDayRange(this.host.timezone, now);
+    const shouldNotify = await this.db.transaction(async (tx) => {
+      if ((await getSetting(tx, DAILY_NOTICE)) === String(start)) return false;
+      await setSetting(tx, DAILY_NOTICE, String(start), now);
+      return true;
+    });
+    if (shouldNotify)
+      await this.host.notify(`daily:${start}`, "今天的用量已到上限，我们明天再聊。");
+  }
+
   async check(mainChat: boolean): Promise<void> {
     await this.host.syncBudget?.();
+    const model = await this.host.resolveModel?.();
+    if (model) {
+      if (mainChat && model.view.reason === "daily_limit")
+        await this.notifyDailyLimit(this.host.now());
+      return requireModelReady(model.view);
+    }
     const now = this.host.now();
-    const blocked = await this.db.transaction(async (tx) => {
-      if ((await readState(tx)).since !== undefined) return "hold";
-      return this.exhaustedDay(tx, now);
+    const status = await this.db.transaction(async (tx) => {
+      const outage = outageStatus(await readState(tx), now);
+      if (outage) return outage;
+      if ((await this.exhaustedDay(tx, now)) !== undefined)
+        return { availability: "blocked", reason: "daily_limit" } as const;
     });
-    if (blocked === "hold") throw new ModelError("hold");
-    if (blocked !== undefined) {
-      if (mainChat) {
-        await this.host.notify(`daily:${blocked}`, "今天的用量已到上限，我们明天再聊。");
-      }
-      throw new ModelError("daily_limit");
+    if (mainChat && status?.reason === "daily_limit") await this.notifyDailyLimit(now);
+    if (status) {
+      // Keep the circuit-breaker contract stable for callers that do not have
+      // the newer model-status resolver. The persisted reason is still kept in
+      // the state record and is exposed through the host's status path.
+      if (status.reason !== "daily_limit")
+        throw new ModelError("hold", undefined, status.retry_after);
+      requireModelReady(status);
     }
   }
 
   async observe(
-    message: Pick<AssistantMessage, "stopReason" | "errorMessage" | "usage">,
+    message: Pick<AssistantMessage, "stopReason" | "errorMessage" | "usage"> &
+      Partial<ModelFailure>,
     run: GuardGeneration | string,
+    snapshot?: GuardModel,
   ): Promise<void> {
     const now = this.host.now();
     const error =
       message.stopReason === "error" ? (message.errorMessage ?? "invalid response") : undefined;
-    if (message.stopReason === "aborted" || error === "daily_limit" || error === "hold") return;
+    if (
+      message.stopReason === "aborted" ||
+      error === "daily_limit" ||
+      error === "hold" ||
+      error === "not_configured"
+    )
+      return;
+    const model = snapshot ?? (await this.host.resolveModel?.());
 
-    const held = await this.db.transaction(async (tx) => {
-      const inputTokens = message.usage.input + message.usage.cacheRead + message.usage.cacheWrite;
-      const outputTokens = message.usage.output;
-      const totalTokens = message.usage.totalTokens || inputTokens + outputTokens;
-      const dayStart = localDayRange(this.host.timezone, now)[0];
+    const accepted = await this.db.transaction(
+      async (tx): Promise<ObservationResult | undefined> => {
+        const inputTokens =
+          message.usage.input + message.usage.cacheRead + message.usage.cacheWrite;
+        const outputTokens = message.usage.output;
+        const totalTokens = message.usage.totalTokens || inputTokens + outputTokens;
+        const dayStart = localDayRange(this.host.timezone, now)[0];
 
-      if (typeof run === "string") {
-        const traceId = await recordRunTrace(
-          tx,
-          {
-            sessionId: "main",
-            triggerSource: run,
-            batchedEventCount: 0,
-            stepsCount: 1,
-            durationMs: 0,
-            tokensUsed: totalTokens,
-            outcome: error ? "failed" : "silent",
-          },
-          now,
-        );
-        await tx.run(
-          `INSERT OR IGNORE INTO usage_logs
+        if (typeof run === "string") {
+          const traceId = await recordRunTrace(
+            tx,
+            {
+              sessionId: "main",
+              triggerSource: run,
+              batchedEventCount: 0,
+              stepsCount: 1,
+              durationMs: 0,
+              tokensUsed: totalTokens,
+              outcome: error ? "failed" : "silent",
+            },
+            now,
+          );
+          await tx.run(
+            `INSERT OR IGNORE INTO usage_logs
             (id, run_id, request_id, provider, model, input_tokens, output_tokens, total_tokens, created_at)
            VALUES (?, ?, ?, '', '', ?, ?, ?, ?)`,
-          `usg_${traceId}`,
-          traceId,
-          `${run}:${now}`,
-          inputTokens,
-          outputTokens,
-          totalTokens,
-          now,
-        );
-      } else {
-        const ok = await accrueUsage(
-          tx,
-          {
-            runId: run.id,
-            requestId: run.request,
-            sessionId: run.sessionId,
-            source: run.source,
-            ...(run.provider ? { provider: run.provider } : {}),
-            ...(run.model ? { model: run.model } : {}),
+            `usg_${traceId}`,
+            traceId,
+            `${run}:${now}`,
             inputTokens,
             outputTokens,
             totalTokens,
-          },
-          dayStart,
-          now,
-        );
-        if (!ok) return;
-      }
+            now,
+          );
+        } else {
+          const ok = await accrueUsage(
+            tx,
+            {
+              runId: run.id,
+              requestId: run.request,
+              sessionId: run.sessionId,
+              source: run.source,
+              ...(run.provider ? { provider: run.provider } : {}),
+              ...(run.model ? { model: run.model } : {}),
+              inputTokens,
+              outputTokens,
+              totalTokens,
+            },
+            dayStart,
+            now,
+          );
+          if (!ok) return;
+        }
 
-      const state = await readState(tx);
-      if (state.since !== undefined) return;
-      if (!error) {
-        if (state.failures) await deleteSetting(tx, STATE);
+        // Usage still belongs to the run, but only its original configuration can
+        // receive the observation. Check inside the same transaction as the write.
+        if (model?.isCurrent && !(await model.isCurrent(tx))) return;
+        const state = await readState(tx, model?.verificationId);
+        if (state.since !== undefined && run !== "outage_probe") return;
+        if (!error) {
+          if (state.since === undefined && (state.failures || state.retryAfter))
+            await deleteSetting(tx, STATE);
+          return { recorded: true };
+        }
+        if (error === "context_length_exceeded") return;
+        const failure = modelFailureFrom(message);
+        const wasHeld = state.since !== undefined;
+        state.reason = failure.reason;
+        const retry =
+          failure.retry_after === undefined ? undefined : now + failure.retry_after * 1000;
+        if (needsModelRepair({ availability: "blocked", ...failure })) {
+          state.since = now;
+          delete state.nextProbe;
+          delete state.retryAfter;
+        } else if (failure.reason === "rate_limited") {
+          state.retryAfter = retry ?? now + INTERVAL;
+          if (state.since !== undefined)
+            state.nextProbe = Math.max(now + INTERVAL, state.retryAfter);
+        } else {
+          state.failures++;
+          state.retryAfter = retry;
+          if (state.failures >= 3) {
+            state.since ??= now;
+            state.nextProbe = Math.max(now + INTERVAL, retry ?? 0);
+          }
+        }
+        await setSetting(tx, STATE, JSON.stringify(state), now);
+        if (!wasHeld && state.since !== undefined) {
+          const id = `outage:${state.since}`;
+          if ((await getSetting(tx, OUTAGE_NOTICE_KEY)) !== id) {
+            await setSetting(tx, OUTAGE_NOTICE_KEY, id, now);
+            return { notice: { id, text: OUTAGE_NOTICE } };
+          }
+        }
         return;
-      }
-      if (error === "rate limit" || error === "context_length_exceeded") return;
-      state.failures++;
-      if (error === "billing" || state.failures >= 3) {
-        state.since = now;
-        state.nextProbe = now + INTERVAL;
-      }
-      await setSetting(tx, STATE, JSON.stringify(state), now);
-      return state.since;
-    });
-    if (held !== undefined) {
-      await this.host.notify(`outage:${held}`, "我暂时连不上模型，稍后会自动尝试恢复。");
-    }
+      },
+    );
+    if (accepted?.notice) await this.host.notify(accepted.notice.id, accepted.notice.text);
+    if (accepted?.recorded && snapshot?.view.availability === "unverified")
+      await snapshot.recordModelResult?.();
   }
 
-  private async complete(source: string, system: string, input: string, maxTokens: number) {
+  private async complete(
+    source: string,
+    system: string,
+    input: string,
+    maxTokens: number,
+    snapshot?: GuardModel,
+  ) {
+    if (snapshot?.isCurrent && !(await snapshot.isCurrent(this.db))) {
+      if (source === "outage_probe") return;
+      throw new ModelError("unavailable");
+    }
+    if (snapshot && source !== "outage_probe") requireModelReady(snapshot.view);
     let reply: AssistantMessage;
     try {
       reply = await this.host.complete(system, input, maxTokens);
@@ -180,14 +253,18 @@ export class ModelGuard {
       await this.observe(
         {
           stopReason: "error",
+          ...modelFailureFrom(error),
           errorMessage: error instanceof ModelError ? error.message : "server error",
           usage: error instanceof ModelError && error.usage ? error.usage : emptyUsage(),
         },
         source,
+        snapshot,
       );
+      if (source !== "outage_probe")
+        throw error instanceof ModelError ? error : new ModelError("unavailable");
       return;
     }
-    await this.observe(reply, source);
+    await this.observe(reply, source, snapshot);
     return reply;
   }
 
@@ -197,21 +274,25 @@ export class ModelGuard {
     input: string,
     maxTokens = 4096,
   ): Promise<string | undefined> {
-    try {
-      await this.check(false);
-    } catch (error) {
-      if (error instanceof ModelError) return;
-      throw error;
-    }
-    const message = await this.complete(source, system, input, maxTokens);
+    const snapshot = await this.host.resolveModel?.();
+    if (!snapshot) await this.check(false);
+    const message = await this.complete(source, system, input, maxTokens, snapshot);
     if (message?.stopReason === "stop") return messageText(message).trim() || undefined;
+    const failure = modelFailureFrom(message);
+    throw new ModelError(failure.reason, message?.usage, failure.retry_after);
   }
 
   async probe(mode: "alarm" | "manual" = "alarm"): Promise<ModelProbeResponse["status"]> {
     await this.host.syncBudget?.();
+    const model = await this.host.resolveModel?.();
+    if (model && needsModelRepair(model.view)) return "cooldown";
+    if (model?.view.reason === "daily_limit") return "daily_limit";
     const now = this.host.now();
     const claim = await this.db.transaction(async (tx) => {
-      const state = await readState(tx);
+      if (model?.isCurrent && !(await model.isCurrent(tx))) return "cooldown";
+      const state = await readState(tx, model?.verificationId);
+      if (state.reason && needsModelRepair({ availability: "blocked", reason: state.reason }))
+        return "cooldown";
       if (state.since === undefined) return "healthy";
       const deadline = state.since + WINDOW;
       if (mode === "manual") {
@@ -232,10 +313,15 @@ export class ModelGuard {
       return exhausted ? "daily_limit" : state.since;
     });
     if (typeof claim !== "number") return claim;
-    const reply = await this.complete("outage_probe", "Reply 1", "1", 1);
+    const reply = await this.complete("outage_probe", "Reply 1", "1", 1, model);
     if (!reply || (reply.stopReason !== "stop" && reply.stopReason !== "length")) return "failed";
-    await this.host.recovered(claim);
-    await deleteSetting(this.db, STATE);
+    await this.db.transaction(async (tx) => {
+      const state = await readState(tx, model?.verificationId);
+      if (state.since === claim) {
+        await deleteSetting(tx, STATE);
+        await deleteSetting(tx, OUTAGE_NOTICE_KEY);
+      }
+    });
     return "recovered";
   }
 }

@@ -1,4 +1,9 @@
-import type { NotificationPreferences, OutboxMessage } from "./contracts";
+import type {
+  BriefingPeriod,
+  NotificationPreferences,
+  OutboxMessage,
+  TaskStatusPart,
+} from "./contracts";
 
 type Category = keyof NotificationPreferences["categories"];
 
@@ -7,6 +12,12 @@ export interface NotificationPayload {
   body: string;
   tag: string;
   url: string;
+}
+
+export interface BriefingUpdatedEvent {
+  date: string;
+  period: BriefingPeriod;
+  notify: boolean;
 }
 
 export function notificationCategory(message: OutboxMessage): Category | null {
@@ -23,7 +34,11 @@ export function notificationCategory(message: OutboxMessage): Category | null {
   if (approval) return approval.status === "pending" ? "approval" : null;
   if (
     !message.parts.some(
-      (part) => part.type === "text" || part.type === "question" || part.type === "artifact",
+      (part) =>
+        part.type === "text" ||
+        part.type === "question" ||
+        part.type === "artifact" ||
+        (part.type === "task_status" && part.artifact_ref !== undefined),
     )
   )
     return null;
@@ -52,7 +67,12 @@ export function notificationFor(
   if (!category || !preferences.categories[category]) return null;
   const briefing = message.parts.find((part) => part.type === "briefing");
   const isEveningBriefing = category === "briefing" && briefing?.period === "evening";
-  const artifact = message.parts.find((part) => part.type === "artifact");
+  const artifact =
+    message.parts.find((part) => part.type === "artifact") ??
+    message.parts.find(
+      (part): part is TaskStatusPart =>
+        part.type === "task_status" && part.artifact_ref !== undefined,
+    )?.artifact_ref;
   const taskId = message.target_channel.startsWith("task:")
     ? message.target_channel.slice(5)
     : null;
@@ -66,9 +86,23 @@ export function notificationFor(
           ? "/briefing?period=evening"
           : "/briefing"
         : artifact
-          ? "/artifacts/" + encodeURIComponent(artifact.artifact_id)
+          ? `/artifacts/${encodeURIComponent(artifact.artifact_id)}?v=${artifact.version}`
           : taskId
             ? "/tasks/" + encodeURIComponent(taskId)
             : "/chat",
+  };
+}
+
+export function notificationForBriefing(
+  event: BriefingUpdatedEvent,
+  preferences: NotificationPreferences,
+): NotificationPayload | null {
+  if (!event.notify || !preferences.enabled || !preferences.categories.briefing) return null;
+  const period = event.period === "evening" ? "evening" : "morning";
+  return {
+    title: "拾光",
+    body: period === "evening" ? "晚间简报已送达" : "今日简报已送达",
+    tag: `shiguang-briefing-${event.date}-${period}`,
+    url: `/briefing?date=${encodeURIComponent(event.date)}&period=${period}`,
   };
 }

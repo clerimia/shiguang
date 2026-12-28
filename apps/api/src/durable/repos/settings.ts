@@ -8,8 +8,6 @@ interface BotProfileRow {
   avatar_url: string | null;
   owner_display_name: string;
   font_scale: "normal" | "large";
-  focus_areas_json: string;
-  quiet_mode: number;
   briefing_time: string;
   evening_briefing_time: string;
   timezone: string;
@@ -17,18 +15,15 @@ interface BotProfileRow {
   updated_at: number;
 }
 
-const mapBot = (row: BotProfileRow): Bot => ({
+type BotSettingsUpdate = Pick<
+  BotUpdate,
+  "name" | "avatar_url" | "briefing_time" | "evening_briefing_time" | "timezone"
+>;
+type BotSettings = Pick<Bot, keyof BotSettingsUpdate | "created_at" | "updated_at">;
+
+const mapBot = (row: BotProfileRow): BotSettings => ({
   name: row.name,
   avatar_url: row.avatar_url,
-  focus_areas: (() => {
-    try {
-      const parsed = JSON.parse(row.focus_areas_json);
-      return Array.isArray(parsed) ? (parsed as string[]) : [];
-    } catch {
-      return [];
-    }
-  })(),
-  quiet_mode: row.quiet_mode === 1,
   briefing_time: row.briefing_time,
   evening_briefing_time: row.evening_briefing_time || "21:00",
   timezone: row.timezone || "Asia/Shanghai",
@@ -48,7 +43,7 @@ const getProfileRow = async (db: SqliteExecutor): Promise<BotProfileRow> => {
   return row;
 };
 
-export const getBotProfile = async (db: SqliteExecutor): Promise<Bot> =>
+export const getBotProfile = async (db: SqliteExecutor): Promise<BotSettings> =>
   mapBot(await getProfileRow(db));
 
 export const getOwnerProfile = async (db: SqliteExecutor): Promise<OwnerProfile> =>
@@ -56,28 +51,17 @@ export const getOwnerProfile = async (db: SqliteExecutor): Promise<OwnerProfile>
 
 export const updateBotProfile = async (
   db: SqliteExecutor,
-  update: BotUpdate,
+  update: BotSettingsUpdate,
   now: number,
-): Promise<Bot> => {
+): Promise<BotSettings> => {
   const current = await getProfileRow(db);
   await db.run(
     `UPDATE bot_profile
-        SET name = ?, avatar_url = ?, focus_areas_json = ?, quiet_mode = ?,
+        SET name = ?, avatar_url = ?,
             briefing_time = ?, evening_briefing_time = ?, timezone = ?, updated_at = ?
       WHERE id = 1`,
     update.name ?? current.name,
     update.avatar_url !== undefined ? update.avatar_url : current.avatar_url,
-    JSON.stringify(
-      update.focus_areas ??
-        (() => {
-          try {
-            return JSON.parse(current.focus_areas_json) as string[];
-          } catch {
-            return [];
-          }
-        })(),
-    ),
-    (update.quiet_mode ?? current.quiet_mode === 1) ? 1 : 0,
     update.briefing_time ?? current.briefing_time,
     update.evening_briefing_time ?? current.evening_briefing_time,
     update.timezone ?? current.timezone,

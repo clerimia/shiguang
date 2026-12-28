@@ -1,4 +1,4 @@
-import type { Task, TaskDetail } from "@shiguang/shared";
+import type { ArtifactRef, Task, TaskDetail } from "@shiguang/shared";
 import { notifyManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -35,7 +35,29 @@ const makeTask = (overrides: Partial<Task> = {}): Task => ({
   ...overrides,
 });
 
-const makeDetail = (task: Task): TaskDetail => ({
+const makeArtifact = (ref: ArtifactRef): TaskDetail["artifacts"][number] => ({
+  id: ref.artifact_id,
+  artifact_id: ref.artifact_id,
+  title: "旧版报告",
+  type: "document",
+  mime_type: "text/plain",
+  language: null,
+  version: ref.version,
+  size_bytes: 12,
+  summary: "对应修订",
+  base_version: ref.version === 1 ? null : ref.version - 1,
+  r2_key: null,
+  download_url: null,
+  sha256: null,
+  change_note: "test",
+  task_id: "task_1",
+  run_id: "run_1",
+  source_machine_path: null,
+  source_machine_id: null,
+  created_at: now,
+});
+
+const makeDetail = (task: Task, refs: ArtifactRef[] = []): TaskDetail => ({
   task,
   runs: [
     {
@@ -50,7 +72,7 @@ const makeDetail = (task: Task): TaskDetail => ({
       turn_id: null,
       origin_message_id: null,
       conclusion: task.latest_conclusion,
-      artifact_ids: [],
+      artifact_refs: refs,
       has_unseen_result: false,
       started_at: now,
       completed_at: task.status === "done" ? now : null,
@@ -58,7 +80,7 @@ const makeDetail = (task: Task): TaskDetail => ({
     },
   ],
   latest_steps: [],
-  artifacts: [],
+  artifacts: refs.map(makeArtifact),
   messages: [],
   user_messages: [],
 });
@@ -184,6 +206,46 @@ describe("TaskDetailPage & RoutineDetailPage", () => {
 
     await vi.waitFor(() => expect(replies).toHaveLength(1));
     expect(replies[0]).toMatchObject({ text: "再补充价格对比", strategy: "steer" });
+  });
+
+  it("pins task output revisions and sends them as prior artifact refs", async () => {
+    const replies: unknown[] = [];
+    const ref = { artifact_id: "doc_1", version: 2 } satisfies ArtifactRef;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        if (String(input) === "/api/tasks/task_1/reply" && init?.method === "POST") {
+          replies.push(JSON.parse(String(init.body)));
+          return jsonResponse({ accepted: true, event_id: "evt_3", session_id: "task_1" });
+        }
+        return jsonResponse(makeDetail(makeTask(), [ref]));
+      }),
+    );
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/tasks/task_1"]}>
+            <ToastProvider>
+              <Routes>
+                <Route path="/tasks/:id" element={<TaskDetailPage />} />
+              </Routes>
+            </ToastProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() =>
+      expect(container.querySelector('a[href="/artifacts/doc_1?v=2"]')).toBeTruthy(),
+    );
+    const textarea = container.querySelector("textarea")!;
+    await act(async () => setTextareaValue(textarea, "继续补充"));
+    const sendBtn = container.querySelector("button[aria-label='发送']") as HTMLButtonElement;
+    await act(async () => sendBtn.click());
+
+    await vi.waitFor(() => expect(replies).toHaveLength(1));
+    expect(replies[0]).toMatchObject({ prior_artifact_refs: [ref] });
   });
 
   it("updates target_channel and effort on RoutineDetailPage and hides Delete for system tasks", async () => {

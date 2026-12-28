@@ -15,8 +15,13 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { HappenedAtPicker } from "@/components/stream/HappenedAtPicker";
+import {
+  MOMENT_FILE_ACCEPT,
+  MOMENT_IMAGE_ACCEPT,
+  useMomentDraft,
+} from "@/components/stream/useMomentDraft";
 import { VoicePlayer } from "@/components/stream/VoicePlayer";
 import { VoiceRecorder } from "@/components/stream/VoiceRecorder";
 import { useToast } from "@/components/toast";
@@ -34,23 +39,19 @@ import {
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
 import { api, mediaUrl } from "@/lib/api";
-import { uploadMomentAttachment } from "@/lib/moment-capture";
+import type { UploadedMomentAttachment } from "@/lib/moment-stream-store";
+import { invalidateStreamQueries } from "@/lib/query-keys";
 import {
   attachmentToInput,
   combineLocalDateTime,
   extractDomain,
   fileExtensionBadge,
-  isSafeHttpUrl,
   normalizeTagName,
   tagToneClass,
   toLocalDateInput,
   toLocalTimeInput,
 } from "@/lib/stream-helpers";
 import { cn, formatDateTime } from "@/lib/utils";
-
-const IMAGE_ACCEPT = "image/png,image/jpeg,image/webp,image/gif";
-const FILE_ACCEPT =
-  "application/pdf,text/plain,text/markdown,text/csv,application/json,application/zip,.doc,.docx,.xls,.xlsx,.ppt,.pptx";
 
 export function MomentDetailSheet({
   entry,
@@ -78,22 +79,71 @@ export function MomentDetailSheet({
   const [dateStr, setDateStr] = useState("");
   const [timeStr, setTimeStr] = useState("");
   const [pinned, setPinned] = useState(false);
-  const [tags, setTags] = useState<string[]>([]);
   const [threadId, setThreadId] = useState<string>("");
-  const [tagDraft, setTagDraft] = useState("");
-  const [tagInputOpen, setTagInputOpen] = useState(false);
   const [attachments, setAttachments] = useState<MomentAttachment[]>([]);
   const [attachmentsDirty, setAttachmentsDirty] = useState(false);
-  const [linkOpen, setLinkOpen] = useState(false);
-  const [linkUrl, setLinkUrl] = useState("");
-  const [linkTitle, setLinkTitle] = useState("");
-  const [voiceOpen, setVoiceOpen] = useState(false);
-  const [uploading, setUploading] = useState(false);
   const [zoomUrl, setZoomUrl] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
-  const imageRef = useRef<HTMLInputElement>(null);
-  const fileRef = useRef<HTMLInputElement>(null);
+  const handleUploaded = useCallback((newAtt: UploadedMomentAttachment) => {
+    setAttachments((current) => [...current, newAtt]);
+    setAttachmentsDirty(true);
+  }, []);
+  const handleAddLink = useCallback((link: { url: string; title?: string }) => {
+    const newAtt: MomentAttachment = {
+      id: `new_${crypto.randomUUID()}`,
+      kind: "link",
+      r2_key: null,
+      url: link.url,
+      filename: null,
+      mime_type: null,
+      size_bytes: null,
+      duration_ms: null,
+      width: null,
+      height: null,
+      title: link.title || null,
+      domain: extractDomain(link.url),
+    };
+    setAttachments((current) => [...current, newAtt]);
+    setAttachmentsDirty(true);
+  }, []);
+  const handleDraftError = useCallback((message: string) => toast(message, "error"), [toast]);
+
+  const draft = useMomentDraft({
+    availableTags,
+    onUploaded: handleUploaded,
+    onAddLink: handleAddLink,
+    onError: handleDraftError,
+  });
+
+  const {
+    tags,
+    chipTagNames: chipTags,
+    tagInputOpen,
+    setTagInputOpen,
+    tagDraft,
+    setTagDraft,
+    toggleTag,
+    commitTagDraft,
+    cancelTagDraft,
+    linkOpen,
+    setLinkOpen,
+    linkUrl,
+    setLinkUrl,
+    linkTitle,
+    setLinkTitle,
+    commitLink,
+    toggleLinkPanel,
+    voiceOpen,
+    setVoiceOpen,
+    toggleVoicePanel,
+    uploading,
+    uploadFile,
+    uploadFiles,
+    imageInputRef: imageRef,
+    fileInputRef: fileRef,
+    resetDraftControls,
+  } = draft;
 
   useEffect(() => {
     if (!entry) return;
@@ -101,67 +151,15 @@ export function MomentDetailSheet({
     setDateStr(toLocalDateInput(entry.happened_at));
     setTimeStr(toLocalTimeInput(entry.happened_at));
     setPinned(entry.pinned);
-    setTags(entry.tags.map(normalizeTagName).filter(Boolean));
     setThreadId(entry.thread_id ?? "");
-    setTagInputOpen(false);
-    setTagDraft("");
     setAttachments(entry.attachments);
     setAttachmentsDirty(false);
-    setLinkOpen(false);
-    setLinkUrl("");
-    setLinkTitle("");
-    setVoiceOpen(false);
+    resetDraftControls(entry.tags.map(normalizeTagName).filter(Boolean));
     setZoomUrl(null);
-  }, [entry]);
-
-  const chipTags = useMemo(() => {
-    const set = new Set<string>(availableTags.map((item) => item.name));
-    for (const tag of tags) set.add(tag);
-    return [...set];
-  }, [availableTags, tags]);
-
-  const uploadFile = async (rawFile: File, durationMs?: number) => {
-    setUploading(true);
-    try {
-      const newAtt = await uploadMomentAttachment(rawFile, durationMs);
-      setAttachments((current) => [...current, newAtt]);
-      setAttachmentsDirty(true);
-      if (newAtt.kind === "audio") setVoiceOpen(false);
-    } catch (error) {
-      toast(error instanceof Error ? error.message : "上传失败", "error");
-    } finally {
-      setUploading(false);
-      if (imageRef.current) imageRef.current.value = "";
-      if (fileRef.current) fileRef.current.value = "";
-    }
-  };
+  }, [entry, resetDraftControls]);
 
   const addLink = () => {
-    const trimmed = linkUrl.trim();
-    if (!isSafeHttpUrl(trimmed)) {
-      toast("请输入有效的 http/https 链接", "error");
-      return;
-    }
-    const id = `new_${crypto.randomUUID()}`;
-    const newAtt: MomentAttachment = {
-      id,
-      kind: "link",
-      r2_key: null,
-      url: trimmed,
-      filename: null,
-      mime_type: null,
-      size_bytes: null,
-      duration_ms: null,
-      width: null,
-      height: null,
-      title: linkTitle.trim() || null,
-      domain: extractDomain(trimmed),
-    };
-    setAttachments((current) => [...current, newAtt]);
-    setAttachmentsDirty(true);
-    setLinkUrl("");
-    setLinkTitle("");
-    setLinkOpen(false);
+    commitLink();
   };
 
   const removeAttachment = (id: string) => {
@@ -185,12 +183,7 @@ export function MomentDetailSheet({
       });
     },
     onSuccess: async () => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["stream"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream-threads"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream-tags"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream-thread"] }),
-      ]);
+      await invalidateStreamQueries(queryClient);
       toast("已保存", "success");
       onClose();
     },
@@ -201,12 +194,7 @@ export function MomentDetailSheet({
     mutationFn: (id: string) => api.deleteMoment(id),
     onSuccess: async (_data, id) => {
       setConfirmDelete(false);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["stream"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream-threads"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream-tags"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream-thread"] }),
-      ]);
+      await invalidateStreamQueries(queryClient);
       toast("已删除", "success");
       onDeleted?.(id);
       onClose();
@@ -218,23 +206,6 @@ export function MomentDetailSheet({
   const files = attachments.filter((att) => att.kind === "file");
   const links = attachments.filter((att) => att.kind === "link");
   const audios = attachments.filter((att) => att.kind === "audio" && Boolean(att.url));
-
-  const toggleTag = (name: string) => {
-    const clean = normalizeTagName(name);
-    if (!clean) return;
-    setTags((current) =>
-      current.includes(clean) ? current.filter((item) => item !== clean) : [...current, clean],
-    );
-  };
-
-  const commitTagDraft = () => {
-    const clean = normalizeTagName(tagDraft);
-    if (clean && !tags.includes(clean)) {
-      setTags((current) => [...current, clean]);
-    }
-    setTagDraft("");
-    setTagInputOpen(false);
-  };
 
   const hasContent = Boolean(content.trim() || attachments.length > 0);
 
@@ -438,27 +409,21 @@ export function MomentDetailSheet({
                 <input
                   ref={imageRef}
                   type="file"
-                  accept={IMAGE_ACCEPT}
+                  accept={MOMENT_IMAGE_ACCEPT}
                   multiple
                   className="hidden"
                   onChange={(event) => {
-                    const list = Array.from(event.target.files ?? []);
-                    void (async () => {
-                      for (const file of list) await uploadFile(file);
-                    })();
+                    void uploadFiles(Array.from(event.target.files ?? []));
                   }}
                 />
                 <input
                   ref={fileRef}
                   type="file"
-                  accept={FILE_ACCEPT}
+                  accept={MOMENT_FILE_ACCEPT}
                   multiple
                   className="hidden"
                   onChange={(event) => {
-                    const list = Array.from(event.target.files ?? []);
-                    void (async () => {
-                      for (const file of list) await uploadFile(file);
-                    })();
+                    void uploadFiles(Array.from(event.target.files ?? []));
                   }}
                 />
                 <Button
@@ -477,24 +442,10 @@ export function MomentDetailSheet({
                 >
                   <Paperclip size={12} /> 文件
                 </Button>
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  onClick={() => {
-                    setLinkOpen((prev) => !prev);
-                    setVoiceOpen(false);
-                  }}
-                >
+                <Button variant="secondary" size="xs" onClick={toggleLinkPanel}>
                   <Link2 size={12} /> 链接
                 </Button>
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  onClick={() => {
-                    setVoiceOpen((prev) => !prev);
-                    setLinkOpen(false);
-                  }}
-                >
+                <Button variant="secondary" size="xs" onClick={toggleVoicePanel}>
                   <Mic size={12} /> 语音
                 </Button>
                 {uploading && <Spinner className="size-3.5 text-muted-foreground" />}
@@ -570,8 +521,7 @@ export function MomentDetailSheet({
                         commitTagDraft();
                       }
                       if (event.key === "Escape") {
-                        setTagDraft("");
-                        setTagInputOpen(false);
+                        cancelTagDraft();
                       }
                     }}
                   />

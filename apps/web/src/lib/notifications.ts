@@ -1,6 +1,9 @@
 import {
   notificationFor,
+  notificationForBriefing,
   pushSubscribeSchema,
+  type BriefingUpdatedEvent,
+  type NotificationPayload,
   type NotificationPreferences,
   type OutboxMessage,
   type PushConfig,
@@ -41,10 +44,16 @@ export function canNotify() {
   return document.visibilityState !== "visible" && notificationStatus().permission === "granted";
 }
 
-export async function notifyMessage(message: OutboxMessage, preferences: NotificationPreferences) {
-  if (!canNotify()) return false;
-  const payload = notificationFor(message, preferences);
-  if (!payload) return false;
+export function notifyMessage(message: OutboxMessage, preferences: NotificationPreferences) {
+  return showNotification(notificationFor(message, preferences));
+}
+
+export function notifyBriefing(event: BriefingUpdatedEvent, preferences: NotificationPreferences) {
+  return showNotification(notificationForBriefing(event, preferences));
+}
+
+async function showNotification(payload: NotificationPayload | null) {
+  if (!payload || !canNotify()) return false;
   const { title, body, tag, url } = payload;
   try {
     const notice = new Notification(title, { body, tag });

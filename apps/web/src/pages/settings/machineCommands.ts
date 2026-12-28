@@ -127,3 +127,89 @@ export function buildSshPushCommand({
     command: `ssh ${portFlag}-- ${escapePosixSingleQuote(parsed.value.display)} "${escapedRemote}"`,
   };
 }
+
+export interface InstallTicketPlatformInput {
+  isExistingNode: boolean;
+  platform?: string | null;
+  installShPath: string;
+  installPs1Path?: string;
+}
+
+export interface ResolvedInstallPlatform {
+  existing: boolean;
+  windows: boolean;
+  linux: boolean;
+  os: DeviceOs;
+  installShPath: string;
+  installPs1Path?: string;
+  isGoInstaller: boolean;
+}
+
+export function resolveInstallPlatform(
+  input: InstallTicketPlatformInput,
+): ResolvedInstallPlatform {
+  // The deployment's current installer can differ from an existing client's platform.
+  const platform = input.isExistingNode ? input.platform?.toLowerCase() : "linux";
+  const windows = Boolean(platform?.startsWith("win"));
+  const linux = !platform || platform.startsWith("linux");
+  const installShPath = linux ? input.installShPath : "/api/machine/install.sh";
+  return {
+    existing: input.isExistingNode,
+    windows,
+    linux,
+    os: windows ? "windows" : linux ? "linux" : "macos",
+    installShPath,
+    installPs1Path: input.isExistingNode ? input.installPs1Path : undefined,
+    isGoInstaller: installShPath === linuxInstaller,
+  };
+}
+
+export function resolveTicketCommand({
+  platform,
+  origin,
+  pairingCode,
+  mode,
+  target,
+  user,
+  browser,
+  desktop,
+}: {
+  platform: ResolvedInstallPlatform;
+  origin: string;
+  pairingCode: string;
+  mode: "local" | "ssh";
+  target: string;
+  user: InstallUser;
+  browser: boolean;
+  desktop: boolean;
+}): { command: string; error: string } {
+  const options = {
+    origin,
+    pairingCode,
+    installShPath: platform.installShPath,
+    user,
+    browser,
+    desktop,
+    replace: platform.existing && platform.linux,
+  };
+  try {
+    if (mode === "ssh") {
+      const result = buildSshPushCommand({ ...options, target });
+      if (result.ok) return { command: result.command, error: "" };
+      return { command: "", error: target.trim() ? result.error : "" };
+    }
+    return {
+      command: buildInstallCommand({
+        ...options,
+        os: platform.os,
+        installPs1Path: platform.installPs1Path,
+      }),
+      error: "",
+    };
+  } catch (cause) {
+    return {
+      command: "",
+      error: cause instanceof Error ? cause.message : "无法生成安装命令",
+    };
+  }
+}

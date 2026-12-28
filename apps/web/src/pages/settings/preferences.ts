@@ -26,11 +26,9 @@ export function usePreferences() {
               bot: {
                 ...current.bot,
                 name: updated.bot_name,
-                quiet_mode: updated.quiet_mode,
                 briefing_time: updated.briefing_time,
                 evening_briefing_time: updated.evening_briefing_time,
                 timezone: updated.timezone,
-                focus_areas: updated.focus_areas,
               },
             }
           : current,

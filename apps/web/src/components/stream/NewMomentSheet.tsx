@@ -1,8 +1,13 @@
 import type { Tag, ThreadSummary } from "@shiguang/shared";
 import { useQueryClient } from "@tanstack/react-query";
 import { Check, ExternalLink, FileText, GitBranch, Link2, Mic, Pin, Plus, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { HappenedAtPicker } from "@/components/stream/HappenedAtPicker";
+import {
+  MOMENT_FILE_ACCEPT,
+  MOMENT_IMAGE_ACCEPT,
+  useMomentDraft,
+} from "@/components/stream/useMomentDraft";
 import { VoiceRecorder } from "@/components/stream/VoiceRecorder";
 import { useToast } from "@/components/toast";
 import { Spinner } from "@/components/ui";
@@ -21,20 +26,17 @@ import { api } from "@/lib/api";
 import {
   combineLocalDateTime,
   extractDomain,
-  extractHashtags,
   fileExtensionBadge,
   formatDurationMs,
-  isSafeHttpUrl,
-  normalizeTagName,
   tagToneClass,
   toLocalDateInput,
   toLocalTimeInput,
 } from "@/lib/stream-helpers";
 import {
-  captureMoment,
-  uploadMomentAttachment,
+  momentStreamStore,
   type UploadedMomentAttachment,
-} from "@/lib/moment-capture";
+} from "@/lib/moment-stream-store";
+import { invalidateStreamQueries } from "@/lib/query-keys";
 import { cn } from "@/lib/utils";
 
 interface LinkDraftItem {
@@ -43,9 +45,6 @@ interface LinkDraftItem {
   title?: string;
 }
 
-const IMAGE_ACCEPT = "image/png,image/jpeg,image/webp,image/gif";
-const FILE_ACCEPT =
-  "application/pdf,text/plain,text/markdown,text/csv,application/json,application/zip,.doc,.docx,.xls,.xlsx,.ppt,.pptx";
 const MAX_CONTENT_LENGTH = 20_000;
 
 export function NewMomentSheet({
@@ -78,24 +77,60 @@ export function NewMomentSheet({
   const [dateStr, setDateStr] = useState(() => toLocalDateInput(new Date().toISOString()));
   const [timeStr, setTimeStr] = useState(() => toLocalTimeInput(new Date().toISOString()));
   const [pinned, setPinned] = useState(false);
-  const [selectedTags, setSelectedTags] = useState<string[]>([]);
-  const [tagInputOpen, setTagInputOpen] = useState(false);
-  const [tagDraft, setTagDraft] = useState("");
   const [threadId, setThreadId] = useState<string>(defaultThreadId ?? "");
   const [newThreadTitle, setNewThreadTitle] = useState("");
   const [newThreadOpen, setNewThreadOpen] = useState(false);
   const [uploads, setUploads] = useState<UploadedMomentAttachment[]>([]);
   const [links, setLinks] = useState<LinkDraftItem[]>([]);
-  const [linkOpen, setLinkOpen] = useState(false);
-  const [linkUrl, setLinkUrl] = useState("");
-  const [linkTitle, setLinkTitle] = useState("");
-  const [voiceOpen, setVoiceOpen] = useState(false);
-  const [uploading, setUploading] = useState(false);
   const [saving, setSaving] = useState(false);
 
-  const imageInputRef = useRef<HTMLInputElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const consumedFilesRef = useRef<File[] | undefined>(undefined);
+
+  const handleUploaded = useCallback((result: UploadedMomentAttachment) => {
+    setUploads((current) => [...current, result]);
+  }, []);
+  const handleAddLink = useCallback((link: { url: string; title?: string }) => {
+    setLinks((current) => [...current, { id: crypto.randomUUID(), ...link }]);
+  }, []);
+  const handleDraftError = useCallback((message: string) => toast(message, "error"), [toast]);
+
+  const draft = useMomentDraft({
+    availableTags,
+    content,
+    autoDetectHashtags: true,
+    onUploaded: handleUploaded,
+    onAddLink: handleAddLink,
+    onError: handleDraftError,
+  });
+
+  const {
+    mergedTags: allMergedTags,
+    chipTagNames,
+    tagInputOpen,
+    setTagInputOpen,
+    tagDraft,
+    setTagDraft,
+    toggleTag,
+    commitTagDraft,
+    cancelTagDraft,
+    linkOpen,
+    setLinkOpen,
+    linkUrl,
+    setLinkUrl,
+    linkTitle,
+    setLinkTitle,
+    commitLink,
+    toggleLinkPanel,
+    voiceOpen,
+    setVoiceOpen,
+    toggleVoicePanel,
+    uploading,
+    uploadFile,
+    uploadFiles,
+    imageInputRef,
+    fileInputRef,
+    resetDraftControls,
+  } = draft;
 
   useEffect(() => {
     if (!open) return;
@@ -104,9 +139,6 @@ export function NewMomentSheet({
     setDateStr(toLocalDateInput(nowIso));
     setTimeStr(toLocalTimeInput(nowIso));
     setPinned(false);
-    setSelectedTags([]);
-    setTagInputOpen(false);
-    setTagDraft("");
     setThreadId(defaultThreadId ?? "");
     setNewThreadTitle("");
     setNewThreadOpen(false);
@@ -118,88 +150,19 @@ export function NewMomentSheet({
         ...(item.title ? { title: item.title } : {}),
       })),
     );
-    setLinkOpen(false);
-    setLinkUrl("");
-    setLinkTitle("");
-    setVoiceOpen(false);
+    resetDraftControls([]);
     consumedFilesRef.current = undefined;
-  }, [open, defaultThreadId, initialContent, initialLinks]);
-
-  const uploadFile = async (rawFile: File, durationMs?: number) => {
-    setUploading(true);
-    try {
-      const result = await uploadMomentAttachment(rawFile, durationMs);
-      setUploads((current) => [...current, result]);
-      if (result.kind === "audio") setVoiceOpen(false);
-    } catch (error) {
-      toast(error instanceof Error ? error.message : "上传失败", "error");
-    } finally {
-      setUploading(false);
-      if (imageInputRef.current) imageInputRef.current.value = "";
-      if (fileInputRef.current) fileInputRef.current.value = "";
-    }
-  };
+  }, [open, defaultThreadId, initialContent, initialLinks, resetDraftControls]);
 
   useEffect(() => {
     if (!open || !initialFiles || initialFiles.length === 0) return;
     if (consumedFilesRef.current === initialFiles) return;
     consumedFilesRef.current = initialFiles;
-    void (async () => {
-      for (const file of initialFiles) {
-        await uploadFile(file);
-      }
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, initialFiles]);
-
-  const detectedTags = useMemo(() => extractHashtags(content), [content]);
-  const allMergedTags = useMemo(() => {
-    const set = new Set<string>([...selectedTags, ...detectedTags]);
-    return [...set];
-  }, [selectedTags, detectedTags]);
-
-  const chipTagNames = useMemo(() => {
-    const set = new Set<string>(availableTags.map((item) => item.name));
-    for (const tag of allMergedTags) set.add(tag);
-    return [...set];
-  }, [availableTags, allMergedTags]);
-
-  const toggleTag = (raw: string) => {
-    const tag = normalizeTagName(raw);
-    if (!tag) return;
-    setSelectedTags((current) =>
-      current.includes(tag) ? current.filter((item) => item !== tag) : [...current, tag],
-    );
-  };
-
-  const commitTagDraft = () => {
-    const clean = normalizeTagName(tagDraft);
-    if (!clean) {
-      setTagInputOpen(false);
-      return;
-    }
-    setSelectedTags((current) => (current.includes(clean) ? current : [...current, clean]));
-    setTagDraft("");
-    setTagInputOpen(false);
-  };
+    void uploadFiles(initialFiles);
+  }, [open, initialFiles, uploadFiles]);
 
   const addLink = () => {
-    const trimmed = linkUrl.trim();
-    if (!isSafeHttpUrl(trimmed)) {
-      toast("请输入有效的 http/https 链接", "error");
-      return;
-    }
-    setLinks((current) => [
-      ...current,
-      {
-        id: crypto.randomUUID(),
-        url: trimmed,
-        ...(linkTitle.trim() ? { title: linkTitle.trim() } : {}),
-      },
-    ]);
-    setLinkUrl("");
-    setLinkTitle("");
-    setLinkOpen(false);
+    commitLink();
   };
 
   const imageUploads = uploads.filter((item) => item.kind === "image");
@@ -211,7 +174,7 @@ export function NewMomentSheet({
     if (!canSave) return;
     setSaving(true);
     try {
-      const outcome = await captureMoment(
+      const outcome = await momentStreamStore.capture(
         {
           content,
           happened_at: combineLocalDateTime(dateStr, timeStr),
@@ -230,12 +193,7 @@ export function NewMomentSheet({
         onClose();
         return;
       }
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["stream"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream-threads"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream-tags"] }),
-        queryClient.invalidateQueries({ queryKey: ["stream-thread"] }),
-      ]);
+      await invalidateStreamQueries(queryClient);
       onSaved?.();
       onClose();
     } catch (error) {
@@ -316,14 +274,11 @@ export function NewMomentSheet({
               <input
                 ref={imageInputRef}
                 type="file"
-                accept={IMAGE_ACCEPT}
+                accept={MOMENT_IMAGE_ACCEPT}
                 multiple
                 className="hidden"
                 onChange={(event) => {
-                  const files = Array.from(event.target.files ?? []);
-                  void (async () => {
-                    for (const file of files) await uploadFile(file);
-                  })();
+                  void uploadFiles(Array.from(event.target.files ?? []));
                 }}
               />
               {imageUploads.map((img) => (
@@ -367,14 +322,11 @@ export function NewMomentSheet({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept={FILE_ACCEPT}
+                accept={MOMENT_FILE_ACCEPT}
                 multiple
                 className="hidden"
                 onChange={(event) => {
-                  const files = Array.from(event.target.files ?? []);
-                  void (async () => {
-                    for (const file of files) await uploadFile(file);
-                  })();
+                  void uploadFiles(Array.from(event.target.files ?? []));
                 }}
               />
               <button
@@ -389,10 +341,7 @@ export function NewMomentSheet({
               <button
                 type="button"
                 aria-pressed={linkOpen}
-                onClick={() => {
-                  setLinkOpen((prev) => !prev);
-                  setVoiceOpen(false);
-                }}
+                onClick={toggleLinkPanel}
                 className={cn(
                   "flex flex-col items-center justify-center gap-1.5 rounded-2xl bg-success-soft py-4 text-xs font-medium text-success transition-opacity hover:opacity-85",
                   linkOpen && "ring-2 ring-success/40",
@@ -404,10 +353,7 @@ export function NewMomentSheet({
               <button
                 type="button"
                 aria-pressed={voiceOpen}
-                onClick={() => {
-                  setVoiceOpen((prev) => !prev);
-                  setLinkOpen(false);
-                }}
+                onClick={toggleVoicePanel}
                 className={cn(
                   "flex flex-col items-center justify-center gap-1.5 rounded-2xl bg-warm-soft py-4 text-xs font-medium text-warm-ink transition-opacity hover:opacity-85",
                   voiceOpen && "ring-2 ring-warm/40",
@@ -560,8 +506,7 @@ export function NewMomentSheet({
                       commitTagDraft();
                     }
                     if (event.key === "Escape") {
-                      setTagDraft("");
-                      setTagInputOpen(false);
+                      cancelTagDraft();
                     }
                   }}
                 />

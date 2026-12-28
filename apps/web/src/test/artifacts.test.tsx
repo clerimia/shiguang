@@ -55,6 +55,11 @@ const detailFixture: ArtifactDetail = {
     id: "rev_1",
     artifact_id: "art_csv1",
     version: 1,
+    title: "延迟统计表",
+    type: "data",
+    language: null,
+    summary: "各节点 P95 数据",
+    base_version: null,
     mime_type: "text/csv",
     content_text: "region,p95_ms\ntokyo,42\nsingapore,68",
     r2_key: null,
@@ -64,6 +69,8 @@ const detailFixture: ArtifactDetail = {
     change_note: "initial",
     task_id: null,
     run_id: null,
+
+    source_machine_id: null,
     source_machine_path: "/opt/shiguang-machine/workspace/latency.csv",
     created_at: now,
   },
@@ -72,6 +79,11 @@ const detailFixture: ArtifactDetail = {
       id: "rev_1",
       artifact_id: "art_csv1",
       version: 1,
+      title: "延迟统计表",
+      type: "data",
+      language: null,
+      summary: "各节点 P95 数据",
+      base_version: null,
       mime_type: "text/csv",
       r2_key: null,
       download_url: null,
@@ -80,6 +92,8 @@ const detailFixture: ArtifactDetail = {
       change_note: "initial",
       task_id: null,
       run_id: null,
+
+      source_machine_id: null,
       source_machine_path: "/opt/shiguang-machine/workspace/latency.csv",
       created_at: now,
     },
@@ -133,7 +147,14 @@ describe("Artifacts pages", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn<typeof fetch>(async (input) => {
-        if (String(input) === `/api/artifacts/${id}`) return jsonResponse(latest);
+        const url = String(input);
+        if (url === `/api/artifacts/${id}/versions/1`) {
+          return jsonResponse({
+            artifact: detailFixture.artifact,
+            revision: detailFixture.current_revision,
+          });
+        }
+        if (url === `/api/artifacts/${id}`) return jsonResponse(latest);
         return jsonResponse({ items: [latest.artifact], next_cursor: null });
       }),
     );
@@ -192,6 +213,7 @@ describe("Artifacts pages", () => {
       ...detailFixture.current_revision,
       version: 2,
       id: "rev_2",
+      base_version: 1,
       content_text: "region,p95_ms\nosaka,18",
     };
     latest = {
@@ -208,8 +230,8 @@ describe("Artifacts pages", () => {
     });
     await vi.waitFor(() => {
       expect(container.querySelector("table")?.textContent).toContain("osaka");
-      expect(container.querySelector("pre")?.textContent).toContain("osaka");
-      expect(container.querySelectorAll(`a[href="/artifacts/${id}"]`)).toHaveLength(2);
+      expect(container.querySelector("pre")?.textContent).toContain("tokyo");
+      expect(container.querySelectorAll(`a[href="/artifacts/${id}"]`)).toHaveLength(1);
       for (const link of container.querySelectorAll(`a[href="/artifacts/${id}"]`)) {
         expect(link.textContent).toContain("新版统计");
         expect(link.textContent).toContain("v2");
@@ -248,7 +270,8 @@ describe("Artifacts pages", () => {
     expect(container.textContent).toContain("延迟统计表");
     expect(container.textContent).toContain("全部");
     expect(container.textContent).toContain("文档");
-    expect(container.textContent).toContain("代码");
+    expect(container.textContent).toContain("网页");
+    expect(container.textContent).toContain("图片");
     expect(container.textContent).toContain("数据");
     expect(container.textContent).toContain("文件");
   });
@@ -296,6 +319,11 @@ describe("Artifacts pages", () => {
         id: "rev_2",
         artifact_id: "art_doc1",
         version: 2,
+        title: "Q4 复盘报告",
+        type: "document",
+        language: null,
+        summary: "核心产出与下季度计划",
+        base_version: 1,
         mime_type: "text/markdown",
         content_text: "# 第二版内容",
         r2_key: null,
@@ -305,6 +333,8 @@ describe("Artifacts pages", () => {
         change_note: "v2",
         task_id: "task_1",
         run_id: "run_1",
+
+        source_machine_id: null,
         source_machine_path: null,
         created_at: now,
       },
@@ -313,6 +343,11 @@ describe("Artifacts pages", () => {
           id: "rev_2",
           artifact_id: "art_doc1",
           version: 2,
+          title: "Q4 复盘报告",
+          type: "document",
+          language: null,
+          summary: "核心产出与下季度计划",
+          base_version: 1,
           mime_type: "text/markdown",
           r2_key: null,
           download_url: null,
@@ -321,6 +356,8 @@ describe("Artifacts pages", () => {
           change_note: "v2",
           task_id: "task_1",
           run_id: "run_1",
+
+          source_machine_id: null,
           source_machine_path: null,
           created_at: now,
         },
@@ -328,6 +365,11 @@ describe("Artifacts pages", () => {
           id: "rev_1",
           artifact_id: "art_doc1",
           version: 1,
+          title: "Q4 复盘报告",
+          type: "document",
+          language: null,
+          summary: "核心产出与下季度计划",
+          base_version: null,
           mime_type: "text/markdown",
           r2_key: null,
           download_url: null,
@@ -336,6 +378,8 @@ describe("Artifacts pages", () => {
           change_note: "v1",
           task_id: "task_1",
           run_id: "run_1",
+
+          source_machine_id: null,
           source_machine_path: null,
           created_at: now,
         },

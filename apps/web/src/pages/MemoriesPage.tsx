@@ -1,9 +1,11 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  BookOpen,
   ChevronLeft,
   FileUp,
   Folder,
   FolderPlus,
+  History,
   MessageCircle,
   PenLine,
   Plus,
@@ -15,7 +17,7 @@ import { useShortcut } from "@ui-sdk/react/shortcuts";
 import { useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { memoryFolderNameSchema, type MemoryFile, type MemoryFolder } from "@shiguang/shared";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -33,9 +35,25 @@ import { ApiRequestError, api } from "../lib/api";
 import { useBootstrap } from "../lib/auth";
 import { emitChatDraft } from "../lib/handoff";
 import { useShellActions } from "../lib/shell-actions";
-import { shortPath, stripMarkdownPreview, timeAgo } from "../lib/utils";
+import { formatDateTime, shortPath, stripMarkdownPreview, timeAgo } from "../lib/utils";
 
 const PROFILE_PATH = "PROFILE.md";
+const INDEX_PATH = "MEMORY.md";
+const SOUL_PATH = "SOUL.md";
+
+const memoryPath = (raw: string | null) => {
+  const path = raw?.normalize("NFC").trim();
+  if (!path || /^(instructions|vault)\//i.test(path) || /\\|%(25|2e|2f|5c)/i.test(path))
+    return null;
+  if (
+    path.split("/").some((part) => !part || part !== part.trim() || part === "." || part === "..")
+  )
+    return null;
+  const core = [PROFILE_PATH, INDEX_PATH, SOUL_PATH].find(
+    (name) => name.toLowerCase() === path.toLowerCase(),
+  );
+  return core === SOUL_PATH ? null : (core ?? path);
+};
 
 const CircleIconButton = ({
   label,
@@ -50,19 +68,16 @@ const CircleIconButton = ({
   destructive?: boolean;
   children: React.ReactNode;
 }) => (
-  <button
-    type="button"
+  <Button
+    variant="secondary"
+    size="icon"
     aria-label={label}
     disabled={disabled}
     onClick={onClick}
-    className={
-      destructive
-        ? "flex size-9 items-center justify-center rounded-full border border-glass-border bg-white/80 text-muted-foreground shadow-soft backdrop-blur-md transition-colors hover:bg-white hover:text-destructive disabled:opacity-45"
-        : "flex size-9 items-center justify-center rounded-full border border-glass-border bg-white/80 text-foreground shadow-soft backdrop-blur-md transition-colors hover:bg-white disabled:opacity-45"
-    }
+    className={destructive ? "text-muted-foreground hover:text-destructive" : undefined}
   >
     {children}
-  </button>
+  </Button>
 );
 
 const memoryBody = (content = "") =>
@@ -87,6 +102,7 @@ const NewMemoryDialog = ({
     mutationFn: async () => {
       const value = name.trim();
       if (folder) {
+        if (!memoryFolderNameSchema.safeParse(folder).success) throw new Error("文件夹名称不可用");
         const fileName = value.replace(/\.md$/i, "");
         if (!/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$/u.test(fileName) || fileName.includes(".."))
           throw new Error("文件名不可用");
@@ -272,6 +288,10 @@ const MemoryHomeView = ({
               <Plus size={18} />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="max-w-[calc(100vw-2rem)]">
+              <DropdownMenuItem onSelect={() => onOpenFile(INDEX_PATH)}>
+                <BookOpen />
+                记忆索引
+              </DropdownMenuItem>
               <DropdownMenuItem onSelect={() => setCreating(true)}>
                 <FolderPlus />
                 新建文件夹
@@ -448,21 +468,16 @@ const MemoryFolderView = ({
 
 export const MemoriesPage = () => {
   const [params, setParams] = useSearchParams();
-  const requestedPath = params.get("path");
-  const path =
-    requestedPath === "MEMORY.md" ||
-    requestedPath === "SOUL.md" ||
-    requestedPath?.startsWith("instructions/")
-      ? null
-      : requestedPath;
+  const path = memoryPath(params.get("path"));
   const bootstrap = useBootstrap();
   const title = `我对${bootstrap.data?.owner.display_name ?? "你"}的了解`;
   const folderParam = params.get("folder");
   const fromFolder = params.get("from");
 
-  const [editVersion, setEditVersion] = useState<number | null>(null);
-  const editing = editVersion !== null;
-  const [content, setContent] = useState("");
+  const [draft, setDraft] = useState<{ path: string; version: number; content: string } | null>(
+    null,
+  );
+  const editing = draft?.path === path ? draft : null;
   const [deleteTarget, setDeleteTarget] = useState<MemoryFile | null>(null);
   const [conflictOpen, setConflictOpen] = useState(false);
   const queryClient = useQueryClient();
@@ -474,7 +489,7 @@ export const MemoriesPage = () => {
     queryFn: () => api.memoryFile(path!),
     enabled: Boolean(path),
   });
-  const file = fileQuery.data;
+  const file = fileQuery.data?.path === path ? fileQuery.data : undefined;
   const diffRun = params.get("diff");
   const linkedRevision = diffRun
     ? file?.revisions.find((item) => item.source_run_id === diffRun)
@@ -485,18 +500,18 @@ export const MemoriesPage = () => {
     next.delete("diff");
     setParams(next, { replace: true });
   };
-  const dirty = Boolean(file && content !== memoryBody(file.content_md));
-  const protectedFile = path === PROFILE_PATH;
+  const dirty = Boolean(file && editing && editing.content !== memoryBody(file.content_md));
+  const protectedFile = path === PROFILE_PATH || path === INDEX_PATH;
+  const previous =
+    protectedFile && editing
+      ? (file?.revisions.filter((revision) => revision.prev_md !== null) ?? [])
+      : [];
 
   useEffect(() => {
-    setEditVersion(null);
+    setDraft(null);
     setDeleteTarget(null);
     setConflictOpen(false);
   }, [path]);
-
-  useEffect(() => {
-    if (file && !editing) setContent(memoryBody(file.content_md));
-  }, [file, editing]);
 
   const navigateHome = () => setParams({}, { replace: false });
   const navigateFolder = (name: string) => setParams({ folder: name }, { replace: false });
@@ -505,8 +520,7 @@ export const MemoriesPage = () => {
     else setParams({ path: nextPath }, { replace: false });
   };
 
-  const backTargetFolder =
-    fromFolder || (file && file.folder && file.path !== PROFILE_PATH ? file.folder : "");
+  const backTargetFolder = protectedFile ? "" : fromFolder || file?.folder;
 
   const navigateBackFromFile = () => {
     if (backTargetFolder) {
@@ -517,25 +531,18 @@ export const MemoriesPage = () => {
   };
 
   const save = useMutation({
-    mutationFn: () => {
-      if (!file) throw new Error("文件尚未载入");
-      if (editVersion === null) throw new Error("未开始编辑");
-      return api.saveMemory(file.path, content, editVersion);
-    },
-    onSuccess: async (result) => {
-      if (path) {
-        queryClient.setQueryData<MemoryFile>(["memory", path], result.file);
-      }
-      setEditVersion(null);
+    mutationFn: (edit: NonNullable<typeof draft>) =>
+      api.saveMemory(edit.path, edit.content, edit.version),
+    onSuccess: async (result, edit) => {
+      queryClient.setQueryData(["memory", result.file.path], result.file);
+      setDraft((current) => (current === edit ? null : current));
       await queryClient.invalidateQueries({ queryKey: ["memories"] });
       toast("记忆已保存", "success");
     },
-    onError: async (error) => {
+    onError: async (error, edit) => {
       if (error instanceof ApiRequestError && error.status === 409) {
-        setConflictOpen(true);
-        if (path) {
-          await queryClient.invalidateQueries({ queryKey: ["memory", path] });
-        }
+        if (editing === edit) setConflictOpen(true);
+        await queryClient.invalidateQueries({ queryKey: ["memory", edit.path] });
         void queryClient.invalidateQueries({ queryKey: ["memories"] });
         return;
       }
@@ -571,10 +578,10 @@ export const MemoriesPage = () => {
   useShortcut(
     "mod+s",
     () => {
-      save.mutate();
+      if (editing) save.mutate(editing);
     },
     {
-      when: () => editing && dirty && !save.isPending,
+      when: () => dirty && !save.isPending && !conflictOpen,
       allowInInput: true,
       description: "保存记忆",
     },
@@ -583,7 +590,9 @@ export const MemoriesPage = () => {
   const folders = tree.data?.folders ?? [];
 
   if (!path && folderParam) {
-    const activeFolder = folders.find((f) => f.name === folderParam);
+    const activeFolder = memoryFolderNameSchema.safeParse(folderParam).success
+      ? folders.find((f) => f.name === folderParam)
+      : undefined;
     return (
       <MemoryFolderView
         key={folderParam}
@@ -619,13 +628,34 @@ export const MemoriesPage = () => {
             <div className="flex items-center gap-2">
               {editing ? (
                 <>
+                  {previous.length > 0 && (
+                    <DropdownMenu>
+                      <DropdownMenuTrigger
+                        aria-label="恢复历史版本"
+                        disabled={dirty || save.isPending || editing.version !== file.version}
+                        className={buttonVariants({ variant: "ghost", size: "icon-sm" })}
+                      >
+                        <History size={15} />
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end" className="max-h-[50vh] overflow-y-auto">
+                        {previous.map((revision) => (
+                          <DropdownMenuItem
+                            key={revision.id}
+                            onSelect={() =>
+                              setDraft({ ...editing, content: memoryBody(revision.prev_md!) })
+                            }
+                          >
+                            {formatDateTime(revision.created_at)} 更新前
+                          </DropdownMenuItem>
+                        ))}
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  )}
                   <Button
                     variant="secondary"
                     size="sm"
-                    onClick={() => {
-                      setEditVersion(null);
-                      setContent(memoryBody(file.content_md));
-                    }}
+                    disabled={save.isPending}
+                    onClick={() => setDraft(null)}
                   >
                     <X size={13} /> 取消
                   </Button>
@@ -633,7 +663,7 @@ export const MemoriesPage = () => {
                     variant="brand"
                     size="sm"
                     disabled={!dirty || save.isPending}
-                    onClick={() => save.mutate()}
+                    onClick={() => save.mutate(editing)}
                   >
                     {save.isPending ? <Spinner /> : <Save size={13} />} 保存
                   </Button>
@@ -647,7 +677,16 @@ export const MemoriesPage = () => {
                     onCloseDiff={closeDiff}
                     formatContent={memoryBody}
                   />
-                  <CircleIconButton label="编辑记忆" onClick={() => setEditVersion(file.version)}>
+                  <CircleIconButton
+                    label="编辑记忆"
+                    onClick={() =>
+                      setDraft({
+                        path: file.path,
+                        version: file.version,
+                        content: memoryBody(file.content_md),
+                      })
+                    }
+                  >
                     <PenLine size={15} />
                   </CircleIconButton>
                   {!protectedFile && (
@@ -685,7 +724,11 @@ export const MemoriesPage = () => {
         {file && (
           <div className="today-card p-5 wrap-anywhere">
             <h1 className="text-[18px] leading-7 font-medium text-heading">
-              {protectedFile ? title : file.title || shortPath(file.path)}
+              {path === PROFILE_PATH
+                ? title
+                : path === INDEX_PATH
+                  ? "记忆索引"
+                  : file.title || shortPath(file.path)}
             </h1>
             {diffRun && !linkedRevision && !fileQuery.isFetching && (
               <p className="text-sm text-muted-foreground">最近版本中找不到这次变更</p>
@@ -706,10 +749,11 @@ export const MemoriesPage = () => {
             {editing ? (
               <Textarea
                 aria-label="记忆内容"
-                value={content}
+                value={editing.content}
+                disabled={save.isPending}
                 spellCheck={false}
                 className="mt-4 min-h-[45vh] resize-y border-0 bg-transparent p-0 font-mono text-sm leading-6 shadow-none"
-                onChange={(event) => setContent(event.target.value)}
+                onChange={(event) => setDraft({ ...editing, content: event.target.value })}
               />
             ) : (
               <article className="mt-4 min-h-32">
@@ -728,7 +772,7 @@ export const MemoriesPage = () => {
         open={deleteTarget?.path === path}
         onClose={() => setDeleteTarget(null)}
         onConfirm={() => {
-          if (deleteTarget && deleteTarget.path === path) remove.mutate(deleteTarget);
+          if (!protectedFile && deleteTarget?.path === path) remove.mutate(deleteTarget);
         }}
         title="删除这个记忆文件？"
         description={`「${deleteTarget?.title || path}」会从活记忆中移除。`}
@@ -739,7 +783,7 @@ export const MemoriesPage = () => {
       <MemoryConflict
         open={conflictOpen}
         onClose={() => setConflictOpen(false)}
-        onReload={() => setEditVersion(null)}
+        onReload={() => setDraft(null)}
       />
     </div>
   );

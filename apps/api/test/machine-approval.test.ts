@@ -61,6 +61,7 @@ it.each(["trust", "disconnect"])(
     };
     const task = await request("/api/tasks", {
       kind: "one_off",
+      authorized_machine_id: node_id,
       title: "检查权限",
       prompt: `[mock]${JSON.stringify(directive)}`,
     });
@@ -95,7 +96,7 @@ it.each(["trust", "disconnect"])(
   15000,
 );
 
-async function approvalMachine(method: "exec" | "write") {
+async function approvalMachine(method: "exec" | "write", role: "server" | "primary" = "server") {
   await reset();
   const bindings = env as unknown as Env;
   const cookie = `${SESSION_COOKIE}=${await issueSessionToken(bindings.SESSION_SECRET!, 1)}`;
@@ -111,7 +112,7 @@ async function approvalMachine(method: "exec" | "write") {
     );
   const path = "/api/settings/capabilities/machines";
   const session = machineInstallationSchema.parse(
-    await (await request(`${path}/installations`, { role: "server" })).json(),
+    await (await request(`${path}/installations`, { role })).json(),
   );
   const { node_id, token } = await (
     await request("/api/machine/pair", {
@@ -166,6 +167,7 @@ async function approvalMachine(method: "exec" | "write") {
   );
   const hub = getHub(bindings);
   await expect.poll(async () => (await hub.listMachineNodes())[0]?.status).toBe("online");
+  if (role === "primary") await hub.patchMachineNode(node_id, { trust_mode: "confirm_high_risk" });
   const args =
     method === "exec"
       ? { node_id, command: "systemctl restart demo" }
@@ -177,6 +179,7 @@ async function approvalMachine(method: "exec" | "write") {
   };
   const task = await request("/api/tasks", {
     kind: "one_off",
+    ...(role === "server" ? { authorized_machine_id: node_id } : {}),
     title: "审批测试",
     prompt: `[mock]${JSON.stringify(directive)}`,
   });
@@ -199,11 +202,27 @@ async function approvalMachine(method: "exec" | "write") {
         { timeout: 5000 },
       )
       .toBe("done");
-  return { ws, frames, pending, resolve, done };
+  return { ws, frames, pending, resolve, done, hub, node_id };
 }
+
+it.each(["primary", "server"] as const)(
+  "does not dispatch an approved operation after the original %s changed role",
+  async (role) => {
+    const { ws, frames, resolve, done, hub, node_id } = await approvalMachine("exec", role);
+    await hub.patchMachineNode(node_id, { role: role === "primary" ? "server" : "primary" });
+    expect((await resolve({ decision: "approve" })).status).toBe(202);
+    await done();
+    expect(frames).toEqual([]);
+    ws.close();
+  },
+  15000,
+);
 
 it("keeps a machine approval pending when edited params are not editable", async () => {
   const { ws, frames, pending, resolve, done } = await approvalMachine("exec");
+  expect((await resolve({ decision: "approve", artifact_ids: ["unexpected"] })).status).toBe(400);
+  expect((await pending())?.status).toBe("pending");
+  expect(frames).toEqual([]);
   expect(
     (await resolve({ decision: "approve", edited_params: { command: "echo changed" } })).status,
   ).toBe(400);

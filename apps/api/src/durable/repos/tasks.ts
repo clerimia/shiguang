@@ -1,4 +1,5 @@
 import type {
+  ArtifactRef, MachineRole,
   Channel,
   RunConclusion,
   RunOutcome,
@@ -15,7 +16,7 @@ import type {
   TaskTrigger,
   TriggerType,
 } from "@shiguang/shared";
-import { newId, toIso } from "@shiguang/shared";
+import { artifactRefsSchema, newId, toIso } from "@shiguang/shared";
 import { nextRunAt } from "../../lib/cron";
 import type { SqliteExecutor, SqliteValue } from "../sqlite";
 import { listTriggersByTaskMap, listTriggersForTask, mapTaskTrigger } from "./triggers";
@@ -44,7 +45,11 @@ export interface TaskRow {
   turn_id: string | null;
   origin_message_id: string | null;
   source_moment_ids_json: string;
-  source_artifact_ids_json: string;
+  source_artifact_refs_json: string;
+  authorized_machine_id: string | null;
+  authorized_machine_role: MachineRole | null;
+  memory_import_path: string | null;
+  memory_import_attachment_refs_json: string;
   completed_at: number | null;
   seen_at: number | null;
   created_at: number;
@@ -63,6 +68,13 @@ export interface TaskRunRow {
   trigger_source: string;
   source_channel: Channel;
   target_channel: Channel;
+  authorized_machine_id: string | null;
+  authorized_machine_role: MachineRole | null;
+  memory_import_path: string | null;
+  memory_import_attachment_refs_json: string;
+  prior_artifact_refs_json: string;
+  artifact_refs_json: string;
+  published_artifact_refs_json: string;
   planned_at: number | null;
   skip_reason: string | null;
   notified: number;
@@ -100,11 +112,35 @@ const parseJson = <T>(raw: string | null, fallback: T): T => {
   }
 };
 
+const readArtifactRefs = (raw: string): ArtifactRef[] => artifactRefsSchema.parse(JSON.parse(raw));
+
+const encodeArtifactRefs = (refs: ArtifactRef[]): string =>
+  JSON.stringify(artifactRefsSchema.parse(refs));
 const normalizeChannel = (value: string | null | undefined): Channel =>
   value === "feishu" ? "feishu" : "web";
 
 const normalizeEffort = (value: string | null | undefined): TaskEffort =>
   value === "low" || value === "high" ? value : "medium";
+
+export const isMemoryImportBindingValid = (input: {
+  binding: { path: string; refs: string[] };
+  note: { path: string; content: string } | null;
+  originalPresent: boolean;
+}): boolean => {
+  if (!input.note || !input.originalPresent || input.note.path !== input.binding.path) return false;
+  if (input.binding.refs.length === 0) return false;
+  const expected = new Set(
+    input.binding.refs.filter((ref) => typeof ref === "string" && ref.length > 0),
+  );
+  const linked = new Set(
+    [...input.note.content.matchAll(/\]\(\/api\/media\/([^\s)]+)\)/g)].map((match) => match[1]),
+  );
+  return (
+    expected.size === input.binding.refs.length &&
+    linked.size === expected.size &&
+    [...expected].every((ref) => linked.has(ref))
+  );
+};
 
 export const statusSummary = (status: TaskStatus | TaskRunStatus): string => {
   switch (status) {
@@ -143,6 +179,8 @@ export const mapTask = (row: TaskRow, triggers: TaskTrigger[] = []): Task => {
     prompt: row.prompt,
     status: row.status,
     source: row.source,
+    source_artifact_refs: readArtifactRefs(row.source_artifact_refs_json),
+    authorized_machine_id: row.authorized_machine_id,
     source_channel: normalizeChannel(row.source_channel),
     origin_channel: normalizeChannel(row.origin_channel ?? row.source_channel),
     target_channel: normalizeChannel(row.target_channel ?? row.source_channel),
@@ -176,7 +214,7 @@ export const mapTask = (row: TaskRow, triggers: TaskTrigger[] = []): Task => {
   };
 };
 
-export const mapTaskRun = (row: TaskRunRow, artifactIds: string[] = []): TaskRun => {
+export const mapTaskRun = (row: TaskRunRow, artifactRefs?: ArtifactRef[]): TaskRun => {
   const conclusion = parseJson<RunConclusion | null>(row.conclusion_json, null);
   const hasUnseen =
     Boolean(conclusion) && row.completed_at !== null && row.completed_at > (row.seen_at ?? 0);
@@ -191,7 +229,10 @@ export const mapTaskRun = (row: TaskRunRow, artifactIds: string[] = []): TaskRun
     turn_id: row.turn_id,
     origin_message_id: row.origin_message_id,
     conclusion,
-    artifact_ids: artifactIds,
+    artifact_refs: artifactRefs ?? readArtifactRefs(row.artifact_refs_json),
+    prior_artifact_refs: readArtifactRefs(row.prior_artifact_refs_json),
+    authorized_machine_id: row.authorized_machine_id,
+    memory_import_path: row.memory_import_path,
     has_unseen_result: hasUnseen,
     started_at: toIso(row.started_at)!,
     completed_at: toIso(row.completed_at),
@@ -249,7 +290,10 @@ export const createTaskRow = async (
     turnId?: string | null;
     originMessageId?: string | null;
     sourceMomentIds?: string[];
-    sourceArtifactIds?: string[];
+    sourceArtifactRefs?: ArtifactRef[];
+    authorizedMachineId?: string | null;
+    memoryImportPath?: string | null;
+    memoryImportAttachmentRefs?: string[];
   },
   now: number,
 ): Promise<TaskRow> => {
@@ -275,9 +319,10 @@ export const createTaskRow = async (
       (id, kind, title, prompt, status, source, source_channel, origin_channel, target_channel,
        effort, is_system, expected_outputs_json, crons_json, times_json, timezone,
        schedule_status, once, next_run_at, latest_run_id, latest_conclusion_json,
-       turn_id, origin_message_id, source_moment_ids_json, source_artifact_ids_json,
-       completed_at, seen_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+       turn_id, origin_message_id, source_moment_ids_json,
+       source_artifact_refs_json, authorized_machine_id, authorized_machine_role, memory_import_path,
+       memory_import_attachment_refs_json, completed_at, seen_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, (SELECT role FROM machine_nodes WHERE id=?), ?, ?, NULL, NULL, ?, ?)`,
     id,
     input.kind,
     input.title,
@@ -299,7 +344,11 @@ export const createTaskRow = async (
     input.turnId ?? null,
     input.originMessageId ?? null,
     JSON.stringify(input.sourceMomentIds ?? []),
-    JSON.stringify(input.sourceArtifactIds ?? []),
+    encodeArtifactRefs(input.sourceArtifactRefs ?? []),
+    input.authorizedMachineId ?? null,
+    input.authorizedMachineId ?? null,
+    input.memoryImportPath ?? null,
+    JSON.stringify(input.memoryImportAttachmentRefs ?? []),
     now,
     now,
   );
@@ -363,6 +412,8 @@ export const updateTaskRow = async (
     timezone?: string;
     schedule_status?: ScheduleStatus;
     once?: boolean;
+    authorized_machine_id?: string | null;
+    source_artifact_refs?: ArtifactRef[];
   },
   now: number,
 ): Promise<Task | null> => {
@@ -387,7 +438,9 @@ export const updateTaskRow = async (
   await db.run(
     `UPDATE tasks
         SET title = ?, prompt = ?, effort = ?, target_channel = ?, crons_json = ?, times_json = ?,
-            timezone = ?, schedule_status = ?, once = ?, next_run_at = ?, updated_at = ?
+            timezone = ?, schedule_status = ?, once = ?, next_run_at = ?, authorized_machine_id = ?,
+            authorized_machine_role = CASE WHEN ? THEN (SELECT role FROM machine_nodes WHERE id=?) ELSE authorized_machine_role END,
+            source_artifact_refs_json = ?, updated_at = ?
       WHERE id = ?`,
     patch.title ?? existing.title,
     patch.prompt ?? existing.prompt,
@@ -399,6 +452,13 @@ export const updateTaskRow = async (
     scheduleStatus,
     (patch.once ?? existing.once === 1) ? 1 : 0,
     nextRun,
+    patch.authorized_machine_id !== undefined
+      ? patch.authorized_machine_id
+      : existing.authorized_machine_id,
+    patch.authorized_machine_id===undefined?0:1,patch.authorized_machine_id??null,
+    patch.source_artifact_refs === undefined
+      ? existing.source_artifact_refs_json
+      : encodeArtifactRefs(patch.source_artifact_refs),
     now,
     id,
   );
@@ -515,7 +575,7 @@ export const ensureSystemTaskRow = async (
       (id, kind, title, prompt, status, source, source_channel, origin_channel, target_channel,
        effort, is_system, expected_outputs_json, crons_json, times_json, timezone,
        schedule_status, once, next_run_at, latest_run_id, latest_conclusion_json,
-       turn_id, origin_message_id, source_moment_ids_json, source_artifact_ids_json,
+       turn_id, origin_message_id, source_moment_ids_json, source_artifact_refs_json,
        completed_at, seen_at, created_at, updated_at)
      VALUES (?, 'one_off', ?, '', 'running', ?, ?, ?, ?, 'medium', ?, '[]', '[]', '[]', 'Asia/Shanghai',
        NULL, 0, NULL, NULL, NULL, NULL, NULL, '[]', '[]', NULL, NULL, ?, ?)`,
@@ -529,6 +589,14 @@ export const ensureSystemTaskRow = async (
     now,
     now,
   );
+};
+
+// A run retains its exact authorization even if the owner edits the routine later.
+const runBinding=async(db:SqliteExecutor,task:TaskRow|null,id?:string|null)=>{
+  const explicit=id??task?.authorized_machine_id;
+  if(explicit)return {id:explicit,role:task?.authorized_machine_id===explicit ? task.authorized_machine_role : null};
+  if(task?.source==='memory_import')return null;
+  return db.get<{id:string;role:string}>("SELECT id,role FROM machine_nodes WHERE role='primary' AND enabled=1 LIMIT 1");
 };
 
 const completionTime = (status: TaskRunStatus, now: number): number | null =>
@@ -566,6 +634,10 @@ export const createTaskRunRow = async (
     skipReason?: string | null;
     turnId?: string | null;
     originMessageId?: string | null;
+    authorizedMachineId?: string | null;
+    memoryImportPath?: string | null;
+    memoryImportAttachmentRefs?: string[];
+    priorArtifactRefs?: ArtifactRef[];
   },
   now: number,
 ): Promise<TaskRunRow> => {
@@ -574,13 +646,24 @@ export const createTaskRunRow = async (
   const completedAt = completionTime(status, now);
   const sourceChannel = input.sourceChannel ?? "web";
   const targetChannel = input.targetChannel ?? sourceChannel;
+  const task = await getTaskRow(db, input.taskId);
+  const binding=await runBinding(db,task,input.authorizedMachineId);
+  const memoryImportPath = input.memoryImportPath ?? task?.memory_import_path ?? null;
+  const memoryImportAttachmentRefs =
+    input.memoryImportAttachmentRefs ??
+    parseJson<string[]>(task?.memory_import_attachment_refs_json ?? null, []);
+  const priorRefs =
+    input.priorArtifactRefs === undefined
+      ? (task?.source_artifact_refs_json ?? "[]")
+      : encodeArtifactRefs(input.priorArtifactRefs);
   await db.run(
     `INSERT INTO task_runs
       (id, task_id, trigger_id, dedupe_key, session_kind, conversation_id, status,
-       trigger_type, trigger_source, source_channel, target_channel, planned_at,
+       trigger_type, trigger_source, source_channel, target_channel, authorized_machine_id,authorized_machine_role,
+       memory_import_path, memory_import_attachment_refs_json, prior_artifact_refs_json, planned_at,
        skip_reason, notified, callback_delivered, turn_id, origin_message_id,
        conclusion_json, started_at, completed_at, seen_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, NULL, ?, ?, NULL, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, NULL, ?, ?, NULL, ?)`,
     id,
     input.taskId,
     input.triggerId ?? null,
@@ -592,6 +675,10 @@ export const createTaskRunRow = async (
     input.triggerSource ?? "manual",
     sourceChannel,
     targetChannel,
+    binding?.id??null,binding?.role??null,
+    memoryImportPath,
+    JSON.stringify(memoryImportAttachmentRefs),
+    priorRefs,
     input.plannedAt ?? null,
     input.skipReason ?? null,
     input.turnId ?? null,
@@ -632,6 +719,10 @@ export const enqueueTaskRunIdempotent = async (
     skipReason?: string | null;
     turnId?: string | null;
     originMessageId?: string | null;
+    authorizedMachineId?: string | null;
+    memoryImportPath?: string | null;
+    memoryImportAttachmentRefs?: string[];
+    priorArtifactRefs?: ArtifactRef[];
   },
   now: number,
 ): Promise<{ inserted: boolean; run: TaskRunRow }> => {
@@ -640,14 +731,25 @@ export const enqueueTaskRunIdempotent = async (
   const status = input.status ?? "queued";
   const sourceChannel = input.sourceChannel ?? "web";
   const targetChannel = input.targetChannel ?? sourceChannel;
+  const task = await getTaskRow(db, input.taskId);
+  const binding=await runBinding(db,task,input.authorizedMachineId);
+  const memoryImportPath = input.memoryImportPath ?? task?.memory_import_path ?? null;
+  const memoryImportAttachmentRefs =
+    input.memoryImportAttachmentRefs ??
+    parseJson<string[]>(task?.memory_import_attachment_refs_json ?? null, []);
+  const priorRefs =
+    input.priorArtifactRefs === undefined
+      ? (task?.source_artifact_refs_json ?? "[]")
+      : encodeArtifactRefs(input.priorArtifactRefs);
   const completedAt = completionTime(status, now);
   const changed = await db.runCounted(
     `INSERT OR IGNORE INTO task_runs
       (id, task_id, trigger_id, dedupe_key, session_kind, conversation_id, status,
-       trigger_type, trigger_source, source_channel, target_channel, planned_at,
+       trigger_type, trigger_source, source_channel, target_channel, authorized_machine_id,authorized_machine_role,
+       memory_import_path, memory_import_attachment_refs_json, prior_artifact_refs_json, planned_at,
        skip_reason, notified, callback_delivered, turn_id, origin_message_id,
        conclusion_json, started_at, completed_at, seen_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, NULL, ?, ?, NULL, ?)`,
+     VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, NULL, ?, ?, NULL, ?)`,
     id,
     input.taskId,
     input.triggerId ?? null,
@@ -658,6 +760,10 @@ export const enqueueTaskRunIdempotent = async (
     input.triggerSource ?? input.triggerId ?? "scheduler",
     sourceChannel,
     targetChannel,
+    binding?.id??null,binding?.role??null,
+    memoryImportPath,
+    JSON.stringify(memoryImportAttachmentRefs),
+    priorRefs,
     input.plannedAt ?? now,
     input.skipReason ?? null,
     input.turnId ?? null,
@@ -837,6 +943,7 @@ export const reopenTaskRun = async (
   const changed = await db.runCounted(
     `UPDATE task_runs
         SET status = 'running', completed_at = NULL, callback_delivered = 0,
+            published_artifact_refs_json = '[]',
             conclusion_json = NULL, updated_at = ?
       WHERE id = ? AND status IN ('done','waiting','failed')`,
     now,
@@ -921,123 +1028,10 @@ export const startTurn = async (
 };
 
 /* ---------------------------------------------------------------- */
-/* Usage logs & Run traces                                           */
+/* Usage logs & Run traces (re-exported from ./usage for callers)   */
 /* ---------------------------------------------------------------- */
 
-export const tokensInRange = async (
-  db: SqliteExecutor,
-  from: number,
-  until: number,
-): Promise<number> => {
-  const row = await db.get<{ total: number }>(
-    `SELECT COALESCE(SUM(total_tokens), 0) AS total FROM usage_logs WHERE created_at >= ? AND created_at < ?`,
-    from,
-    until,
-  );
-  return Number(row?.total ?? 0);
-};
-
-export const accrueUsage = async (
-  db: SqliteExecutor,
-  input: {
-    runId: string;
-    requestId: string;
-    sessionId: string;
-    source: string;
-    provider?: string;
-    model?: string;
-    inputTokens: number;
-    outputTokens: number;
-    totalTokens: number;
-  },
-  dayStart: number,
-  now: number,
-): Promise<boolean> => {
-  const inserted = await db.runCounted(
-    `INSERT OR IGNORE INTO usage_logs
-      (id, run_id, request_id, provider, model, input_tokens, output_tokens, total_tokens, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    newId("usg"),
-    input.runId,
-    input.requestId,
-    input.provider ?? "",
-    input.model ?? "",
-    input.inputTokens,
-    input.outputTokens,
-    input.totalTokens,
-    now,
-  );
-  if (!inserted) return false;
-
-  await db.run(
-    `UPDATE run_traces SET id = id || ':' || created_at, outcome = 'silent'
-      WHERE id = ? AND outcome = 'deferred' AND created_at < ?`,
-    input.runId,
-    dayStart,
-  );
-  await db.run(
-    `INSERT INTO run_traces
-      (id, session_id, task_id, run_id, trigger_source, batched_event_count, steps_count, duration_ms, tokens_used, outcome, created_at)
-     VALUES (?, ?, NULL, ?, ?, 1, 1, 0, ?, 'deferred', ?)
-     ON CONFLICT(id) DO UPDATE SET
-       tokens_used = tokens_used + excluded.tokens_used,
-       steps_count = steps_count + 1`,
-    input.runId,
-    input.sessionId,
-    input.runId,
-    input.source,
-    input.totalTokens,
-    now,
-  );
-  return true;
-};
-
-export const recordRunTrace = async (
-  db: SqliteExecutor,
-  input: {
-    id?: string;
-    sessionId: string;
-    taskId?: string | null;
-    runId?: string | null;
-    triggerSource: string;
-    batchedEventCount: number;
-    stepsCount?: number;
-    durationMs: number;
-    tokensUsed: number;
-    outcome: RunOutcome;
-    productionKind?: string | null;
-  },
-  now: number,
-): Promise<string> => {
-  const id = input.id ?? newId("trace");
-  await db.run(
-    `INSERT INTO run_traces
-      (id, session_id, task_id, run_id, trigger_source, batched_event_count, steps_count,
-       duration_ms, tokens_used, outcome, production_kind, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET
-       batched_event_count = excluded.batched_event_count,
-       steps_count = MAX(steps_count, excluded.steps_count),
-       trigger_source = excluded.trigger_source,
-       duration_ms = excluded.duration_ms,
-       outcome = excluded.outcome,
-       production_kind = excluded.production_kind
-     WHERE run_traces.outcome = 'deferred'`,
-    id,
-    input.sessionId,
-    input.taskId ?? null,
-    input.runId ?? null,
-    input.triggerSource,
-    input.batchedEventCount,
-    input.stepsCount ?? 0,
-    input.durationMs,
-    input.tokensUsed,
-    input.outcome,
-    input.productionKind ?? null,
-    now,
-  );
-  return id;
-};
+export { accrueUsage, recordRunTrace, tokensInRange } from "./usage";
 
 export const listRunTraces = async (db: SqliteExecutor, limit = 20): Promise<RunTrace[]> => {
   const rows = await db.all<TraceRow>(

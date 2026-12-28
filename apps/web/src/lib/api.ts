@@ -92,6 +92,14 @@ import type {
   UpdateTaskRequest,
 } from "@shiguang/shared";
 
+export type AvatarUploadResponse = {
+  id?: string;
+  avatar_id?: string;
+  avatar_url?: string;
+  url?: string;
+  avatar?: { id?: string; url?: string };
+};
+
 export class ApiRequestError extends Error {
   constructor(
     readonly status: number,
@@ -121,7 +129,7 @@ export const setUnauthorizedHandler = (handler: (() => void) | null): void => {
 
 export const mediaUrl = (url: string | null | undefined): string | undefined => url || undefined;
 
-const request = async <T>(path: string, options: RequestOptions = {}): Promise<T> => {
+export const request = async <T>(path: string, options: RequestOptions = {}): Promise<T> => {
   const { body, headers, ...rest } = options;
   const isForm = body instanceof FormData;
 
@@ -188,7 +196,12 @@ export const api = {
   logout: () => request<SuccessResponse>("/api/auth/logout", { method: "POST" }),
   bootstrap: () => request<Bootstrap>("/api/bootstrap"),
   completeOnboarding: (input: OnboardingCompleteRequest) =>
-    request<SuccessResponse>("/api/onboarding/complete", { method: "POST", body: input }),
+    request<Bootstrap>("/api/onboarding/complete", { method: "POST", body: input }),
+  uploadAvatar: (file: File) => {
+    const body = new FormData();
+    body.set("file", file);
+    return request<AvatarUploadResponse>("/api/settings/avatar", { method: "POST", body });
+  },
 
   /* Push & Notifications */
   pushConfig: () => request<PushConfig>("/api/push/config"),
@@ -316,6 +329,7 @@ export const api = {
     request<ArtifactListResponse>(
       `/api/artifacts${qs({
         type: params.type,
+        category: params.category,
         task_id: params.task_id,
         q: params.q,
         cursor: params.cursor,

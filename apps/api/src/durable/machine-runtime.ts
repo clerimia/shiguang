@@ -2,21 +2,23 @@ import {
   MACHINE_V1_METHODS,
   machineRpcRequestSchema,
   machineWsFrameSchema,
-  machineViewInputSchema,
-  type MachineView,
   newId,
   toIso,
   type MachineNode,
   type MachineRpcMethod,
   type MachineRpcParamsMap,
   type MachineRpcResultMap,
+  type MachineView,
   type WsFrame,
 } from "@shiguang/shared";
-import { ApiError, badRequest, notFound } from "../lib/errors";
+import { selectMachine } from "../agent/machine-policy";
+import { ApiError, badRequest } from "../lib/errors";
 import type { SessionPayload } from "../lib/session";
-import { updateMachineTelemetry } from "./repos/capabilities";
-import { listMachines } from "./repos/machines";
+import { MachineVisualRelay, type ViewAttachment } from "./machine-visual-relay";
+import { listMachines, updateMachineTelemetry } from "./repos/machines";
 import type { SqliteDatabase } from "./sqlite";
+
+export { selectMachine };
 
 type Connection = {
   kind: "machine";
@@ -26,17 +28,9 @@ type Connection = {
   methods?: MachineRpcMethod[];
   autoUpdate?: boolean;
 };
-type View = {
-  kind: "desktop";
-  side: "owner" | "daemon";
-  mode: MachineView["mode"];
-  nodeId: string;
-  viewId: string;
-  epoch: string;
-  expires: number;
-  sessionVersion: number;
-};
-export type MachineAttachment = Connection | View;
+
+export type MachineAttachment = Connection | ViewAttachment;
+
 type Pending = {
   epoch: string;
   method: MachineRpcMethod;
@@ -44,8 +38,8 @@ type Pending = {
   resolve: (result: unknown) => void;
   reject: (err: Error) => void;
 };
+
 const link = (ws: WebSocket) => ws.deserializeAttachment() as Connection;
-const view = (ws: WebSocket) => ws.deserializeAttachment() as View;
 const upgrade = (ws: WebSocket) => new Response(null, { status: 101, webSocket: ws });
 const live = (ws: WebSocket) => ws.readyState === WebSocket.OPEN;
 const close = (ws: WebSocket, code = 1000) => {
@@ -56,32 +50,27 @@ const close = (ws: WebSocket, code = 1000) => {
   }
 };
 
-/** Explicit targets fail closed. Implicit selection is deterministic and only for the first operation. */
-export function selectMachine(nodes: MachineNode[], method: MachineRpcMethod, target?: string) {
-  const supports = (node: MachineNode) =>
-    node.enabled && node.status === "online" && node.capabilities?.includes(method);
-  if (target !== undefined) {
-    const node = nodes.find((item) => item.id === target);
-    if (!node) throw notFound("指定的电脑不存在");
-    if (!node.enabled || node.status !== "online")
-      throw new ApiError(503, "MACHINE_OFFLINE", "指定的电脑不在线");
-    if (!supports(node)) throw badRequest(`指定的电脑不支持 ${method}`);
-    return node.id;
-  }
-  const node = nodes.find((item) => item.role === "primary" && supports(item));
-  if (!node) throw new ApiError(503, "MACHINE_OFFLINE", `没有支持 ${method} 的在线专属电脑`);
-  return node.id;
-}
-
 /** The DO socket attachments, not this object's memory, are the live device directory. */
 export class MachineRuntime {
   private readonly pending = new Map<string, Pending>();
+  private readonly visualRelay: MachineVisualRelay;
+
   constructor(
     private readonly ctx: DurableObjectState,
     private readonly db: SqliteDatabase,
     private readonly now: () => number,
     private readonly broadcast: (frame: WsFrame) => Promise<boolean>,
-  ) {}
+  ) {
+    this.visualRelay = new MachineVisualRelay(ctx, {
+      getControl: (nodeId) => {
+        const socket = this.socket(nodeId);
+        if (!socket) return null;
+        const { epoch, methods } = link(socket);
+        return { epoch, ...(methods ? { methods } : {}) };
+      },
+      call: (nodeId, method, params, timeoutMs) => this.call(nodeId, method, params, timeoutMs),
+    });
+  }
 
   private socket(id: string) {
     return this.ctx.getWebSockets(`machine:${id}`).find(live);
@@ -90,6 +79,12 @@ export class MachineRuntime {
   isOnline(nodeId: string) {
     const current = this.socket(nodeId);
     return Boolean(current && link(current).version);
+  }
+
+  setAutoUpdate(nodeId: string, autoUpdate: boolean) {
+    const socket = this.socket(nodeId);
+    if (!socket) return;
+    socket.serializeAttachment({ ...link(socket), autoUpdate } satisfies Connection);
   }
 
   withConnection(node: MachineNode): MachineNode {
@@ -108,8 +103,13 @@ export class MachineRuntime {
     return (await listMachines(this.db)).map((node) => this.withConnection(node));
   }
 
-  async select(method: MachineRpcMethod, target?: string) {
-    return selectMachine(await this.list(), method, target);
+  async select(
+    method: MachineRpcMethod,
+    target?: string,
+    boundTarget?: string | null,
+    role?: MachineNode["role"] | null,
+  ) {
+    return selectMachine(await this.list(), method, target, boundTarget, role);
   }
 
   private rejectEpoch(epoch: string) {
@@ -122,15 +122,15 @@ export class MachineRuntime {
   }
 
   closeAllViews() {
-    for (const socket of this.ctx.getWebSockets("desktop")) close(socket);
+    this.visualRelay.closeAllViews();
   }
 
   closeViews(nodeId: string) {
-    for (const socket of this.ctx.getWebSockets(`desktop:${nodeId}`)) close(socket);
+    this.visualRelay.closeViews(nodeId);
   }
 
   disconnect(nodeId: string) {
-    this.closeViews(nodeId);
+    this.visualRelay.closeViews(nodeId);
     for (const socket of this.ctx.getWebSockets("machine")) {
       const attachment = link(socket);
       if (attachment.nodeId !== nodeId) continue;
@@ -140,7 +140,7 @@ export class MachineRuntime {
   }
 
   connect(nodeId: string, viewId: string | null): Response {
-    if (viewId !== null) return this.attachDesktop(nodeId, viewId);
+    if (viewId !== null) return this.visualRelay.attachDesktop(nodeId, viewId);
     this.disconnect(nodeId);
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server, ["machine", `machine:${nodeId}`]);
@@ -182,18 +182,7 @@ export class MachineRuntime {
         method,
         timer,
         reject,
-        resolve: (result) => {
-          if (request.data.method === "maintenance") {
-            const { action } = request.data.params;
-            if (action === "disable_updates" || action === "enable_updates") {
-              socket.serializeAttachment({
-                ...link(socket),
-                autoUpdate: action === "enable_updates",
-              } satisfies Connection);
-            }
-          }
-          resolve(result as MachineRpcResultMap[M]);
-        },
+        resolve: (result) => resolve(result as MachineRpcResultMap[M]),
       });
       try {
         socket.send(JSON.stringify(request.data));
@@ -206,7 +195,7 @@ export class MachineRuntime {
   }
 
   async receive(ws: WebSocket, data: MachineAttachment, raw: string | ArrayBuffer) {
-    if (data.kind === "desktop") return this.relay(ws, data, raw);
+    if (data.kind === "desktop") return this.visualRelay.relay(ws, data, raw);
     const { nodeId, epoch } = data;
     const current = this.socket(nodeId);
     if (!current || !epoch || link(current).epoch !== epoch) return close(ws, 4003);
@@ -273,12 +262,12 @@ export class MachineRuntime {
   }
 
   async closed(ws: WebSocket, data: MachineAttachment) {
+    if (data.kind === "desktop") return this.visualRelay.closed(ws, data);
     close(ws);
-    if (data.kind === "desktop") return this.closeView(data.viewId);
     this.rejectEpoch(data.epoch);
     const replacement = this.socket(data.nodeId);
     if (replacement && link(replacement).epoch !== data.epoch) return;
-    this.closeViews(data.nodeId);
+    this.visualRelay.closeViews(data.nodeId);
     const now = this.now();
     await updateMachineTelemetry(this.db, data.nodeId, { status: "offline" }, now);
     await this.broadcast({
@@ -288,102 +277,7 @@ export class MachineRuntime {
     });
   }
 
-  // Keep screen pixels and user input off the JSON RPC and task transcript.
-  openView(nodeId: string, { kind, mode, space }: MachineView, session: SessionPayload): Response {
-    const method = kind === "browser" ? "browser.view" : "desktop.open";
-    const control = this.socket(nodeId);
-    if (
-      !control ||
-      !link(control).methods?.includes(method) ||
-      (mode === "control" && !link(control).methods?.includes("view.release"))
-    )
-      return new Response(null, { status: 503 });
-    if (this.ctx.getWebSockets(`desktop:${nodeId}`).some(live))
-      return new Response(null, { status: 409 });
-    const viewId = newId("view");
-    const expires = Math.min(session.exp, Date.now() + 600_000);
-    const data: View = {
-      kind: "desktop",
-      side: "owner",
-      mode,
-      nodeId,
-      viewId,
-      epoch: link(control).epoch,
-      expires,
-      sessionVersion: session.ver,
-    };
-    const response = this.acceptView(data);
-    this.ctx.waitUntil(
-      this.call(nodeId, method, { spaceId: space === "2" ? 2 : 1, viewId, mode }, 15_000)
-        .then(() => {
-          if (this.ctx.getWebSockets(`view:${viewId}`).filter(live).length !== 2)
-            this.closeView(viewId);
-        })
-        .catch(() => this.closeView(viewId)),
-    );
-    setTimeout(() => this.closeView(viewId), Math.max(0, expires - Date.now()));
-    return response;
-  }
-
-  private acceptView(data: View) {
-    const { 0: client, 1: server } = new WebSocketPair();
-    this.ctx.acceptWebSocket(server, [`desktop:${data.nodeId}`, `view:${data.viewId}`, "desktop"]);
-    server.serializeAttachment(data);
-    return upgrade(client);
-  }
-  private attachDesktop(nodeId: string, viewId: string) {
-    if (!/^view_[a-z0-9]+$/i.test(viewId) || viewId.length > 80)
-      return new Response(null, { status: 403 });
-    const peers = this.ctx.getWebSockets(`view:${viewId}`).filter(live);
-    const peer = peers[0];
-    const data = peer && view(peer);
-    const control = this.socket(nodeId);
-    if (
-      !control ||
-      !data ||
-      peers.length !== 1 ||
-      data.side !== "owner" ||
-      data.nodeId !== nodeId ||
-      data.epoch !== link(control).epoch ||
-      data.expires <= Date.now()
-    )
-      return new Response(null, { status: 403 });
-    return this.acceptView({ ...data, side: "daemon" });
-  }
-  private closeView(id: string) {
-    for (const socket of this.ctx.getWebSockets(`view:${id}`)) if (live(socket)) close(socket);
-  }
-  // Logout closes both peers in revokeAllSessions. Do not read SQLite on every frame.
-  private relay(ws: WebSocket, data: View, raw: string | ArrayBuffer) {
-    const peer = this.ctx
-      .getWebSockets(`view:${data.viewId}`)
-      .find((s) => live(s) && view(s).side !== data.side);
-    if (!peer || !live(ws) || data.expires <= Date.now() || view(peer).epoch !== data.epoch)
-      return this.closeView(data.viewId);
-    try {
-      const control = this.socket(data.nodeId);
-      if (!control || link(control).epoch !== data.epoch || !live(peer))
-        return this.closeView(data.viewId);
-      if (data.side === "owner") {
-        if (
-          data.mode !== "control" ||
-          typeof raw !== "string" ||
-          raw.length > 4096 ||
-          new TextEncoder().encode(raw).length > 4096
-        )
-          return this.closeView(data.viewId);
-        const input = machineViewInputSchema.parse(JSON.parse(raw));
-        peer.send(JSON.stringify(input));
-        return;
-      }
-      if (typeof raw === "string" || raw.byteLength > 4 * 1024 * 1024)
-        return this.closeView(data.viewId);
-      const bytes = new Uint8Array(raw);
-      if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes.at(-2) !== 0xff || bytes.at(-1) !== 0xd9)
-        return this.closeView(data.viewId);
-      peer.send(raw);
-    } catch {
-      this.closeView(data.viewId);
-    }
+  openView(nodeId: string, params: MachineView, session: SessionPayload): Response {
+    return this.visualRelay.openView(nodeId, params, session);
   }
 }
