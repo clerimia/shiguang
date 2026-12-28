@@ -117,6 +117,7 @@ describe("Moment Stream backend", () => {
       await db.exec(`DROP INDEX test_attachment_failure`);
       const saved = await hub.createMoment(input);
       expect(saved.deduplicated).toBe(false);
+      if (saved.deleted) throw new Error("expected active moment");
       expect(saved.moment.attachments.map((a) => a.title)).toEqual(["a", "b"]);
       expect(saved.moment.tags).toEqual(["出行"]);
       expect(await hub.createMoment(input)).toMatchObject({

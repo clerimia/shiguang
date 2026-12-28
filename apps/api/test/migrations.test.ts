@@ -48,8 +48,8 @@ describe("business schema Chord migrations", () => {
     expect(BUSINESS_SCHEMA_TABLE).toBe("shiguang_schema");
     expect(BUSINESS_SCHEMA_TABLE.startsWith("pi_")).toBe(false);
     expect(RUNTIME_SCHEMA_TABLE).toBe("pi_durable_schema");
-    expect(SHIGUANG_MIGRATIONS.map((m) => m.version)).toEqual([1]);
-    expect(CURRENT_BUSINESS_SCHEMA_VERSION).toBe(1);
+    expect(SHIGUANG_MIGRATIONS.map((m) => m.version)).toEqual([1, 2]);
+    expect(CURRENT_BUSINESS_SCHEMA_VERSION).toBe(2);
 
     await withEmptyDatabase(async (db) => {
       expect(await readBusinessSchemaVersion(db)).toBe(0);
@@ -58,7 +58,7 @@ describe("business schema Chord migrations", () => {
       await initializeSchema(db);
       await seedDatabase(db, 1000);
 
-      expect(await readBusinessSchemaVersion(db)).toBe(1);
+      expect(await readBusinessSchemaVersion(db)).toBe(2);
       // Business migration must not touch pi_* runtime schema tables.
       expect(await readRuntimeSchemaVersion(db)).toBe(0);
       expect(
@@ -69,7 +69,7 @@ describe("business schema Chord migrations", () => {
       const piStorage = await SqliteStorage.open(db, { prefix: "pi_" });
       try {
         expect(await readRuntimeSchemaVersion(db)).toBe(CURRENT_SQLITE_SCHEMA_VERSION);
-        expect(await readBusinessSchemaVersion(db)).toBe(1);
+        expect(await readBusinessSchemaVersion(db)).toBe(2);
       } finally {
         await piStorage.close({} as never);
       }
@@ -94,7 +94,7 @@ describe("business schema Chord migrations", () => {
       await initializeSchema(db);
       await seedDatabase(db, 2000);
 
-      expect(await readBusinessSchemaVersion(db)).toBe(1);
+      expect(await readBusinessSchemaVersion(db)).toBe(2);
       expect(await readRuntimeSchemaVersion(db)).toBe(CURRENT_SQLITE_SCHEMA_VERSION);
       expect(await db.get(`SELECT COUNT(*) AS count FROM memory_files WHERE is_core = 1`)).toEqual({
         count: 3,
@@ -112,7 +112,7 @@ describe("business schema Chord migrations", () => {
     expect(Object.isFrozen(SHIGUANG_MIGRATIONS)).toBe(true);
     expect(Object.isFrozen(SHIGUANG_MIGRATIONS[0])).toBe(true);
     expect(Object.isFrozen(SHIGUANG_MIGRATIONS[0]!.statements)).toBe(true);
-    expect(Object.keys(FROZEN_MIGRATION_CHECKSUMS)).toEqual(["1"]);
+    expect(Object.keys(FROZEN_MIGRATION_CHECKSUMS)).toEqual(["1", "2"]);
 
     // Tampering with a published migration must be caught by the CI guard.
     const tampered = Object.freeze([
@@ -123,6 +123,7 @@ describe("business schema Chord migrations", () => {
           "CREATE TABLE extra (id TEXT PRIMARY KEY)",
         ]),
       }),
+      SHIGUANG_MIGRATIONS[1]!,
     ]);
     await expect(assertPublishedMigrationsImmutable(tampered)).rejects.toThrow(
       /checksum mismatch/i,
@@ -160,7 +161,7 @@ describe("business schema Chord migrations", () => {
       expect(health).toEqual({
         integrityOk: true,
         fkViolations: [],
-        businessVersion: 1,
+        businessVersion: CURRENT_BUSINESS_SCHEMA_VERSION,
         runtimeVersion: 0,
       });
 
@@ -212,14 +213,14 @@ describe("business schema Chord migrations", () => {
       const syntheticMigrations = [
         ...SHIGUANG_MIGRATIONS,
         {
-          version: 2,
+          version: CURRENT_BUSINESS_SCHEMA_VERSION + 1,
           statements: [
             `ALTER TABLE moments ADD COLUMN capture_source TEXT`,
             `UPDATE moments SET capture_source = CASE WHEN client_event_id IS NOT NULL THEN 'offline_queue' ELSE 'manual' END WHERE capture_source IS NULL`,
           ],
         },
         {
-          version: 3,
+          version: CURRENT_BUSINESS_SCHEMA_VERSION + 2,
           statements: [
             `CREATE TABLE _tmp_moment_tags AS SELECT moment_id, tag_id FROM moment_tags`,
             `CREATE TABLE _tmp_moment_attachments AS SELECT * FROM moment_attachments`,
@@ -232,13 +233,14 @@ describe("business schema Chord migrations", () => {
               pinned INTEGER NOT NULL DEFAULT 0,
               thread_id TEXT REFERENCES threads(id),
               client_event_id TEXT,
+              purge_after INTEGER,
               capture_source TEXT NOT NULL DEFAULT 'manual' CHECK (capture_source IN ('manual','offline_queue','webhook')),
               deleted_at INTEGER,
               created_at INTEGER NOT NULL,
               updated_at INTEGER NOT NULL
             )`,
-            `INSERT INTO moments_next (id, content, happened_at, pinned, thread_id, client_event_id, capture_source, deleted_at, created_at, updated_at)
-             SELECT id, content, happened_at, pinned, thread_id, client_event_id, COALESCE(capture_source, 'manual'), deleted_at, created_at, updated_at FROM moments`,
+            `INSERT INTO moments_next (id, content, happened_at, pinned, thread_id, client_event_id, purge_after, capture_source, deleted_at, created_at, updated_at)
+             SELECT id, content, happened_at, pinned, thread_id, client_event_id, purge_after, COALESCE(capture_source, 'manual'), deleted_at, created_at, updated_at FROM moments`,
             `DROP TABLE moments`,
             `ALTER TABLE moments_next RENAME TO moments`,
             `CREATE INDEX idx_moments_happened ON moments(deleted_at, happened_at DESC, id DESC)`,
@@ -246,6 +248,7 @@ describe("business schema Chord migrations", () => {
             `CREATE INDEX idx_moments_created ON moments(deleted_at, created_at, id)`,
             `CREATE INDEX idx_moments_pinned ON moments(pinned, deleted_at, happened_at DESC)`,
             `CREATE UNIQUE INDEX idx_moments_client_event ON moments(client_event_id) WHERE client_event_id IS NOT NULL`,
+            `CREATE INDEX idx_moments_purge_after ON moments(deleted_at, purge_after) WHERE deleted_at IS NOT NULL`,
             `CREATE INDEX idx_moments_capture_source ON moments(capture_source, created_at DESC)`,
             `CREATE TABLE moment_tags (
               moment_id TEXT NOT NULL REFERENCES moments(id),
@@ -285,7 +288,7 @@ describe("business schema Chord migrations", () => {
       expect(health).toEqual({
         integrityOk: true,
         fkViolations: [],
-        businessVersion: 3,
+        businessVersion: CURRENT_BUSINESS_SCHEMA_VERSION + 2,
         runtimeVersion: CURRENT_SQLITE_SCHEMA_VERSION,
       });
       expect(await db.get(`SELECT capture_source FROM moments WHERE id = 'm_1'`)).toEqual({
@@ -345,14 +348,14 @@ describe("business schema Chord migrations", () => {
         applyBusinessMigrations(db, [
           ...SHIGUANG_MIGRATIONS,
           {
-            version: 2,
+            version: CURRENT_BUSINESS_SCHEMA_VERSION + 1,
             statements: [
               `ALTER TABLE moments ADD COLUMN temp_tag TEXT`,
-              `UPDATE moments SET temp_tag = 'v2' WHERE id = 'm_keep'`,
+              `UPDATE moments SET temp_tag = 'next' WHERE id = 'm_keep'`,
             ],
           },
           {
-            version: 3,
+            version: CURRENT_BUSINESS_SCHEMA_VERSION + 2,
             statements: [
               `CREATE TABLE v3_half (id TEXT PRIMARY KEY)`,
               `THIS IS INVALID SQL TO TRIGGER ROLLBACK`,
@@ -361,7 +364,7 @@ describe("business schema Chord migrations", () => {
         ]),
       ).rejects.toThrow();
 
-      expect(await readBusinessSchemaVersion(db)).toBe(1);
+      expect(await readBusinessSchemaVersion(db)).toBe(CURRENT_BUSINESS_SCHEMA_VERSION);
       expect(await db.get(`SELECT content FROM moments WHERE id = 'm_keep'`)).toEqual({
         content: "不可丢失的记录",
       });
@@ -376,6 +379,9 @@ describe("business schema Chord migrations", () => {
   });
 
   it("rejects unknown ahead schema versions explicitly without swallowing errors and blocks UserHub writes (fail-closed)", async () => {
+    const aheadVersionError = new RegExp(
+      `SQLite schema version 99 is newer than supported version ${CURRENT_BUSINESS_SCHEMA_VERSION}`,
+    );
     await withEmptyDatabase(async (db) => {
       await initializeSchema(db);
       await seedDatabase(db, 1000);
@@ -385,9 +391,7 @@ describe("business schema Chord migrations", () => {
       );
       await db.run(`UPDATE ${BUSINESS_SCHEMA_TABLE} SET version = 99 WHERE singleton = 1`);
 
-      await expect(initializeSchema(db)).rejects.toThrow(
-        /SQLite schema version 99 is newer than supported version 1/,
-      );
+      await expect(initializeSchema(db)).rejects.toThrow(aheadVersionError);
       expect(await readBusinessSchemaVersion(db)).toBe(99);
       expect(await db.get(`SELECT content FROM moments WHERE id = 'm_ahead'`)).toEqual({
         content: "超前版本数据",
@@ -417,14 +421,12 @@ describe("business schema Chord migrations", () => {
         for (const res of results) {
           expect(res.status).toBe("rejected");
           if (res.status === "rejected") {
-            expect(String(res.reason)).toMatch(
-              /SQLite schema version 99 is newer than supported version 1/,
-            );
+            expect(String(res.reason)).toMatch(aheadVersionError);
           }
         }
         expect(state.storage.sql.exec(`SELECT COUNT(*) AS count FROM moments`).one().count).toBe(0);
       }),
-    ).rejects.toThrow(/SQLite schema version 99 is newer than supported version 1/);
+    ).rejects.toThrow(aheadVersionError);
   });
 
   it("proves compatible read/write and safe rollback boundaries across DO class, runtime tables, and business schema", async () => {
@@ -499,20 +501,21 @@ describe("business schema Chord migrations", () => {
       });
     });
 
-    // 2. Isolated sample: additive expand-only table layout remains query-compatible with v1 writers before version switch.
+    // 2. Isolated sample: additive expand-only table layout remains query-compatible with older writers before version switch.
     await withEmptyDatabase(async (db) => {
       await initializeSchema(db);
+      const nextVer = CURRENT_BUSINESS_SCHEMA_VERSION + 1;
       await applyBusinessMigrations(db, [
         ...SHIGUANG_MIGRATIONS,
         {
-          version: 2,
+          version: nextVer,
           statements: [
             `ALTER TABLE moments ADD COLUMN extra_meta TEXT DEFAULT NULL`,
             `CREATE TABLE IF NOT EXISTS moment_reactions (id TEXT PRIMARY KEY, moment_id TEXT NOT NULL REFERENCES moments(id))`,
           ],
         },
       ]);
-      // v1-shape insert/select works against the expanded table without referencing extra_meta.
+      // Current-shape insert/select works against the expanded table without referencing extra_meta.
       await db.run(
         `INSERT INTO moments (id, content, happened_at, created_at, updated_at)
          VALUES ('m_exp', '扩展表兼容写入', 3000, 3000, 3000)`,
@@ -524,9 +527,11 @@ describe("business schema Chord migrations", () => {
         content: "扩展表兼容写入",
         extra_meta: null,
       });
-      // Once shiguang_schema is at v2, booting older code (supported v1) is blocked & requires forward-fix.
+      // Once shiguang_schema advances, booting older code is blocked & requires forward-fix.
       await expect(initializeSchema(db)).rejects.toThrow(
-        /SQLite schema version 2 is newer than supported version 1/,
+        new RegExp(
+          `SQLite schema version ${nextVer} is newer than supported version ${CURRENT_BUSINESS_SCHEMA_VERSION}`,
+        ),
       );
       const aheadBusiness = assessSchemaCompatibility({
         doClassChanged: false,
@@ -558,7 +563,7 @@ describe("business schema Chord migrations", () => {
           `SQLite schema version ${CURRENT_SQLITE_SCHEMA_VERSION + 1} is newer than supported version ${CURRENT_SQLITE_SCHEMA_VERSION}`,
         ),
       );
-      expect(await readBusinessSchemaVersion(db)).toBe(1);
+      expect(await readBusinessSchemaVersion(db)).toBe(CURRENT_BUSINESS_SCHEMA_VERSION);
 
       const aheadRuntime = assessSchemaCompatibility({
         doClassChanged: false,

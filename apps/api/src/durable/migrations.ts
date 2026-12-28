@@ -568,8 +568,53 @@ const V1_STATEMENTS: readonly string[] = [
   MEMORY_FTS_VIRTUAL,
 ];
 
+/**
+ * v2: Moment deletion retention deadline (30 days), pending upload authorization,
+ * retryable media GC queue, and durable deletion/restore audit trail (#28).
+ */
+const V2_STATEMENTS: readonly string[] = [
+  `ALTER TABLE moments ADD COLUMN purge_after INTEGER`,
+  `UPDATE moments SET purge_after = deleted_at + 2592000000 WHERE deleted_at IS NOT NULL AND purge_after IS NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_moments_purge_after ON moments(deleted_at, purge_after) WHERE deleted_at IS NOT NULL`,
+
+  `CREATE TABLE IF NOT EXISTS moment_pending_uploads (
+    r2_key TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_moment_pending_uploads_expires ON moment_pending_uploads(expires_at)`,
+
+  `CREATE TABLE IF NOT EXISTS moment_media_gc (
+    r2_key TEXT PRIMARY KEY,
+    source_moment_id TEXT,
+    eligible_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','deleted','kept_referenced','failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at INTEGER,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_moment_media_gc_due ON moment_media_gc(status, eligible_at, next_retry_at) WHERE status IN ('pending','failed')`,
+
+  `CREATE TABLE IF NOT EXISTS moment_deletion_audit (
+    id TEXT PRIMARY KEY,
+    moment_id TEXT,
+    client_event_id TEXT,
+    r2_key TEXT,
+    action TEXT NOT NULL CHECK (action IN ('deleted','restored','purged','media_deleted','media_kept_referenced','media_delete_failed')),
+    reason TEXT NOT NULL DEFAULT '',
+    occurred_at INTEGER NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}'
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_moment_deletion_audit_moment ON moment_deletion_audit(moment_id, occurred_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_moment_deletion_audit_client_event ON moment_deletion_audit(client_event_id, occurred_at DESC) WHERE client_event_id IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_moment_deletion_audit_key ON moment_deletion_audit(r2_key, occurred_at DESC) WHERE r2_key IS NOT NULL`,
+];
+
 export const SHIGUANG_MIGRATIONS: readonly SqliteMigration[] = freezeMigrations([
   { version: 1, statements: V1_STATEMENTS },
+  { version: 2, statements: V2_STATEMENTS },
 ]);
 
 export const CURRENT_BUSINESS_SCHEMA_VERSION = SHIGUANG_MIGRATIONS.at(-1)?.version ?? 0;
@@ -589,6 +634,7 @@ export async function computeMigrationChecksum(migration: SqliteMigration): Prom
  */
 export const FROZEN_MIGRATION_CHECKSUMS: Readonly<Record<number, string>> = Object.freeze({
   1: "84b1453a9db927e2ff269a09a70f4850df61394f6fe6f0b82c1e0a5c710df64f",
+  2: "fc90f89bda04301411dcb79147ddfae81f38ed5e270c5c7bd1c1677f6d4430fc",
 });
 
 export async function assertPublishedMigrationsImmutable(

@@ -315,6 +315,17 @@ import {
 } from "./repos/settings";
 import * as momentWrites from "./repos/moments";
 import {
+  isMomentMediaAccessible as checkMomentMediaAccessible,
+  listDeletedMoments as listDeletedMomentRows,
+  nextMomentGcAt,
+  registerPendingMomentUpload as recordPendingMomentUpload,
+  restoreMomentWithLifecycle,
+  runMomentMediaGc as executeMomentMediaGc,
+  type DeletedMomentItem,
+  type MomentGcResult,
+  type RestoreMomentResult,
+} from "./moment-lifecycle";
+import {
   getMoment,
   listMoments,
   resolveMomentHandoff,
@@ -456,6 +467,7 @@ export class UserHub extends DurableObject<Env> {
   private guard!: ModelGuard;
   private modelRetryAt: number | null = null;
   private avatarQueue = Promise.resolve();
+  private momentLifecycleQueue = Promise.resolve();
   private scheduler!: TaskScheduler;
   private models!: ReturnType<typeof createRuntimeModels>;
   private extension!: Extension;
@@ -669,6 +681,7 @@ export class UserHub extends DurableObject<Env> {
           this.modelRetryAt,
           await nextTriggerFireAt(this.db),
           await nextPendingApprovalExpiryAt(this.db),
+          await nextMomentGcAt(this.db),
         ].filter((value): value is number => value !== undefined && value !== null && value > 0);
 
         if (candidates.length === 0) {
@@ -960,23 +973,52 @@ export class UserHub extends DurableObject<Env> {
     return getMoment(this.db, id);
   }
 
+  private withMomentLifecycleLock<T>(fn: () => Promise<T>): Promise<T> {
+    const work = this.momentLifecycleQueue.then(fn);
+    this.momentLifecycleQueue = work.then(
+      () => undefined,
+      () => undefined,
+    );
+    return work;
+  }
+
+  async registerPendingMomentUpload(key: string): Promise<void> {
+    await this.ready;
+    if (!isValidMomentMediaKey(key)) throw badRequest("附件引用不合法");
+    await recordPendingMomentUpload(this.db, key, this.now());
+    await this.syncAlarm();
+  }
+
+  async isMomentMediaAccessible(key: string): Promise<boolean> {
+    await this.ready;
+    if (!isValidMomentMediaKey(key)) return false;
+    return checkMomentMediaAccessible(this.db, key, this.now());
+  }
+
+  async listDeletedMoments(limit = 50): Promise<DeletedMomentItem[]> {
+    await this.ready;
+    return listDeletedMomentRows(this.db, this.now(), limit);
+  }
+
   async createMoment(input: CreateMomentRequest) {
     await this.ready;
     this.validateMomentAttachments(input.attachments);
     if (!input.content?.trim() && !input.attachments?.length)
       throw badRequest("内容或附件不能为空");
-    const created = await this.db.transaction((tx) =>
-      momentWrites.createMoment(tx, input, this.now()),
+    const created = await this.withMomentLifecycleLock(() =>
+      this.db.transaction((tx) => momentWrites.createMoment(tx, input, this.now())),
     );
-    if (!created.deduplicated) await this.broadcast({ type: "moments.updated" });
+    if (!created.deduplicated && !created.deleted) {
+      await this.broadcast({ type: "moments.updated" });
+    }
     return created;
   }
 
   async updateMoment(id: string, input: UpdateMomentRequest) {
     await this.ready;
     this.validateMomentAttachments(input.attachments);
-    const result = await this.db.transaction((tx) =>
-      momentWrites.updateMoment(tx, id, input, this.now()),
+    const result = await this.withMomentLifecycleLock(() =>
+      this.db.transaction((tx) => momentWrites.updateMoment(tx, id, input, this.now())),
     );
     if (!result) throw notFound("记录不存在或已删除");
     await this.broadcast({ type: "moments.updated" });
@@ -985,9 +1027,39 @@ export class UserHub extends DurableObject<Env> {
 
   async deleteMoment(id: string): Promise<boolean> {
     await this.ready;
-    const ok = await this.db.transaction((tx) => momentWrites.deleteMoment(tx, id, this.now()));
-    if (ok) await this.broadcast({ type: "moments.updated" });
+    const ok = await this.withMomentLifecycleLock(() =>
+      this.db.transaction((tx) => momentWrites.deleteMoment(tx, id, this.now())),
+    );
+    if (ok) {
+      await this.syncAlarm();
+      await this.broadcast({ type: "moments.updated" });
+    }
     return ok;
+  }
+
+  async restoreMoment(id: string): Promise<RestoreMomentResult> {
+    await this.ready;
+    const result = await this.withMomentLifecycleLock(() =>
+      this.db.transaction((tx) => restoreMomentWithLifecycle(tx, id, this.now())),
+    );
+    if (result.status === "restored" && !result.alreadyActive) {
+      await this.syncAlarm();
+      await this.broadcast({ type: "moments.updated" });
+    }
+    return result;
+  }
+
+  async runMomentMediaGc(): Promise<MomentGcResult> {
+    await this.ready;
+    const result = await this.withMomentLifecycleLock(() =>
+      executeMomentMediaGc(
+        this.db,
+        { delete: (key) => this.env.MEDIA.delete(key) },
+        this.now(),
+      ),
+    );
+    await this.syncAlarm();
+    return result;
   }
 
   async applyMomentLinkPreview(
@@ -3773,6 +3845,9 @@ export class UserHub extends DurableObject<Env> {
     await this.guard.probe();
     await this.scheduler.tickTriggers();
     await this.drainTasks();
+    await this.runMomentMediaGc().catch((error) => {
+      console.warn("[shiguang] moment media GC failed", error);
+    });
 
     this.harness.resume();
     await this.syncAlarm();

@@ -7,7 +7,12 @@ import {
 } from "@shiguang/shared";
 import { extractDomain } from "../../services/link-preview";
 import { getMoment, type AttachmentRow, type MomentRow } from "./moment-reads";
-import { rebuildMomentFts, removeMomentFts } from "./moment-index";
+import { rebuildMomentFts } from "./moment-index";
+import {
+  consumePendingMomentUploads,
+  deleteMomentWithLifecycle,
+  findTombstonedMomentByClientEventId,
+} from "../moment-lifecycle";
 import { resolveOrCreateThreadId } from "./threads";
 import { replaceMomentTags } from "./tags";
 import type { SqliteExecutor } from "../sqlite";
@@ -184,20 +189,52 @@ export const createMoment = async (
   db: SqliteExecutor,
   input: CreateMomentRequest,
   now: number,
-): Promise<{
-  moment: Moment;
-  linksToEnrich: Array<{ id: string; url: string }>;
-  deduplicated: boolean;
-}> => {
+): Promise<
+  | {
+      moment: Moment;
+      linksToEnrich: Array<{ id: string; url: string }>;
+      deduplicated: boolean;
+      deleted?: false;
+    }
+  | {
+      moment: null;
+      linksToEnrich: [];
+      deduplicated: true;
+      deleted: true;
+      deletedId: string;
+      purged: boolean;
+    }
+> => {
   // UserHub serializes the lookup and all dependent writes in one SQLite transaction.
   if (input.client_event_id) {
-    const existing = await db.get<{ id: string }>(
-      `SELECT id FROM moments WHERE client_event_id = ? AND deleted_at IS NULL`,
+    const existing = await db.get<{ id: string; deleted_at: number | null }>(
+      `SELECT id, deleted_at FROM moments WHERE client_event_id = ?`,
       input.client_event_id,
     );
     if (existing) {
+      if (existing.deleted_at !== null) {
+        return {
+          moment: null,
+          linksToEnrich: [],
+          deduplicated: true,
+          deleted: true,
+          deletedId: existing.id,
+          purged: false,
+        };
+      }
       const mapped = await getMoment(db, existing.id);
       if (mapped) return { moment: mapped, linksToEnrich: [], deduplicated: true };
+    }
+    const tombstoned = await findTombstonedMomentByClientEventId(db, input.client_event_id);
+    if (tombstoned) {
+      return {
+        moment: null,
+        linksToEnrich: [],
+        deduplicated: true,
+        deleted: true,
+        deletedId: tombstoned.id,
+        purged: tombstoned.purged,
+      };
     }
   }
 
@@ -230,6 +267,10 @@ export const createMoment = async (
 
   const attachmentRows = buildAttachmentRows(content, input.attachments);
   const linksToEnrich = await insertMomentAttachments(db, id, attachmentRows, now);
+  await consumePendingMomentUploads(
+    db,
+    attachmentRows.map((item) => item.r2_key ?? ""),
+  );
 
   const mergedTags = [...(input.tags ?? []), ...extractInlineTags(content)];
   if (mergedTags.length > 0) {
@@ -299,6 +340,10 @@ export const updateMoment = async (
         : item,
     );
     linksToEnrich = await insertMomentAttachments(db, id, rowsToInsert, now);
+    await consumePendingMomentUploads(
+      db,
+      rowsToInsert.map((item) => item.r2_key ?? ""),
+    );
   } else if (input.content !== undefined) {
     const existingLinks = await db.all<{ url: string | null }>(
       `SELECT url FROM moment_attachments WHERE moment_id = ? AND kind = 'link'`,
@@ -377,14 +422,5 @@ export const updateMomentAttachmentPreview = async (
   return { updated: true, momentId: row.moment_id };
 };
 
-export const deleteMoment = async (
-  db: SqliteExecutor,
-  id: string,
-  now: number,
-): Promise<boolean> => {
-  const row = await getMomentRow(db, id);
-  if (!row || row.deleted_at !== null) return false;
-  await db.run(`UPDATE moments SET deleted_at = ?, updated_at = ? WHERE id = ?`, now, now, id);
-  await removeMomentFts(db, id);
-  return true;
-};
+export const deleteMoment = async (db: SqliteExecutor, id: string, now: number): Promise<boolean> =>
+  deleteMomentWithLifecycle(db, id, now);
