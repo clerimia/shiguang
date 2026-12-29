@@ -11,8 +11,10 @@
 
 > 本文关键词 **必须（MUST）**、**禁止（MUST NOT）**、**应该（SHOULD）**、**可选（MAY）** 遵循 RFC 2119 语义。
 
-> **实现状态校准（部分实现 · 存在冲突 · `HD-08` 待人工确认）**：本文描述目标工具面协议，不代表全部目标工具已按本文命名或延迟加载模型落地。当前代码（`apps/api/src/agent/profile.ts`、`pi-extension.ts`、`extensions/*.ts`）现状为：
+> **实现状态校准（部分实现 · 存在冲突 · `HD-08` 待人工确认）**：本文描述目标工具面协议，不代表全部目标工具已按本文命名或延迟加载模型落地。当前代码（`cf86762`：`apps/api/src/agent/profile.ts`、`pi-extension.ts`、`extensions/*.ts`）现状为：
 >
+> - **全量注册目录（去重共 31 个工具，`ALL_SHIGUANG_TOOL_NAMES`）**：记忆与拾光 5 个（`moment_search` / `memory_list` / `memory_read` / `memory_write` / `memory_delete`）、任务与定时及交互 12 个（`task_*` 5 + `schedule_*` 5 + `send_message` / `report_result`）、通用能力 5 个（`web_search` / `web_fetch` / `mcp_list_tools` / `mcp_call` / `skill_load`）、交付 3 个（`publish_artifact` / `list_artifacts` / `read_artifact`）、设备 6 个（`device_list` / `machine_list` / `machine_read` / `machine_write` / `machine_exec` / `machine_browser`）。
+> - **单次运行可见子集（经 `toolsForSet` 按剖面与设备在线态裁剪）**：`channel_root` 为 24 个（不含 `memory_delete` 与 6 个设备工具）；`task` 为 25 个（不含 `task_*` 5 个与 `memory_delete`；`machineOnline === false` 时再隐藏 6 个设备工具，可见 19 个）；`dreaming` 为 7 个；`memory_import` 受限任务（`MEMORY_IMPORT_TOOL_NAMES`）仅 4 个。
 > - **已实现**：`channel_root` / `task` / `dreaming` 执行剖面隔离与主子硬剥离、`memory_import` 受限工具集、`task_*` 5 件套、`schedule_*` 5 件套、`publish_artifact` / `list_artifacts` / `read_artifact`（含 `expected_sha256`）、`web_search` / `web_fetch` / `moment_search`、`skill_load`、`send_message` / `report_result`、`device_list`、审批挂起（`ApprovalSignal` / `BrowserHandoffSignal`）与写操作禁用 `replay: "safe"`。
 > - **实际注册与目标差异（存在冲突 / 待人工确认 `HD-08`）**：实际注册为独立 `memory_list / memory_read / memory_write / memory_delete`（非复合 `memory(command)`）、`machine_list / machine_read / machine_write / machine_exec / machine_browser`（非 Home 直出 `ls/read/write/edit/delete/glob/grep/exec` + `device_invoke`）、`mcp_list_tools / mcp_call`（非 `tool_search / tool_call` + 动态 `mcp_*`）。
 > - **尚未实现**：`tool_search` / `tool_call` 延迟发现目录、`ask_user`、`vault_read` / `vault_save`、`system_config`、`read_artifact` 行分页 / `query + contextLines` / `jsonPointer`、云端 30KB 溢写至 R2 `agent/tool-results/`。

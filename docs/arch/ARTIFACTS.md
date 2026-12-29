@@ -14,7 +14,7 @@
 
 ## 2. 最小数据变更
 
-沿用 Worker → 单个 `UserHub`（SQLite）及私有 R2 `MEDIA`。[调研](../research/cloudflare-artifacts.md)中的 Cloudflare Artifacts 面向 Git 文件树，本方案无需仓库、构建服务、独立域名或公开桶。先改 [shared 契约](../../packages/shared/src/contracts.ts)，同步工具参数与 [SQLite 当前结构](../../apps/api/src/durable/schema.ts)，不建历史迁移链。
+沿用 Worker → 单个 `UserHub`（SQLite）及私有 R2 `MEDIA`。原 Cloudflare Artifacts 调研文档已于提交 `77a9490` 移除（当前仓库无对应文档链接，以本 RFC 与 [实现核对 #66](https://github.com/clerimia/shiguang/issues/66) 记录为准）；本方案面向私有静态快照而非 Git 文件树，无需仓库、构建服务、独立域名或公开桶。先改 [shared 契约](../../packages/shared/src/contracts.ts)，同步工具参数与 [SQLite 当前结构](../../apps/api/src/durable/schema.ts)，不建历史迁移链。
 
 | 位置                                     | 变更                                                                                                                                                                                                                                                    |
 | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
