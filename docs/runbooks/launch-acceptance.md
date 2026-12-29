@@ -12,13 +12,13 @@
 
 所有 10 项放行证据及补充 P0 核验必须针对**同一个候选版本**采集，严禁混用不同分支、提交或构建产物的结果。
 
-| 字段          | 取值规则                                                                 | 当前状态 |
-| ------------- | ------------------------------------------------------------------------ | -------- |
-| `version`     | 严格语义化 Tag `vX.Y.Z`（如 `v1.0.0`）                                   | `not_run` |
-| `commitSha`   | 40 位完整 Git 提交哈希                                                   | `not_run` |
+| 字段             | 取值规则                                                                      | 当前状态  |
+| ---------------- | ----------------------------------------------------------------------------- | --------- |
+| `version`        | 严格语义化 Tag `vX.Y.Z`（如 `v1.0.0`）                                        | `not_run` |
+| `commitSha`      | 40 位完整 Git 提交哈希                                                        | `not_run` |
 | `artifactSha256` | `node scripts/candidate-digest.mjs apps/api/dist` 输出（与 staging 核对一致） | `not_run` |
-| `environment` | 实际验收环境名（如 `isolated-staging`、`staging-real`）                  | `not_run` |
-| `evaluatedAt` | 运行器/取证时 ISO-8601 时间（不超过 24 小时，不得为未来时间）            | `not_run` |
+| `environment`    | 实际验收环境名（如 `isolated-staging`、`staging-real`）                       | `not_run` |
+| `evaluatedAt`    | 运行器/取证时 ISO-8601 时间（不超过 24 小时，不得为未来时间）                 | `not_run` |
 
 ---
 
@@ -30,6 +30,7 @@
 - `disabled`：仅限未放行的 P1 入口（`virtualDesktop`、`sshInstall`），须确认入口保持关闭且记录限制。
 
 `scripts/release-guard.mjs verify-release` 强制执行以下门禁：
+
 - `backupManifest.bucketName` 必须匹配生产 `wrangler.jsonc` 中的独立 `BACKUP_BUCKET`，且不得与 `MEDIA` 桶同名。
 - `acceptance.checks` 中全部 15 个 P0 键均须为 `passed`，且 `version` / `commitSha` / `artifactSha256` / `environment` 一致，`expected`、`actual`、`evidenceRef` 均非空。
 - `acceptance.checks.recovery` 必须记录 `0 <= rpoSeconds <= 86400`（24 小时 RPO）与 `0 <= rtoSeconds <= 7200`（2 小时 RTO）。
@@ -39,25 +40,26 @@
 
 ## 3. 十项上线验收与 P0 补充核验清单
 
-| 门禁键 | 对应要求 | 预期结果 | 实测结果 | 当前状态 | 证据引用（私密脱敏） |
-| --- | --- | --- | --- | --- | --- |
-| `importRestart` | 1. 导入重启权限 | 导入后经真实实例重启，权限与源数据边界不漂移 | 待隔离环境实测 | `not_run` | 待填写 |
-| `deviceIsolation` | 2. 两台设备授权隔离 | 双真实/隔离设备间，无授权设备零 RPC，重连/角色变更后不越权 | 待实测（已有双模拟 WSS 测试） | `not_run` | 待填写 |
-| `shareRevocation` | 3. 分享撤销竞态 | 创建/撤销并发与缓存刷新后，已撤销分享立即失效、旧版本不复活 | 待隔离环境与真实浏览器核验 | `not_run` | 待填写 |
-| `pinnedDelivery` | 4. 交付版本固定 | 多版本发布后，历史任务回执与下载/引用始终固定到原版本 | 待隔离环境复核（已有 API/Web 单测） | `not_run` | 待填写 |
-| `modelOutage` | 5. 模型跨周期故障 | 跨日/跨调度周期故障期间暂停失控调用，恢复后仅按预期继续 | 待真实模型与跨周期实测 | `not_run` | 待填写 |
-| `recovery` | 6. 灾备恢复（RPO≤24h / RTO≤2h） | 从独立 `BACKUP_BUCKET` 恢复至全新空库与空目标桶，对账、解冻并计时 | 待真实云端 PITR 与独立桶演练 | `not_run` | 待填写 |
-| `signedDeviceAndTakeover` | 7. 签名真机与公网接管（#45/#46） | 正式签名 Go 二进制装机 + 公网浏览器接管与单次交还 | 待授权 VPS 与真机执行 | `not_run` | 待填写 |
-| `feishu` | 8. 真实飞书主人私聊 | 入站身份校验、出站重试与死信隔离在真实私聊闭环验证 | 待隔离飞书应用授权 | `not_run` | 待填写 |
-| `approvedRollback` | 9. 批准发布与回滚演练（#49） | 受保护 GitHub Environment 审批通过，回滚仅回退兼容代码不回退数据 | 待 GitHub 受保护环境实测 | `not_run` | 待填写 |
-| `operationsPrivacy` | 10. 运维监控与隐私脱敏（#47/#48） | 系统状态如实反映未知/降级；日志与公开证据不含密钥/画面/输入 | 待隔离环境核验 | `not_run` | 待填写 |
-| `offlineReplay` | 离线补传与媒体保留（#23） | 弱网/离线捕获与版本升级后文字和媒体均保留且不误发 | 待真机浏览器验证 | `not_run` | 待填写 |
-| `clientUpgrade` | 旧页面跨版本升级（#23） | 旧缓存前端遇新 API（426/preloadError）平滑提示更新不丢草稿 | 待真实 Staging 跨版本验证 | `not_run` | 待填写 |
-| `approval` | 关键高风险审批挂起 | 受限 MCP/协管高危操作挂起确认、拒绝/过期/重启后不误执行 | 待隔离环境复核 | `not_run` | 待填写 |
-| `realModel` | 真实模型行为 | 真实供应商连通、工具调用、预算提醒与故障分类准确 | 待授权真实模型密钥 | `not_run` | 待填写 |
-| `productionNoMock` | 生产禁用 Mock | `APP_ENV=production` 时拒绝 `mock` 回退，缺失或失效时引导修复 | 待预发布核验（已有单测） | `not_run` | 待填写 |
+| 门禁键                    | 对应要求                          | 预期结果                                                          | 实测结果                            | 当前状态  | 证据引用（私密脱敏） |
+| ------------------------- | --------------------------------- | ----------------------------------------------------------------- | ----------------------------------- | --------- | -------------------- |
+| `importRestart`           | 1. 导入重启权限                   | 导入后经真实实例重启，权限与源数据边界不漂移                      | 待隔离环境实测                      | `not_run` | 待填写               |
+| `deviceIsolation`         | 2. 两台设备授权隔离               | 双真实/隔离设备间，无授权设备零 RPC，重连/角色变更后不越权        | 待实测（已有双模拟 WSS 测试）       | `not_run` | 待填写               |
+| `shareRevocation`         | 3. 分享撤销竞态                   | 创建/撤销并发与缓存刷新后，已撤销分享立即失效、旧版本不复活       | 待隔离环境与真实浏览器核验          | `not_run` | 待填写               |
+| `pinnedDelivery`          | 4. 交付版本固定                   | 多版本发布后，历史任务回执与下载/引用始终固定到原版本             | 待隔离环境复核（已有 API/Web 单测） | `not_run` | 待填写               |
+| `modelOutage`             | 5. 模型跨周期故障                 | 跨日/跨调度周期故障期间暂停失控调用，恢复后仅按预期继续           | 待真实模型与跨周期实测              | `not_run` | 待填写               |
+| `recovery`                | 6. 灾备恢复（RPO≤24h / RTO≤2h）   | 从独立 `BACKUP_BUCKET` 恢复至全新空库与空目标桶，对账、解冻并计时 | 待真实云端 PITR 与独立桶演练        | `not_run` | 待填写               |
+| `signedDeviceAndTakeover` | 7. 签名真机与公网接管（#45/#46）  | 正式签名 Go 二进制装机 + 公网浏览器接管与单次交还                 | 待授权 VPS 与真机执行               | `not_run` | 待填写               |
+| `feishu`                  | 8. 真实飞书主人私聊               | 入站身份校验、出站重试与死信隔离在真实私聊闭环验证                | 待隔离飞书应用授权                  | `not_run` | 待填写               |
+| `approvedRollback`        | 9. 批准发布与回滚演练（#49）      | 受保护 GitHub Environment 审批通过，回滚仅回退兼容代码不回退数据  | 待 GitHub 受保护环境实测            | `not_run` | 待填写               |
+| `operationsPrivacy`       | 10. 运维监控与隐私脱敏（#47/#48） | 系统状态如实反映未知/降级；日志与公开证据不含密钥/画面/输入       | 待隔离环境核验                      | `not_run` | 待填写               |
+| `offlineReplay`           | 离线补传与媒体保留（#23）         | 弱网/离线捕获与版本升级后文字和媒体均保留且不误发                 | 待真机浏览器验证                    | `not_run` | 待填写               |
+| `clientUpgrade`           | 旧页面跨版本升级（#23）           | 旧缓存前端遇新 API（426/preloadError）平滑提示更新不丢草稿        | 待真实 Staging 跨版本验证           | `not_run` | 待填写               |
+| `approval`                | 关键高风险审批挂起                | 受限 MCP/协管高危操作挂起确认、拒绝/过期/重启后不误执行           | 待隔离环境复核                      | `not_run` | 待填写               |
+| `realModel`               | 真实模型行为                      | 真实供应商连通、工具调用、预算提醒与故障分类准确                  | 待授权真实模型密钥                  | `not_run` | 待填写               |
+| `productionNoMock`        | 生产禁用 Mock                     | `APP_ENV=production` 时拒绝 `mock` 回退，缺失或失效时引导修复     | 待预发布核验（已有单测）            | `not_run` | 待填写               |
 
 P1 可选能力：
+
 - `virtualDesktop`（#42）：`disabled`（未放行，入口保持关闭）
 - `sshInstall`（#43）：`disabled`（未放行，入口保持关闭）
 
