@@ -31,6 +31,7 @@ import { base64UrlEncode } from "../src/lib/crypto";
 import { encryptSecret, sha256Hex } from "../src/lib/secrets";
 import { issueSessionToken, SESSION_COOKIE } from "../src/lib/session";
 import {
+  collectMediaKeysFromTables,
   computeCanonicalChecksum,
   encryptBackupBytes,
   exportConsistentSqliteSnapshot,
@@ -683,6 +684,7 @@ it("redacts missing memory import attachment errors during backup and blocks unf
     missing_r2_objects: 1,
     error: { code: "RECOVERY_R2_MISSING" },
   });
+  expect(reconcileJson.error.code).not.toBe("MISSING_SOURCE_OBJECT");
 
   const unfreezeBlocked = await worker.fetch(
     new Request(`${origin}/api/settings/security/recovery/unfreeze`, {
@@ -1385,7 +1387,7 @@ describe("DEF-08 (#70): unified memory import attachment backup and recovery int
     },
   );
 
-  it("maintains read and restore compatibility for independently generated pre-fix shiguang-backup-v1 snapshots and still blocks unfreeze on incomplete snapshots until backfilled", async () => {
+  it("maintains read and restore compatibility for simulated pre-fix shiguang-backup-v1 format snapshots and still blocks unfreeze on incomplete snapshots until backfilled", async () => {
     const sharedKey = "media/owner/imports/70000000-0000-4000-8000-000000000001.md";
     const missingRunKey = "media/owner/imports/70000000-0000-4000-8000-000000000002.md";
     const sharedBytes = new TextEncoder().encode("# prefix-shared-doc");
@@ -1579,5 +1581,359 @@ describe("DEF-08 (#70): unified memory import attachment backup and recovery int
         ).frozen,
       ).toBe(false);
     });
+  });
+
+  it("allows legitimate empty media collections while preserving valid refs, deduplication, and temp exclusion", async () => {
+    const validTables = {
+      moment_attachments: [{ r2_key: null }, { r2_key: undefined }],
+      artifact_revisions: [{ r2_key: null }, { r2_key: undefined }],
+      bot_profile: [{ avatar_url: null }, { avatar_url: "avatar://preset/sunrise" }],
+      tasks: [
+        { memory_import_attachment_refs_json: null },
+        { memory_import_attachment_refs_json: "[]" },
+        { memory_import_attachment_refs_json: "  []  " },
+        { memory_import_attachment_refs_json: '["agent/tmp/ignored-task.txt"]' },
+      ],
+      task_runs: [
+        { memory_import_attachment_refs_json: undefined },
+        { memory_import_attachment_refs_json: "[]" },
+        { memory_import_attachment_refs_json: '[{"r2_key":"agent/tmp/ignored-run.txt"}]' },
+      ],
+    };
+    expect(collectMediaKeysFromTables(validTables)).toEqual([]);
+
+    const sourceMedia = createIsolatedR2();
+    const archive = createIsolatedR2();
+    const sourceEnv: Env = {
+      ...bindings,
+      MEDIA: sourceMedia,
+      BACKUP_BUCKET: archive,
+      DATA_ENCRYPTION_KEY: "def08-empty-dek-0123456789abcdef01",
+      DATA_ENCRYPTION_KEY_ID: "d08e1",
+    };
+
+    await freshTarget(async (db, state) => {
+      const hub = new UserHub(state, sourceEnv);
+      await hub.bootstrap();
+      await db.run(
+        `INSERT INTO moments (id, content, happened_at, created_at, updated_at) VALUES ('mom_link', 'link-only', 1, 1, 1)`,
+      );
+      await db.run(
+        `INSERT INTO moment_attachments (id, moment_id, kind, r2_key, url, created_at) VALUES ('att_link', 'mom_link', 'link', NULL, 'https://example.com', 1)`,
+      );
+      await db.run(
+        `INSERT INTO artifacts (id, title, type, share_epoch, created_at, updated_at) VALUES ('art_inline', 'inline', 'document', 0, 1, 1)`,
+      );
+      await db.run(
+        `INSERT INTO artifact_revisions (id, artifact_id, version, title, type, mime_type, content_text, r2_key, created_at)
+         VALUES ('arev_inline', 'art_inline', 1, 'inline', 'document', 'text/markdown', '# text', NULL, 1)`,
+      );
+      await db.run(`UPDATE bot_profile SET avatar_url = 'avatar://preset/sunrise' WHERE id = 1`);
+      const task = await createTaskRow(
+        db,
+        {
+          kind: "one_off",
+          title: "empty-refs-task",
+          prompt: "p",
+          source: "memory_import",
+          memoryImportPath: "导入/empty.md",
+          memoryImportAttachmentRefs: [],
+        },
+        100,
+      );
+      await db.run(
+        `UPDATE tasks SET memory_import_attachment_refs_json = '  []  ' WHERE id = ?`,
+        task.id,
+      );
+      await createTaskRunRow(
+        db,
+        {
+          taskId: task.id,
+          sessionKind: "task",
+          status: "done",
+          triggerType: "background_task",
+          triggerSource: "memory_import",
+          memoryImportPath: "导入/empty.md",
+          memoryImportAttachmentRefs: [],
+        },
+        101,
+      );
+
+      const backup = await runBackup(db, sourceEnv, {
+        kind: "manual",
+        now: () => Date.parse("2026-12-28T04:00:00Z"),
+      });
+      expect(backup.status).toBe("verified");
+      expect(backup.object_count).toBe(0);
+
+      await hub.freezeRecovery("def08_empty_positive_drill");
+      const reconcile = await hub.reconcileRecovery({
+        audit_reference: "def08-empty-positive-reconcile",
+      });
+      expect(reconcile).toMatchObject({ verified_r2_objects: 0, missing_r2_objects: 0 });
+    });
+  });
+
+  it.each([
+    {
+      label: "class1: empty string column in tasks",
+      target: "tasks" as const,
+      raw: "",
+    },
+    {
+      label: "class1: whitespace-only column in tasks",
+      target: "tasks" as const,
+      raw: "   \t\n  ",
+    },
+    {
+      label: "class1: empty string column in task_runs",
+      target: "task_runs" as const,
+      raw: "",
+    },
+    {
+      label: "class1: whitespace-only column in task_runs",
+      target: "task_runs" as const,
+      raw: "   ",
+    },
+    {
+      label: "class2: empty string element in tasks array",
+      target: "tasks" as const,
+      raw: '[""]',
+    },
+    {
+      label: "class2: whitespace-only element alongside valid key in tasks array",
+      target: "tasks" as const,
+      raw: '["media/owner/imports/valid-secret-marker.md", "   "]',
+    },
+    {
+      label: "class2: structured object with empty r2_key in tasks array",
+      target: "tasks" as const,
+      raw: '[{"r2_key":""}]',
+    },
+    {
+      label: "class2: whitespace-only element in task_runs array",
+      target: "task_runs" as const,
+      raw: '["   "]',
+    },
+    {
+      label: "class2: structured object with whitespace-only r2_key in task_runs array",
+      target: "task_runs" as const,
+      raw: JSON.stringify([{ r2_key: "  \t  " }]),
+    },
+    {
+      label: "class2: blank r2_key in moment_attachments",
+      target: "moment_attachments" as const,
+      raw: "   ",
+    },
+    {
+      label: "class2: empty r2_key in artifact_revisions",
+      target: "artifact_revisions" as const,
+      raw: "",
+    },
+    {
+      label: "class2: blank media path in bot_profile.avatar_url",
+      target: "bot_profile" as const,
+      raw: "/api/media/   ",
+    },
+  ])(
+    "fails closed on blank/corrupted media reference ($label) across backup and recovery reconcile without marking success or leaking details",
+    async ({ target, raw }) => {
+      const sentinelKey = "media/owner/imports/valid-secret-marker.md";
+      const sentinelMomentContent = "SENTINEL_MOMENT_CONTENT_DO_NOT_LEAK";
+      const sourceMedia = createIsolatedR2();
+      const archive = createIsolatedR2();
+      await sourceMedia.put(sentinelKey, new TextEncoder().encode("sentinel-body"), {
+        httpMetadata: { contentType: "text/markdown" },
+      });
+      const sourceEnv: Env = {
+        ...bindings,
+        MEDIA: sourceMedia,
+        BACKUP_BUCKET: archive,
+        DATA_ENCRYPTION_KEY: "def08-blankref-dek-0123456789abcdef",
+        DATA_ENCRYPTION_KEY_ID: "d08r1",
+      };
+
+      const injectCorruptRef = async (db: DurableObjectSqliteDatabase) => {
+        if (target === "tasks" || target === "task_runs") {
+          const task = await createTaskRow(
+            db,
+            {
+              kind: "one_off",
+              title: "blank-ref-task",
+              prompt: sentinelMomentContent,
+              source: "memory_import",
+              memoryImportPath: "导入/blank-ref.md",
+              memoryImportAttachmentRefs: [],
+            },
+            100,
+          );
+          const run = await createTaskRunRow(
+            db,
+            {
+              taskId: task.id,
+              sessionKind: "task",
+              status: "done",
+              triggerType: "background_task",
+              triggerSource: "memory_import",
+              memoryImportPath: "导入/blank-ref.md",
+              memoryImportAttachmentRefs: [],
+            },
+            101,
+          );
+          await db.run(
+            `UPDATE ${target} SET memory_import_attachment_refs_json = ? WHERE id = ?`,
+            raw,
+            target === "tasks" ? task.id : run.id,
+          );
+        } else if (target === "moment_attachments") {
+          await db.run(
+            `INSERT INTO moments (id, content, happened_at, created_at, updated_at) VALUES ('mom_blank', ?, 1, 1, 1)`,
+            sentinelMomentContent,
+          );
+          await db.run(
+            `INSERT INTO moment_attachments (id, moment_id, kind, r2_key, created_at) VALUES ('att_blank', 'mom_blank', 'file', ?, 1)`,
+            raw,
+          );
+        } else if (target === "artifact_revisions") {
+          await db.run(
+            `INSERT INTO artifacts (id, title, type, share_epoch, created_at, updated_at) VALUES ('art_blank', 'blank', 'file', 0, 1, 1)`,
+          );
+          await db.run(
+            `INSERT INTO artifact_revisions (id, artifact_id, version, title, type, mime_type, r2_key, created_at)
+             VALUES ('arev_blank', 'art_blank', 1, 'blank', 'file', 'application/octet-stream', ?, 1)`,
+            raw,
+          );
+        } else {
+          await db.run(`UPDATE bot_profile SET avatar_url = ? WHERE id = 1`, raw);
+        }
+      };
+
+      // 1. Backup stage: prior valid point stays intact; blank ref fails closed with INVALID_MEDIA_REFERENCE.
+      await freshTarget(async (db, state) => {
+        const hub = new UserHub(state, sourceEnv);
+        await hub.bootstrap();
+        const priorValid = await runBackup(db, sourceEnv, {
+          kind: "daily",
+          now: () => Date.parse("2026-12-27T02:00:00Z"),
+        });
+        await injectCorruptRef(db);
+
+        let backupError: unknown;
+        try {
+          await runBackup(db, sourceEnv, {
+            kind: "manual",
+            now: () => Date.parse("2026-12-28T05:00:00Z"),
+          });
+        } catch (error) {
+          backupError = error;
+        }
+        expect(backupError).toMatchObject({ code: "INVALID_MEDIA_REFERENCE", status: 409 });
+        const backupErrText = JSON.stringify({
+          code: (backupError as { code?: string }).code,
+          message: (backupError as { message?: string }).message,
+        });
+        expect(backupErrText).not.toContain(sentinelKey);
+        expect(backupErrText).not.toContain(sentinelMomentContent);
+        expect(backupErrText).not.toContain("att_blank");
+        expect(backupErrText).not.toContain("arev_blank");
+
+        const status = await getBackupStatus(db, sourceEnv);
+        expect(status.latest_verified?.id).toBe(priorValid.id);
+        expect(status.last_attempt).toMatchObject({
+          status: "failed",
+          error_code: "INVALID_MEDIA_REFERENCE",
+        });
+        const statusText = JSON.stringify(status);
+        expect(statusText).not.toContain(sentinelKey);
+        expect(statusText).not.toContain(sentinelMomentContent);
+      });
+
+      // 2. Recovery reconcile stage: distinct error code RECOVERY_MEDIA_REFERENCE_INVALID, stays frozen,
+      //    clears stale reconciliation, applies zero evidence mutations, and redacts identifiers/content.
+      const ownerHub = bindings.USER_HUB.get(bindings.USER_HUB.idFromName("owner"));
+      await runInDurableObject(ownerHub, async (instance, state) => {
+        await instance.bootstrap();
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        await db.run(
+          `INSERT INTO moments (id, content, happened_at, created_at, updated_at) VALUES ('mom_keep_on_fail', ?, 1, 1, 1)`,
+          sentinelMomentContent,
+        );
+        await instance.freezeRecovery("def08_blank_ref_reconcile_drill");
+        const stalePass = await instance.reconcileRecovery({
+          audit_reference: "def08-before-blank-ref",
+        });
+        await injectCorruptRef(db);
+
+        const token = await issueSessionToken(bindings.SESSION_SECRET!, 1);
+        const origin = "https://localhost";
+        const headers = {
+          cookie: `${SESSION_COOKIE}=${token}`,
+          origin,
+          "content-type": "application/json",
+        };
+        const reconcileRes = await worker.fetch(
+          new Request(`${origin}/api/settings/security/recovery/reconcile`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              audit_reference: "def08-blank-ref-reconcile",
+              deleted_moment_ids: ["mom_keep_on_fail"],
+            }),
+          }),
+          bindings,
+          createExecutionContext(),
+        );
+        expect(reconcileRes.status).toBe(409);
+        const reconcileText = await reconcileRes.text();
+        expect(reconcileText).not.toContain(sentinelKey);
+        expect(reconcileText).not.toContain(sentinelMomentContent);
+        expect(reconcileText).not.toContain("att_blank");
+        expect(reconcileText).not.toContain("arev_blank");
+        expect(reconcileText).not.toContain("mom_blank");
+        expect(JSON.parse(reconcileText)).toMatchObject({
+          error: { code: "RECOVERY_MEDIA_REFERENCE_INVALID" },
+        });
+        // Recovery failure stage code must remain distinct from backup failure stage code.
+        expect(JSON.parse(reconcileText).error.code).not.toBe("INVALID_MEDIA_REFERENCE");
+
+        // Evidence mutation must NOT have been applied when media reference validation failed.
+        expect(
+          await db.get<{ deleted_at: number | null }>(
+            `SELECT deleted_at FROM moments WHERE id = 'mom_keep_on_fail'`,
+          ),
+        ).toEqual({ deleted_at: null });
+        expect(await instance.getRecoveryStatus()).toMatchObject({
+          frozen: true,
+          reconciliation: null,
+        });
+
+        const unfreezeRes = await worker.fetch(
+          new Request(`${origin}/api/settings/security/recovery/unfreeze`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              confirm_verified: true,
+              reconciliation_id: stalePass.reconciliation_id,
+            }),
+          }),
+          bindings,
+          createExecutionContext(),
+        );
+        expect(unfreezeRes.status).toBe(409);
+        expect(await instance.getRecoveryStatus()).toMatchObject({ frozen: true });
+      });
+    },
+  );
+
+  it("rejects non-string media reference values in moment_attachments, artifact_revisions, and bot_profile", () => {
+    expect(() => collectMediaKeysFromTables({ moment_attachments: [{ r2_key: 42 }] })).toThrow(
+      /备份引用解析失败/,
+    );
+    expect(() => collectMediaKeysFromTables({ artifact_revisions: [{ r2_key: {} }] })).toThrow(
+      /备份引用解析失败/,
+    );
+    expect(() => collectMediaKeysFromTables({ bot_profile: [{ avatar_url: 123 }] })).toThrow(
+      /备份引用解析失败/,
+    );
   });
 });

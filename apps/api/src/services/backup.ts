@@ -232,7 +232,6 @@ function parseMemoryImportAttachmentRefs(rawRefs: unknown, addKey: (raw: unknown
   if (typeof rawRefs !== "string") {
     throw invalidMediaReferenceError();
   }
-  if (!rawRefs.trim()) return;
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawRefs);
@@ -262,29 +261,44 @@ function parseMemoryImportAttachmentRefs(rawRefs: unknown, addKey: (raw: unknown
 /**
  * 备份快照与恢复对账共享的持久化媒体引用收集规则：
  * 记忆导入附件取 tasks 与 task_runs 有效引用的并集，统一去空白、排除 agent/ 临时对象并按字典序去重。
- * 范围内引用无法解析时直接抛脱敏异常，禁止静默吞错导致漏备。
+ * 范围内引用为空白字符串、非法类型或无法解析时直接抛脱敏异常，禁止静默吞错导致漏备。
  */
 export function collectMediaKeysFromTables(
   tables: Record<string, Array<Record<string, unknown>>>,
 ): string[] {
   const keys = new Set<string>();
   const addKey = (raw: unknown) => {
-    if (typeof raw !== "string") return;
+    if (typeof raw !== "string") {
+      throw invalidMediaReferenceError();
+    }
     const trimmed = raw.trim();
-    if (!trimmed || trimmed.startsWith("agent/")) return;
+    if (!trimmed) {
+      throw invalidMediaReferenceError();
+    }
+    if (trimmed.startsWith("agent/")) return;
     keys.add(trimmed);
   };
 
   for (const row of tables["moment_attachments"] ?? []) {
-    addKey(row["r2_key"]);
+    const raw = row["r2_key"];
+    if (raw === null || raw === undefined) continue;
+    addKey(raw);
   }
   for (const row of tables["artifact_revisions"] ?? []) {
-    addKey(row["r2_key"]);
+    const raw = row["r2_key"];
+    if (raw === null || raw === undefined) continue;
+    addKey(raw);
   }
   for (const row of tables["bot_profile"] ?? []) {
     const url = row["avatar_url"];
-    if (typeof url === "string" && url.startsWith("/api/media/")) {
-      addKey(url.slice("/api/media/".length));
+    if (url === null || url === undefined) continue;
+    if (typeof url !== "string") {
+      throw invalidMediaReferenceError();
+    }
+    const trimmedUrl = url.trim();
+    if (!trimmedUrl) continue;
+    if (trimmedUrl.startsWith("/api/media/")) {
+      addKey(trimmedUrl.slice("/api/media/".length));
     }
   }
   for (const row of tables["tasks"] ?? []) {
@@ -301,7 +315,7 @@ export async function collectReferencedMediaKeys(db: SqliteExecutor): Promise<st
     db.all<{ r2_key: unknown }>("SELECT r2_key FROM moment_attachments WHERE r2_key IS NOT NULL"),
     db.all<{ r2_key: unknown }>("SELECT r2_key FROM artifact_revisions WHERE r2_key IS NOT NULL"),
     db.all<{ avatar_url: unknown }>(
-      "SELECT avatar_url FROM bot_profile WHERE avatar_url LIKE '/api/media/%'",
+      "SELECT avatar_url FROM bot_profile WHERE avatar_url IS NOT NULL",
     ),
     db.all<{ memory_import_attachment_refs_json: unknown }>(
       "SELECT memory_import_attachment_refs_json FROM tasks",
