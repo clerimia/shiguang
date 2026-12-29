@@ -136,6 +136,8 @@ CLAUDE.md                   指向本索引
 
 GitHub Issues（仓库为 public）。规格与工单都在仓库的 Issues 里，标签见下一节。用 `gh issue list` / `gh issue create` 读写。
 
+查阅或更新工程治理路线、阶段审计、决策记录和执行清单时，使用 [GitHub Issues 治理索引](https://github.com/clerimia/shiguang/issues/51#issuecomment-8180451610)。仓库仅保留长期工程规范和索引。
+
 ### Triage labels
 
 默认五档：`needs-triage` / `needs-info` / `ready-for-agent` / `ready-for-human` / `wontfix`。
