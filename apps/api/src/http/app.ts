@@ -1,3 +1,4 @@
+import { isEnvMaintenanceMode, isEnvRecoveryMode } from "../durable/recovery-mode";
 import { Hono, type MiddlewareHandler } from "hono";
 import { getHub } from "../durable/user-hub";
 import { errorResponse } from "../lib/errors";
@@ -68,6 +69,27 @@ const requestObservability: MiddlewareHandler<AppEnv> = async (c, next) => {
 app.use("*", requestObservability);
 app.use("*", securityHeaders);
 app.use("/api/*", requireAuth);
+app.use("/api/*", async (c, next) => {
+  const { path, method } = c.req;
+  if (
+    path === "/api/auth/login" ||
+    (method === "POST" &&
+      ["freeze", "reconcile", "unfreeze"].some(
+        (action) => path === `/api/settings/security/recovery/${action}`,
+      )) ||
+    ((method === "GET" || method === "HEAD") && path !== "/api/machine/ws")
+  ) {
+    return next();
+  }
+  if (
+    isEnvRecoveryMode(c.env) ||
+    isEnvMaintenanceMode(c.env) ||
+    (await getHub(c.env).getRecoveryStatus()).frozen
+  ) {
+    return c.json({ error: { code: "RECOVERY_MODE", message: "系统处于维护或恢复冻结状态" } }, 503);
+  }
+  return next();
+});
 app.use("/ws", requireAuth);
 
 app.route("/", healthRoutes);

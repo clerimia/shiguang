@@ -2,7 +2,7 @@ import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/
 import { env, reset, runInDurableObject } from "cloudflare:test";
 import { beforeEach, expect, it } from "vitest";
 import { decryptBackupPoint, getBackupStatus, runBackup } from "../src/durable/backup-coordinator";
-import { getHub } from "../src/durable/user-hub";
+import { getHub, UserHub } from "../src/durable/user-hub";
 import type { Env } from "../src/env";
 import { restoreBackupPoint } from "../src/services/recovery";
 
@@ -50,6 +50,12 @@ async function makePoint() {
     await db.run(
       `INSERT INTO artifacts(id,title,type,share_epoch,created_at,updated_at) VALUES ('revoked','private','document',4,1,1)`,
     );
+    await db.run(`INSERT INTO artifact_revisions(id,artifact_id,version,title,type,mime_type,content_text,created_at)
+      VALUES ('revision','revoked',1,'private','document','text/plain','old text',1)`);
+    await db.run(`INSERT INTO artifact_shares(artifact_id,version,token_hash,binding_id,updated_at)
+      VALUES ('revoked',1,'old-public-hash','old-binding',1)`);
+    await db.run(`INSERT INTO outbox(id,target_channel,channel,turn_id,created_at) VALUES
+      ('done','chat:feishu','feishu','turn1',1), ('unknown','chat:feishu','web','turn2',1)`);
     return runBackup(
       db,
       { ...bindings, MEDIA: sourceMedia, BACKUP_BUCKET: archive },
@@ -60,11 +66,13 @@ async function makePoint() {
   return { files, id: point.id, targetEnv, sourceMedia };
 }
 
-const freshTarget = async <T>(run: (db: DurableObjectSqliteDatabase) => Promise<T>) => {
+const freshTarget = async <T>(
+  run: (db: DurableObjectSqliteDatabase, state: DurableObjectState) => Promise<T>,
+) => {
   const stub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
   return runInDurableObject(stub, async (_, state) => {
     await state.storage.deleteAll();
-    return run(new DurableObjectSqliteDatabase(state.storage));
+    return run(new DurableObjectSqliteDatabase(state.storage), state);
   });
 };
 
@@ -98,7 +106,9 @@ it("restores a verified point into a fresh frozen target with searchable records
     expect(await db.get(`SELECT share_epoch FROM artifacts WHERE id='revoked'`)).toEqual({
       share_epoch: 4,
     });
-    expect(await db.all(`SELECT artifact_id FROM artifact_shares`)).toEqual([]);
+    expect(await db.all(`SELECT artifact_id FROM artifact_shares`)).toEqual([
+      { artifact_id: "revoked" },
+    ]);
     const media = await targetEnv.MEDIA.get(key);
     expect(await media?.text()).toBe("attachment");
     expect(media?.httpMetadata?.contentType).toBe("text/plain");
@@ -106,6 +116,54 @@ it("restores a verified point into a fresh frozen target with searchable records
 });
 beforeEach(async () => {
   await reset();
+});
+
+it("reconciles an independently restored point against later receipts before the owner can release it", async () => {
+  const { id, targetEnv } = await makePoint();
+  await freshTarget(async (db, state) => {
+    await restoreBackupPoint(db, targetEnv, id);
+    const restored = new UserHub(state, targetEnv);
+    await restored.alarm();
+    expect(await restored.resolveArtifactShare("old-public-hash")).toBeNull();
+    const result = await restored.reconcileRecovery({
+      audit_reference: "external-drill",
+      deleted_moment_ids: ["m"],
+      revoked_artifact_ids: ["revoked"],
+      completed_external_ops: [{ outbox_id: "done", channel: "feishu" }],
+      unknown_outcome_ops: [{ outbox_id: "unknown" }],
+    });
+    expect(result).toMatchObject({
+      reapplied_deleted_moments: 1,
+      reapplied_revoked_shares: 1,
+      settled_completed_external_ops: 1,
+      quarantined_unknown_outcomes: 1,
+      quarantined_pending_approvals: 1,
+      verified_r2_objects: 1,
+      missing_r2_objects: 0,
+    });
+    const released = new UserHub(state, bindings);
+    expect(await released.getRecoveryStatus()).toMatchObject({ frozen: true, external: false });
+    await released.unfreezeRecovery({
+      confirm_verified: true,
+      reconciliation_id: result.reconciliation_id,
+    });
+    await released.alarm();
+    expect(await released.resolveArtifactShare("old-public-hash")).toBeNull();
+    expect(await released.getMoment("m")).toBeNull();
+    expect(await released.dispatchPendingOutbound()).toEqual([]);
+    expect(await db.get("SELECT count(*) AS active FROM task_triggers WHERE enabled = 1")).toEqual({
+      active: 0,
+    });
+    expect(
+      await db.get("SELECT count(*) AS active FROM tasks WHERE schedule_status = 'active'"),
+    ).toEqual({ active: 0 });
+    expect(await db.get("SELECT status FROM approvals WHERE id='old'")).toEqual({
+      status: "expired",
+    });
+    expect(
+      await db.get("SELECT execution_result_json FROM approvals WHERE id='completed'"),
+    ).toEqual({ execution_result_json: '{"receipt":"ok"}' });
+  });
 });
 
 it("requires the external recovery freeze before opening a recovery point", async () => {

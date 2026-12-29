@@ -1,3 +1,4 @@
+import { recoveryEvidenceSchema } from "../../durable/recovery-mode";
 import { Hono } from "hono";
 import {
   botUpdateSchema,
@@ -28,11 +29,7 @@ import { z } from "zod";
 import { assertMaintenanceConfirm, assertOwnerBrowserInput } from "../../agent/machine-policy";
 import { getHub } from "../../durable/user-hub";
 import { badRequest, notFound } from "../../lib/errors";
-import {
-  AVATAR_MAX_REQUEST_BYTES,
-  isAvatarOwnedBy,
-  sanitizeAvatar,
-} from "../../services/avatar";
+import { AVATAR_MAX_REQUEST_BYTES, isAvatarOwnedBy, sanitizeAvatar } from "../../services/avatar";
 import type { AppEnv } from "../types";
 import { readJson, readQuery } from "../validate";
 
@@ -333,6 +330,45 @@ settingsRoutes.post("/security/backups/:id/verify", async (c) => {
   return c.json(await getHub(c.env).verifyBackupPoint(c.req.param("id")));
 });
 
+const recoveryFreezeSchema = z.object({ reason: z.string().trim().min(1).max(200) }).strict();
+const recoveryUnfreezeSchema = z
+  .object({
+    confirm_verified: z.literal(true),
+    reconciliation_id: z.string().uuid(),
+  })
+  .strict();
+
+settingsRoutes.get("/security/recovery", async (c) => {
+  return c.json(await getHub(c.env).getRecoveryStatus());
+});
+settingsRoutes.post("/security/recovery/freeze", async (c) => {
+  const input = await readJson(c, recoveryFreezeSchema);
+  return c.json(await getHub(c.env).freezeRecovery(input.reason));
+});
+settingsRoutes.post("/security/recovery/reconcile", async (c) => {
+  const input = await readJson(c, recoveryEvidenceSchema);
+  const result = await getHub(c.env).reconcileRecovery(input);
+  if (result.missing_r2_objects)
+    return c.json(
+      {
+        ...result,
+        error: {
+          code: "RECOVERY_R2_MISSING",
+          message: "R2 对象缺失，恢复保持冻结",
+        },
+      },
+      409,
+    );
+  return c.json(result);
+});
+settingsRoutes.post("/security/recovery/unfreeze", async (c) => {
+  if (c.env.RECOVERY_MODE === "true" || c.env.MAINTENANCE_MODE === "true") {
+    return c.json({ error: { code: "RECOVERY_ENV_ACTIVE", message: "请先移除外部冻结开关" } }, 409);
+  }
+  const input = await readJson(c, recoveryUnfreezeSchema);
+  return c.json(await getHub(c.env).unfreezeRecovery(input));
+});
+
 /* SOUL.md (personality & preferences) */
 settingsRoutes.get("/soul", async (c) => {
   const file = await getHub(c.env).getSoulFile();
@@ -340,7 +376,7 @@ settingsRoutes.get("/soul", async (c) => {
 });
 settingsRoutes.put("/soul", async (c) => {
   const body = await readJson(c, soulSaveSchema);
-  const result=await getHub(c.env).saveSoul(body);
+  const result = await getHub(c.env).saveSoul(body);
   if (!result.ok) {
     return c.json(
       { error: { code: "VERSION_CONFLICT", message: "SOUL.md 已被更新" }, file: result.conflict },
