@@ -13,7 +13,8 @@
     "dev:web": "pnpm --filter @shiguang/web dev",
     "build": "pnpm --filter @shiguang/machine build && pnpm --filter @shiguang/web build && pnpm --filter @shiguang/api build",
     "deploy": "pnpm build && pnpm --filter @shiguang/api deploy",
-    "typecheck": "pnpm -r typecheck",
+    "typecheck": "pnpm -r typecheck && pnpm typecheck:e2e",
+    "typecheck:e2e": "tsc -p tsconfig.e2e.json",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
@@ -27,6 +28,7 @@
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@playwright/test": "^1.66.1",
+    "@types/node": "^22.0.0",
     "concurrently": "^10.0.7",
     "eslint": "^10.15.0",
     "eslint-config-prettier": "^10.1.8",

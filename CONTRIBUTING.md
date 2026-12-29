@@ -83,6 +83,11 @@ pnpm build
 
 - API 集成测试在 `apps/api/test/`，通过 `cloudflare:test` 的 `SELF` 调真实 Worker；优先覆盖契约、状态机与错误路径。
 - 纯逻辑与 UI 辅助函数用 Vitest 单测；组件测试目前只覆盖工具层，新增测试请沿用现有环境。
+- E2E 类型检查覆盖 `playwright.config.ts`、`e2e/harness.ts` 与两套 Playwright 套件（`e2e/core-flows.spec.ts`、`e2e/pwa-offline.spec.ts`）：
+  - `pnpm typecheck:e2e`：仅校验 E2E 配置、辅助代码与测试文件（已并入 `pnpm typecheck`，不改变四个 workspace 的检查范围）。
+  - `pnpm test:e2e`：先构建 `apps/web/dist`，再以临时持久化目录、随机回环端口、合成口令/密钥与 `mock` LLM 启动隔离 `wrangler dev` 执行真实鉴权、持久化与浏览器套件。`e2e/harness.ts` 会显式覆盖 `.dev.vars.example` 中的外部凭据变量，避免本地 `.dev.vars` 漏入测试进程。
+  - 若未安装 Playwright 内置 Chromium，在 Windows/macOS 会自动回退系统 Chrome；也可通过 `PLAYWRIGHT_CHROMIUM_CHANNEL` 指定通道，或在 Linux/CI 先执行 `pnpm exec playwright install chromium`。
+  - 排查失败时先看报错阶段：`wrangler dev exited early`、`Timed out waiting for isolated wrangler dev`、浏览器可执行文件缺失属于**环境失败**；`expect(...)` 断言失败并附带视口标签、截图与 `test-results/**/trace.zip` 属于**行为回归**。`test-results/` 与 `playwright-report/` 已 gitignore，不提交到仓库。
 - 修复 bug 时先补一个会失败的测试，再修。
 
 ## 安全

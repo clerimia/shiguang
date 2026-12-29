@@ -6,6 +6,14 @@ import path from "node:path";
 
 export const E2E_PASSCODE = "e2e-synthetic-passcode-2026";
 export const E2E_SESSION_SECRET = "e2e-synthetic-session-secret-0123456789abcdef";
+export const E2E_DATA_ENCRYPTION_KEY = "e2e-synthetic-data-key-0123456789abcdef0123";
+
+function redactSyntheticSecrets(text: string): string {
+  return text
+    .replaceAll(E2E_PASSCODE, "[REDACTED_E2E_PASSCODE]")
+    .replaceAll(E2E_SESSION_SECRET, "[REDACTED_E2E_SESSION_SECRET]")
+    .replaceAll(E2E_DATA_ENCRYPTION_KEY, "[REDACTED_E2E_DATA_ENCRYPTION_KEY]");
+}
 
 const ROOT_DIR = process.cwd();
 
@@ -82,6 +90,12 @@ export async function startIsolatedAppServer(): Promise<IsolatedAppServer> {
     "--var",
     `SESSION_SECRET:${E2E_SESSION_SECRET}`,
     "--var",
+    `DATA_ENCRYPTION_KEY:${E2E_DATA_ENCRYPTION_KEY}`,
+    "--var",
+    "DATA_ENCRYPTION_KEY_ID:k1",
+    "--var",
+    "DATA_ENCRYPTION_KEYRING:",
+    "--var",
     "LLM_PROVIDER:mock",
     "--var",
     "BOT_NAME:拾光",
@@ -96,11 +110,25 @@ export async function startIsolatedAppServer(): Promise<IsolatedAppServer> {
     "--var",
     "LLM_BASE_URL:",
     "--var",
+    "DAILY_TOKEN_BUDGET:",
+    "--var",
     "TAVILY_API_KEY:",
     "--var",
     "FEISHU_APP_ID:",
     "--var",
     "FEISHU_APP_SECRET:",
+    "--var",
+    "FEISHU_VERIFICATION_TOKEN:",
+    "--var",
+    "FEISHU_ENCRYPT_KEY:",
+    "--var",
+    "FEISHU_ALLOWED_OPEN_ID:",
+    "--var",
+    "VAPID_PUBLIC_KEY:",
+    "--var",
+    "VAPID_PRIVATE_KEY:",
+    "--var",
+    "VAPID_SUBJECT:",
     "--var",
     "MACHINE_TOKEN:",
   ];
@@ -131,7 +159,9 @@ export async function startIsolatedAppServer(): Promise<IsolatedAppServer> {
   while (Date.now() < deadline) {
     if (proc.exitCode !== null) {
       fs.rmSync(persistDir, { recursive: true, force: true });
-      throw new Error(`wrangler dev exited early (${proc.exitCode}):\n${logs}`);
+      throw new Error(
+        `wrangler dev exited early (${proc.exitCode}):\n${redactSyntheticSecrets(logs)}`,
+      );
     }
     try {
       const response = await fetch(`${baseUrl}/api/auth/config`);
@@ -152,7 +182,9 @@ export async function startIsolatedAppServer(): Promise<IsolatedAppServer> {
   if (!ready) {
     killProcessTree(proc);
     fs.rmSync(persistDir, { recursive: true, force: true });
-    throw new Error(`Timed out waiting for isolated wrangler dev on ${baseUrl}:\n${logs}`);
+    throw new Error(
+      `Timed out waiting for isolated wrangler dev on ${baseUrl}:\n${redactSyntheticSecrets(logs)}`,
+    );
   }
 
   return {

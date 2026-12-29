@@ -39,6 +39,24 @@ async function assertNoHorizontalOverflow(page: Page, contextLabel: string): Pro
   ).toBeLessThanOrEqual(metrics.innerWidth);
 }
 
+async function assertChatInputFocus(page: Page, contextLabel: string): Promise<void> {
+  const input = page.getByPlaceholder("和拾光聊天");
+  await input.click();
+  await expect(input, `Chat composer did not receive focus on ${contextLabel}`).toBeFocused();
+  const box = await input.boundingBox();
+  const viewport = page.viewportSize();
+  expect(box, `Chat composer boundingBox missing on ${contextLabel}`).not.toBeNull();
+  expect(viewport, `Viewport size missing on ${contextLabel}`).not.toBeNull();
+  expect(
+    box!.y + box!.height,
+    `Focused chat composer clipped vertically on ${contextLabel}`,
+  ).toBeLessThanOrEqual(viewport!.height);
+  expect(
+    box!.x + box!.width,
+    `Focused chat composer clipped horizontally on ${contextLabel}`,
+  ).toBeLessThanOrEqual(viewport!.width);
+}
+
 test.describe("Core user flows", () => {
   test("enforces real passcode auth, onboarding skip, persistence, and review re-entry", async ({
     page,
@@ -247,6 +265,7 @@ test.describe("Core user flows", () => {
     expect(desktopChatBox).not.toBeNull();
     expect(desktopPanelBox).not.toBeNull();
     expect(desktopPanelBox!.x).toBeGreaterThan(desktopChatBox!.x);
+    await assertChatInputFocus(page, "1440x900 /chat");
 
     for (const tab of ["简报", "交付", "记忆", "拾光"] as const) {
       await page.getByRole("tab", { name: tab }).click();
@@ -276,6 +295,7 @@ test.describe("Core user flows", () => {
     expect(boundaryChatBox).not.toBeNull();
     expect(boundaryPanelBox).not.toBeNull();
     expect(boundaryPanelBox!.x).toBeGreaterThan(boundaryChatBox!.x);
+    await assertChatInputFocus(page, "960x768 /chat");
     await assertNoHorizontalOverflow(page, "960x768 /chat");
 
     await page.getByRole("tab", { name: "记忆" }).click();
@@ -294,6 +314,7 @@ test.describe("Core user flows", () => {
     await expect(page.getByLabel("上下文面板")).toHaveCount(0);
     const mobileNav = page.getByRole("navigation", { name: "移动端导航" });
     await expect(mobileNav).toBeVisible();
+    await assertChatInputFocus(page, "375x812 /chat");
     await assertNoHorizontalOverflow(page, "375x812 /chat");
 
     await mobileNav.getByRole("link", { name: "简报" }).click();
