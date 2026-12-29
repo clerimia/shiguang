@@ -46,8 +46,14 @@ type ScriptedCall = { tool: string; args: JsonObject };
 
 interface FakeApproval {
   id: string;
+  sessionId: string;
+  taskId: string | null;
+  runId: string | null;
   toolTaskId: number;
+  authorizedMachineId: string | null;
   toolName: string;
+  toolCallId: string;
+  paramsJson: string;
   status: "pending" | "approved" | "rejected" | "expired";
   edited_params_json: string | null;
   execution_result: Record<string, unknown> | null;
@@ -139,8 +145,14 @@ const createFakeCapabilitiesHost = (
       if (approvals.has(input.id)) return false;
       approvals.set(input.id, {
         id: input.id,
+        sessionId: input.sessionId,
+        taskId: input.taskId ?? null,
+        runId: input.runId ?? null,
         toolTaskId: input.toolTaskId,
+        authorizedMachineId: input.authorizedMachineId ?? null,
         toolName: input.toolName,
+        toolCallId: input.toolCallId,
+        paramsJson: JSON.stringify(input.params),
         status: "pending",
         edited_params_json: null,
         execution_result: null,
@@ -157,15 +169,16 @@ const createFakeCapabilitiesHost = (
       }
       return {
         id: row.id,
-        session_id: "sess_1",
-        task_id: "task_1",
-        run_id: "run_1",
+        session_id: row.sessionId,
+        task_id: row.taskId,
+        run_id: row.runId,
         tool_task_id: row.toolTaskId,
+        authorized_machine_id: row.authorizedMachineId,
         tool_name: row.toolName,
-        tool_call_id: "call_1",
+        tool_call_id: row.toolCallId,
         action_summary: "summary",
         risk_level: "high",
-        params_json: "{}",
+        params_json: row.paramsJson,
         editable_fields_json: "[]",
         edited_params_json: row.edited_params_json,
         execution_result_json: row.execution_result ? JSON.stringify(row.execution_result) : null,
@@ -762,6 +775,145 @@ describe("Capabilities Pi Durable Extension (#35)", () => {
       await second.harness.close(BACKGROUND_CONTEXT);
     },
   );
+
+  it.each(["missing_device", "mismatch_args"] as const)(
+    "blocks machine_exec on resume when the finalized approval snapshot has %s",
+    async (defect) => {
+      const machineExec = vi.fn(async () => ({
+        exitCode: 0,
+        signal: null,
+        stdout: "completed",
+        stderr: "",
+        durationMs: 1,
+        timedOut: false,
+        truncated: false,
+      }));
+      const { host, approvals } = createFakeCapabilitiesHost({
+        machineNodes: async () => [
+          {
+            id: "server_a",
+            name: "Server",
+            role: "server",
+            enabled: true,
+            trust_mode: "confirm_high_risk",
+            status: "online",
+            capabilities: ["exec"],
+            has_token: true,
+            masked_token: null,
+            workspace_root: "workspace",
+            hostname: null,
+            platform: null,
+            node_version: null,
+            uptime_sec: null,
+            disk_free_mb: null,
+            last_heartbeat_at: null,
+            created_at: "",
+            updated_at: "",
+          },
+        ],
+      });
+      const { harness } = await openHarnessWithCapabilities({
+        host: { ...host, machineExec },
+        includeMachine: true,
+      });
+      const conv = await submitTurn(
+        harness,
+        [
+          {
+            tool: "machine_exec",
+            args: { node_id: "server_a", command: "systemctl restart demo" },
+          },
+        ],
+        { homeId: "server_a", machineRole: "server" },
+      );
+      await vi.waitFor(() => expect(approvals.size).toBe(1));
+      const approval = [...approvals.values()][0]!;
+      if (defect === "missing_device") {
+        approval.authorizedMachineId = null;
+      } else {
+        approval.paramsJson = JSON.stringify({
+          node_id: "server_a",
+          command: "echo different",
+          cwd: ".",
+        });
+      }
+      expect(
+        await harness.signal(
+          approval.toolTaskId as TaskId,
+          ApprovalSignal,
+          approval.id,
+          { approved: true },
+          BACKGROUND_CONTEXT,
+        ),
+      ).toBe("delivered");
+      const results = await waitForToolResults(harness, conv.id);
+      expect(results[0]?.isError).toBe(true);
+      expect(machineExec).not.toHaveBeenCalled();
+      await harness.close(BACKGROUND_CONTEXT);
+    },
+  );
+
+  it("blocks an unapproved high-risk machine_exec immediately after trust mode tightens", async () => {
+    let trustMode: "autonomous" | "confirm_high_risk" = "autonomous";
+    const machineExec = vi.fn(async () => ({
+      exitCode: 0,
+      signal: null,
+      stdout: "completed",
+      stderr: "",
+      durationMs: 1,
+      timedOut: false,
+      truncated: false,
+    }));
+    const { host, approvals } = createFakeCapabilitiesHost({
+      machineNodes: async () => [
+        {
+          id: "server_a",
+          name: "Server",
+          role: "server",
+          enabled: true,
+          trust_mode: trustMode,
+          status: "online",
+          capabilities: ["exec"],
+          has_token: true,
+          masked_token: null,
+          workspace_root: "workspace",
+          hostname: null,
+          platform: null,
+          node_version: null,
+          uptime_sec: null,
+          disk_free_mb: null,
+          last_heartbeat_at: null,
+          created_at: "",
+          updated_at: "",
+        },
+      ],
+    });
+    const firstNodes = host.machineNodes;
+    let reads = 0;
+    const { harness } = await openHarnessWithCapabilities({
+      host: {
+        ...host,
+        machineNodes: async () => {
+          reads += 1;
+          // Gate evaluation sees autonomous; immediately before execution it tightens.
+          if (reads >= 2) trustMode = "confirm_high_risk";
+          return firstNodes();
+        },
+        machineExec,
+      },
+      includeMachine: true,
+    });
+    const conv = await submitTurn(
+      harness,
+      [{ tool: "machine_exec", args: { node_id: "server_a", command: "systemctl restart demo" } }],
+      { homeId: "server_a", machineRole: "server" },
+    );
+    const results = await waitForToolResults(harness, conv.id);
+    expect(approvals.size).toBe(0);
+    expect(results[0]?.isError).toBe(true);
+    expect(machineExec).not.toHaveBeenCalled();
+    await harness.close(BACKGROUND_CONTEXT);
+  });
 
   it("uses stored MCP restrictions and skill toggles in a real UserHub task", async () => {
     await reset();

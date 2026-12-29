@@ -251,12 +251,14 @@ import {
   createApprovalIfAbsent,
   dueApprovals,
   getApprovalRow,
+  isMachineApprovalTool,
   listApprovals as listApprovalRows,
   listPendingApprovals,
   mapApproval,
   nextPendingApprovalExpiryAt,
   recordApprovalExecution,
   settleApproval,
+  validateMachineApprovalSnapshot,
   type ApprovalDecision,
 } from "./repos/approvals";
 import {
@@ -2091,23 +2093,6 @@ export class UserHub extends DurableObject<Env> {
     const approval = await getApprovalRow(this.db, approvalId);
     if (!approval) throw notFound("审批不存在");
     if (approval.status !== "pending") throw conflict("该审批已经处理或已过期");
-    const approvalBinding = await this.db.get<{
-      authorized_machine_id: string | null;
-      run_id: string | null;
-      task_id: string | null;
-    }>(`SELECT authorized_machine_id, run_id, task_id FROM approvals WHERE id = ?`, approvalId);
-    const boundMachineId = approvalBinding?.run_id
-      ? ((await getTaskRunRow(this.db, approvalBinding.run_id))?.authorized_machine_id ?? null)
-      : approvalBinding?.task_id
-        ? ((await getTaskRow(this.db, approvalBinding.task_id))?.authorized_machine_id ?? null)
-        : null;
-    if (
-      input.decision === "approve" &&
-      approvalBinding?.authorized_machine_id &&
-      approvalBinding.authorized_machine_id !== boundMachineId
-    ) {
-      throw conflict("审批目标设备与任务绑定设备不一致");
-    }
     const now = this.now();
     if (approval.expires_at <= now) {
       await this.finalizeApproval(approvalId, "expired", now);
@@ -2115,6 +2100,34 @@ export class UserHub extends DurableObject<Env> {
       this.harness.resume();
       this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm()));
       throw conflict("审批已超过 48 小时有效期");
+    }
+    if (input.decision === "approve") {
+      if (isMachineApprovalTool(approval.tool_name)) {
+        // Machine 审批只按自身实际关联的 Run 校验绑定，不回退到父 Task 默认设备。
+        const boundRun = approval.run_id ? await getTaskRunRow(this.db, approval.run_id) : null;
+        const bindingCheck = validateMachineApprovalSnapshot(approval, { boundRun });
+        if (!bindingCheck.ok) {
+          throw conflict(bindingCheck.reason);
+        }
+        if (
+          boundRun &&
+          (boundRun.status === "cancelled" ||
+            boundRun.status === "done" ||
+            boundRun.status === "failed" ||
+            boundRun.status === "skipped")
+        ) {
+          throw conflict("关联任务运行已结束，无法继续审批");
+        }
+      } else if (approval.authorized_machine_id) {
+        const boundMachineId = approval.run_id
+          ? ((await getTaskRunRow(this.db, approval.run_id))?.authorized_machine_id ?? null)
+          : approval.task_id
+            ? ((await getTaskRow(this.db, approval.task_id))?.authorized_machine_id ?? null)
+            : null;
+        if (approval.authorized_machine_id !== boundMachineId) {
+          throw conflict("审批目标设备与任务绑定设备不一致");
+        }
+      }
     }
     if (approval.tool_task_id === null) {
       throw new ApiError(500, "MISSING_TASK", "审批关联的任务标识缺失");
@@ -5706,17 +5719,7 @@ export class UserHub extends DurableObject<Env> {
 
       searchWeb: (query) => searchWeb(this.db, this.env, query),
       fetchPage: (url) => fetchPageText(url),
-      createApprovalIfAbsent: async (input) => {
-        const inserted = await createApprovalIfAbsent(this.db, input, this.now());
-        if (inserted && input.authorizedMachineId) {
-          await this.db.run(
-            `UPDATE approvals SET authorized_machine_id = ? WHERE id = ?`,
-            input.authorizedMachineId,
-            input.id,
-          );
-        }
-        return inserted;
-      },
+      createApprovalIfAbsent: (input) => createApprovalIfAbsent(this.db, input, this.now()),
       finalizeApproval: (id, status, now, edited) => this.finalizeApproval(id, status, now, edited),
       recordApprovalExecution: (approvalId, result) =>
         recordApprovalExecution(this.db, approvalId, result),

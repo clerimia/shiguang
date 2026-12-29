@@ -19,7 +19,13 @@ import {
   type MessagePart,
   type RiskLevel,
 } from "@shiguang/shared";
-import type { ApprovalDecision, ApprovalRow } from "../../durable/repos/approvals";
+import {
+  isMachineApprovalTool,
+  matchesApprovedMachineArguments,
+  validateMachineApprovalSnapshot,
+  type ApprovalDecision,
+  type ApprovalRow,
+} from "../../durable/repos/approvals";
 import { type SkillLoadResult, isMcpToolAllowed } from "../../durable/repos/capabilities";
 import { truncate } from "../../lib/text";
 import { CAPABILITIES_TOOL_NAMES, TOOL_SETS } from "../profile";
@@ -259,10 +265,7 @@ export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension =
 
   const toolHooks = hook(ToolTask, {
     beforeTool: async (call, api, context) => {
-      const isMachine =
-        call.name === "machine_exec" ||
-        call.name === "machine_write" ||
-        call.name === "machine_browser";
+      const isMachine = isMachineApprovalTool(call.name);
       if (!isMachine && !capabilityNames.has(call.name)) return undefined;
       const meta = await readMeta(api, context);
       if (
@@ -293,8 +296,13 @@ export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension =
       }
       const gatedNodeId =
         gate && typeof gate.payload.node_id === "string" ? gate.payload.node_id : undefined;
-      if (isMachine && gatedNodeId && gatedNodeId !== meta.homeId) {
-        return { block: "审批目标设备与任务绑定设备不一致" };
+      if (isMachine && gate) {
+        if (meta.kind !== "task" || !meta.taskId || !meta.runId || !meta.homeId || !gatedNodeId) {
+          return { block: "审批缺少必要的任务或设备授权绑定" };
+        }
+        if (gatedNodeId !== meta.homeId) {
+          return { block: "审批目标设备与任务绑定设备不一致" };
+        }
       }
       if (!gate) return undefined;
 
@@ -415,6 +423,26 @@ export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension =
         if (typeof edited?.arguments_json === "string") {
           return { arguments: { ...args, arguments_json: edited.arguments_json } };
         }
+        return undefined;
+      }
+      const bindingCheck = validateMachineApprovalSnapshot(approval, {
+        taskId: meta.kind === "task" ? meta.taskId : null,
+        runId: meta.runId || null,
+        toolName: call.name,
+        toolCallId: call.id,
+        machineId: meta.homeId,
+      });
+      if (!bindingCheck.ok) {
+        return { block: bindingCheck.reason };
+      }
+      if (
+        !matchesApprovedMachineArguments(
+          call.name,
+          approval.params_json,
+          call.arguments as Record<string, unknown>,
+        )
+      ) {
+        return { block: "审批参数与当前执行请求不一致，请重新发起审批。" };
       }
       return undefined;
     },
