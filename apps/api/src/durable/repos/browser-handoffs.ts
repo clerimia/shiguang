@@ -25,6 +25,7 @@ export interface BrowserHandoffRecord {
   expires_at: number;
   created_at: number;
   resolved_at: number | null;
+  resume_pending?: boolean;
 }
 
 const configKey = (id: string) => `${BROWSER_HANDOFF_PREFIX}${id}`;
@@ -84,6 +85,23 @@ const listAllHandoffs = async (db: SqliteExecutor): Promise<BrowserHandoffRecord
   return items;
 };
 
+export const pendingBrowserResumes = async (db: SqliteExecutor) =>
+  (await listAllHandoffs(db)).filter((h) => h.status === "released" && h.resume_pending);
+
+export const acknowledgeBrowserResume = async (db: SqliteExecutor, id: string, now: number) => {
+  const row = await getConfigRow(db, configKey(id));
+  const current = row && parseRecord(row.value_json);
+  if (!row || !current?.resume_pending || current.status !== "released") return;
+  await compareAndSetConfig(
+    db,
+    configKey(id),
+    row.value_json,
+    JSON.stringify({ ...current, resume_pending: false }),
+    false,
+    now,
+  );
+};
+
 export const listWaitingBrowserHandoffsForNode = async (
   db: SqliteExecutor,
   nodeId: string,
@@ -131,6 +149,7 @@ export const settleBrowserHandoff = (
       ...current,
       status,
       resolved_at: now,
+      ...(status === "released" && current.tool_task_id !== null ? { resume_pending: true } : {}),
     };
     const changed = await compareAndSetConfig(
       tx,

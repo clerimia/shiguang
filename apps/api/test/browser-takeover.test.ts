@@ -1,4 +1,6 @@
-import { env, reset, runDurableObjectAlarm } from "cloudflare:test";
+import { env, reset, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
+import { settleBrowserHandoff } from "../src/durable/repos/browser-handoffs";
 import { beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import {
   chatHistoryResponseSchema,
@@ -9,7 +11,7 @@ import {
   type BrowserHandoffPart,
   type MachineRpcRequest,
 } from "@shiguang/shared";
-import { getHub } from "../src/durable/user-hub";
+import { getHub, UserHub } from "../src/durable/user-hub";
 import type { Env } from "../src/env";
 import { app } from "../src/http/app";
 import { issueSessionToken, SESSION_COOKIE } from "../src/lib/session";
@@ -163,11 +165,13 @@ async function setupBrowserTakeover(options?: {
   const hub = getHub(bindings);
   await expect.poll(async () => (await hub.listMachineNodes())[0]?.status).toBe("online");
 
-  const startHandoffTask = async (spaceId: 1 | 2 = 2) => {
+  const startHandoffTask = async (spaceId: 1 | 2 = 2, snapshot = true) => {
     const directive = {
       tools: [
         { tool: "machine_browser", args: { node_id, action: "handoff", spaceId } },
-        { tool: "machine_browser", args: { node_id, action: "snapshot", spaceId } },
+        ...(snapshot
+          ? [{ tool: "machine_browser", args: { node_id, action: "snapshot", spaceId } }]
+          : []),
       ],
       report: {
         kind: "success",
@@ -377,16 +381,38 @@ describe("Browser human takeover closed loop (#41)", () => {
     expect(taskText).not.toContain("secret-otp-999999");
     expect(taskText).not.toContain("secret-password-xyz");
 
-    // 4. Duplicate release never resumes twice.
+    // A delayed duplicate must not release a newer lock on the same device.
+    const releases = ctx.events.filter((event) => event === "rpc:view.release").length;
     const dupRes = await ctx.req(`${base}/${ctx.node_id}/release`, {
       handoff_id: chatPart.handoff_id,
     });
     expect(dupRes.status).toBe(200);
+    expect(ctx.events.filter((event) => event === "rpc:view.release")).toHaveLength(releases);
     expect(machineViewReleaseResponseSchema.parse(await dupRes.json())).toEqual({
       released: true,
       resumed_handoff_ids: [],
     });
     expect(ctx.events.filter((e) => e === "rpc:browser:snapshot")).toHaveLength(1);
+  }, 15000);
+
+  it("finishes a release committed before interruption without repeating the device RPC", async () => {
+    const ctx = await setupBrowserTakeover();
+    const taskId = await ctx.startHandoffTask(1, false);
+    await expect
+      .poll(async () => (await ctx.getHandoffPart("chat", taskId))?.status)
+      .toBe("waiting");
+    const part = (await ctx.getHandoffPart("chat", taskId))!;
+    await runInDurableObject(ctx.hub, async (_instance, state) => {
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      await settleBrowserHandoff(db, part.handoff_id, "released", Date.now());
+      const restarted = new UserHub(state, bindings);
+      await restarted.bootstrap();
+      await expect
+        .poll(async () => (await restarted.taskDetail(taskId))?.task.status, { timeout: 5000 })
+        .toBe("done");
+    });
+    expect(ctx.events.filter((event) => event === "rpc:view.release")).toHaveLength(0);
+    expect(ctx.events.filter((event) => event === "rpc:browser:handoff")).toHaveLength(1);
   }, 15000);
 
   it("closes view on logout without auto-releasing or resuming, and requires re-auth to re-enter", async () => {

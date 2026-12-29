@@ -247,8 +247,11 @@ import {
   type ApprovalDecision,
 } from "./repos/approvals";
 import {
+  acknowledgeBrowserResume,
+  type BrowserHandoffRecord,
   createBrowserHandoffIfAbsent,
   dueBrowserHandoffs,
+  pendingBrowserResumes,
   getBrowserHandoff,
   listWaitingBrowserHandoffsForNode,
   listWaitingBrowserHandoffsForSession,
@@ -748,6 +751,7 @@ export class UserHub extends DurableObject<Env> {
       });
 
       await this.ensureChannelRoot("web");
+      await this.resumeReleasedHandoffs();
       await this.syncAlarm();
       this.harness.resume();
     });
@@ -3676,6 +3680,33 @@ export class UserHub extends DurableObject<Env> {
     return result;
   }
 
+  private async signalBrowserResume(candidate: BrowserHandoffRecord) {
+    if (!candidate.resume_pending || candidate.tool_task_id === null) return false;
+    if (candidate.run_id) {
+      const run = await getTaskRunRow(this.db, candidate.run_id);
+      if (!run || (run.status !== "waiting" && run.status !== "running")) {
+        await acknowledgeBrowserResume(this.db, candidate.id, this.now());
+        return false;
+      }
+    }
+    const result = await this.harness.signal(
+      candidate.tool_task_id as TaskId,
+      BrowserHandoffSignal,
+      candidate.id,
+      { released: true },
+      BACKGROUND_CONTEXT,
+    );
+    if (result === "delivered" || result === "duplicate" || result === "closed") {
+      await acknowledgeBrowserResume(this.db, candidate.id, this.now());
+    }
+    return result === "delivered";
+  }
+
+  private async resumeReleasedHandoffs() {
+    for (const record of await pendingBrowserResumes(this.db))
+      await this.signalBrowserResume(record);
+  }
+
   async releaseMachineView(
     id: string,
     handoffId?: string,
@@ -3685,15 +3716,16 @@ export class UserHub extends DurableObject<Env> {
     if (handoffId && (!explicit || explicit.node_id !== id)) {
       throw notFound("浏览器接管记录不存在");
     }
+    if (explicit && (explicit.status !== "waiting" || explicit.expires_at <= this.now())) {
+      if (explicit.status === "waiting")
+        await settleBrowserHandoff(this.db, explicit.id, "expired", this.now());
+      return { released: true, resumed_handoff_ids: [] };
+    }
     // Always stop owner input BEFORE releasing the device control lock.
     this.machineRuntime.closeViews(id);
     await this.callMachineRpc("view.release", {}, 10_000, id);
     const now = this.now();
-    const candidates = explicit
-      ? explicit.status === "waiting"
-        ? [explicit]
-        : []
-      : await listWaitingBrowserHandoffsForNode(this.db, id);
+    const candidates = explicit ? [explicit] : await listWaitingBrowserHandoffsForNode(this.db, id);
     const resumed: string[] = [];
     for (const candidate of candidates) {
       if (candidate.expires_at <= now) {
@@ -3708,23 +3740,8 @@ export class UserHub extends DurableObject<Env> {
         }
       }
       const settled = await settleBrowserHandoff(this.db, candidate.id, "released", now);
-      if (!settled.changed) continue;
-      if (
-        candidate.run_id &&
-        (await reopenWaitingRun(this.db, candidate.run_id, now)) &&
-        candidate.task_id
-      ) {
-        await this.syncTaskParts(candidate.task_id);
-      }
-      if (candidate.tool_task_id !== null) {
-        const result = await this.harness.signal(
-          candidate.tool_task_id as TaskId,
-          BrowserHandoffSignal,
-          candidate.id,
-          { released: true },
-          BACKGROUND_CONTEXT,
-        );
-        if (result === "delivered") resumed.push(candidate.id);
+      if (settled.changed && settled.record && (await this.signalBrowserResume(settled.record))) {
+        resumed.push(candidate.id);
       }
     }
     if (resumed.length > 0) {
@@ -4417,6 +4434,7 @@ export class UserHub extends DurableObject<Env> {
     for (const approval of await dueApprovals(this.db, now)) {
       await this.finalizeApproval(approval.id, "expired", now);
     }
+    await this.resumeReleasedHandoffs();
     for (const handoff of await dueBrowserHandoffs(this.db, now)) {
       await settleBrowserHandoff(this.db, handoff.id, "expired", now);
     }
