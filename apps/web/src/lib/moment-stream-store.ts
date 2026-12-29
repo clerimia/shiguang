@@ -31,6 +31,8 @@ export interface PendingMoment {
   error?: string;
   /** Set when a legacy record carried non-link attachments; prevents text-only downgrade. */
   blocked_media?: boolean;
+  attachments?: unknown[];
+  uploads?: unknown[];
 }
 
 export interface SharedTargetPayload {
@@ -42,7 +44,7 @@ export interface SharedTargetPayload {
 
 export type MomentDraftInput = Omit<
   PendingMoment,
-  "created_at" | "client_event_id" | "error" | "blocked_media"
+  "created_at" | "client_event_id" | "error" | "blocked_media" | "attachments" | "uploads"
 > & {
   uploads: UploadedMomentAttachment[];
 };
@@ -205,6 +207,8 @@ export const normalizeLegacyPendingMoment = (raw: unknown): PendingMoment | null
     links,
     ...(error ? { error } : {}),
     ...(hasNonLinkMedia ? { blocked_media: true } : {}),
+    ...(hasNonLinkMedia && Array.isArray(rec.attachments) ? { attachments: rec.attachments } : {}),
+    ...(hasNonLinkMedia && Array.isArray(rec.uploads) ? { uploads: rec.uploads } : {}),
   };
 };
 

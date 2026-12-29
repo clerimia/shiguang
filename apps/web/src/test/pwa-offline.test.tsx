@@ -223,6 +223,7 @@ describe("PWA offline queue compatibility & safety (#23)", () => {
       occurred_at: "2026-11-10T10:00:00.000Z",
       content: "带图旧记录",
       attachments: [{ kind: "image", r2_key: "moments/owner/old.png" }],
+      uploads: [{ file: new Blob(["photo"]) }],
     })!;
     await store.enqueuePending(legacy);
 
@@ -230,7 +231,12 @@ describe("PWA offline queue compatibility & safety (#23)", () => {
     const res = await store.flush(send);
     expect(send).not.toHaveBeenCalled();
     expect(res).toEqual({ flushed: 0, failed: 1 });
-    expect((await store.listPending())[0]?.client_event_id).toBe("evt-legacy-photo");
+    const record = normalizeLegacyPendingMoment((await store.listPending())[0]);
+    expect(record).toMatchObject({
+      client_event_id: "evt-legacy-photo",
+      attachments: [{ kind: "image", r2_key: "moments/owner/old.png" }],
+      uploads: [{ file: expect.any(Blob) }],
+    });
   });
 
   it("shows update recovery banner on vite:preloadError and 426 API mismatch while preserving drafts", async () => {

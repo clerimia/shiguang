@@ -153,7 +153,6 @@ const WebPreview = ({ html, title }: { html: string; title: string }) => {
   return (
     <iframe
       ref={frameRef}
-      key={html.length + ":" + html.slice(0, 64)}
       src="/artifact-preview.html"
       sandbox="allow-scripts"
       referrerPolicy="no-referrer"
@@ -196,7 +195,8 @@ export const ArtifactPreview = ({
       </p>
     );
   }
-  if (!compact && type === "web") return <WebPreview html={content_text} title={title} />;
+  if (!compact && type === "web")
+    return <WebPreview key={revision.id} html={content_text} title={title} />;
   if (!compact && type === "document") {
     return (
       <div className="prose-shiguang wrap-anywhere">

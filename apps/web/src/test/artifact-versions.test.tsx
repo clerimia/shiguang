@@ -122,6 +122,33 @@ describe("artifact version URLs and web source preview", () => {
     vi.unstubAllGlobals();
   });
 
+  it("opens a fresh sandbox for same-length revisions with identical prefixes", async () => {
+    const preview = async (version: number) => {
+      await act(async () =>
+        root.render(
+          <ArtifactPreview
+            revision={{
+              ...detail.current_revision,
+              type: "web",
+              id: `rev_${version}`,
+              version,
+              content_text: " ".repeat(80) + version,
+            }}
+          />,
+        ),
+      );
+      const frame = container.querySelector("iframe");
+      expect(frame?.getAttribute("sandbox")).toBe("allow-scripts");
+      expect(frame?.getAttribute("src")).toBe("/artifact-preview.html");
+      expect(frame?.getAttribute("referrerpolicy")).toBe("no-referrer");
+      expect(frame?.hasAttribute("srcdoc")).toBe(false);
+      expect(container.querySelector("script")).toBeNull();
+      return frame;
+    };
+    const first = await preview(1);
+    expect(await preview(2)).not.toBe(first);
+  });
+
   it("loads exactly ?v=1, keeps the quote pinned, and rejects duplicate versions", async () => {
     const fetchMock = vi.fn<typeof fetch>(async (input) => {
       const url = String(input);
@@ -183,10 +210,13 @@ describe("artifact version URLs and web source preview", () => {
     ).toHaveLength(1);
   });
 
-  it("renders web HTML as escaped source", () => {
+  it("renders compact web HTML as escaped source", () => {
     act(() => {
       root.render(
-        <ArtifactPreview revision={{...detail.current_revision,content_text:'<script>alert("x")</script>'}} />,
+        <ArtifactPreview
+          compact
+          revision={{ ...detail.current_revision, content_text: '<script>alert("x")</script>' }}
+        />,
       );
     });
     expect(container.querySelector("iframe")).toBeNull();
