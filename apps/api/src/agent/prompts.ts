@@ -104,7 +104,7 @@ const capabilitiesBlock = (input: {
   if (input.enabledSkills && input.enabledSkills.length > 0) {
     lines.push("- 可用 Skills：");
     for (const skill of input.enabledSkills) {
-      lines.push(`  - ${skill.name}（${skill.path}）：${skill.description}`);
+      lines.push(`  - ${skill.name}（skill_id=${skill.id}）：${skill.description}`);
     }
   }
   return lines.join("\n");

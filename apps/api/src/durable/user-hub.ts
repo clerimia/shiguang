@@ -275,9 +275,12 @@ import {
   createMcpServerRow,
   deleteMcpServerRow,
   getMcpServerRow,
+  isMcpToolAllowed,
   listMcpServerRows,
   listSkills,
+  loadSkill,
   mapMcpServer,
+  mcpPolicy,
   recordMcpServerStatus,
   setSkillEnabled,
   updateMcpServerRow,
@@ -4734,7 +4737,9 @@ export class UserHub extends DurableObject<Env> {
         ]);
         return {
           enabledSkills: skills.filter((s) => s.enabled),
-          mcpServerNames: mcpRows.filter((s) => s.enabled === 1).map((s) => s.name),
+          mcpServerNames: mcpRows
+            .filter((s) => s.enabled === 1 && mcpPolicy(s).allowedTools !== null)
+            .map((s) => s.name),
           machineOnline: (await this.listMachineNodes()).some(
             (node) => node.enabled && node.status === "online",
           ),
@@ -4918,31 +4923,60 @@ export class UserHub extends DurableObject<Env> {
         (await listMcpServerRows(this.db)).map((r) => ({
           id: r.id,
           name: r.name,
-          enabled: r.enabled === 1,
+          ...mcpPolicy(r),
           requireApproval: r.require_approval === 1,
         })),
       listMcpToolsForServer: async (serverId) => {
         const row = await getMcpServerRow(this.db, serverId);
-        if (!row) throw new Error("MCP 服务不存在");
+        if (!row || row.enabled !== 1 || !mcpPolicy(row).allowedTools) return [];
         const authHeader = await decryptMcpAuthHeader(this.env, row.auth_header_enc);
-        return listMcpTools({
+        const tools = await listMcpTools({
           id: row.id,
           name: row.name,
           url: row.url,
           transport: row.transport,
           authHeader,
         });
+        const current = await getMcpServerRow(this.db, serverId);
+        if (!current) return [];
+        const policy = mcpPolicy(current);
+        return tools.filter((tool) => isMcpToolAllowed(policy, tool.name));
       },
-      callMcpTool: async (serverId, toolName, args) => {
+      callMcpTool: async (serverId, toolName, args, approvalId, signal) => {
         const row = await getMcpServerRow(this.db, serverId);
-        if (!row) throw new Error("MCP 服务不存在");
+        if (!row || !isMcpToolAllowed(mcpPolicy(row), toolName)) {
+          return { text: "MCP 工具未授权。", isError: true };
+        }
+        const approval = approvalId ? await getApprovalRow(this.db, approvalId) : null;
         const authHeader = await decryptMcpAuthHeader(this.env, row.auth_header_enc);
+        const current = await getMcpServerRow(this.db, serverId);
+        if (!current || !isMcpToolAllowed(mcpPolicy(current), toolName)) {
+          return { text: "MCP 工具未授权。", isError: true };
+        }
+        if (approvalId || current.require_approval === 1) {
+          const approvedTarget =
+            approval?.status === "approved" && approval.tool_name === "mcp_call"
+              ? (JSON.parse(approval.params_json) as { server_id?: string; tool_name?: string })
+              : null;
+          if (approvedTarget?.server_id !== serverId || approvedTarget.tool_name !== toolName) {
+            return { text: "MCP 工具需要有效审批。", isError: true };
+          }
+        }
+        if (
+          current.url !== row.url ||
+          current.transport !== row.transport ||
+          current.auth_header_enc !== row.auth_header_enc
+        ) {
+          return { text: "MCP 服务连接已变更，请重新确认。", isError: true };
+        }
         return callMcpTool(
           { id: row.id, name: row.name, url: row.url, transport: row.transport, authHeader },
           toolName,
           args,
+          signal,
         );
       },
+      loadSkill: (skillId) => loadSkill(this.db, skillId, this.now()),
 
       /* Task 5-tool suite (channel_root only) */
       startTask: async (input) => {

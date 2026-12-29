@@ -9,9 +9,7 @@ import {
   GenerationTask,
   hook,
   LiveDoc,
-  ToolTask,
   type Extension,
-  type JsonObject,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
@@ -21,7 +19,6 @@ import type {
   ArtifactSummary,
   ArtifactType,
   Channel,
-  EditableField,
   MachineBrowserInput,
   MachineBrowserResult,
   MachineExecResult,
@@ -29,11 +26,8 @@ import type {
   MachineNode,
   MachineReadResult,
   MachineWriteResult,
-  MessageLineage,
   MessagePart,
-  OutboxMessage,
   ProductionKind,
-  RiskLevel,
   RunConclusion,
   RunOutcome,
   Task,
@@ -50,11 +44,15 @@ import type {
 } from "@shiguang/shared";
 import { artifactTypeSchema, newId, publishArtifactInputSchema } from "@shiguang/shared";
 import type { ModelGuard } from "../durable/model-guard";
-import type { ApprovalDecision, ApprovalRow } from "../durable/repos/approvals";
 import type { DreamingProgress } from "../durable/repos/dreaming";
 import { MEMORY_INDEX_PATH } from "../durable/repos/memory";
 import { isValidCron } from "../lib/cron";
 import { truncate } from "../lib/text";
+import {
+  CAPABILITIES_TOOL_NAMES,
+  createCapabilitiesExtension,
+  type CapabilitiesHost,
+} from "./extensions/capabilities";
 import {
   attachImportImage,
   createMemoryMomentExtension,
@@ -128,7 +126,7 @@ export const BrowserHandoffSignal = defineSignal({
 /* ------------------------------------------------------------------ */
 
 type MachineBinding = Pick<MachineNode, "id" | "role">;
-export interface ShiguangHost extends MemoryMomentHost {
+export interface ShiguangHost extends MemoryMomentHost, CapabilitiesHost {
   guard: Pick<ModelGuard, "check" | "observe" | "text">;
 
   /* Artifacts */
@@ -158,7 +156,6 @@ export interface ShiguangHost extends MemoryMomentHost {
   readArtifact(id: string, version: number): Promise<ArtifactDetail | null>;
 
   /* VPS Machine */
-  machineNodes(): Promise<MachineNode[]>;
   machineBrowser(
     nodeId: string,
     input: MachineBrowserInput,
@@ -196,17 +193,6 @@ export interface ShiguangHost extends MemoryMomentHost {
     timeoutMs?: number;
     maxOutputBytes?: number;
   }): Promise<MachineExecResult>;
-
-  /* MCP */
-  listMcpServersInfo(): Promise<
-    Array<{ id: string; name: string; enabled: boolean; requireApproval: boolean }>
-  >;
-  listMcpToolsForServer(serverId: string): Promise<Array<{ name: string; description?: string }>>;
-  callMcpTool(
-    serverId: string,
-    toolName: string,
-    args: Record<string, unknown>,
-  ): Promise<{ text: string; isError: boolean }>;
 
   /* Tasks & Schedules (RFC-0004 5+5 Toolset) */
   startTask(input: {
@@ -325,33 +311,6 @@ export interface ShiguangHost extends MemoryMomentHost {
     now: number;
   }): Promise<void>;
 
-  searchWeb(query: string): Promise<string>;
-  fetchPage(url: string): Promise<string>;
-
-  /* Generic Approvals */
-  createApprovalIfAbsent(input: {
-    id: string;
-    sessionId: string;
-    taskId?: string | null;
-    runId?: string | null;
-    toolTaskId: number;
-    toolName: string;
-    toolCallId: string;
-    actionSummary: string;
-    riskLevel: RiskLevel;
-    params: Record<string, unknown>;
-    editableFields?: EditableField[];
-    authorizedMachineId?: string | null;
-    expiresAt: number;
-  }): Promise<boolean>;
-  finalizeApproval(
-    approvalId: string,
-    status: ApprovalDecision,
-    now: number,
-    edited?: Record<string, string>,
-  ): Promise<ApprovalRow | null>;
-  recordApprovalExecution(approvalId: string, result: Record<string, unknown>): Promise<void>;
-
   /* Browser Handoff (optional for minimal unit test doubles) */
   createBrowserHandoffIfAbsent?(input: {
     id: string;
@@ -373,18 +332,7 @@ export interface ShiguangHost extends MemoryMomentHost {
   ): Promise<{ status: "waiting" | "released" | "cancelled" | "expired" } | null>;
 
   /* Outbox & Status Sync */
-  postOutboxMessage(input: {
-    channel: string;
-    sourceChannel?: Channel;
-    parts: MessagePart[];
-    notified: boolean;
-    isFinal: boolean;
-    lineage: MessageLineage;
-    runAnswerId?: string;
-  }): Promise<OutboxMessage>;
-  updateRunStatus(runId: string, status: TaskRunStatus, now: number): Promise<void>;
   saveTaskConclusion(runId: string, conclusion: RunConclusion, now: number): Promise<void>;
-  syncTaskParts(taskId: string): Promise<void>;
   recordRunTrace(input: {
     id: string;
     sessionId: string;
@@ -860,10 +808,7 @@ const createRemainingShiguangExtension = (host: ShiguangHost): Extension => {
           );
         }
         if (effectiveStatus === "expired") {
-          return textResult(
-            `${label}浏览器接管已过期，控制权尚未交还，请勿继续自动化。`,
-            true,
-          );
+          return textResult(`${label}浏览器接管已过期，控制权尚未交还，请勿继续自动化。`, true);
         }
         return textResult(`${label}浏览器接管已取消，未恢复操作。`, true);
       }
@@ -979,87 +924,6 @@ const createRemainingShiguangExtension = (host: ShiguangHost): Extension => {
           return textResult(label + browserHandoff, true);
         }
         return textResult(label + `浏览器调用失败：${message}`, true);
-      }
-    },
-  });
-
-  /* ---------------------------------------------------------------- */
-  /* MCP Tools                                                         */
-  /* ---------------------------------------------------------------- */
-
-  const mcpListToolsTool = defineTool({
-    name: "mcp_list_tools",
-    description: "列出已启用的 MCP 服务及其可用工具。",
-    replay: "safe",
-    parameters: obj({
-      server_id: opt(str({ description: "可选：只查询指定 MCP 服务 ID" })),
-    }),
-    execute: async (args) => {
-      const servers = (await host.listMcpServersInfo()).filter(
-        (s) => s.enabled && (!args.server_id || s.id === args.server_id),
-      );
-      if (servers.length === 0) return textResult("当前没有已启用的 MCP 服务。");
-      const lines: string[] = [];
-      for (const s of servers) {
-        try {
-          const tools = await host.listMcpToolsForServer(s.id);
-          lines.push(`## ${s.name} (server_id=${s.id}, requireApproval=${s.requireApproval})`);
-          if (tools.length === 0) lines.push("  （无工具）");
-          for (const t of tools) {
-            lines.push(`  - ${t.name}${t.description ? `：${t.description}` : ""}`);
-          }
-        } catch (err) {
-          lines.push(
-            `## ${s.name} (server_id=${s.id}) — 获取失败：${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      }
-      return textResult(lines.join("\n"));
-    },
-  });
-
-  const mcpCallToolDef = defineTool({
-    name: "mcp_call",
-    description:
-      "调用已启用 MCP 服务上的工具。若该服务开启了「需要审批」，系统会挂起等待人工确认后再执行。",
-    replay: "safe",
-    parameters: obj({
-      server_id: str({ description: "MCP 服务 ID" }),
-      tool_name: str({ description: "工具名" }),
-      arguments_json: opt(str({ description: "JSON 字符串形式的工具参数，默认 {}" })),
-    }),
-    execute: async (args, api, context) => {
-      const approvalId = await api.memo<string>("approvalId", context);
-      let parsedArgs: Record<string, unknown> = {};
-      if (args.arguments_json?.trim()) {
-        try {
-          const raw = JSON.parse(args.arguments_json);
-          if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-            parsedArgs = raw as Record<string, unknown>;
-          }
-        } catch {
-          return textResult("arguments_json 不是合法 JSON 对象。", true);
-        }
-      }
-      try {
-        const res = await host.callMcpTool(
-          args.server_id.trim(),
-          args.tool_name.trim(),
-          parsedArgs,
-        );
-        if (approvalId) {
-          await host.recordApprovalExecution(approvalId, {
-            ok: !res.isError,
-            preview: truncate(res.text, 500),
-          });
-        }
-        return textResult(truncate(res.text, 12_000), res.isError);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        if (approvalId) {
-          await host.recordApprovalExecution(approvalId, { ok: false, error: message });
-        }
-        return textResult(`MCP 调用失败：${message}`, true);
       }
     },
   });
@@ -1523,22 +1387,6 @@ const createRemainingShiguangExtension = (host: ShiguangHost): Extension => {
     },
   });
 
-  const webSearchTool = defineTool({
-    name: "web_search",
-    description: "联网搜索公开信息（需要配置 Tavily）。",
-    replay: "safe",
-    parameters: obj({ query: str() }),
-    execute: async (args) => textResult(truncate(await host.searchWeb(args.query.trim()), 8_000)),
-  });
-
-  const webFetchTool = defineTool({
-    name: "web_fetch",
-    description: "读取网页正文纯文本（只读）。",
-    replay: "safe",
-    parameters: obj({ url: str() }),
-    execute: async (args) => textResult(truncate(await host.fetchPage(args.url.trim()), 12_000)),
-  });
-
   const sendMessageTool = defineTool({
     name: "send_message",
     description: "在本次产出里追加一段说明文字（并入同一条消息）。",
@@ -1611,222 +1459,6 @@ const createRemainingShiguangExtension = (host: ShiguangHost): Extension => {
         output: [{ type: "text" as const, text: "结论已记录。" }],
         control: { terminate: true },
       };
-    },
-  });
-
-  /* ---------------------------------------------------------------- */
-  /* Machine and MCP HITL Approval Hook (ToolPark + ApprovalSignal) */
-  /* ---------------------------------------------------------------- */
-
-  const evaluateApprovalNeed = async (call: {
-    name: string;
-    arguments: JsonObject;
-  }): Promise<{
-    summary: string;
-    riskLevel: RiskLevel;
-    editableFields: EditableField[];
-    payload: Record<string, unknown>;
-  } | null> => {
-    if (call.name === "mcp_call") {
-      const serverId = typeof call.arguments.server_id === "string" ? call.arguments.server_id : "";
-      const toolName = typeof call.arguments.tool_name === "string" ? call.arguments.tool_name : "";
-      const servers = await host.listMcpServersInfo();
-      const server = servers.find((s) => s.id === serverId);
-      if (!server || !server.requireApproval) return null;
-      return {
-        summary: `调用 MCP 工具 ${server.name}/${toolName}`,
-        riskLevel: "high",
-        editableFields: [
-          {
-            key: "arguments_json",
-            label: "参数 JSON",
-            type: "textarea",
-            value:
-              typeof call.arguments.arguments_json === "string"
-                ? call.arguments.arguments_json
-                : "{}",
-          },
-        ],
-        payload: {
-          server_id: serverId,
-          server_name: server.name,
-          tool_name: toolName,
-          arguments_json: call.arguments.arguments_json ?? "{}",
-        },
-      };
-    }
-
-    return null;
-  };
-
-  const toolHooks = hook(ToolTask, {
-    beforeTool: async (call, api, context) => {
-      const sessionMeta = await readMeta(api, context);
-      const machineGate = async () => {
-        const args = call.arguments as JsonObject;
-        const meta = await readMeta(api, context);
-        if (call.name === "machine_browser") {
-          return taskBrowser(await host.machineNodes(), meta.homeId, args, meta.machineRole)
-            .approval;
-        }
-        const method = call.name === "machine_exec" ? "exec" : "write";
-        const node = taskMachine(
-          await host.machineNodes(),
-          meta.homeId,
-          typeof args.node_id === "string" ? args.node_id : undefined,
-          method,
-          meta.machineRole,
-        );
-        // A parked operation must still wait for its decision if the trust setting changes.
-        const risk = machineApproval(
-          node,
-          method,
-          String(method === "exec" ? args.command : args.path),
-        );
-        if (!risk) return null;
-        return { ...risk, payload: { ...risk.payload, cwd: args.cwd ?? "." } };
-      };
-      const isMachine =
-        call.name === "machine_exec" ||
-        call.name === "machine_write" ||
-        call.name === "machine_browser";
-      let gate: Awaited<ReturnType<typeof evaluateApprovalNeed>>;
-      if (isMachine) {
-        // Resuming a rejection or expiry does not require the device to be online.
-        type SavedGate = Awaited<ReturnType<typeof machineGate>>;
-        const saved = await api.memo<SavedGate>("machineGate", context);
-        if (saved !== undefined) gate = saved;
-        else {
-          let decision: SavedGate;
-          try {
-            decision = await machineGate();
-          } catch (error) {
-            return { block: error instanceof Error ? error.message : "设备不可用" };
-          }
-          gate = await api.memo("machineGate", decision, context);
-        }
-      } else {
-        gate = await evaluateApprovalNeed({
-          name: call.name,
-          arguments: call.arguments as unknown as JsonObject,
-        });
-      }
-      const gatedNodeId =
-        gate && typeof gate.payload.node_id === "string" ? gate.payload.node_id : undefined;
-      if (isMachine && gatedNodeId && gatedNodeId !== sessionMeta.homeId) {
-        return { block: "审批目标设备与任务绑定设备不一致" };
-      }
-      if (!gate) return undefined;
-
-      const approvalId = await api.memo("approvalId", newId("approval"), context);
-      const expiresAt = await api.memo("expiresAt", api.now() + 48 * 60 * 60 * 1000, context);
-      const state = await api.readSignal(ApprovalSignal, approvalId, context);
-      const meta = await readMeta(api, context);
-
-      if (state === undefined) {
-        const inserted = await host.createApprovalIfAbsent({
-          id: approvalId,
-          sessionId: meta.sessionId,
-          taskId: meta.kind === "task" ? meta.taskId : null,
-          runId: meta.runId || null,
-          toolTaskId: Number(api.taskId),
-          toolName: call.name,
-          toolCallId: call.id,
-          authorizedMachineId: meta.kind === "task" ? meta.homeId : null,
-          actionSummary: gate.summary,
-          riskLevel: gate.riskLevel,
-          params: gate.payload,
-          editableFields: gate.editableFields,
-          expiresAt,
-        });
-        if (inserted) {
-          if (meta.kind === "task") {
-            await host.updateRunStatus(meta.runId, "waiting", api.now());
-            await host.syncTaskParts(meta.taskId);
-          }
-          const live = await api.snapshot(LiveDoc, api.conversationId, context);
-          const { inputs } = await readActiveRunInputs(api, live?.run?.first, undefined, context);
-          const { lineage } = resolveLineageFromInputs(meta, inputs, false);
-          const approvalPart: MessagePart = {
-            type: "approval_request",
-            approval_id: approvalId,
-            task_id: meta.kind === "task" ? meta.taskId : null,
-            run_id: meta.runId || null,
-            tool_name: call.name,
-            action_summary: gate.summary,
-            risk_level: gate.riskLevel,
-            status: "pending",
-            expires_at: new Date(expiresAt).toISOString(),
-            payload: gate.payload,
-            editable_fields: gate.editableFields,
-          };
-          if (meta.kind === "task") {
-            const targetChat = `chat:${meta.targetChannel}`;
-            await Promise.all([
-              host.postOutboxMessage({
-                channel: `task:${meta.taskId}`,
-                sourceChannel: meta.targetChannel,
-                parts: [approvalPart],
-                notified: false,
-                isFinal: false,
-                lineage,
-                runAnswerId: `approval:${approvalId}`,
-              }),
-              host.postOutboxMessage({
-                channel: targetChat,
-                sourceChannel: meta.targetChannel,
-                parts: [approvalPart],
-                notified: true,
-                isFinal: false,
-                lineage: { ...lineage, source_channel: meta.targetChannel },
-                runAnswerId: `approval:${approvalId}:chat`,
-              }),
-            ]);
-          } else {
-            await host.postOutboxMessage({
-              channel: meta.channel,
-              sourceChannel: lineage.source_channel,
-              parts: [approvalPart],
-              notified: true,
-              isFinal: false,
-              lineage,
-              runAnswerId: `approval:${approvalId}`,
-            });
-          }
-        }
-        return {
-          sleep: {
-            signals: [ApprovalSignal.key(approvalId)],
-            until: expiresAt,
-          },
-        };
-      }
-
-      const decision =
-        state.kind === "expired" ? "expired" : state.value.approved ? "approved" : "rejected";
-      const edits = state.kind !== "expired" && state.value.edited_params_json;
-      const approval = await host.finalizeApproval(
-        approvalId,
-        decision,
-        api.now(),
-        edits ? JSON.parse(edits) : undefined,
-      );
-      if (meta.kind === "task") {
-        await host.updateRunStatus(meta.runId, "running", api.now());
-        await host.syncTaskParts(meta.taskId);
-      }
-      if (decision === "expired" || approval?.status === "expired") {
-        return { block: "审批已超过 48 小时有效期，未执行高风险操作。" };
-      }
-      // A signal alone cannot override a concurrent cancellation or expiry.
-      if (decision !== "approved" || approval?.status !== "approved") {
-        return { block: `用户已拒绝此次操作（${call.name}），未执行。` };
-      }
-      if (!isMachine && approval.edited_params_json) {
-        const edited = JSON.parse(approval.edited_params_json) as Record<string, string>;
-        return { arguments: { ...call.arguments, ...edited } as JsonObject };
-      }
-      return undefined;
     },
   });
 
@@ -2093,8 +1725,6 @@ const createRemainingShiguangExtension = (host: ShiguangHost): Extension => {
       scheduleCreateTool,
       scheduleUpdateTool,
       scheduleRemoveTool,
-      webSearchTool,
-      webFetchTool,
       publishArtifactTool,
       listArtifactsTool,
       readArtifactTool,
@@ -2104,17 +1734,16 @@ const createRemainingShiguangExtension = (host: ShiguangHost): Extension => {
       machineWriteTool,
       machineExecTool,
       machineBrowserTool,
-      mcpListToolsTool,
-      mcpCallToolDef,
       sendMessageTool,
       reportResultTool,
     ],
-    hooks: [toolHooks, generationHooks, compactionHooks],
+    hooks: [generationHooks, compactionHooks],
   });
 };
 
 export const createShiguangExtensions = (host: ShiguangHost): Extension[] => [
   createMemoryMomentExtension(host),
+  createCapabilitiesExtension(host),
   createRemainingShiguangExtension(host),
 ];
 
@@ -2130,6 +1759,7 @@ export const createShiguangExtension = (host: ShiguangHost): Extension => {
 
 export const ALL_SHIGUANG_TOOL_NAMES = [
   ...MEMORY_MOMENT_TOOL_NAMES,
+  ...CAPABILITIES_TOOL_NAMES,
   "task_start",
   "task_list",
   "task_get",
@@ -2140,14 +1770,10 @@ export const ALL_SHIGUANG_TOOL_NAMES = [
   "schedule_create",
   "schedule_update",
   "schedule_remove",
-  "web_search",
-  "web_fetch",
   "publish_artifact",
   "list_artifacts",
   "read_artifact",
   ...MACHINE_TOOL_NAMES,
-  "mcp_list_tools",
-  "mcp_call",
   "send_message",
   "report_result",
 ] as const;
