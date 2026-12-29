@@ -22,6 +22,7 @@
 | 改一刻、线索、离线补传或引用            | [术语](GLOSSARY.md)、[Epic 2](docs/PRODUCT.md#moment-stream)、[RFC-0005](docs/arch/MOMENT-STREAM.md)                |
 | 写代码 / 拆模块 / 查规模预算与测试组织  | [通用工程规范](docs/engineering/STANDARDS.md)（领域、命名、中文注释、规模预算与阅读示例）                           |
 | 改 Web 分层、状态、引用或 Shared 契约   | [Web 与 Shared 专项规范](docs/engineering/WEB-AND-SHARED.md)（目录、WSS、引用旅程、依赖样例与双端导航）             |
+| 改后端 API / UserHub / 调度 / 事务边界  | [后端分层与运行时边界](docs/engineering/BACKEND.md)（两条真实链路、DI、仓储私有边界与 P2-03 依赖样例）              |
 | 确认 AI 协作边界或申请规则例外          | [协作权限与例外流程](docs/engineering/STANDARDS.md#ai-collaboration)                                                |
 | 改前端 / 视觉 / 组件                    | [DESIGN.md](DESIGN.md)（硬性约束，必读）                                                                            |
 

@@ -18,6 +18,7 @@
 | 前端视觉、布局、设计令牌与文案约束              | [DESIGN.md](../../DESIGN.md)                                       |
 | 总体架构与子架构 RFC                            | [docs/ARCHITECTURE.md](../ARCHITECTURE.md) 及 `docs/arch/*.md`     |
 | 本地提交、分层基础约定与安全清单                | [CONTRIBUTING.md](../../CONTRIBUTING.md)                           |
+| 后端分层、DI、仓储私有边界与运行时边界          | [BACKEND.md](BACKEND.md)                                           |
 | 通用工程原则、规模预算、AI 权限、例外与测试组织 | 本文（`docs/engineering/STANDARDS.md`）                            |
 | Web 与 Shared 专项工程规范                      | [docs/engineering/WEB-AND-SHARED.md](WEB-AND-SHARED.md)            |
 
@@ -234,6 +235,6 @@ if (existing?.deletedAt) {
 | 后续主题                           | 承接关系与约定                                                                                                                                                           |
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **P1-02 · Web 与 Shared 专项规范** | 已建立：[WEB-AND-SHARED.md](WEB-AND-SHARED.md)（前端目录、分层、状态权威、WSS 与领域分工、引用旅程、Shared 子路径与 Machine 独立运行、依赖样例与双端导航，并回链本文）。 |
-| **P1-03 · 后端分层与运行时边界**   | 在 `docs/engineering/` 补充 Controller → UserHub RPC → Service → Repository、运行时资源边界、装配例外、冻结检查与事务归属正反例，并回链本文。                            |
+| **P1-03 · 后端分层与运行时边界**   | 已由 [BACKEND.md](BACKEND.md) 承接，覆盖 Controller → UserHub RPC → Service → Repository、DI、事务归属、多入口边界、UserHub 保留职责与 P2-03 依赖样例。                  |
 | **P1-04 · 实现状态与目标对照**     | 在 `docs/engineering/` 标明初见、交付、Mock、Schema 与工具面的当前实现、目标协议及验证缺口，同步修正文档漂移。                                                           |
 | **P2-02 · 规模与复杂度自动检查**   | 以本文 §4 的生产 TS/TSX 计行口径与四档阈值为唯一规则源；AST 复杂度指标在未校准前仅输出分布报告。                                                                         |
