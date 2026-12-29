@@ -303,6 +303,7 @@ export const updateBrowserHandoffPart = async (
 export const updateTaskStatusParts = async (
   db: SqliteExecutor,
   taskId: string,
+  runId: string | null,
   status: TaskStatus,
   summary: string,
   artifactRef?: ArtifactRef | null,
@@ -315,12 +316,16 @@ export const updateTaskStatusParts = async (
     let changed = false;
     const updated = parts.map((part) => {
       if (part.type !== "task_status" || part.task_id !== taskId) return part;
+      if (part.run_id && part.run_id !== runId) return part;
+      // Legacy receipts without a run ID may already describe a historical result.
+      if (!part.run_id && (part.artifact_ref || part.status === "done")) return part;
       changed = true;
       return {
         ...part,
+        ...(runId ? { run_id: runId } : {}),
         status,
         summary,
-        ...(artifactRef ? { artifact_ref: artifactRef } : {}),
+        artifact_ref: artifactRef ?? undefined,
       };
     });
     if (!changed) continue;

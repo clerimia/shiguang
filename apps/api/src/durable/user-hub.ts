@@ -4655,12 +4655,9 @@ export class UserHub extends DurableObject<Env> {
     const task = await getTask(this.db, taskId);
     if (!task) return;
     const summary = task.latest_conclusion?.summary ?? statusSummary(task.status);
-    const outputs = await listArtifactsForTask(this.db, taskId);
-    const latestOutput = outputs[0];
-    const artifactRef = latestOutput
-      ? { artifact_id: latestOutput.artifact_id, version: latestOutput.version }
-      : undefined;
-    await updateTaskStatusParts(this.db, taskId, task.status, summary, artifactRef);
+    const runId = task.latest_run_id ?? null;
+    const artifactRef = runId ? (await listArtifactRefsForRun(this.db, runId)).at(-1) : undefined;
+    await updateTaskStatusParts(this.db, taskId, runId, task.status, summary, artifactRef);
     await this.broadcast({
       type: "task.status_update",
       task_id: taskId,

@@ -668,6 +668,7 @@ describe("artifact publication", () => {
          VALUES ('out_ts', 'chat:web', 'web', ?, 'turn_ts', 'background_task', 'test', 0, 1, 'sent', ?)`,
         JSON.stringify([
           { type: "task_status", task_id: taskRow.id, title: "pinned task", status: "running", summary: "running" },
+          { type: "task_status", task_id: taskRow.id, run_id: "prior_run", title: "previous run", status: "done", summary: "prior result", artifact_ref: v1Ref },
         ]),
         now,
       );
@@ -684,6 +685,9 @@ describe("artifact publication", () => {
       });
       await internal.syncTaskParts(taskRow.id);
       const afterOut = await db.get<{ parts_json: string }>(`SELECT parts_json FROM outbox WHERE id = 'out_ts'`);
+      expect(JSON.parse(afterOut!.parts_json)[1]).toMatchObject({
+        run_id: "prior_run", status: "done", summary: "prior result", artifact_ref: v1Ref,
+      });
       expect(JSON.parse(afterOut!.parts_json)[0].artifact_ref).toEqual({
         artifact_id: output.artifact.id,
         version: 1,
