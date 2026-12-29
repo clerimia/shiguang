@@ -444,6 +444,7 @@ import {
   upsertChannelRoot,
 } from "./repos/triggers";
 import { readUsage } from "./repos/usage";
+import type { SqliteExecutor } from "./sqlite";
 import { isMemoryFtsVirtual, isMomentFtsVirtual, initializeSchema, seedDatabase } from "./schema";
 import { FirstMeetingService, onboardingStatus } from "./first-meeting";
 import { publishBriefing } from "./briefing-publication";
@@ -821,6 +822,15 @@ export class UserHub extends DurableObject<Env> {
 
   private assertOperating() {
     if (this.operatingFrozen) throw operatingModeError();
+  }
+
+  private async assertOperatingPersisted(executor: SqliteExecutor = this.db) {
+    // 关键写入前复核内存标志与 SQLite/外部开关，确保冻结状态跨异步边界仍可靠阻断。
+    this.assertOperating();
+    if ((await getRecoveryStatus(this.env, executor)).frozen) {
+      this.operatingFrozen = true;
+      throw operatingModeError();
+    }
   }
 
   private queueRecovery<T>(operation: () => Promise<T>): Promise<T> {
@@ -2204,6 +2214,7 @@ export class UserHub extends DurableObject<Env> {
   }
 
   private async executeScheduledRun(run: TaskRunRow, task: TaskRow): Promise<void> {
+    if (this.operatingFrozen) return;
     const now = this.now();
     if (task.id === MORNING_BRIEFING_TASK_ID || task.id === EVENING_BRIEFING_TASK_ID) {
       const period: BriefingPeriod = task.id === EVENING_BRIEFING_TASK_ID ? "evening" : "morning";
@@ -2220,6 +2231,7 @@ export class UserHub extends DurableObject<Env> {
     }
 
     const attachment = await this.recoverMemoryImportAttachment(run, task);
+    if (this.operatingFrozen) return;
     const isScheduled = task.kind === "routine" || run.trigger_id !== null;
     await this.startWorkerConversation(run, task, {
       isScheduled,
@@ -2256,7 +2268,9 @@ export class UserHub extends DurableObject<Env> {
       ? `${options.prompt}\n\n以下是引用的交付：\n\n${formatArtifactHandoff(prior)}`
       : options.prompt;
 
+    if (this.operatingFrozen) return;
     await this.syncAlarm(true);
+    if (this.operatingFrozen) return;
     const conv = await this.harness.createConversation(
       {
         ownership: { kind: "ownerless" },
@@ -2308,6 +2322,7 @@ export class UserHub extends DurableObject<Env> {
       source_artifact_refs: priorRefs,
       created_at: now,
     };
+    if (this.operatingFrozen) return;
     await conv.submit(
       {
         type: "input",
@@ -3055,6 +3070,7 @@ export class UserHub extends DurableObject<Env> {
     automatic: boolean;
   }): Promise<Task> {
     await this.ready;
+    this.assertOperating();
     await this.requireModel();
     const path = safeMemoryPath(input.path);
     const note = await getMemoryFile(this.db, path);
@@ -3084,29 +3100,103 @@ export class UserHub extends DurableObject<Env> {
       "用 memory_write 写入独立笔记，注明来源路径。不要修改核心记忆。修改已有笔记前先读取并合并。",
       "用 report_result 的 user_facing_message 告知整理结果。",
     ].join("\n");
-    const taskRow = await createTaskRow(
-      this.db,
-      {
-        kind: "one_off",
-        title: "整理导入的记忆",
-        prompt,
-        status: "queued",
-        source: "memory_import",
-        originChannel: "web",
-        targetChannel: "web",
-        memoryImportPath: path,
-        memoryImportAttachmentRefs: refs,
-      },
-      this.now(),
+
+    // 经 recoveryQueue 串行并与冻结复核同处单一 SQLite 事务，确保提交与冻结切换严格有序且无半成品。
+    const committed = await this.queueRecovery(() =>
+      this.db.transaction(async (tx) => {
+        await this.assertOperatingPersisted(tx);
+        const now = this.now();
+        const taskRow = await createTaskRow(
+          tx,
+          {
+            kind: "one_off",
+            title: "整理导入的记忆",
+            prompt,
+            status: "queued",
+            source: "memory_import",
+            originChannel: "web",
+            targetChannel: "web",
+            memoryImportPath: path,
+            memoryImportAttachmentRefs: refs,
+          },
+          now,
+        );
+        const turnId = newId("turn");
+        const { run: runRow } = await enqueueTaskRunIdempotent(
+          tx,
+          {
+            taskId: taskRow.id,
+            dedupeKey: null,
+            sessionKind: "task",
+            status: "queued",
+            triggerType: "background_task",
+            triggerSource: "memory_import",
+            sourceChannel: "web",
+            targetChannel: "web",
+            plannedAt: now,
+            turnId,
+            originMessageId: null,
+          },
+          now,
+        );
+        const { message, inserted } = await appendOutboxMessageIdempotent(
+          tx,
+          {
+            targetChannel: "chat:web",
+            channel: "web",
+            parts: [
+              {
+                type: "task_status",
+                task_id: taskRow.id,
+                run_id: runRow.id,
+                title: taskRow.title,
+                status: "queued",
+                summary: `手动创建 · ${truncate(taskRow.prompt, 60)}`,
+              },
+            ],
+            lineage: {
+              turn_id: turnId,
+              trigger_type: "background_task",
+              trigger_source: "memory_import",
+              origin_message_id: null,
+              source_channel: "web",
+              is_final: true,
+            },
+            notified: true,
+            runAnswerId: `task-init:${runRow.id}`,
+          },
+          now,
+        );
+        return {
+          task: (await getTask(tx, taskRow.id))!,
+          message,
+          inserted,
+        };
+      }),
     );
-    const { task } = await this.enqueueAndMaybeStartTask({
-      taskRow,
-      sourceChannel: "web",
-      targetChannel: "web",
-      triggerSource: "memory_import",
-      postInitialStatusCard: true,
-    });
-    return task;
+
+    if (this.operatingFrozen) return committed.task;
+    if (committed.inserted) {
+      if (await this.broadcast({ type: "outbox.message", message: committed.message })) {
+        if (!this.operatingFrozen) await markOutboxSent(this.db, [committed.message.id]);
+      } else if (committed.message.notified && !this.operatingFrozen) {
+        this.ctx.waitUntil(
+          this.pushOffline(committed.message).catch(() =>
+            this.logHubEvent("warn", "push.delivery_failed", {
+              correlationId: committed.message.id,
+              errorCategory: "network",
+              detail: "push_settings_unavailable",
+            }),
+          ),
+        );
+      }
+    }
+    if (this.operatingFrozen) return committed.task;
+    await this.drainTasks();
+    if (this.operatingFrozen) return committed.task;
+    await this.syncTaskParts(committed.task.id);
+    await this.syncAlarm();
+    return (await getTask(this.db, committed.task.id)) ?? committed.task;
   }
 
   async createFolder(name: string) {

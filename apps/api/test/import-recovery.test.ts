@@ -5,6 +5,7 @@ import { env, reset, runInDurableObject, createExecutionContext } from "cloudfla
 import { afterEach, beforeEach, describe, expect, it as rawIt, vi } from "vitest";
 import { ShiguangSessionMetaDoc } from "../src/agent/pi-extension";
 import { MEMORY_IMPORT_TOOL_NAMES } from "../src/agent/profile";
+import { getOutboundDelivery } from "../src/durable/repos/outbox";
 import { writeMemoryFile } from "../src/durable/repos/memory";
 import {
   createTaskRow,
@@ -71,11 +72,49 @@ const snapshotCounts = async (db: DurableObjectSqliteDatabase) => {
   };
 };
 
+const snapshotImportTaskCounts = async (db: DurableObjectSqliteDatabase) => {
+  const count = async (sql: string) => Number((await db.get<{ n: number }>(sql))?.n ?? 0);
+  return {
+    importTasks: await count(`SELECT COUNT(*) AS n FROM tasks WHERE source = 'memory_import'`),
+    importRuns: await count(
+      `SELECT COUNT(*) AS n FROM task_runs WHERE trigger_source = 'memory_import'`,
+    ),
+  };
+};
+
+const createDeferred = <T = void>() => {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+};
+
 const attachSideEffectSpies = (hub: UserHub) => {
   const fetchSpy = vi.spyOn(globalThis, "fetch");
   let modelCalls = 0;
-  const origGetProvider = hub["models"].getProvider.bind(hub["models"]);
-  vi.spyOn(hub["models"], "getProvider").mockImplementation((id) => {
+  const models = hub["models"];
+  const origStream = models.stream.bind(models);
+  vi.spyOn(models, "stream").mockImplementation((...args: Parameters<typeof models.stream>) => {
+    modelCalls++;
+    return origStream(...args);
+  });
+  const origStreamSimple = models.streamSimple.bind(models);
+  vi.spyOn(models, "streamSimple").mockImplementation(
+    (...args: Parameters<typeof models.streamSimple>) => {
+      modelCalls++;
+      return origStreamSimple(...args);
+    },
+  );
+  const origCompleteSimple = models.completeSimple.bind(models);
+  vi.spyOn(models, "completeSimple").mockImplementation(
+    (...args: Parameters<typeof models.completeSimple>) => {
+      modelCalls++;
+      return origCompleteSimple(...args);
+    },
+  );
+  const origGetProvider = models.getProvider.bind(models);
+  vi.spyOn(models, "getProvider").mockImplementation((id) => {
     const provider = origGetProvider(id);
     if (!provider) return provider;
     return {
@@ -705,6 +744,567 @@ describe("memory import under Recovery Mode (#58)", () => {
           source: "memory_import",
           memory_import_path: restoredNote.path,
           memory_import_attachment_refs_json: JSON.stringify([afterKey]),
+        });
+      });
+    },
+  );
+});
+
+describe("memory import organize freeze consistency (#68 / STR-14)", () => {
+  rawIt(
+    "captures actual model calls in normal mode as a positive control for the observer",
+    async () => {
+      const hub = USER_HUB.get(USER_HUB.idFromName("str14-positive-control"));
+      const key = "media/owner/imports/71111111-1111-4111-8111-111111111111.md";
+      await MEDIA.put(key, "# 合成正向对照\n小满喜欢去植物园看蕨类。", {
+        httpMetadata: { contentType: "text/markdown" },
+      });
+
+      await runInDurableObject(hub, async (instance, state) => {
+        await instance.bootstrap();
+        const note = await instance.importMemory({
+          name: "positive-control.md",
+          key,
+          folder: "资料",
+          text: "小满喜欢去植物园看蕨类。",
+          warning: undefined,
+        });
+        const sideEffects = attachSideEffectSpies(instance);
+
+        const task = await instance.organizeImport({
+          name: "positive-control.md",
+          path: note.path,
+          imageKey: null,
+          automatic: false,
+        });
+        await instance["waitUntilQuiescent"]();
+
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        expect(sideEffects().model).toBeGreaterThan(0);
+        const taskRow = await getTaskRow(db, task.id);
+        expect(taskRow).toMatchObject({
+          source: "memory_import",
+          memory_import_path: note.path,
+          memory_import_attachment_refs_json: JSON.stringify([key]),
+        });
+        const run = await db.get<{ conversation_id: number | null; status: string }>(
+          `SELECT conversation_id, status FROM task_runs WHERE task_id = ?`,
+          task.id,
+        );
+        expect(run?.conversation_id).not.toBeNull();
+        const conv = await instance["harness"].conversation(
+          run!.conversation_id as ConversationId,
+          BACKGROUND_CONTEXT,
+        );
+        const agent = await conv!.agent(BACKGROUND_CONTEXT);
+        expect(agent.tools.map((t) => t.name).sort()).toEqual([...MEMORY_IMPORT_TOOL_NAMES].sort());
+      });
+    },
+  );
+
+  rawIt(
+    "blocks direct DO organizeImport across sticky freeze, RECOVERY_MODE, and MAINTENANCE_MODE with zero writes, zero accumulation across repeated rejections, and zero side effects",
+    async () => {
+      const modes = [
+        { name: "sticky", env: bindings, sticky: true },
+        { name: "recovery", env: { ...bindings, RECOVERY_MODE: "true" } as Env, sticky: false },
+        {
+          name: "maintenance",
+          env: { ...bindings, MAINTENANCE_MODE: "true" } as Env,
+          sticky: false,
+        },
+      ];
+
+      for (const mode of modes) {
+        await reset();
+        const stub = USER_HUB.get(USER_HUB.idFromName(`str14-block-${mode.name}`));
+        const key = "media/owner/imports/72222222-2222-4222-8222-222222222222.md";
+        await MEDIA.put(key, "# 冻结测试\n合成内容。", {
+          httpMetadata: { contentType: "text/markdown" },
+        });
+
+        await runInDurableObject(stub, async (hub, state) => {
+          await hub.bootstrap();
+          const note = await hub.importMemory({
+            name: `${mode.name}.md`,
+            key,
+            folder: "资料",
+            text: "合成内容。",
+            warning: undefined,
+          });
+          const db = new DurableObjectSqliteDatabase(state.storage);
+
+          let target = hub;
+          if (mode.sticky) {
+            await hub.freezeRecovery(`str14_${mode.name}`);
+          } else {
+            target = new UserHub(state, mode.env);
+            await target.bootstrap();
+          }
+
+          const before = await snapshotCounts(db);
+          const beforeImport = await snapshotImportTaskCounts(db);
+          const sideEffects = attachSideEffectSpies(target);
+
+          for (let i = 0; i < 3; i++) {
+            await expect(
+              target.organizeImport({
+                name: `${mode.name}.md`,
+                path: note.path,
+                imageKey: null,
+                automatic: false,
+              }),
+            ).rejects.toMatchObject({ status: 503, code: "RECOVERY_MODE" });
+          }
+
+          expect(await snapshotCounts(db)).toEqual(before);
+          expect(await snapshotImportTaskCounts(db)).toEqual(beforeImport);
+          expect(await MEDIA.head(key)).not.toBeNull();
+          expect(await target.memoryFile(note.path)).not.toBeNull();
+          expect(sideEffects()).toEqual({
+            fetch: 0,
+            model: 0,
+            broadcast: 0,
+            push: 0,
+            outbound: 0,
+          });
+        });
+      }
+    },
+  );
+
+  rawIt(
+    "rejects organizeImport with zero writes and zero side effects when freeze activates while awaiting R2 head validation",
+    async () => {
+      const stub = USER_HUB.get(USER_HUB.idFromName("str14-race-media-head"));
+      const key = "media/owner/imports/73333333-3333-4333-8333-333333333333.md";
+      await MEDIA.put(key, "# 竞态测试\n异步冻结。", {
+        httpMetadata: { contentType: "text/markdown" },
+      });
+
+      await runInDurableObject(stub, async (hub, state) => {
+        await hub.bootstrap();
+        const note = await hub.importMemory({
+          name: "race-head.md",
+          key,
+          folder: "资料",
+          text: "异步冻结。",
+          warning: undefined,
+        });
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        const before = await snapshotCounts(db);
+        const sideEffects = attachSideEffectSpies(hub);
+
+        const origHead = MEDIA.head.bind(MEDIA);
+        const headEntered = createDeferred<void>();
+        const releaseHead = createDeferred<void>();
+        vi.spyOn(MEDIA, "head").mockImplementation(async (targetKey: string) => {
+          if (targetKey === key) {
+            headEntered.resolve();
+            await releaseHead.promise;
+          }
+          return origHead(targetKey);
+        });
+
+        const organizePromise = hub.organizeImport({
+          name: "race-head.md",
+          path: note.path,
+          imageKey: null,
+          automatic: false,
+        });
+        await headEntered.promise;
+        await hub.freezeRecovery("str14_freeze_mid_head");
+        releaseHead.resolve();
+
+        await expect(organizePromise).rejects.toMatchObject({ status: 503, code: "RECOVERY_MODE" });
+        expect(await snapshotCounts(db)).toEqual(before);
+        expect(sideEffects()).toEqual({
+          fetch: 0,
+          model: 0,
+          broadcast: 0,
+          push: 0,
+          outbound: 0,
+        });
+      });
+    },
+  );
+
+  rawIt(
+    "maintains strict atomic ordering when organizeImport races concurrently with freezeRecovery",
+    async () => {
+      const stub = USER_HUB.get(USER_HUB.idFromName("str14-concurrent-race"));
+      const key = "media/owner/imports/74444444-4444-4444-8444-444444444444.md";
+      await MEDIA.put(key, "# 并发提交与冻结\n合成内容。", {
+        httpMetadata: { contentType: "text/markdown" },
+      });
+
+      await runInDurableObject(stub, async (hub, state) => {
+        await hub.bootstrap();
+        const note = await hub.importMemory({
+          name: "concurrent.md",
+          key,
+          folder: "资料",
+          text: "合成内容。",
+          warning: undefined,
+        });
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        const before = await snapshotCounts(db);
+        const sideEffects = attachSideEffectSpies(hub);
+
+        const [organizeResult, freezeResult] = await Promise.allSettled([
+          hub.organizeImport({
+            name: "concurrent.md",
+            path: note.path,
+            imageKey: null,
+            automatic: false,
+          }),
+          hub.freezeRecovery("str14_concurrent_freeze"),
+        ]);
+
+        expect(freezeResult.status).toBe("fulfilled");
+        expect((await hub.getRecoveryStatus()).frozen).toBe(true);
+        expect(await state.storage.getAlarm()).toBeNull();
+
+        const after = await snapshotCounts(db);
+        if (organizeResult.status === "rejected") {
+          expect(organizeResult.reason).toMatchObject({ status: 503, code: "RECOVERY_MODE" });
+          expect(after).toEqual(before);
+          expect(sideEffects()).toEqual({
+            fetch: 0,
+            model: 0,
+            broadcast: 0,
+            push: 0,
+            outbound: 0,
+          });
+        } else {
+          // If commit ordered strictly before freeze, task + run + status card must all exist atomically.
+          expect(after.tasks - before.tasks).toBe(1);
+          expect(after.runs - before.runs).toBe(1);
+          expect(after.outbox - before.outbox).toBe(1);
+        }
+      });
+    },
+  );
+
+  rawIt(
+    "does not create a conversation or invoke the model when freeze activates mid-executeScheduledRun",
+    async () => {
+      const stub = USER_HUB.get(USER_HUB.idFromName("str14-race-execute"));
+      const key = "media/owner/imports/75555555-5555-4555-8555-555555555555.md";
+      await MEDIA.put(key, "# 执行中冻结\n合成内容。", {
+        httpMetadata: { contentType: "text/markdown" },
+      });
+
+      await runInDurableObject(stub, async (hub, state) => {
+        await hub.bootstrap();
+        const note = await hub.importMemory({
+          name: "mid-exec.md",
+          key,
+          folder: "资料",
+          text: "合成内容。",
+          warning: undefined,
+        });
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        const task = await createTaskRow(
+          db,
+          {
+            kind: "one_off",
+            title: "整理导入的记忆",
+            prompt: `读取导入笔记 ${note.path}`,
+            status: "queued",
+            source: "memory_import",
+            originChannel: "web",
+            targetChannel: "web",
+            memoryImportPath: note.path,
+            memoryImportAttachmentRefs: [key],
+          },
+          Date.now(),
+        );
+        const { run } = await enqueueTaskRunIdempotent(
+          db,
+          {
+            taskId: task.id,
+            sessionKind: "task",
+            status: "queued",
+            triggerType: "background_task",
+            triggerSource: "memory_import",
+            sourceChannel: "web",
+            targetChannel: "web",
+          },
+          Date.now(),
+        );
+
+        const convBefore = (await snapshotCounts(db)).piConversations;
+        const sideEffects = attachSideEffectSpies(hub);
+
+        const origHead = MEDIA.head.bind(MEDIA);
+        const headEntered = createDeferred<void>();
+        const releaseHead = createDeferred<void>();
+        vi.spyOn(MEDIA, "head").mockImplementation(async (targetKey: string) => {
+          if (targetKey === key) {
+            headEntered.resolve();
+            await releaseHead.promise;
+          }
+          return origHead(targetKey);
+        });
+
+        const drainPromise = hub["drainTasks"]();
+        await headEntered.promise;
+        await hub.freezeRecovery("str14_freeze_mid_exec");
+        releaseHead.resolve();
+        await drainPromise;
+
+        expect((await snapshotCounts(db)).piConversations).toBe(convBefore);
+        expect((await getTaskRunRow(db, run.id))?.conversation_id).toBeNull();
+        expect(sideEffects()).toEqual({
+          fetch: 0,
+          model: 0,
+          broadcast: 0,
+          push: 0,
+          outbound: 0,
+        });
+      });
+    },
+  );
+
+  rawIt(
+    "preserves saved file without creating Task or Run when freeze activates between importMemory and organizeImport",
+    async () => {
+      const { importUpload } = await makeOwner();
+      const hub = USER_HUB.get(USER_HUB.idFromName("owner"));
+      await runInDurableObject(hub, async (instance) => {
+        await instance.bootstrap();
+      });
+
+      const origImportMemory = UserHub.prototype.importMemory;
+      vi.spyOn(UserHub.prototype, "importMemory").mockImplementationOnce(async function (
+        this: UserHub,
+        input,
+      ) {
+        const saved = await origImportMemory.call(this, input);
+        await this.freezeRecovery("str14_between_save_and_organize");
+        return saved;
+      });
+
+      const res = await importUpload("saved-before-freeze.md", "# 保存后冻结\n合成内容。");
+      expect(res.status).toBe(201);
+      const body = (await res.json()) as {
+        file: { path: string };
+        r2_key: string;
+        task_id?: string;
+        warning?: string;
+      };
+      expect(body.task_id).toBeUndefined();
+      expect(body.warning).toBeTruthy();
+      expect(await MEDIA.head(body.r2_key)).not.toBeNull();
+
+      await runInDurableObject(hub, async (instance, state) => {
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        expect(await instance.memoryFile(body.file.path)).not.toBeNull();
+        expect(await snapshotImportTaskCounts(db)).toEqual({ importTasks: 0, importRuns: 0 });
+        expect((await snapshotCounts(db)).outbox).toBe(0);
+      });
+    },
+  );
+
+  rawIt(
+    "rejects organizeImport in the post-reconcile pre-unfreeze window without auto-retrying after restart and unfreeze, while executing a fresh owner request",
+    async () => {
+      const stub = USER_HUB.get(USER_HUB.idFromName("str14-post-reconcile-window"));
+      const key = "media/owner/imports/76666666-6666-4666-8666-666666666666.md";
+      await MEDIA.put(key, "# 对账后冻结窗口\n小满喜欢喝茶。", {
+        httpMetadata: { contentType: "text/markdown" },
+      });
+
+      await runInDurableObject(stub, async (hub, state) => {
+        await hub.bootstrap();
+        const note = await hub.importMemory({
+          name: "post-reconcile.md",
+          key,
+          folder: "资料",
+          text: "小满喜欢喝茶。",
+          warning: undefined,
+        });
+        const db = new DurableObjectSqliteDatabase(state.storage);
+
+        await hub.freezeRecovery("str14_post_reconcile");
+        const rec = await hub.reconcileRecovery({ audit_reference: "str14-audit-1" });
+        const afterReconcile = await snapshotCounts(db);
+        const sideEffects = attachSideEffectSpies(hub);
+
+        // Two rejected attempts during the post-reconcile / pre-unfreeze window.
+        for (let i = 0; i < 2; i++) {
+          await expect(
+            hub.organizeImport({
+              name: "post-reconcile.md",
+              path: note.path,
+              imageKey: null,
+              automatic: false,
+            }),
+          ).rejects.toMatchObject({ status: 503, code: "RECOVERY_MODE" });
+        }
+
+        expect(await snapshotCounts(db)).toEqual(afterReconcile);
+        expect(await snapshotImportTaskCounts(db)).toEqual({ importTasks: 0, importRuns: 0 });
+        expect(sideEffects()).toEqual({
+          fetch: 0,
+          model: 0,
+          broadcast: 0,
+          push: 0,
+          outbound: 0,
+        });
+
+        // Cold restart before unfreeze: still frozen, no pending work, no inference.
+        const restarted = new UserHub(state, bindings);
+        await restarted.bootstrap();
+        const restartedEffects = attachSideEffectSpies(restarted);
+        expect((await restarted.getRecoveryStatus()).frozen).toBe(true);
+        await restarted.alarm();
+        await expect(restarted.tickScheduler()).rejects.toMatchObject({
+          status: 503,
+          code: "RECOVERY_MODE",
+        });
+        expect(await snapshotCounts(db)).toEqual(afterReconcile);
+        expect(restartedEffects()).toEqual({
+          fetch: 0,
+          model: 0,
+          broadcast: 0,
+          push: 0,
+          outbound: 0,
+        });
+
+        // Explicit unfreeze + tick must NOT auto-retry rejected requests.
+        const unfrozen = await restarted.unfreezeRecovery({
+          confirm_verified: true,
+          reconciliation_id: rec.reconciliation_id,
+        });
+        expect(unfrozen.frozen).toBe(false);
+        await restarted.tickScheduler();
+        expect(await snapshotImportTaskCounts(db)).toEqual({ importTasks: 0, importRuns: 0 });
+        expect(restartedEffects().model).toBe(0);
+
+        // A fresh owner-initiated organizeImport succeeds normally.
+        const freshTask = await restarted.organizeImport({
+          name: "post-reconcile.md",
+          path: note.path,
+          imageKey: null,
+          automatic: false,
+        });
+        await restarted["waitUntilQuiescent"]();
+        expect(restartedEffects().model).toBeGreaterThan(0);
+        expect(await getTaskRow(db, freshTask.id)).toMatchObject({
+          source: "memory_import",
+          memory_import_path: note.path,
+          memory_import_attachment_refs_json: JSON.stringify([key]),
+        });
+      });
+    },
+  );
+
+  rawIt(
+    "keeps legitimate recovery, verification, and reconcile operations executable with unchanged permissions while verifying external receipts and preserving saved files",
+    async () => {
+      const { api } = await makeOwner();
+      const hub = USER_HUB.get(USER_HUB.idFromName("owner"));
+      const key = "media/owner/imports/77777777-7777-4777-8777-777777777777.md";
+      await MEDIA.put(key, "# 恢复收据测试\n保存的文件必须保留。", {
+        httpMetadata: { contentType: "text/markdown" },
+      });
+
+      let savedPath = "";
+      await runInDurableObject(hub, async (instance, state) => {
+        await instance.bootstrap();
+        const note = await instance.importMemory({
+          name: "receipt-preserve.md",
+          key,
+          folder: "资料",
+          text: "保存的文件必须保留。",
+          warning: undefined,
+        });
+        savedPath = note.path;
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        const now = Date.now();
+        await db.run(
+          `INSERT INTO outbox (id, target_channel, channel, turn_id, dispatch_status, created_at)
+           VALUES ('out_str14_ok', 'chat:feishu', 'feishu', 't_ok', 'pending', ?),
+                  ('out_str14_unk', 'chat:feishu', 'feishu', 't_unk', 'pending', ?)`,
+          now,
+          now,
+        );
+      });
+
+      // Unauthenticated and wrong-origin recovery requests remain rejected.
+      const unauth = await worker.fetch(
+        new Request(`${origin}/api/settings/security/recovery`),
+        bindings,
+        createExecutionContext(),
+      );
+      expect(unauth.status).toBe(401);
+
+      const wrongOrigin = await worker.fetch(
+        new Request(`${origin}/api/settings/security/recovery/freeze`, {
+          method: "POST",
+          headers: { origin: "https://foreign.invalid", "content-type": "application/json" },
+          body: JSON.stringify({ reason: "bad_origin" }),
+        }),
+        bindings,
+        createExecutionContext(),
+      );
+      expect([401, 403]).toContain(wrongOrigin.status);
+
+      expect(
+        (await api("/api/settings/security/recovery/freeze", "POST", { reason: "str14_receipt" }))
+          .status,
+      ).toBe(200);
+      const statusRes = await api("/api/settings/security/recovery", "GET");
+      expect(statusRes.status).toBe(200);
+      expect(await statusRes.json()).toMatchObject({ mode: "recovery", frozen: true });
+
+      const recRes = await api("/api/settings/security/recovery/reconcile", "POST", {
+        audit_reference: "str14-receipt-audit",
+        completed_external_ops: [{ outbox_id: "out_str14_ok", channel: "feishu" }],
+        unknown_outcome_ops: [{ outbox_id: "out_str14_unk" }],
+      });
+      expect(recRes.status).toBe(200);
+      const rec = (await recRes.json()) as {
+        reconciliation_id: string;
+        settled_completed_external_ops: number;
+        quarantined_unknown_outcomes: number;
+      };
+      expect(rec.settled_completed_external_ops).toBe(1);
+      expect(rec.quarantined_unknown_outcomes).toBe(1);
+
+      // Saved file remains readable while frozen.
+      const fileRes = await api(`/api/memories/file?path=${encodeURIComponent(savedPath)}`, "GET");
+      expect(fileRes.status).toBe(200);
+      expect(await MEDIA.head(key)).not.toBeNull();
+
+      // Wrong confirmation remains rejected.
+      expect(
+        (
+          await api("/api/settings/security/recovery/unfreeze", "POST", {
+            confirm_verified: false,
+            reconciliation_id: rec.reconciliation_id,
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await api("/api/settings/security/recovery/unfreeze", "POST", {
+            confirm_verified: true,
+            reconciliation_id: "00000000-0000-4000-8000-000000000000",
+          })
+        ).status,
+      ).toBe(409);
+
+      await runInDurableObject(hub, async (_instance, state) => {
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        expect(await getOutboundDelivery(db, "feishu", "out_str14_ok")).toMatchObject({
+          delivery_status: "delivered",
+        });
+        expect(await getOutboundDelivery(db, "feishu", "out_str14_unk")).toMatchObject({
+          delivery_status: "unknown_outcome",
+          next_retry_at: null,
         });
       });
     },
