@@ -32,6 +32,7 @@ export interface StoredTierModels {
 export interface StoredModelConfig {
   verification?: ModelVerification;
   testedFingerprint?: string;
+  testedAt?: number;
   provider?: ModelProvider | null;
   base_url?: string;
   model?: string;
@@ -293,14 +294,30 @@ export async function resolveRuntimeModel(
   }
   if (persist) {
     if (fingerprint && stored.testedFingerprint === fingerprint) {
-      next.verification = { fingerprint, id: crypto.randomUUID() };
+      const testedAt =
+        typeof stored.testedAt === "number" && Number.isFinite(stored.testedAt)
+          ? stored.testedAt
+          : undefined;
+      next.verification = {
+        fingerprint,
+        id: crypto.randomUUID(),
+        ...(testedAt !== undefined ? { verifiedAt: testedAt } : {}),
+      };
     } else if (!fingerprint || stored.verification?.fingerprint !== fingerprint) {
       delete next.verification;
     }
     delete next.testedFingerprint;
+    delete next.testedAt;
   }
   const verificationId =
     next.verification?.fingerprint === fingerprint ? next.verification?.id : undefined;
+  const verifiedAt =
+    !mock &&
+    verificationId &&
+    typeof next.verification?.verifiedAt === "number" &&
+    Number.isFinite(next.verification.verifiedAt)
+      ? next.verification.verifiedAt
+      : null;
   const budget = next.daily_token_budget ?? defaultDailyBudget(env);
   const { status, retryAt } = mock
     ? { status: { availability: "ready" } as ModelStatus, retryAt: null }
@@ -341,19 +358,27 @@ export async function resolveRuntimeModel(
     const updated = { ...(persist ? next : stored) };
     const finished = Date.now();
     if (draft) {
-      if (!failure) updated.testedFingerprint = fingerprint;
-      else if (updated.testedFingerprint === fingerprint) delete updated.testedFingerprint;
-      else return true;
+      if (!failure) {
+        updated.testedFingerprint = fingerprint;
+        updated.testedAt = finished;
+      } else if (updated.testedFingerprint === fingerprint) {
+        delete updated.testedFingerprint;
+        delete updated.testedAt;
+      } else return true;
     } else {
       updated.verification = {
         fingerprint,
         id: crypto.randomUUID(),
+        verifiedAt: finished,
         ...(failure ? { failure: modelFailureFrom(failure) } : {}),
         ...(failure?.retry_after !== undefined
           ? { retryAt: finished + failure.retry_after * 1000 }
           : {}),
       };
-      if (updated.testedFingerprint === fingerprint) delete updated.testedFingerprint;
+      if (updated.testedFingerprint === fingerprint) {
+        delete updated.testedFingerprint;
+        delete updated.testedAt;
+      }
     }
     return compareAndSetConfig(
       db,
@@ -372,6 +397,7 @@ export async function resolveRuntimeModel(
     retryAt,
     fingerprint,
     verificationId,
+    verifiedAt,
     isCurrent,
     recordModelResult,
     provider,

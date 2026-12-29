@@ -104,6 +104,7 @@ import {
   type SearchCapability,
   type SearchCapabilityUpdate,
   type SettingsOverview,
+  type SystemStatus,
   type SettingsUsage,
   type SkillItem,
   type MomentAttachmentInput,
@@ -219,6 +220,7 @@ import {
   readDailyTokenBudget,
   resolveRuntimeModel,
 } from "../services/model-runtime";
+import { isBackupBucketIsolated } from "../services/backup";
 import {
   getBackupStatus,
   runBackup,
@@ -4360,15 +4362,154 @@ export class UserHub extends DurableObject<Env> {
       sqlite,
       model: modelCheck,
       scheduler: schedulerCheck,
-      backup: {
-        status: "unknown" as HealthState,
-        latency_ms: 0,
-        wired: false,
-        detail: "not_wired",
-      },
+      backup: await this.evaluateBackupHealth(),
       feishu: feishuCheck,
       machine: machineCheck,
       recent_events: [...this.diagnosticEvents],
+    };
+  }
+
+  private async evaluateBackupHealth(): Promise<{
+    status: HealthState;
+    latency_ms: number;
+    wired: boolean;
+    verified_at: string | null;
+    detail?: string;
+    error_category?: string;
+  }> {
+    const start = Date.now();
+    const freshMs = 24 * 60 * 60 * 1000;
+    const now = this.now();
+    try {
+      const backup = await getBackupStatus(this.db, this.env);
+      const rawVerifiedAt = backup.latest_verified?.verified_at ?? null;
+      const verifiedMs = rawVerifiedAt ? Date.parse(rawVerifiedAt) : NaN;
+      const hasValidTime = Number.isFinite(verifiedMs);
+      const verifiedAt = hasValidTime ? rawVerifiedAt : null;
+      const fresh = hasValidTime && verifiedMs <= now && now - verifiedMs <= freshMs;
+      const status: HealthState = !backup.configured
+        ? "unknown"
+        : backup.last_attempt?.status === "failed"
+          ? "degraded"
+          : fresh
+            ? "ok"
+            : "unknown";
+      return {
+        status,
+        latency_ms: Math.max(0, Date.now() - start),
+        wired: backup.configured,
+        verified_at: verifiedAt,
+        ...(!backup.configured
+          ? { detail: "not_wired" }
+          : status === "degraded"
+            ? { error_category: "backup" }
+            : {}),
+      };
+    } catch {
+      return {
+        status: "degraded",
+        latency_ms: Math.max(0, Date.now() - start),
+        wired: isBackupBucketIsolated(this.env),
+        verified_at: null,
+        error_category: "backup",
+      };
+    }
+  }
+
+  async getSystemStatus(r2: HealthState = "unknown"): Promise<SystemStatus> {
+    const now = this.now();
+    const freshMs = 24 * 60 * 60 * 1000;
+    const isFresh = (ms: number | null | undefined): ms is number =>
+      typeof ms === "number" && Number.isFinite(ms) && ms <= now && now - ms <= freshMs;
+    const checked_at = new Date(now).toISOString();
+    const unknown = (): SystemStatus => ({
+      version: this.appVersion,
+      checked_at,
+      backup: { status: "unknown", verified_at: null },
+      model: { status: "unknown", verified_at: null },
+      scheduler: { status: "unknown" },
+      machine: { status: "unknown", online_count: 0, total_count: 0 },
+      storage: { sqlite: "degraded", r2 },
+    });
+
+    try {
+      await this.ready;
+      await this.db.get<{ ok: number }>("SELECT 1 AS ok");
+    } catch {
+      return unknown();
+    }
+
+    const [backup, model, scheduler, machine] = await Promise.all([
+      this.evaluateBackupHealth().then(({ status, verified_at }) => ({ status, verified_at })),
+      (async (): Promise<SystemStatus["model"]> => {
+        try {
+          const [resolved, held] = await Promise.all([
+            resolveRuntimeModel(this.db, this.env, {}, false, now),
+            this.guard.isHeld(),
+          ]);
+          const view = resolved.view;
+          if (view.provider === "mock") return { status: "unknown", verified_at: null };
+          const verifiedAt =
+            resolved.verifiedAt !== null && Number.isFinite(resolved.verifiedAt)
+              ? new Date(resolved.verifiedAt).toISOString()
+              : null;
+          if (view.availability === "blocked" || held) {
+            return { status: "degraded", verified_at: verifiedAt };
+          }
+          if (view.availability === "ready" && !held && isFresh(resolved.verifiedAt)) {
+            return { status: "ok", verified_at: verifiedAt };
+          }
+          return { status: "unknown", verified_at: verifiedAt };
+        } catch {
+          return { status: "degraded", verified_at: null };
+        }
+      })(),
+      (async (): Promise<SystemStatus["scheduler"]> => {
+        try {
+          const [trgRow, alarm] = await Promise.all([
+            this.db.get<{ count: number }>(
+              "SELECT COUNT(*) AS count FROM task_triggers WHERE enabled = 1",
+            ),
+            this.ctx.storage.getAlarm(),
+          ]);
+          const stalled = Number(trgRow?.count ?? 0) > 0 && alarm === null;
+          return { status: stalled ? "degraded" : "ok" };
+        } catch {
+          return { status: "degraded" };
+        }
+      })(),
+      (async (): Promise<SystemStatus["machine"]> => {
+        try {
+          const nodes = await this.listMachineNodes();
+          const enabled = nodes.filter((node) => node.enabled);
+          const freshOnline = enabled.filter((node) => {
+            if (node.status !== "online" || !node.last_heartbeat_at) return false;
+            return isFresh(Date.parse(node.last_heartbeat_at));
+          });
+          const hasOffline = enabled.some((node) => node.status !== "online");
+          const status: HealthState =
+            enabled.length === 0
+              ? "unknown"
+              : freshOnline.length === enabled.length
+                ? "ok"
+                : hasOffline
+                  ? "degraded"
+                  : "unknown";
+          return { status, online_count: freshOnline.length, total_count: nodes.length };
+        } catch {
+          return { status: "degraded", online_count: 0, total_count: 0 };
+        }
+      })(),
+    ]);
+
+    return {
+      version: this.appVersion,
+      checked_at,
+      backup,
+      model,
+      scheduler,
+      machine,
+      storage: { sqlite: "ok", r2 },
     };
   }
 

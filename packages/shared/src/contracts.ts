@@ -2196,6 +2196,32 @@ export const detailedHealthResponseSchema = publicHealthResponseSchema.extend({
 });
 export type DetailedHealthResponse = z.infer<typeof detailedHealthResponseSchema>;
 
+export const systemStatusSchema = z.object({
+  version: z.string(),
+  checked_at: isoTimestampSchema,
+  backup: z.object({
+    status: healthStateSchema,
+    verified_at: isoTimestampSchema.nullable(),
+  }),
+  model: z.object({
+    status: healthStateSchema,
+    verified_at: isoTimestampSchema.nullable(),
+  }),
+  scheduler: z.object({
+    status: healthStateSchema,
+  }),
+  machine: z.object({
+    status: healthStateSchema,
+    online_count: z.number().int().nonnegative(),
+    total_count: z.number().int().nonnegative(),
+  }),
+  storage: z.object({
+    sqlite: healthStateSchema,
+    r2: healthStateSchema,
+  }),
+});
+export type SystemStatus = z.infer<typeof systemStatusSchema>;
+
 /* ------------------------------------------------------------------ */
 /* Errors                                                              */
 /* ------------------------------------------------------------------ */

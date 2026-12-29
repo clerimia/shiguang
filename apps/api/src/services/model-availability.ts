@@ -125,6 +125,7 @@ export interface ModelStatus extends Partial<ModelFailure> {
 export interface ModelVerification {
   fingerprint: string;
   id: string;
+  verifiedAt?: number;
   failure?: ModelFailure;
   retryAt?: number;
 }
