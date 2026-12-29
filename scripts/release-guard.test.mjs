@@ -24,6 +24,20 @@ function makeDrillEvidence(overrides = {}) {
     version: "v1.0.0",
     commitSha: BASE_SHA,
     artifactSha256: BASE_DIGEST,
+    acceptance: {
+      environment: "isolated-staging",
+      virtualDesktop: "disabled", sshInstall: "disabled",
+      checks: Object.fromEntries([
+        "importRestart", "deviceIsolation", "shareRevocation", "pinnedDelivery", "modelOutage",
+        "recovery", "signedDeviceAndTakeover", "feishu", "approvedRollback", "operationsPrivacy",
+        "offlineReplay", "clientUpgrade", "approval", "realModel", "productionNoMock",
+      ].map((name) => [name, {
+        version: "v1.0.0", commitSha: BASE_SHA, artifactSha256: BASE_DIGEST,
+        environment: "isolated-staging", status: "passed", expected: "fixture expectation",
+        actual: "fixture observation", evidenceRef: `private/${name}`,
+        ...(name === "recovery" ? {rpoSeconds:86400, rtoSeconds:7200} : {}),
+      }])),
+    },
     evaluatedAt: NOW,
     maxEvidenceAgeHours: 24,
     maxBackupAgeHours: 24,
@@ -49,7 +63,7 @@ function makeDrillEvidence(overrides = {}) {
     },
     backupManifest: {
       recoveryPointId: "drill-rp-20261229-01",
-      bucketName: "shiguang-backup-drill",
+      bucketName: "shiguang-backup",
       prodBucketName: "shiguang-media",
       schemaVersion: 1,
       verified: true,
@@ -162,6 +176,18 @@ test("production rejects a valid-looking receipt for a different build or a dril
     });
   }
   verify(recent, {}, 0);
+  verify({ ...recent, backupManifest: { ...recent.backupManifest, bucketName: "other-bucket" } });
+  verify({ ...recent, acceptance: undefined });
+  for (const patch of [
+    { status: "not_run" }, { status: "disabled" }, { status: "failed" }, { actual: " " },
+    { evidenceRef: "" }, { environment: "other" }, { version: "v1.0.1" },
+    { commitSha: "b".repeat(40) }, { artifactSha256: "c".repeat(64) },
+    { rpoSeconds: 86401 }, { rtoSeconds: 7201 }, { rtoSeconds: null },
+  ]) {
+    const mixed = globalThis.structuredClone(recent);
+    Object.assign(mixed.acceptance.checks.recovery, patch);
+    verify(mixed);
+  }
   verify(recent, { RELEASE_COMMIT: "b".repeat(40) });
   verify(recent, { RELEASE_VERSION: "v1.0.1" });
   verify(recent, { RELEASE_DIGEST: "c".repeat(64) });

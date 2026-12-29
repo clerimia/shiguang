@@ -212,6 +212,16 @@ export function validateWranglerStagingConfig(config, mode = "auto") {
     }
   }
 
+  const backup = stagingBuckets.find((b) => b?.binding === "BACKUP_BUCKET");
+  if (!backup?.bucket_name?.trim() || backup.bucket_name === mediaBucket?.bucket_name ||
+      prodBuckets.has(backup.bucket_name) || prodBuckets.has(backup.preview_bucket_name) ||
+      backup.preview_bucket_name === mediaBucket?.bucket_name && backup.preview_bucket_name) {
+    errors.push("Staging BACKUP_BUCKET must be separate from staging MEDIA and production buckets.");
+  }
+  if (mode === "auto" && staging.triggers?.crons?.length !== 0) {
+    errors.push("Auto staging must explicitly disable scheduled backups.");
+  }
+
   // Check vars & safety defaults.
   const vars = staging.vars && typeof staging.vars === "object" ? staging.vars : {};
   if (vars.APP_ENV === "development") {

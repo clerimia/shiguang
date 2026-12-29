@@ -8,6 +8,26 @@ export const CANONICAL_RELEASE_TAG_RE = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|
 const HEX_SHA_RE = /^[0-9a-f]{40}$/i;
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/i;
 const REQUIRED_CHECKS = ["ciGate", "e2e", "migration", "stagingSmoke"];
+const REQUIRED_ACCEPTANCE_CHECKS = [
+  "importRestart",
+  "deviceIsolation",
+  "shareRevocation",
+  "pinnedDelivery",
+  "modelOutage",
+  "recovery",
+  "signedDeviceAndTakeover",
+  "feishu",
+  "approvedRollback",
+  "operationsPrivacy",
+  "offlineReplay",
+  "clientUpgrade",
+  "approval",
+  "realModel",
+  "productionNoMock",
+];
+const MAX_RECOVERY_RPO_SECONDS = 86400;
+const MAX_RECOVERY_RTO_SECONDS = 7200;
+const isNonEmptyString = (value) => typeof value === "string" && value.trim().length > 0;
 const FORBIDDEN_PROD_SECRETS = [
   "APP_PASSCODE",
   "SESSION_SECRET",
@@ -128,6 +148,9 @@ export function verifyReleaseEvidence({ evidence, wranglerConfig, nowIso }) {
   const prodBucket = Array.isArray(wranglerConfig?.r2_buckets)
     ? wranglerConfig.r2_buckets.find((b) => b?.binding === "MEDIA")?.bucket_name
     : "";
+  const prodBackupBucket = Array.isArray(wranglerConfig?.r2_buckets)
+    ? wranglerConfig.r2_buckets.find((b) => b?.binding === "BACKUP_BUCKET")?.bucket_name
+    : "";
   const prodVars =
     wranglerConfig?.vars && typeof wranglerConfig.vars === "object" ? wranglerConfig.vars : {};
   for (const secretKey of FORBIDDEN_PROD_SECRETS) {
@@ -178,6 +201,11 @@ export function verifyReleaseEvidence({ evidence, wranglerConfig, nowIso }) {
     if (!backup.bucketName || (prodBucket && backup.bucketName === prodBucket)) {
       errors.push("backupManifest bucketName must be a separate isolated backup R2 bucket.");
     }
+    if (prodBackupBucket && backup.bucketName !== prodBackupBucket) {
+      errors.push(
+        `backupManifest bucketName "${String(backup.bucketName)}" does not match production BACKUP_BUCKET "${prodBackupBucket}".`,
+      );
+    }
     const createdMs = parseIsoMs(backup.createdAt);
     if (createdMs === null) {
       errors.push("backupManifest is missing a valid createdAt timestamp.");
@@ -185,6 +213,74 @@ export function verifyReleaseEvidence({ evidence, wranglerConfig, nowIso }) {
       errors.push(
         `backupManifest recovery point is expired (older than ${maxBackupAgeMs / 3600_000}h).`,
       );
+    }
+  }
+
+  // 10-item launch acceptance matrix & P0 proof gate (#50)
+  const acceptance = evidence.acceptance;
+  if (!acceptance || typeof acceptance !== "object") {
+    errors.push("Missing acceptance evidence matrix in release evidence.");
+  } else {
+    if (!isNonEmptyString(acceptance.environment)) {
+      errors.push("acceptance.environment must be a non-empty string.");
+    }
+    for (const p1Key of ["virtualDesktop", "sshInstall"]) {
+      if (acceptance[p1Key] !== "disabled" && acceptance[p1Key] !== "passed") {
+        errors.push(`acceptance.${p1Key} must be "disabled" or "passed".`);
+      }
+    }
+    const acceptanceChecks =
+      acceptance.checks && typeof acceptance.checks === "object" ? acceptance.checks : {};
+    for (const name of REQUIRED_ACCEPTANCE_CHECKS) {
+      const entry = acceptanceChecks[name];
+      if (!entry || typeof entry !== "object") {
+        errors.push(`Missing required acceptance check: ${name}.`);
+        continue;
+      }
+      if (entry.status !== "passed") {
+        errors.push(`Acceptance check ${name} did not pass (status=${String(entry.status)}).`);
+      }
+      if (entry.version !== evidence.version) {
+        errors.push(`Acceptance check ${name} version does not match release version.`);
+      }
+      if (entry.commitSha !== evidence.commitSha) {
+        errors.push(`Acceptance check ${name} commitSha does not match release commitSha.`);
+      }
+      if (entry.artifactSha256 !== evidence.artifactSha256) {
+        errors.push(
+          `Acceptance check ${name} artifactSha256 does not match release artifactSha256.`,
+        );
+      }
+      if (isNonEmptyString(acceptance.environment) && entry.environment !== acceptance.environment) {
+        errors.push(`Acceptance check ${name} environment does not match acceptance.environment.`);
+      }
+      if (!isNonEmptyString(entry.expected)) {
+        errors.push(`Acceptance check ${name} is missing expected outcome.`);
+      }
+      if (!isNonEmptyString(entry.actual)) {
+        errors.push(`Acceptance check ${name} is missing actual observation.`);
+      }
+      if (!isNonEmptyString(entry.evidenceRef)) {
+        errors.push(`Acceptance check ${name} is missing evidenceRef.`);
+      }
+      if (name === "recovery") {
+        if (
+          typeof entry.rpoSeconds !== "number" ||
+          !Number.isFinite(entry.rpoSeconds) ||
+          entry.rpoSeconds < 0 ||
+          entry.rpoSeconds > MAX_RECOVERY_RPO_SECONDS
+        ) {
+          errors.push("Acceptance check recovery rpoSeconds exceeds 24h target or is invalid.");
+        }
+        if (
+          typeof entry.rtoSeconds !== "number" ||
+          !Number.isFinite(entry.rtoSeconds) ||
+          entry.rtoSeconds < 0 ||
+          entry.rtoSeconds > MAX_RECOVERY_RTO_SECONDS
+        ) {
+          errors.push("Acceptance check recovery rtoSeconds exceeds 2h target or is invalid.");
+        }
+      }
     }
   }
 

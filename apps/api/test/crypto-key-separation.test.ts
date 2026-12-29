@@ -226,11 +226,27 @@ describe("Ticket #27: Data encryption key separation from SESSION_SECRET and APP
     });
 
     // Feishu webhook & capture webhook both work under rotatedAuthEnv
-    const challengeBody = JSON.stringify({
-      type: "url_verification",
-      token: "verify-tok-6789",
-      challenge: "chal-ok",
-    });
+    const enc = new TextEncoder();
+    const keyDigest = await crypto.subtle.digest("SHA-256", enc.encode("enc-feishu-abcd"));
+    const aesKey = await crypto.subtle.importKey("raw", keyDigest, { name: "AES-CBC" }, false, [
+      "encrypt",
+    ]);
+    const iv = crypto.getRandomValues(new Uint8Array(16));
+    const plaintext = enc.encode(
+      JSON.stringify({
+        type: "url_verification",
+        token: "verify-tok-6789",
+        challenge: "chal-ok",
+      }),
+    );
+    const cipher = new Uint8Array(
+      await crypto.subtle.encrypt({ name: "AES-CBC", iv }, aesKey, plaintext),
+    );
+    const combined = new Uint8Array(iv.length + cipher.length);
+    combined.set(iv, 0);
+    combined.set(cipher, iv.length);
+    const encrypt = btoa(String.fromCharCode(...combined));
+    const challengeBody = JSON.stringify({ encrypt });
     const ts = "1700000000";
     const nonce = "nonce-rot-1";
     const sigDigest = new Uint8Array(

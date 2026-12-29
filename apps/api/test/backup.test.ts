@@ -506,7 +506,7 @@ describe("Ticket #31: Automated encrypted backup & isolated R2 backup bucket", (
     );
     expect(statusRes.status).toBe(200);
     expect(await statusRes.json()).toMatchObject({
-      configured: false,
+      configured: true,
       latest_verified: null,
       retention: { daily: 7, weekly: 4, monthly: 3 },
     });
@@ -520,10 +520,11 @@ describe("Ticket #31: Automated encrypted backup & isolated R2 backup bucket", (
       },
       baseBindings,
     );
-    expect(triggerRes.status).toBe(503);
-    expect(await triggerRes.json()).toMatchObject({
-      error: { code: "BACKUP_BUCKET_NOT_CONFIGURED" },
-    });
+    expect(triggerRes.status).toBe(201);
+    const point = await triggerRes.json();
+    expect(point).toMatchObject({ kind: "pre_release", status: "verified" });
+    expect(point).not.toHaveProperty("manifest");
+    expect(point).not.toHaveProperty("db_snapshot");
 
     // Rejects invalid JSON and extra fields on trigger endpoint
     const badJsonRes = await app.request(
