@@ -19,15 +19,26 @@ import {
   type MessagePart,
   type RiskLevel,
 } from "@shiguang/shared";
-import {
-  isMachineApprovalTool,
-  matchesApprovedMachineArguments,
-  validateMachineApprovalSnapshot,
-  type ApprovalDecision,
-  type ApprovalRow,
-} from "../../durable/repos/approvals";
 import { type SkillLoadResult, isMcpToolAllowed } from "../../durable/repos/capabilities";
+import {
+  attachApprovalScopeDigest,
+  computeApprovalScopeDigest,
+  isMachineApprovalTool,
+  isTerminalRunStatus,
+  matchesApprovedMachineArguments,
+  matchesApprovedMcpArguments,
+  normalizeMcpApprovalScope,
+  parseApprovalJson,
+  readMcpArgumentsObject,
+  stripInternalApprovalParams,
+  validateMachineApprovalSnapshot,
+  validateMcpApprovalSnapshot,
+  type ApprovalDecision,
+  type ApprovalRunBinding,
+  type ApprovalSnapshot,
+} from "../../lib/approval-policy";
 import { truncate } from "../../lib/text";
+import { taskBrowser, taskMachine } from "../machine-policy";
 import { CAPABILITIES_TOOL_NAMES, TOOL_SETS } from "../profile";
 import { isMemoryImportTool } from "../machine-policy";
 import { evaluateMachineApproval } from "./machine";
@@ -94,20 +105,13 @@ export interface CapabilitiesHost {
     status: ApprovalDecision,
     now: number,
     edited?: Record<string, string>,
-  ): Promise<ApprovalRow | null>;
+  ): Promise<ApprovalSnapshot | null>;
+  getRunBinding?(runId: string): Promise<ApprovalRunBinding | null>;
   recordApprovalExecution(approvalId: string, result: Record<string, unknown>): Promise<void>;
 }
 
 export { CAPABILITIES_TOOL_NAMES };
 const capabilityNames = new Set<string>(CAPABILITIES_TOOL_NAMES);
-
-const readMcpArguments = (value: unknown): Record<string, unknown> => {
-  const parsed: unknown = typeof value === "string" && value.trim() ? JSON.parse(value) : {};
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("arguments_json 不是合法 JSON 对象。");
-  }
-  return parsed as Record<string, unknown>;
-};
 
 export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension => {
   const webSearchTool = defineTool({
@@ -176,7 +180,7 @@ export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension =
       const approvalId = await api.memo<string>("approvalId", context);
       let parsedArgs: Record<string, unknown>;
       try {
-        parsedArgs = readMcpArguments(args.arguments_json);
+        parsedArgs = readMcpArgumentsObject(args.arguments_json);
       } catch {
         return textResult("arguments_json 不是合法 JSON 对象。", true);
       }
@@ -229,6 +233,7 @@ export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension =
     riskLevel: RiskLevel;
     editableFields: EditableField[];
     payload: JsonObject;
+    scopeDigest: string;
   } | null> => {
     const serverId =
       typeof call.arguments.server_id === "string" ? call.arguments.server_id.trim() : "";
@@ -237,9 +242,12 @@ export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension =
     const servers = await host.listMcpServersInfo();
     const server = servers.find((s) => s.id === serverId);
     if (!server || !isMcpToolAllowed(server, toolName)) throw new Error("MCP 工具未授权。");
-    readMcpArguments(call.arguments.arguments_json);
+    const parsedArgs = readMcpArgumentsObject(call.arguments.arguments_json);
     if (!server.requireApproval) return null;
     const serverName = server.name;
+    const scopeDigest = await computeApprovalScopeDigest(
+      normalizeMcpApprovalScope(serverId, toolName, parsedArgs),
+    );
     return {
       summary: `调用 MCP 工具 ${serverName}/${toolName}`,
       riskLevel: "high",
@@ -258,8 +266,8 @@ export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension =
         server_id: serverId,
         server_name: serverName,
         tool_name: toolName,
-        arguments_json: call.arguments.arguments_json ?? "{}",
       },
+      scopeDigest,
     };
   };
 
@@ -310,6 +318,8 @@ export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension =
       const expiresAt = await api.memo("expiresAt", api.now() + 48 * 60 * 60 * 1000, context);
       const state = await api.readSignal(ApprovalSignal, approvalId, context);
       if (state === undefined) {
+        const publicPayload = stripInternalApprovalParams(gate.payload as Record<string, unknown>);
+        const persistedParams = attachApprovalScopeDigest(publicPayload, gate.scopeDigest);
         const inserted = await host.createApprovalIfAbsent({
           id: approvalId,
           sessionId: meta.sessionId,
@@ -321,7 +331,7 @@ export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension =
           authorizedMachineId: meta.kind === "task" ? meta.homeId : null,
           actionSummary: gate.summary,
           riskLevel: gate.riskLevel,
-          params: gate.payload,
+          params: persistedParams,
           editableFields: gate.editableFields,
           expiresAt,
         });
@@ -343,7 +353,7 @@ export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension =
             risk_level: gate.riskLevel,
             status: "pending",
             expires_at: new Date(expiresAt).toISOString(),
-            payload: gate.payload,
+            payload: publicPayload,
             editable_fields: gate.editableFields,
           };
           if (meta.kind === "task") {
@@ -399,13 +409,21 @@ export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension =
         approvalId,
         decision,
         api.now(),
-        edits ? JSON.parse(edits) : undefined,
+        edits ? parseApprovalJson<Record<string, string> | undefined>(edits, undefined) : undefined,
       );
-      if (meta.kind === "task") {
+      const boundRun =
+        meta.kind === "task" && meta.runId && host.getRunBinding
+          ? await host.getRunBinding(meta.runId)
+          : undefined;
+      if (meta.kind === "task" && !isTerminalRunStatus(boundRun?.status)) {
         await host.updateRunStatus(meta.runId, "running", api.now());
         await host.syncTaskParts(meta.taskId);
       }
-      if (decision === "expired" || approval?.status === "expired") {
+      if (
+        decision === "expired" ||
+        approval?.status === "expired" ||
+        (approval && approval.expires_at <= api.now())
+      ) {
         return { block: "审批已超过 48 小时有效期，未执行高风险操作。" };
       }
       // A signal alone cannot override a concurrent cancellation or expiry.
@@ -414,13 +432,56 @@ export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension =
       }
       if (!isMachine) {
         const args = call.arguments as JsonObject;
+        const serverId = String(args.server_id ?? "").trim();
+        const toolName = String(args.tool_name ?? "").trim();
+        const mcpCheck = validateMcpApprovalSnapshot(approval, {
+          sessionId: meta.sessionId,
+          taskId: meta.kind === "task" ? meta.taskId : null,
+          runId: meta.runId || null,
+          toolTaskId: Number(api.taskId),
+          toolName: call.name,
+          toolCallId: call.id,
+          serverId,
+          mcpToolName: toolName,
+          ...(boundRun !== undefined ? { boundRun } : {}),
+          now: api.now(),
+          requireScopeDigest: true,
+          requireActiveRun: true,
+        });
+        if (!mcpCheck.ok) {
+          return { block: mcpCheck.reason };
+        }
+        let originalArgs: Record<string, unknown>;
+        try {
+          originalArgs = readMcpArgumentsObject(args.arguments_json);
+        } catch {
+          return { block: "arguments_json 不是合法 JSON 对象。" };
+        }
+        if (
+          !(await matchesApprovedMcpArguments(
+            approval.params_json,
+            serverId,
+            toolName,
+            originalArgs,
+          ))
+        ) {
+          return { block: "审批参数与当前 MCP 执行请求不一致，请重新发起审批。" };
+        }
         const servers = await host.listMcpServersInfo();
-        const server = servers.find((item) => item.id === String(args.server_id).trim());
-        if (!server || !isMcpToolAllowed(server, String(args.tool_name).trim())) {
+        const server = servers.find((item) => item.id === serverId);
+        if (!server || !isMcpToolAllowed(server, toolName)) {
           return { block: "MCP 工具未授权。" };
         }
-        const edited = approval.edited_params_json && JSON.parse(approval.edited_params_json);
-        if (typeof edited?.arguments_json === "string") {
+        const edited = parseApprovalJson<Record<string, unknown> | null>(
+          approval.edited_params_json,
+          null,
+        );
+        if (edited && typeof edited.arguments_json === "string") {
+          try {
+            readMcpArgumentsObject(edited.arguments_json);
+          } catch {
+            return { block: "编辑后的 arguments_json 不是合法 JSON 对象。" };
+          }
           return { arguments: { ...args, arguments_json: edited.arguments_json } };
         }
         return undefined;
@@ -428,21 +489,44 @@ export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension =
       const bindingCheck = validateMachineApprovalSnapshot(approval, {
         taskId: meta.kind === "task" ? meta.taskId : null,
         runId: meta.runId || null,
+        toolTaskId: Number(api.taskId),
         toolName: call.name,
         toolCallId: call.id,
         machineId: meta.homeId,
+        ...(boundRun !== undefined ? { boundRun } : {}),
+        now: api.now(),
+        requireScopeDigest: true,
+        requireActiveRun: true,
       });
       if (!bindingCheck.ok) {
         return { block: bindingCheck.reason };
       }
       if (
-        !matchesApprovedMachineArguments(
+        !(await matchesApprovedMachineArguments(
           call.name,
           approval.params_json,
           call.arguments as Record<string, unknown>,
-        )
+          bindingCheck.machineId,
+        ))
       ) {
         return { block: "审批参数与当前执行请求不一致，请重新发起审批。" };
+      }
+      try {
+        const nodes = await host.machineNodes();
+        if (call.name === "machine_browser") {
+          taskBrowser(nodes, meta.homeId, call.arguments, meta.machineRole);
+        } else {
+          const method = call.name === "machine_exec" ? "exec" : "write";
+          taskMachine(
+            nodes,
+            meta.homeId,
+            typeof call.arguments.node_id === "string" ? call.arguments.node_id : undefined,
+            method,
+            meta.machineRole,
+          );
+        }
+      } catch (error) {
+        return { block: error instanceof Error ? error.message : "设备授权或能力已变化。" };
       }
       return undefined;
     },

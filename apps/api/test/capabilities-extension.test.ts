@@ -24,12 +24,14 @@ import {
   type ShiguangSessionMeta,
   type ShiguangUserInputData,
 } from "../src/agent/extensions/shared";
+import { createMachineExtension, type MachineHost } from "../src/agent/extensions/machine";
 import {
   ALL_SHIGUANG_TOOL_NAMES,
   createShiguangExtension,
   createShiguangExtensions,
   type ShiguangHost,
 } from "../src/agent/pi-extension";
+import { APPROVAL_SCOPE_DIGEST_KEY, type ApprovalRunBinding } from "../src/lib/approval-policy";
 import { createShiguangModels, MOCK_MODEL_ID, MOCK_PROVIDER_ID } from "../src/agent/pi-providers";
 import { TOOL_SETS } from "../src/agent/profile";
 import { loadSkill, parseMcpAllowedTools } from "../src/durable/repos/capabilities";
@@ -230,11 +232,13 @@ const openHarnessWithCapabilities = async (options: {
   const registry = createRegistry();
   registry.install(createCapabilitiesExtension(options.host));
   if (options.includeMachine) {
-    const tools = createShiguangExtension(options.host as ShiguangHost).tools!;
+    const tools = createMachineExtension(options.host as unknown as MachineHost).tools!;
     registry.install(
       defineExtension({
         name: "test.machine",
-        tools: tools.filter((tool) => tool.name === "machine_exec"),
+        tools: tools.filter((tool) =>
+          ["machine_exec", "machine_write", "machine_browser"].includes(tool.name),
+        ),
       }),
     );
   }
@@ -850,6 +854,185 @@ describe("Capabilities Pi Durable Extension (#35)", () => {
       expect(results[0]?.isError).toBe(true);
       expect(machineExec).not.toHaveBeenCalled();
       await harness.close(BACKGROUND_CONTEXT);
+    },
+  );
+
+  it.each(["machine_exec", "machine_write", "machine_browser", "mcp_call"] as const)(
+    "blocks %s on resume when digest, run binding, toolTaskId, or expiry mismatches and keeps sensitive params out of cards",
+    async (toolName) => {
+      const secretWrite = "SECRET_WRITE_BODY_XYZ";
+      const secretUrl = "https://private.example.test/secret-path";
+      const secretRef = "secret-dom-ref-42";
+      const secretText = "secret-fill-value-42";
+      const makeNode = (caps: Array<"exec" | "write" | "browser">) => ({
+        id: "server_a",
+        name: "Server",
+        role: "server" as const,
+        enabled: true,
+        trust_mode: "confirm_high_risk" as const,
+        status: "online" as const,
+        capabilities: caps,
+        has_token: true,
+        masked_token: null,
+        workspace_root: "workspace",
+        hostname: null,
+        platform: null,
+        node_version: null,
+        uptime_sec: null,
+        disk_free_mb: null,
+        last_heartbeat_at: null,
+        created_at: "",
+        updated_at: "",
+      });
+      const callArgs: JsonObject =
+        toolName === "machine_exec"
+          ? { node_id: "server_a", command: "systemctl restart demo", cwd: "app", timeout_ms: 5000 }
+          : toolName === "machine_write"
+            ? { node_id: "server_a", path: "deploy.sh", content: secretWrite, append: false }
+            : toolName === "machine_browser"
+              ? {
+                  node_id: "server_a",
+                  action: "fill",
+                  spaceId: 2,
+                  name: "form-a",
+                  url: undefined as unknown as string,
+                  ref: secretRef,
+                  text: secretText,
+                }
+              : {
+                  server_id: "mcp_restricted",
+                  tool_name: "create_issue",
+                  arguments_json: '{"b":2,"a":1}',
+                };
+      if (toolName === "machine_browser") {
+        delete callArgs.url;
+      }
+
+      const runCases: Array<
+        | "match"
+        | "missing_digest"
+        | "bad_digest"
+        | "bad_tool_task"
+        | "expired"
+        | "cancelled_run"
+        | "bad_run_machine"
+      > = [
+        "match",
+        "missing_digest",
+        "bad_digest",
+        "bad_tool_task",
+        "expired",
+        "cancelled_run",
+        "bad_run_machine",
+      ];
+
+      for (const mode of runCases) {
+        if (mode === "bad_run_machine" && toolName === "mcp_call") continue;
+        let runBinding: ApprovalRunBinding | null = {
+          task_id: "task_1",
+          authorized_machine_id: toolName === "mcp_call" ? null : "server_a",
+          status: "waiting",
+        };
+        const machineExec = vi.fn(async () => ({
+          exitCode: 0,
+          signal: null,
+          stdout: "ok",
+          stderr: "",
+          durationMs: 1,
+          timedOut: false,
+          truncated: false,
+        }));
+        const machineWrite = vi.fn(async () => ({ path: "deploy.sh", bytesWritten: 5 }));
+        const machineBrowser = vi.fn(async () => ({ text: "filled" }));
+        const now = Date.UTC(2026, 11, 28, 12, 0, 0);
+        const { host, approvals, outbox, mcpCalls } = createFakeCapabilitiesHost({
+          machineNodes: async () => [makeNode(["exec", "write", "browser"])],
+          getRunBinding: async () => runBinding,
+        });
+        const { harness } = await openHarnessWithCapabilities({
+          host: { ...host, machineExec, machineWrite, machineBrowser },
+          includeMachine: true,
+          clock: () => now,
+        });
+        const conv = await submitTurn(
+          harness,
+          [{ tool: toolName, args: callArgs }],
+          toolName === "mcp_call" ? {} : { homeId: "server_a", machineRole: "server" },
+        );
+        await vi.waitFor(() => expect(approvals.size).toBe(1));
+        const approval = [...approvals.values()][0]!;
+
+        // Public Outbox card must never leak sensitive payloads or internal scope digest.
+        const outboxText = JSON.stringify(outbox);
+        expect(outboxText).not.toContain(APPROVAL_SCOPE_DIGEST_KEY);
+        if (toolName === "machine_write") {
+          expect(outboxText).not.toContain(secretWrite);
+        }
+        if (toolName === "machine_browser") {
+          expect(outboxText).not.toContain(secretUrl);
+          expect(outboxText).not.toContain(secretRef);
+          expect(outboxText).not.toContain(secretText);
+        }
+        if (toolName === "mcp_call") {
+          const approvalPart = (
+            outbox[0] as { parts: Array<{ payload?: Record<string, unknown> }> }
+          ).parts[0];
+          expect(approvalPart?.payload).toEqual({
+            server_id: "mcp_restricted",
+            server_name: "Restricted MCP",
+            tool_name: "create_issue",
+          });
+        }
+
+        const parsed = JSON.parse(approval.paramsJson) as Record<string, unknown>;
+        if (mode === "missing_digest") {
+          delete parsed[APPROVAL_SCOPE_DIGEST_KEY];
+          approval.paramsJson = JSON.stringify(parsed);
+        } else if (mode === "bad_digest") {
+          parsed[APPROVAL_SCOPE_DIGEST_KEY] = "0".repeat(64);
+          approval.paramsJson = JSON.stringify(parsed);
+        } else if (mode === "bad_tool_task") {
+          approval.toolTaskId = approval.toolTaskId + 1000;
+        } else if (mode === "expired") {
+          approval.expiresAt = now - 1;
+        } else if (mode === "cancelled_run") {
+          runBinding = {
+            task_id: "task_1",
+            authorized_machine_id: toolName === "mcp_call" ? null : "server_a",
+            status: "cancelled",
+          };
+        } else if (mode === "bad_run_machine") {
+          runBinding = {
+            task_id: "task_1",
+            authorized_machine_id: "other_node",
+            status: "waiting",
+          };
+        }
+
+        expect(
+          await harness.signal(
+            (mode === "bad_tool_task" ? approval.toolTaskId - 1000 : approval.toolTaskId) as TaskId,
+            ApprovalSignal,
+            approval.id,
+            { approved: true },
+            BACKGROUND_CONTEXT,
+          ),
+        ).toBe("delivered");
+        const results = await waitForToolResults(harness, conv.id);
+        const totalCalls =
+          machineExec.mock.calls.length +
+          machineWrite.mock.calls.length +
+          machineBrowser.mock.calls.length +
+          mcpCalls.length;
+        if (mode === "match") {
+          expect(results[0]?.isError).toBe(false);
+          expect(totalCalls).toBe(1);
+        } else {
+          expect(results[0]?.isError).toBe(true);
+          expect(totalCalls).toBe(0);
+        }
+        await harness.close(BACKGROUND_CONTEXT);
+      }
     },
   );
 

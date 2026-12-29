@@ -1,5 +1,13 @@
 import type { Approval, EditableField, RiskLevel } from "@shiguang/shared";
 import { toIso } from "@shiguang/shared";
+import {
+  isMachineApprovalTool,
+  parseApprovalJson,
+  stripInternalApprovalParams,
+  validateMachineApprovalSnapshot,
+  type ApprovalDecision,
+  type ApprovalStatus,
+} from "../../lib/approval-policy";
 import type { SqliteDatabase, SqliteExecutor } from "../sqlite";
 import { updateApprovalPart } from "./outbox";
 
@@ -18,128 +26,14 @@ export interface ApprovalRow {
   editable_fields_json: string;
   edited_params_json: string | null;
   execution_result_json: string | null;
-  status: "pending" | "approved" | "rejected" | "expired";
+  status: ApprovalStatus;
   expires_at: number;
   created_at: number;
   resolved_at: number | null;
 }
 
-const MACHINE_APPROVAL_TOOLS = new Set(["machine_exec", "machine_write", "machine_browser"]);
-
-export const isMachineApprovalTool = (toolName: string): boolean =>
-  MACHINE_APPROVAL_TOOLS.has(toolName);
-
 const nonEmpty = (value: unknown): value is string =>
   typeof value === "string" && value.trim().length > 0;
-
-const readPayloadNodeId = (params: Record<string, unknown>): string | null =>
-  nonEmpty(params.node_id) ? params.node_id.trim() : null;
-
-const parseJson = <T>(raw: string | null, fallback: T): T => {
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-};
-
-export function validateMachineApprovalSnapshot(
-  approval: Pick<
-    ApprovalRow,
-    | "task_id"
-    | "run_id"
-    | "tool_task_id"
-    | "authorized_machine_id"
-    | "tool_name"
-    | "tool_call_id"
-    | "params_json"
-    | "expires_at"
-  >,
-  context: {
-    taskId?: string | null;
-    runId?: string | null;
-    toolName?: string;
-    toolCallId?: string;
-    machineId?: string | null;
-    boundRun?: { task_id: string; authorized_machine_id: string | null } | null;
-  } = {},
-): { ok: true; machineId: string } | { ok: false; reason: string } {
-  if (
-    !nonEmpty(approval.task_id) ||
-    !nonEmpty(approval.run_id) ||
-    approval.tool_task_id === null ||
-    !nonEmpty(approval.tool_call_id) ||
-    !Number.isFinite(approval.expires_at)
-  ) {
-    return { ok: false, reason: "审批授权快照不完整，请重新发起审批" };
-  }
-  if (!nonEmpty(approval.authorized_machine_id)) {
-    return { ok: false, reason: "审批缺少必需的设备授权绑定，请重新发起审批" };
-  }
-  const machineId = approval.authorized_machine_id.trim();
-  const payload = parseJson<Record<string, unknown>>(approval.params_json, {});
-  const payloadNodeId = readPayloadNodeId(payload);
-  if (!payloadNodeId || payloadNodeId !== machineId) {
-    return { ok: false, reason: "审批参数目标设备与授权绑定不一致" };
-  }
-  if (context.boundRun !== undefined) {
-    if (!context.boundRun) {
-      return { ok: false, reason: "审批关联的任务运行不存在" };
-    }
-    if (context.boundRun.task_id !== approval.task_id) {
-      return { ok: false, reason: "审批关联的任务与运行上下文不一致" };
-    }
-    if (context.boundRun.authorized_machine_id !== machineId) {
-      return { ok: false, reason: "审批目标设备与任务运行绑定设备不一致" };
-    }
-  }
-  if (context.taskId !== undefined && context.taskId !== approval.task_id) {
-    return { ok: false, reason: "审批关联的任务与当前执行上下文不一致" };
-  }
-  if (context.runId !== undefined && context.runId !== approval.run_id) {
-    return { ok: false, reason: "审批关联的运行与当前执行上下文不一致" };
-  }
-  if (context.toolName !== undefined && context.toolName !== approval.tool_name) {
-    return { ok: false, reason: "审批工具与当前执行工具不一致" };
-  }
-  if (context.toolCallId !== undefined && context.toolCallId !== approval.tool_call_id) {
-    return { ok: false, reason: "审批工具调用标识与当前请求不一致" };
-  }
-  if (context.machineId !== undefined && context.machineId !== machineId) {
-    return { ok: false, reason: "审批目标设备与当前任务绑定设备不一致" };
-  }
-  return { ok: true, machineId };
-}
-
-export function matchesApprovedMachineArguments(
-  toolName: string,
-  paramsJson: string,
-  args: Record<string, unknown>,
-): boolean {
-  const approved = parseJson<Record<string, unknown>>(paramsJson, {});
-  const approvedNodeId = readPayloadNodeId(approved);
-  if (!approvedNodeId) return false;
-  if (args.node_id !== undefined && args.node_id !== approvedNodeId) return false;
-  if (toolName === "machine_exec") {
-    return (
-      typeof approved.command === "string" &&
-      args.command === approved.command &&
-      String(args.cwd ?? ".") === String(approved.cwd ?? ".")
-    );
-  }
-  if (toolName === "machine_write") {
-    return typeof approved.path === "string" && args.path === approved.path;
-  }
-  if (toolName === "machine_browser") {
-    return (
-      typeof approved.action === "string" &&
-      args.action === approved.action &&
-      (args.spaceId ?? 1) === (approved.spaceId ?? 1)
-    );
-  }
-  return false;
-}
 
 export const mapApproval = (row: ApprovalRow): Approval => ({
   id: row.id,
@@ -151,10 +45,15 @@ export const mapApproval = (row: ApprovalRow): Approval => ({
   tool_call_id: row.tool_call_id,
   action_summary: row.action_summary,
   risk_level: row.risk_level,
-  payload: parseJson<Record<string, unknown>>(row.params_json, {}),
-  editable_fields: parseJson<EditableField[]>(row.editable_fields_json, []),
-  edited_params: parseJson<Record<string, string> | null>(row.edited_params_json, null),
-  execution_result: parseJson<Record<string, unknown> | null>(row.execution_result_json, null),
+  payload: stripInternalApprovalParams(
+    parseApprovalJson<Record<string, unknown>>(row.params_json, {}),
+  ),
+  editable_fields: parseApprovalJson<EditableField[]>(row.editable_fields_json, []),
+  edited_params: parseApprovalJson<Record<string, string> | null>(row.edited_params_json, null),
+  execution_result: parseApprovalJson<Record<string, unknown> | null>(
+    row.execution_result_json,
+    null,
+  ),
   status: row.status,
   expires_at: toIso(row.expires_at)!,
   created_at: toIso(row.created_at)!,
@@ -240,8 +139,6 @@ export const listApprovals = async (
     : await db.all<ApprovalRow>(`SELECT * FROM approvals ORDER BY created_at DESC LIMIT ?`, limit);
   return rows.map(mapApproval);
 };
-
-export type ApprovalDecision = Exclude<ApprovalRow["status"], "pending">;
 
 /** Only the first decision wins, including when a resumed hook races its signal sender. */
 export const settleApproval = (

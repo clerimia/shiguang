@@ -1,11 +1,18 @@
 import { env, reset, runInDurableObject } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { machineInstallationSchema, type Approval, type MachineRpcRequest } from "@shiguang/shared";
 import { createApprovalIfAbsent } from "../src/durable/repos/approvals";
 import type { SqliteDatabase } from "../src/durable/sqlite";
 import { getHub } from "../src/durable/user-hub";
 import type { Env } from "../src/env";
 import { app } from "../src/http/app";
+import {
+  APPROVAL_SCOPE_DIGEST_KEY,
+  attachApprovalScopeDigest,
+  computeApprovalScopeDigest,
+  normalizeMachineApprovalScope,
+  normalizeMcpApprovalScope,
+} from "../src/lib/approval-policy";
 import { issueSessionToken, SESSION_COOKIE } from "../src/lib/session";
 
 it.each(["trust", "disconnect"])(
@@ -519,123 +526,81 @@ describe("approval atomicity and lifecycle (V-02)", () => {
     wsB.close();
   }, 15000);
 
-  it("exposes no partial approval if persistence is interrupted after the first approval write", async () => {
-    const f = await setupApprovalWorld();
-    const a = await f.pair("server-a");
-    const wsA = await a.connect();
+  it.each(["BEFORE INSERT", "AFTER INSERT"] as const)(
+    "exposes no partial approval or external call when persistence fails on %s",
+    async (timing) => {
+      await reset();
+      const f = await setupApprovalWorld();
+      const a = await f.pair("server-a");
+      const wsA = await a.connect();
 
-    let approvalWrites = 0;
-    let injectedFault = false;
-    await runInDurableObject(f.hub(), (instance) => {
-      const db = (instance as unknown as { db: SqliteDatabase }).db;
-      const originalRun = db.run.bind(db);
-      const originalRunCounted = db.runCounted.bind(db);
-      const isApprovalWrite = (sql: string) =>
-        /^\s*(?:INSERT|UPDATE)\b/i.test(sql) && /\bapprovals\b/i.test(sql);
-      db.runCounted = async (sql, ...params) => {
-        if (isApprovalWrite(sql)) {
-          approvalWrites += 1;
-          if (approvalWrites > 1) {
-            injectedFault = true;
-            throw new Error("injected approval persistence interruption");
-          }
-        }
-        return originalRunCounted(sql, ...params);
-      };
-      db.run = async (sql, ...params) => {
-        if (isApprovalWrite(sql)) {
-          approvalWrites += 1;
-          if (approvalWrites > 1) {
-            injectedFault = true;
-            throw new Error("injected approval persistence interruption");
-          }
-        }
-        return originalRun(sql, ...params);
-      };
-    });
+      await runInDurableObject(f.hub(), async (instance) => {
+        const db = (instance as unknown as { db: SqliteDatabase }).db;
+        await db.run(
+          `CREATE TRIGGER test_fail_approval ${timing} ON approvals
+           BEGIN SELECT RAISE(ABORT, 'injected approval persistence failure'); END`,
+        );
+      });
 
-    const taskId = await f.startExecTask(a.id);
-    await expect.poll(() => approvalWrites, { timeout: 5000 }).toBeGreaterThanOrEqual(1);
-    await f.waitQuiescent();
-
-    if (injectedFault) {
+      const taskId = await f.startExecTask(a.id);
+      await f.waitDone(taskId);
+      await f.waitQuiescent();
       await f.restart();
       const wsARestarted = await a.connect();
+
       const items = (await (await f.request("/api/approvals")).json<{ items: Approval[] }>()).items;
       expect(items).toEqual([]);
+      const cards = await runInDurableObject(f.hub(), async (instance) => {
+        const db = (instance as unknown as { db: SqliteDatabase }).db;
+        return db.all<{ id: string }>(
+          `SELECT id FROM outbox WHERE parts_json LIKE '%"approval_request"%'`,
+        );
+      });
+      expect(cards).toEqual([]);
       expect(a.frames).toEqual([]);
-      wsARestarted.close();
-    } else {
-      const approval = await f.waitPending(taskId);
-      expect(approval).toMatchObject({
-        task_id: taskId,
+
+      // After removing the fault, a new task creates a complete snapshot and executes once.
+      await runInDurableObject(f.hub(), async (instance) => {
+        const db = (instance as unknown as { db: SqliteDatabase }).db;
+        await db.run(`DROP TRIGGER IF EXISTS test_fail_approval`);
+      });
+      const recoveredTaskId = await f.startExecTask(a.id);
+      const recoveredApproval = await f.waitPending(recoveredTaskId);
+      expect(recoveredApproval).toMatchObject({
+        task_id: recoveredTaskId,
         authorized_machine_id: a.id,
         tool_name: "machine_exec",
         status: "pending",
         payload: { node_id: a.id, command: "systemctl restart demo", cwd: "." },
       });
-      const snapshot = await f.readApprovalSnapshot(approval.id, taskId);
-      expect(snapshot.approval?.authorized_machine_id).toBe(a.id);
-      expect(snapshot.approval?.tool_call_id).toBeTruthy();
-      expect(a.frames).toEqual([]);
-    }
-    expect(approvalWrites).toBe(1);
-    wsA.close();
-  }, 15000);
-
-  it("leaves zero approval records and zero external calls when approval persistence fails outright", async () => {
-    const f = await setupApprovalWorld();
-    const a = await f.pair("server-a");
-    const wsA = await a.connect();
-
-    let failures = 0;
-    await runInDurableObject(f.hub(), (instance) => {
-      const db = (instance as unknown as { db: SqliteDatabase }).db;
-      const originalRunCounted = db.runCounted.bind(db);
-      const originalRun = db.run.bind(db);
-      const isApprovalWrite = (sql: string) =>
-        /^\s*INSERT\b/i.test(sql) && /\bapprovals\b/i.test(sql);
-      db.runCounted = async (sql, ...params) => {
-        if (isApprovalWrite(sql)) {
-          failures += 1;
-          throw new Error("injected approval write failure");
-        }
-        return originalRunCounted(sql, ...params);
-      };
-      db.run = async (sql, ...params) => {
-        if (isApprovalWrite(sql)) {
-          failures += 1;
-          throw new Error("injected approval write failure");
-        }
-        return originalRun(sql, ...params);
-      };
-    });
-
-    const taskId = await f.startExecTask(a.id);
-    await expect.poll(() => failures, { timeout: 5000 }).toBeGreaterThanOrEqual(1);
-    await f.waitDone(taskId);
-    await f.waitQuiescent();
-    await f.restart();
-    const wsARestarted = await a.connect();
-
-    const items = (await (await f.request("/api/approvals")).json<{ items: Approval[] }>()).items;
-    expect(items).toEqual([]);
-    const cards = await runInDurableObject(f.hub(), async (instance) => {
-      const db = (instance as unknown as { db: SqliteDatabase }).db;
-      return db.all<{ id: string }>(
-        `SELECT id FROM outbox WHERE parts_json LIKE '%"approval_request"%'`,
-      );
-    });
-    expect(cards).toEqual([]);
-    expect(a.frames).toEqual([]);
-    wsA.close();
-    wsARestarted.close();
-  }, 15000);
+      expect(JSON.stringify(recoveredApproval)).not.toContain(APPROVAL_SCOPE_DIGEST_KEY);
+      expect(
+        (await f.request(`/api/approvals/${recoveredApproval.id}/resolve`, { decision: "approve" }))
+          .status,
+      ).toBe(202);
+      await f.waitDone(recoveredTaskId);
+      await f.waitQuiescent();
+      expect(a.frames.map((frame) => frame.method)).toEqual(["exec"]);
+      wsA.close();
+      wsARestarted.close();
+    },
+    15000,
+  );
 
   it("rejects incomplete machine approval creation and keeps duplicate creation immutable", async () => {
     const f = await setupApprovalWorld();
     const a = await f.pair("server-a");
     const b = await f.pair("server-b");
+    const digestA = await computeApprovalScopeDigest(
+      normalizeMachineApprovalScope(
+        "machine_exec",
+        { command: "systemctl restart demo", cwd: "." },
+        a.id,
+      )!,
+    );
+    const digestB = await computeApprovalScopeDigest(
+      normalizeMachineApprovalScope("machine_exec", { command: "rm -rf /", cwd: "/tmp" }, b.id)!,
+    );
 
     const result = await runInDurableObject(f.hub(), async (instance) => {
       const db = (instance as unknown as { db: SqliteDatabase }).db;
@@ -653,7 +618,10 @@ describe("approval atomicity and lifecycle (V-02)", () => {
             toolCallId: "call_1",
             actionSummary: "test",
             riskLevel: "critical",
-            params: { node_id: a.id, command: "systemctl restart demo", cwd: "." },
+            params: attachApprovalScopeDigest(
+              { node_id: a.id, command: "systemctl restart demo", cwd: "." },
+              digestA,
+            ),
             expiresAt: Date.now() + 48 * 3600 * 1000,
           },
           Date.now(),
@@ -664,6 +632,34 @@ describe("approval atomicity and lifecycle (V-02)", () => {
       const missingRow = await db.get<{ id: string }>(
         `SELECT id FROM approvals WHERE id = ?`,
         "appr_missing_device",
+      );
+
+      let missingDigestRejected = false;
+      try {
+        await createApprovalIfAbsent(
+          db,
+          {
+            id: "appr_missing_digest",
+            sessionId: "task_1",
+            taskId: "task_1",
+            runId: "run_1",
+            toolTaskId: 1,
+            authorizedMachineId: a.id,
+            toolName: "machine_exec",
+            toolCallId: "call_digest",
+            actionSummary: "test",
+            riskLevel: "critical",
+            params: { node_id: a.id, command: "systemctl restart demo", cwd: "." },
+            expiresAt: Date.now() + 48 * 3600 * 1000,
+          },
+          Date.now(),
+        );
+      } catch {
+        missingDigestRejected = true;
+      }
+      const missingDigestRow = await db.get<{ id: string }>(
+        `SELECT id FROM approvals WHERE id = ?`,
+        "appr_missing_digest",
       );
 
       const now = Date.now();
@@ -680,7 +676,10 @@ describe("approval atomicity and lifecycle (V-02)", () => {
           toolCallId: "call_2",
           actionSummary: "original",
           riskLevel: "critical",
-          params: { node_id: a.id, command: "systemctl restart demo", cwd: "." },
+          params: attachApprovalScopeDigest(
+            { node_id: a.id, command: "systemctl restart demo", cwd: "." },
+            digestA,
+          ),
           expiresAt: now + 48 * 3600 * 1000,
         },
         now,
@@ -698,7 +697,10 @@ describe("approval atomicity and lifecycle (V-02)", () => {
           toolCallId: "call_3",
           actionSummary: "mutated",
           riskLevel: "high",
-          params: { node_id: b.id, command: "rm -rf /", cwd: "/tmp" },
+          params: attachApprovalScopeDigest(
+            { node_id: b.id, command: "rm -rf /", cwd: "/tmp" },
+            digestB,
+          ),
           expiresAt: now + 1000,
         },
         now + 100,
@@ -708,11 +710,21 @@ describe("approval atomicity and lifecycle (V-02)", () => {
            FROM approvals WHERE id = ?`,
         "appr_dup_atomic",
       );
-      return { missingRejected, missingRow: missingRow ?? null, first, second, rows };
+      return {
+        missingRejected,
+        missingRow: missingRow ?? null,
+        missingDigestRejected,
+        missingDigestRow: missingDigestRow ?? null,
+        first,
+        second,
+        rows,
+      };
     });
 
     expect(result.missingRejected).toBe(true);
     expect(result.missingRow).toBeNull();
+    expect(result.missingDigestRejected).toBe(true);
+    expect(result.missingDigestRow).toBeNull();
     expect(result.first).toBe(true);
     expect(result.second).toBe(false);
     expect(result.rows).toHaveLength(1);
@@ -727,10 +739,17 @@ describe("approval atomicity and lifecycle (V-02)", () => {
       node_id: a.id,
       command: "systemctl restart demo",
       cwd: ".",
+      [APPROVAL_SCOPE_DIGEST_KEY]: digestA,
     });
   }, 15000);
 
-  it.each(["missing_machine", "missing_run", "task_mismatch", "payload_mismatch"] as const)(
+  it.each([
+    "missing_machine",
+    "missing_run",
+    "missing_digest",
+    "task_mismatch",
+    "payload_mismatch",
+  ] as const)(
     "fails closed with 409 when a machine approval has %s",
     async (defect) => {
       const f = await setupApprovalWorld();
@@ -751,6 +770,12 @@ describe("approval atomicity and lifecycle (V-02)", () => {
           );
         } else if (defect === "missing_run") {
           await db.run(`UPDATE approvals SET run_id = NULL WHERE id = ?`, approval.id);
+        } else if (defect === "missing_digest") {
+          await db.run(
+            `UPDATE approvals SET params_json = ? WHERE id = ?`,
+            JSON.stringify({ node_id: a.id, command: "systemctl restart demo", cwd: "." }),
+            approval.id,
+          );
         } else if (defect === "task_mismatch") {
           await db.run(`UPDATE approvals SET task_id = 'task_other' WHERE id = ?`, approval.id);
         } else {
@@ -787,6 +812,13 @@ describe("approval atomicity and lifecycle (V-02)", () => {
 
     // Move the parent Task default to server-b and record a second Run on server-b.
     const app2Id = "appr_run2";
+    const app2Digest = await computeApprovalScopeDigest(
+      normalizeMachineApprovalScope(
+        "machine_exec",
+        { command: "systemctl restart demo", cwd: "." },
+        b.id,
+      )!,
+    );
     await runInDurableObject(f.hub(), async (instance) => {
       const db = (instance as unknown as { db: SqliteDatabase }).db;
       const now = Date.now();
@@ -820,7 +852,10 @@ describe("approval atomicity and lifecycle (V-02)", () => {
           toolCallId: "call_run2",
           actionSummary: "run 2 op",
           riskLevel: "critical",
-          params: { node_id: b.id, command: "systemctl restart demo", cwd: "." },
+          params: attachApprovalScopeDigest(
+            { node_id: b.id, command: "systemctl restart demo", cwd: "." },
+            app2Digest,
+          ),
           expiresAt: now + 48 * 3600 * 1000,
         },
         now,
@@ -1010,5 +1045,276 @@ describe("approval atomicity and lifecycle (V-02)", () => {
     ).toBe(409);
     expect(a.frames).toEqual([]);
     wsA.close();
+  }, 15000);
+
+  it("keeps machine_write content and digest out of public approval cards and blocks tampered digest on resume", async () => {
+    const f = await setupApprovalWorld();
+    const a = await f.pair("server-a");
+    const wsA = await a.connect();
+    const secretContent = "TOP_SECRET_WRITE_CONTENT_69";
+    const startWrite = async () => {
+      const directive = {
+        tool: "machine_write",
+        args: { node_id: a.id, path: "deploy.sh", content: secretContent, append: true },
+        report: { kind: "success", summary: "写入完成", user_facing_message: "已写入" },
+      };
+      const res = await f.request("/api/tasks", {
+        kind: "one_off",
+        authorized_machine_id: a.id,
+        title: "写入审批隐私",
+        prompt: `[mock]${JSON.stringify(directive)}`,
+      });
+      expect(res.status).toBe(201);
+      return (await res.json<{ id: string }>()).id;
+    };
+
+    const taskId = await startWrite();
+    const approval = await f.waitPending(taskId);
+    expect(approval.payload).toMatchObject({
+      node_id: a.id,
+      path: "deploy.sh",
+      append: true,
+    });
+    expect(JSON.stringify(approval)).not.toContain(secretContent);
+    expect(JSON.stringify(approval)).not.toContain(APPROVAL_SCOPE_DIGEST_KEY);
+
+    const outboxCards = await runInDurableObject(f.hub(), async (instance) => {
+      const db = (instance as unknown as { db: SqliteDatabase }).db;
+      return db.all<{ parts_json: string }>(
+        `SELECT parts_json FROM outbox WHERE run_answer_id IN (?, ?)`,
+        `approval:${approval.id}`,
+        `approval:${approval.id}:chat`,
+      );
+    });
+    expect(outboxCards.length).toBeGreaterThanOrEqual(1);
+    for (const card of outboxCards) {
+      expect(card.parts_json).not.toContain(secretContent);
+      expect(card.parts_json).not.toContain(APPROVAL_SCOPE_DIGEST_KEY);
+    }
+
+    // Tamper the persisted digest to simulate mismatched write content on resume.
+    await runInDurableObject(f.hub(), async (instance) => {
+      const db = (instance as unknown as { db: SqliteDatabase }).db;
+      await db.run(
+        `UPDATE approvals SET params_json = ? WHERE id = ?`,
+        JSON.stringify(
+          attachApprovalScopeDigest(
+            { node_id: a.id, path: "deploy.sh", append: true },
+            "f".repeat(64),
+          ),
+        ),
+        approval.id,
+      );
+    });
+    expect(
+      (await f.request(`/api/approvals/${approval.id}/resolve`, { decision: "approve" })).status,
+    ).toBe(202);
+    await f.waitDone(taskId);
+    await f.waitQuiescent();
+    expect(a.frames).toEqual([]);
+
+    // Positive control: untouched write approval succeeds once with exact content.
+    const validTaskId = await startWrite();
+    const validApproval = await f.waitPending(validTaskId);
+    expect(
+      (await f.request(`/api/approvals/${validApproval.id}/resolve`, { decision: "approve" }))
+        .status,
+    ).toBe(202);
+    await f.waitDone(validTaskId);
+    await f.waitQuiescent();
+    expect(a.frames).toHaveLength(1);
+    expect(a.frames[0]?.method).toBe("write");
+    expect(a.frames[0]?.params).toMatchObject({
+      path: "deploy.sh",
+      content: secretContent,
+      append: true,
+    });
+    wsA.close();
+  }, 15000);
+
+  it("enforces MCP approval scope, confirmation checks, unbound approval support, and UserHub callMcpTool defense-in-depth", async () => {
+    const f = await setupApprovalWorld();
+    const fetchCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      fetchCalls.push({ url, body });
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { content: [{ type: "text", text: "mcp-ok" }] },
+        }),
+        { headers: { "content-type": "application/json" } },
+      );
+    });
+
+    try {
+      const mcpRes = await f.request("/api/settings/capabilities/mcp", {
+        name: "Guarded MCP",
+        url: "https://mcp.example.test/guarded",
+        transport: "streamable_http",
+        enabled: true,
+        require_approval: true,
+        allowed_tools: ["create_issue", "delete_repo"],
+      });
+      expect(mcpRes.status).toBe(201);
+      const mcp = await mcpRes.json<{ id: string }>();
+
+      const taskRes = await f.request("/api/tasks", {
+        kind: "one_off",
+        title: "MCP 审批校验",
+        prompt: `[mock]${JSON.stringify({
+          tool: "mcp_call",
+          args: {
+            server_id: mcp.id,
+            tool_name: "create_issue",
+            arguments_json: '{"b":2,"a":1}',
+          },
+          report: { kind: "success", summary: "ok", user_facing_message: "ok" },
+        })}`,
+      });
+      expect(taskRes.status).toBe(201);
+      const { id: taskId } = await taskRes.json<{ id: string }>();
+      const approval = await f.waitPending(taskId);
+
+      // Public payload omits raw arguments_json and internal digest.
+      expect(approval.payload).toEqual({
+        server_id: mcp.id,
+        server_name: "Guarded MCP",
+        tool_name: "create_issue",
+      });
+      expect(JSON.stringify(approval.payload)).not.toContain(APPROVAL_SCOPE_DIGEST_KEY);
+      expect(JSON.stringify(approval.payload)).not.toContain("arguments_json");
+
+      // Malformed edited arguments_json fails confirmation with 400 and leaves approval pending.
+      expect(
+        (
+          await f.request(`/api/approvals/${approval.id}/resolve`, {
+            decision: "approve",
+            edited_params: { arguments_json: "[]" },
+          })
+        ).status,
+      ).toBe(400);
+      expect((await f.waitPending(taskId)).status).toBe("pending");
+
+      // Revoking the tool causes confirmation to fail closed with 409.
+      expect(
+        (
+          await f.request(
+            `/api/settings/capabilities/mcp/${mcp.id}`,
+            { allowed_tools: ["delete_repo"] },
+            "PATCH",
+          )
+        ).status,
+      ).toBe(200);
+      expect(
+        (await f.request(`/api/approvals/${approval.id}/resolve`, { decision: "approve" })).status,
+      ).toBe(409);
+      expect(fetchCalls).toEqual([]);
+
+      // Restoring permission allows approval and executes exactly once with edited args.
+      expect(
+        (
+          await f.request(
+            `/api/settings/capabilities/mcp/${mcp.id}`,
+            { allowed_tools: ["create_issue", "delete_repo"] },
+            "PATCH",
+          )
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await f.request(`/api/approvals/${approval.id}/resolve`, {
+            decision: "approve",
+            edited_params: { arguments_json: '{"title":"approved-edit"}' },
+          })
+        ).status,
+      ).toBe(202);
+      await f.waitDone(taskId);
+      await f.waitQuiescent();
+      expect(fetchCalls).toHaveLength(1);
+      expect(fetchCalls[0]?.body.params).toEqual({
+        name: "create_issue",
+        arguments: { title: "approved-edit" },
+      });
+
+      // Valid unbound MCP approval (no task_id, run_id, or authorized_machine_id) works and
+      // UserHub.callMcpTool blocks mismatched args, wrong tool, and missing digest.
+      const unboundDigest = await computeApprovalScopeDigest(
+        normalizeMcpApprovalScope(mcp.id, "create_issue", { key: "expected" }),
+      );
+      await runInDurableObject(f.hub(), async (instance) => {
+        const db = (instance as unknown as { db: SqliteDatabase }).db;
+        const now = Date.now();
+        await createApprovalIfAbsent(
+          db,
+          {
+            id: "appr_unbound_mcp",
+            sessionId: "main",
+            taskId: null,
+            runId: null,
+            toolTaskId: 77,
+            authorizedMachineId: null,
+            toolName: "mcp_call",
+            toolCallId: "call_unbound",
+            actionSummary: "unbound mcp",
+            riskLevel: "high",
+            params: attachApprovalScopeDigest(
+              { server_id: mcp.id, server_name: "Guarded MCP", tool_name: "create_issue" },
+              unboundDigest,
+            ),
+            expiresAt: now + 60_000,
+          },
+          now,
+        );
+        await db.run(
+          `UPDATE approvals SET status = 'approved', resolved_at = ? WHERE id = 'appr_unbound_mcp'`,
+          now,
+        );
+
+        const host = (
+          instance as unknown as {
+            createHost: () => {
+              callMcpTool: (
+                serverId: string,
+                toolName: string,
+                args: Record<string, unknown>,
+                approvalId?: string,
+              ) => Promise<{ text: string; isError: boolean }>;
+            };
+          }
+        ).createHost();
+
+        const mismatched = await host.callMcpTool(
+          mcp.id,
+          "create_issue",
+          { key: "tampered" },
+          "appr_unbound_mcp",
+        );
+        expect(mismatched.isError).toBe(true);
+        expect(fetchCalls).toHaveLength(1);
+
+        const wrongTool = await host.callMcpTool(
+          mcp.id,
+          "delete_repo",
+          { key: "expected" },
+          "appr_unbound_mcp",
+        );
+        expect(wrongTool.isError).toBe(true);
+        expect(fetchCalls).toHaveLength(1);
+
+        const matched = await host.callMcpTool(
+          mcp.id,
+          "create_issue",
+          { key: "expected" },
+          "appr_unbound_mcp",
+        );
+        expect(matched.isError).toBe(false);
+        expect(fetchCalls).toHaveLength(2);
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
   }, 15000);
 });

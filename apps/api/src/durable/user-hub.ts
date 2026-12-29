@@ -172,6 +172,15 @@ import {
   type ErrorCategory,
   type LogLevel,
 } from "../lib/logger";
+import {
+  isMachineApprovalTool,
+  isTerminalRunStatus,
+  matchesApprovedMcpExecution,
+  readMcpArgumentsObject,
+  validateMachineApprovalSnapshot,
+  validateMcpApprovalSnapshot,
+  type ApprovalDecision,
+} from "../lib/approval-policy";
 import { sha256Hex } from "../lib/secrets";
 import { OWNER_HUB_ID, type SessionPayload } from "../lib/session";
 import { isAutoRhythmDisabled, isOutboundDeliveryDisabled } from "../lib/staging-safety";
@@ -252,15 +261,12 @@ import {
   createApprovalIfAbsent,
   dueApprovals,
   getApprovalRow,
-  isMachineApprovalTool,
   listApprovals as listApprovalRows,
   listPendingApprovals,
   mapApproval,
   nextPendingApprovalExpiryAt,
   recordApprovalExecution,
   settleApproval,
-  validateMachineApprovalSnapshot,
-  type ApprovalDecision,
 } from "./repos/approvals";
 import {
   acknowledgeBrowserResume,
@@ -2208,39 +2214,10 @@ export class UserHub extends DurableObject<Env> {
       this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm()));
       throw conflict("审批已超过 48 小时有效期");
     }
-    if (input.decision === "approve") {
-      if (isMachineApprovalTool(approval.tool_name)) {
-        // Machine 审批只按自身实际关联的 Run 校验绑定，不回退到父 Task 默认设备。
-        const boundRun = approval.run_id ? await getTaskRunRow(this.db, approval.run_id) : null;
-        const bindingCheck = validateMachineApprovalSnapshot(approval, { boundRun });
-        if (!bindingCheck.ok) {
-          throw conflict(bindingCheck.reason);
-        }
-        if (
-          boundRun &&
-          (boundRun.status === "cancelled" ||
-            boundRun.status === "done" ||
-            boundRun.status === "failed" ||
-            boundRun.status === "skipped")
-        ) {
-          throw conflict("关联任务运行已结束，无法继续审批");
-        }
-      } else if (approval.authorized_machine_id) {
-        const boundMachineId = approval.run_id
-          ? ((await getTaskRunRow(this.db, approval.run_id))?.authorized_machine_id ?? null)
-          : approval.task_id
-            ? ((await getTaskRow(this.db, approval.task_id))?.authorized_machine_id ?? null)
-            : null;
-        if (approval.authorized_machine_id !== boundMachineId) {
-          throw conflict("审批目标设备与任务绑定设备不一致");
-        }
-      }
-    }
-    if (approval.tool_task_id === null) {
+    if (approval.tool_task_id === null || !Number.isFinite(approval.tool_task_id)) {
       throw new ApiError(500, "MISSING_TASK", "审批关联的任务标识缺失");
     }
 
-    const status = input.decision === "approve" ? "approved" : "rejected";
     const edited =
       input.edited_params && Object.keys(input.edited_params).length > 0
         ? input.edited_params
@@ -2250,7 +2227,67 @@ export class UserHub extends DurableObject<Env> {
       if (Object.keys(edited).some((key) => !editableKeys.has(key))) {
         throw badRequest("审批参数包含不可编辑字段");
       }
+      if (approval.tool_name === "mcp_call" && edited.arguments_json !== undefined) {
+        try {
+          readMcpArgumentsObject(edited.arguments_json);
+        } catch {
+          throw badRequest("arguments_json 不是合法 JSON 对象");
+        }
+      }
     }
+
+    if (input.decision === "approve") {
+      const boundRun = approval.run_id ? await getTaskRunRow(this.db, approval.run_id) : null;
+      if (isMachineApprovalTool(approval.tool_name)) {
+        // Machine 审批只按自身实际关联的 Run 校验绑定，不回退到父 Task 默认设备。
+        const bindingCheck = validateMachineApprovalSnapshot(approval, {
+          boundRun,
+          now,
+          requireScopeDigest: true,
+          requireActiveRun: true,
+        });
+        if (!bindingCheck.ok) {
+          throw conflict(bindingCheck.reason);
+        }
+      } else if (approval.tool_name === "mcp_call") {
+        const mcpCheck = validateMcpApprovalSnapshot(approval, {
+          ...(approval.run_id ? { boundRun } : {}),
+          now,
+          requireScopeDigest: true,
+          requireActiveRun: true,
+        });
+        if (!mcpCheck.ok) {
+          throw conflict(mcpCheck.reason);
+        }
+        const server = await getMcpServerRow(this.db, mcpCheck.serverId);
+        if (!server || !isMcpToolAllowed(mcpPolicy(server), mcpCheck.toolName)) {
+          throw conflict("MCP 工具未授权");
+        }
+        if (approval.authorized_machine_id) {
+          const boundMachineId = approval.run_id
+            ? (boundRun?.authorized_machine_id ?? null)
+            : approval.task_id
+              ? ((await getTaskRow(this.db, approval.task_id))?.authorized_machine_id ?? null)
+              : null;
+          if (approval.authorized_machine_id !== boundMachineId) {
+            throw conflict("审批目标设备与任务绑定设备不一致");
+          }
+        }
+      } else if (approval.authorized_machine_id) {
+        const boundMachineId = approval.run_id
+          ? (boundRun?.authorized_machine_id ?? null)
+          : approval.task_id
+            ? ((await getTaskRow(this.db, approval.task_id))?.authorized_machine_id ?? null)
+            : null;
+        if (approval.authorized_machine_id !== boundMachineId) {
+          throw conflict("审批目标设备与任务绑定设备不一致");
+        }
+      } else if (boundRun && isTerminalRunStatus(boundRun.status)) {
+        throw conflict("关联任务运行已结束，无法继续审批");
+      }
+    }
+
+    const status = input.decision === "approve" ? "approved" : "rejected";
 
     await this.syncAlarm(true);
     this.assertOperating();
@@ -5665,12 +5702,25 @@ export class UserHub extends DurableObject<Env> {
           return { text: "MCP 工具未授权。", isError: true };
         }
         if (approvalId || current.require_approval === 1) {
-          const approvedTarget =
-            approval?.status === "approved" && approval.tool_name === "mcp_call"
-              ? (JSON.parse(approval.params_json) as { server_id?: string; tool_name?: string })
-              : null;
-          if (approvedTarget?.server_id !== serverId || approvedTarget.tool_name !== toolName) {
+          if (!approval || approval.status !== "approved") {
             return { text: "MCP 工具需要有效审批。", isError: true };
+          }
+          const boundRun = approval.run_id
+            ? await getTaskRunRow(this.db, approval.run_id)
+            : undefined;
+          const mcpCheck = validateMcpApprovalSnapshot(approval, {
+            serverId,
+            mcpToolName: toolName,
+            ...(boundRun !== undefined ? { boundRun } : {}),
+            now: this.now(),
+            requireScopeDigest: true,
+            requireActiveRun: true,
+          });
+          if (!mcpCheck.ok) {
+            return { text: mcpCheck.reason, isError: true };
+          }
+          if (!(await matchesApprovedMcpExecution(approval, serverId, toolName, args))) {
+            return { text: "MCP 实际执行参数与已批准范围不一致，已拒绝执行。", isError: true };
           }
         }
         if (
@@ -6007,6 +6057,16 @@ export class UserHub extends DurableObject<Env> {
       fetchPage: (url) => fetchPageText(url),
       createApprovalIfAbsent: (input) => createApprovalIfAbsent(this.db, input, this.now()),
       finalizeApproval: (id, status, now, edited) => this.finalizeApproval(id, status, now, edited),
+      getRunBinding: async (runId) => {
+        const run = await getTaskRunRow(this.db, runId);
+        return run
+          ? {
+              task_id: run.task_id,
+              authorized_machine_id: run.authorized_machine_id,
+              status: run.status,
+            }
+          : null;
+      },
       recordApprovalExecution: (approvalId, result) =>
         recordApprovalExecution(this.db, approvalId, result),
       createBrowserHandoffIfAbsent: async (input) =>

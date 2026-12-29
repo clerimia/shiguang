@@ -22,6 +22,11 @@ import {
   type OutboxMessage,
   type TaskRunStatus,
 } from "@shiguang/shared";
+import {
+  computeApprovalScopeDigest,
+  normalizeMachineApprovalScope,
+  normalizeMachineExecCwd,
+} from "../../lib/approval-policy";
 import { truncate } from "../../lib/text";
 import { browserActions, machineApproval, taskBrowser, taskMachine } from "../machine-policy";
 import type { MemoryMomentHost } from "./memory-moment";
@@ -124,7 +129,20 @@ export async function evaluateMachineApproval(
 ) {
   const args = call.arguments;
   if (call.name === "machine_browser") {
-    return taskBrowser(await host.machineNodes(), meta.homeId, args, meta.machineRole).approval;
+    const { node, input, approval } = taskBrowser(
+      await host.machineNodes(),
+      meta.homeId,
+      args,
+      meta.machineRole,
+    );
+    if (!approval) return null;
+    const scope = normalizeMachineApprovalScope(
+      "machine_browser",
+      input as unknown as Record<string, unknown>,
+      node.id,
+    );
+    if (!scope) throw new Error("无法生成浏览器审批授权摘要。");
+    return { ...approval, scopeDigest: await computeApprovalScopeDigest(scope) };
   }
   const method = call.name === "machine_exec" ? "exec" : "write";
   const node = taskMachine(
@@ -137,7 +155,18 @@ export async function evaluateMachineApproval(
   // A parked operation must still wait for its decision if the trust setting changes.
   const risk = machineApproval(node, method, String(method === "exec" ? args.command : args.path));
   if (!risk) return null;
-  return { ...risk, payload: { ...risk.payload, cwd: args.cwd ?? "." } };
+  const scopeArgs: Record<string, unknown> =
+    method === "exec"
+      ? { command: args.command, cwd: args.cwd, timeout_ms: args.timeout_ms }
+      : { path: args.path, content: args.content, append: Boolean(args.append) };
+  const scope = normalizeMachineApprovalScope(call.name, scopeArgs, node.id);
+  if (!scope) throw new Error("无法生成设备审批授权摘要。");
+  // 仅将脱敏元数据放入公开审批卡片 payload；完整参数（如 write.content / exec.timeout_ms）仅参与摘要绑定。
+  const payload =
+    method === "exec"
+      ? { ...risk.payload, cwd: normalizeMachineExecCwd(args.cwd) }
+      : { ...risk.payload, append: Boolean(args.append) };
+  return { ...risk, payload, scopeDigest: await computeApprovalScopeDigest(scope) };
 }
 
 export const createMachineExtension = (host: MachineHost): Extension => {
