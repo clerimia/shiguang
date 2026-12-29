@@ -20,6 +20,8 @@
 | 改 Machine / 多设备 / 浏览器            | [docs/arch/MACHINE-ONBOARDING.md](docs/arch/MACHINE-ONBOARDING.md)（RFC-0006）及 [MACHINE.md](docs/arch/MACHINE.md) |
 | 改 Task / 定时调度 / 多 Channel         | [docs/arch/TASKS.md](docs/arch/TASKS.md)（RFC-0004）                                                                |
 | 改一刻、线索、离线补传或引用            | [术语](GLOSSARY.md)、[Epic 2](docs/PRODUCT.md#moment-stream)、[RFC-0005](docs/arch/MOMENT-STREAM.md)                |
+| 写代码 / 拆模块 / 查规模预算与测试组织  | [通用工程规范](docs/engineering/STANDARDS.md)（领域、命名、中文注释、规模预算与阅读示例）                           |
+| 确认 AI 协作边界或申请规则例外          | [协作权限与例外流程](docs/engineering/STANDARDS.md#ai-collaboration)                                                |
 | 改前端 / 视觉 / 组件                    | [DESIGN.md](DESIGN.md)（硬性约束，必读）                                                                            |
 
 `CLAUDE.md` 通过 `@AGENTS.md` 引入本文件；修改索引只改这里。
@@ -89,6 +91,8 @@ packages/
 docs/
   PRODUCT.md                产品需求规格（User Stories，单一事实源）
   ARCHITECTURE.md           RFC-0000：总体四层架构与子架构 RFC 导航
+  engineering/
+    STANDARDS.md            通用工程规范、规模预算、AI 协作权限、例外流程与测试组织
   arch/
     STORAGE.md              RFC-0001：五处存储域、Vault、Agent 工作区与 Artifacts 生命周期
     TOOLS.md                RFC-0002：工具分层、延迟加载、压缩友好与审批/重放矩阵
