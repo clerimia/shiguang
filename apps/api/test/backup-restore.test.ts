@@ -1,9 +1,19 @@
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
-import { env, reset, runInDurableObject } from "cloudflare:test";
+import { createExecutionContext, env, reset, runInDurableObject } from "cloudflare:test";
 import { beforeEach, expect, it } from "vitest";
-import { decryptBackupPoint, getBackupStatus, runBackup } from "../src/durable/backup-coordinator";
+import {
+  decryptBackupPoint,
+  getBackupStatus,
+  runBackup,
+  verifyBackupPoint,
+} from "../src/durable/backup-coordinator";
+import { createTaskRow, enqueueTaskRunIdempotent } from "../src/durable/repos/tasks";
 import { getHub, UserHub } from "../src/durable/user-hub";
 import type { Env } from "../src/env";
+import worker from "../src/index";
+import { encryptSecret, sha256Hex } from "../src/lib/secrets";
+import { issueSessionToken, SESSION_COOKIE } from "../src/lib/session";
+import { exportConsistentSqliteSnapshot } from "../src/services/backup";
 import { restoreBackupPoint } from "../src/services/recovery";
 
 const bindings = env as unknown as Env;
@@ -323,4 +333,383 @@ it("allows the next queued backup to proceed after an earlier upload fails", asy
       await decryptBackupPoint(source.BACKUP_BUCKET!, source, status.latest_verified!.id),
     ).toMatchObject({ objects: new Map([[key, new TextEncoder().encode("attachment")]]) });
   });
+});
+
+function createIsolatedR2() {
+  const store = new Map<string, { bytes: Uint8Array; contentType: string; etag: string }>();
+  const toBytes = async (
+    value: ReadableStream | ArrayBuffer | ArrayBufferView | string | null | Blob,
+  ): Promise<Uint8Array> => {
+    if (value === null) return new Uint8Array();
+    if (typeof value === "string") return new TextEncoder().encode(value);
+    if (value instanceof Uint8Array) return value.slice();
+    if (ArrayBuffer.isView(value)) {
+      return new Uint8Array(
+        value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength),
+      );
+    }
+    if (value instanceof ArrayBuffer) return new Uint8Array(value.slice(0));
+    if (value instanceof Blob) return new Uint8Array(await value.arrayBuffer());
+    return new Uint8Array(await new Response(value).arrayBuffer());
+  };
+  const makeObject = (
+    path: string,
+    entry: { bytes: Uint8Array; contentType: string; etag: string },
+  ) => ({
+    key: path,
+    size: entry.bytes.byteLength,
+    httpEtag: entry.etag,
+    httpMetadata: { contentType: entry.contentType },
+    arrayBuffer: async () =>
+      entry.bytes.buffer.slice(
+        entry.bytes.byteOffset,
+        entry.bytes.byteOffset + entry.bytes.byteLength,
+      ),
+    text: async () => new TextDecoder().decode(entry.bytes),
+    json: async () => JSON.parse(new TextDecoder().decode(entry.bytes)),
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(entry.bytes.slice());
+        controller.close();
+      },
+    }),
+  });
+  return {
+    store,
+    async put(
+      path: string,
+      value: ReadableStream | ArrayBuffer | ArrayBufferView | string | null | Blob,
+      opts?: R2PutOptions,
+    ) {
+      const bytes = await toBytes(value);
+      const contentType =
+        (opts?.httpMetadata && !(opts.httpMetadata instanceof Headers)
+          ? opts.httpMetadata.contentType
+          : undefined) ?? "application/octet-stream";
+      const etag = `"${bytes.byteLength}-${store.size + 1}"`;
+      if (
+        opts?.onlyIf &&
+        "etagDoesNotMatch" in opts.onlyIf &&
+        opts.onlyIf.etagDoesNotMatch === "*" &&
+        store.has(path)
+      ) {
+        return null;
+      }
+      store.set(path, { bytes, contentType, etag });
+      return makeObject(path, { bytes, contentType, etag }) as unknown as R2Object;
+    },
+    async get(path: string) {
+      const entry = store.get(path);
+      return entry ? (makeObject(path, entry) as unknown as R2ObjectBody) : null;
+    },
+    async head(path: string) {
+      const entry = store.get(path);
+      return entry
+        ? ({
+            key: path,
+            size: entry.bytes.byteLength,
+            httpEtag: entry.etag,
+            httpMetadata: { contentType: entry.contentType },
+          } as unknown as R2Object)
+        : null;
+    },
+    async delete(keys: string | string[]) {
+      for (const path of Array.isArray(keys) ? keys : [keys]) store.delete(path);
+    },
+    async list(opts?: R2ListOptions) {
+      const prefix = opts?.prefix ?? "";
+      const objects = [...store.entries()]
+        .filter(([path]) => path.startsWith(prefix))
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([path, entry]) => ({
+          key: path,
+          size: entry.bytes.byteLength,
+          httpEtag: entry.etag,
+          httpMetadata: { contentType: entry.contentType },
+        }));
+      return {
+        objects,
+        truncated: false,
+        cursor: undefined,
+        delimitedPrefixes: [],
+      } as unknown as R2Objects;
+    },
+  } as unknown as R2Bucket & {
+    store: Map<string, { bytes: Uint8Array; contentType: string; etag: string }>;
+  };
+}
+
+it.each([
+  {
+    name: "task-only compatibility sample",
+    uuid: "10000000-0000-4000-8000-000000000001",
+    runInherits: false,
+  },
+  {
+    name: "task+run current write path sample",
+    uuid: "30000000-0000-4000-8000-000000000003",
+    runInherits: true,
+  },
+])(
+  "backs up, verifies, restores, deduplicates, and reconciles memory import attachment ($name)",
+  async ({ uuid, runInherits }) => {
+    const importKey = `media/owner/imports/${uuid}.md`;
+    const payload = new TextEncoder().encode(`# synthetic-memory-import-${uuid}`);
+    const payloadSha = await sha256Hex(payload);
+    const sourceMedia = createIsolatedR2();
+    const archive = createIsolatedR2();
+    const targetMedia = createIsolatedR2();
+    await sourceMedia.put(importKey, payload, { httpMetadata: { contentType: "text/markdown" } });
+
+    const sourceEnv: Env = {
+      ...bindings,
+      MEDIA: sourceMedia,
+      BACKUP_BUCKET: archive,
+      DATA_ENCRYPTION_KEY: "v03-regression-dek-0123456789abcdef",
+      DATA_ENCRYPTION_KEY_ID: "v03k1",
+    };
+
+    const { backupId, nextDeduplicatedCount } = await freshTarget(async (db, state) => {
+      const hub = new UserHub(state, sourceEnv);
+      await hub.bootstrap();
+      const apiKeyCipher = await encryptSecret("synthetic-model-secret", sourceEnv);
+      await db.run(
+        `INSERT INTO app_config (key, value_json, encrypted, updated_at) VALUES ('model_config', ?, 1, 100)`,
+        JSON.stringify({ api_key_enc: apiKeyCipher }),
+      );
+      const task = await createTaskRow(
+        db,
+        {
+          kind: "one_off",
+          title: "整理导入的记忆",
+          prompt: "读取导入笔记",
+          source: "memory_import",
+          memoryImportPath: `导入/${uuid}.md`,
+          memoryImportAttachmentRefs: [importKey],
+        },
+        100,
+      );
+      await enqueueTaskRunIdempotent(
+        db,
+        {
+          taskId: task.id,
+          triggerSource: "memory_import",
+          triggerType: "background_task",
+          memoryImportPath: `导入/${uuid}.md`,
+          ...(runInherits ? {} : { memoryImportAttachmentRefs: [] }),
+        },
+        101,
+      );
+
+      const snapshot = await exportConsistentSqliteSnapshot(db, 200);
+      expect(snapshot.referenced_media_keys).toEqual([importKey]);
+
+      const first = await runBackup(db, sourceEnv, {
+        kind: "daily",
+        now: () => Date.parse("2026-12-28T02:00:00Z"),
+      });
+      expect(first.object_count).toBe(1);
+      expect(first.deduplicated_count).toBe(0);
+
+      const verified = await verifyBackupPoint(db, sourceEnv, first.id, () =>
+        Date.parse("2026-12-28T02:10:00Z"),
+      );
+      expect(verified).toMatchObject({
+        ok: true,
+        backup_id: first.id,
+        object_count: 1,
+        failed_items_count: 0,
+        error_code: null,
+      });
+
+      const decrypted = await decryptBackupPoint(archive, sourceEnv, first.id);
+      expect(decrypted.manifest.format).toBe("shiguang-backup-v1");
+      expect(decrypted.manifest.objects.map((o) => o.source_key)).toEqual([importKey]);
+
+      // Second backup (pre_release) retains the daily point and deduplicates identical content.
+      const second = await runBackup(db, sourceEnv, {
+        kind: "pre_release",
+        idempotencyKey: `v03-dedupe-${uuid}`,
+        now: () => Date.parse("2026-12-28T02:20:00Z"),
+      });
+      expect(second.object_count).toBe(1);
+      expect(second.deduplicated_count).toBe(1);
+
+      return { backupId: first.id, nextDeduplicatedCount: second.deduplicated_count };
+    });
+    expect(nextDeduplicatedCount).toBe(1);
+
+    const targetFrozenEnv: Env = { ...sourceEnv, MEDIA: targetMedia, RECOVERY_MODE: "true" };
+    const targetNormalEnv: Env = { ...sourceEnv, MEDIA: targetMedia };
+    await freshTarget(async (db, state) => {
+      const restored = await restoreBackupPoint(db, targetFrozenEnv, backupId);
+      expect(restored).toMatchObject({ backupId, objects: 1 });
+      expect([...targetMedia.store.keys()]).toEqual([importKey]);
+      const restoredObj = await targetMedia.get(importKey);
+      expect(restoredObj?.httpMetadata?.contentType).toBe("text/markdown");
+      expect(await sha256Hex(new Uint8Array(await restoredObj!.arrayBuffer()))).toBe(payloadSha);
+
+      const frozenHub = new UserHub(state, targetFrozenEnv);
+      const reconcile = await frozenHub.reconcileRecovery({
+        audit_reference: `v03-regression-${uuid}`,
+      });
+      expect(reconcile).toMatchObject({
+        verified_r2_objects: 1,
+        missing_r2_objects: 0,
+      });
+
+      const releasedHub = new UserHub(state, targetNormalEnv);
+      const unfrozen = await releasedHub.unfreezeRecovery({
+        confirm_verified: true,
+        reconciliation_id: reconcile.reconciliation_id,
+      });
+      expect(unfrozen.frozen).toBe(false);
+    });
+  },
+);
+
+it("redacts missing memory import attachment errors during backup and blocks unfreeze via HTTP reconcile until restored", async () => {
+  const importKey = "media/owner/imports/40000000-0000-4000-8000-000000000004.md";
+  const secretBody = "SENSITIVE_IMPORT_BODY_DO_NOT_LEAK";
+  const sourceMedia = createIsolatedR2();
+  const archive = createIsolatedR2();
+  const sourceEnv: Env = {
+    ...bindings,
+    MEDIA: sourceMedia,
+    BACKUP_BUCKET: archive,
+    DATA_ENCRYPTION_KEY: "v03-missing-dek-0123456789abcdef01",
+    DATA_ENCRYPTION_KEY_ID: "v03m1",
+  };
+
+  // 1. Missing source object aborts backup and keeps object key/secret redacted.
+  await freshTarget(async (db, state) => {
+    const hub = new UserHub(state, sourceEnv);
+    await hub.bootstrap();
+    await createTaskRow(
+      db,
+      {
+        kind: "one_off",
+        title: "missing-import",
+        prompt: secretBody,
+        source: "memory_import",
+        memoryImportPath: "导入/missing.md",
+        memoryImportAttachmentRefs: [importKey],
+      },
+      100,
+    );
+    await expect(
+      runBackup(db, sourceEnv, { kind: "manual", now: () => 200 }),
+    ).rejects.toMatchObject({ code: "MISSING_SOURCE_OBJECT", status: 409 });
+    const status = await getBackupStatus(db, sourceEnv);
+    const statusJson = JSON.stringify(status);
+    expect(status.last_attempt).toMatchObject({
+      status: "failed",
+      error_code: "MISSING_SOURCE_OBJECT",
+    });
+    expect(statusJson).not.toContain(importKey);
+    expect(statusJson).not.toContain(secretBody);
+    expect(statusJson).not.toContain("v03-missing-dek");
+  });
+
+  // 2. Missing object in MEDIA during HTTP reconcile returns redacted 409 and blocks unfreeze.
+  const ownerHub = bindings.USER_HUB.get(bindings.USER_HUB.idFromName("owner"));
+  await runInDurableObject(ownerHub, async (instance, state) => {
+    await instance.bootstrap();
+    const db = new DurableObjectSqliteDatabase(state.storage);
+    await createTaskRow(
+      db,
+      {
+        kind: "one_off",
+        title: "reconcile-missing-import",
+        prompt: secretBody,
+        source: "memory_import",
+        memoryImportPath: "导入/missing-reconcile.md",
+        memoryImportAttachmentRefs: [importKey],
+      },
+      100,
+    );
+    await instance.freezeRecovery("v03_missing_object_drill");
+  });
+
+  const token = await issueSessionToken(bindings.SESSION_SECRET!, 1);
+  const origin = "https://localhost";
+  const headers = {
+    cookie: `${SESSION_COOKIE}=${token}`,
+    origin,
+    "content-type": "application/json",
+  };
+  const reconcileRes = await worker.fetch(
+    new Request(`${origin}/api/settings/security/recovery/reconcile`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ audit_reference: "v03-missing-http-drill" }),
+    }),
+    bindings,
+    createExecutionContext(),
+  );
+  expect(reconcileRes.status).toBe(409);
+  const reconcileText = await reconcileRes.text();
+  expect(reconcileText).not.toContain(importKey);
+  expect(reconcileText).not.toContain(secretBody);
+  const reconcileJson = JSON.parse(reconcileText) as {
+    reconciliation_id: string;
+    verified_r2_objects: number;
+    missing_r2_objects: number;
+    error: { code: string };
+  };
+  expect(reconcileJson).toMatchObject({
+    verified_r2_objects: 0,
+    missing_r2_objects: 1,
+    error: { code: "RECOVERY_R2_MISSING" },
+  });
+
+  const unfreezeBlocked = await worker.fetch(
+    new Request(`${origin}/api/settings/security/recovery/unfreeze`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        confirm_verified: true,
+        reconciliation_id: reconcileJson.reconciliation_id,
+      }),
+    }),
+    bindings,
+    createExecutionContext(),
+  );
+  expect(unfreezeBlocked.status).toBe(409);
+  expect(await ownerHub.getRecoveryStatus()).toMatchObject({ frozen: true });
+
+  // Restoring the missing object and re-reconciling allows explicit unfreeze.
+  await bindings.MEDIA.put(importKey, new TextEncoder().encode("restored-import"), {
+    httpMetadata: { contentType: "text/markdown" },
+  });
+  const reconcileOk = await worker.fetch(
+    new Request(`${origin}/api/settings/security/recovery/reconcile`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ audit_reference: "v03-restored-http-drill" }),
+    }),
+    bindings,
+    createExecutionContext(),
+  );
+  expect(reconcileOk.status).toBe(200);
+  const okJson = (await reconcileOk.json()) as {
+    reconciliation_id: string;
+    missing_r2_objects: number;
+    verified_r2_objects: number;
+  };
+  expect(okJson).toMatchObject({ verified_r2_objects: 1, missing_r2_objects: 0 });
+  const unfreezeOk = await worker.fetch(
+    new Request(`${origin}/api/settings/security/recovery/unfreeze`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        confirm_verified: true,
+        reconciliation_id: okJson.reconciliation_id,
+      }),
+    }),
+    bindings,
+    createExecutionContext(),
+  );
+  expect(unfreezeOk.status).toBe(200);
+  expect(await ownerHub.getRecoveryStatus()).toMatchObject({ frozen: false });
 });
