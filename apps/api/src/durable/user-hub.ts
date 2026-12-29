@@ -217,6 +217,7 @@ import {
   type BackupStatusResponse,
   type BackupVerifyResponse,
 } from "./backup-coordinator";
+import { evaluateAndNotifySystemAlerts, type SystemAlertNotice } from "./system-alerts";
 import {
   getEncryptionKeyStatus,
   rotateDataEncryptionKeys,
@@ -301,6 +302,7 @@ import {
   getMachineNodeByTokenHash,
   installationStatus,
   issuePairing,
+  listMachines,
   patchMachine,
   redeemPairing,
   removeMachine,
@@ -3878,6 +3880,70 @@ export class UserHub extends DurableObject<Env> {
     return getBackupStatus(this.db, this.env);
   }
 
+  async evaluateSystemAlerts(): Promise<SystemAlertNotice[]> {
+    await this.ready;
+    const now = this.now();
+    const [backup, model, machines, blockedRows] = await Promise.all([
+      getBackupStatus(this.db, this.env),
+      resolveRuntimeModel(this.db, this.env, {}, false, now),
+      listMachines(this.db),
+      this.db.all<{ machine_id: string; count: number }>(
+        `SELECT authorized_machine_id AS machine_id, COUNT(*) AS count
+           FROM tasks
+          WHERE authorized_machine_id IS NOT NULL
+            AND status IN ('queued', 'running', 'waiting')
+          GROUP BY authorized_machine_id`,
+      ),
+    ]);
+    const blockingCounts = new Map(blockedRows.map((row) => [row.machine_id, Number(row.count)]));
+    const verifiedMs = backup.latest_verified?.verified_at
+      ? Date.parse(backup.latest_verified.verified_at)
+      : NaN;
+    return evaluateAndNotifySystemAlerts(
+      this.db,
+      {
+        now,
+        backup: {
+          configured: backup.configured,
+          latestVerifiedAtMs: Number.isFinite(verifiedMs) ? verifiedMs : null,
+        },
+        model: {
+          availability: model.view.availability,
+          reason: model.view.reason ?? null,
+        },
+        blockedMachines: machines
+          .filter((node) => node.enabled)
+          .map((node) => {
+            const seenMs = node.last_heartbeat_at ? Date.parse(node.last_heartbeat_at) : NaN;
+            return {
+              nodeId: node.id,
+              online: this.machineRuntime.isOnline(node.id),
+              lastSeenAtMs: Number.isFinite(seenMs) ? seenMs : null,
+              blockingTaskCount: blockingCounts.get(node.id) ?? 0,
+            };
+          }),
+      },
+      async (notice) => {
+        await this.postMessage({
+          channel: "chat:web",
+          sourceChannel: "web",
+          parts: [{ type: "text", text: notice.text }],
+          notified: true,
+          isFinal: true,
+          runAnswerId: notice.correlationId,
+          lineage: {
+            turn_id: `alert_${notice.correlationId}`,
+            trigger_type: "system",
+            trigger_source: "system_alerts",
+            origin_message_id: null,
+            source_channel: "web",
+            is_final: true,
+          },
+        });
+      },
+    );
+  }
+
   async runBackup(options: {
     kind?: BackupKind;
     idempotencyKey?: string;
@@ -4449,6 +4515,13 @@ export class UserHub extends DurableObject<Env> {
       console.warn("[shiguang] artifact media GC failed", error);
     });
     await dispatchDueOutbound(this.outboundDeps(), "feishu", now);
+    await this.evaluateSystemAlerts().catch((error) => {
+      this.logHubEvent("warn", "system_alerts.failed", {
+        errorCategory: "internal",
+        meta: { error },
+        recordDiagnostic: true,
+      });
+    });
 
     this.harness.resume();
     await this.syncAlarm();

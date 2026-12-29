@@ -85,7 +85,10 @@ export class ModelGuard {
       return true;
     });
     if (shouldNotify)
-      await this.host.notify(`daily:${start}`, "今天的用量已到上限，我们明天再聊。");
+      await this.host.notify(
+        `daily:${start}`,
+        "今天的用量已到应用内上限（非云账户硬上限），明天自动恢复。",
+      );
   }
 
   async check(mainChat: boolean): Promise<void> {
