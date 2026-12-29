@@ -440,10 +440,34 @@ export async function verifyBackupPoint(
   }
 }
 
+// Each UserHub owns one database handle. Serialize publication and GC together so a second
+// backup cannot replace shared ciphertext or collect objects while a manifest is being written.
+const backupQueues = new WeakMap<SqliteDatabase, Promise<void>>();
+
 export async function runBackup(
   db: SqliteDatabase,
   env: Env,
   options: RunBackupOptions = {},
+): Promise<BackupPointSummary> {
+  const previous = backupQueues.get(db);
+  let release!: () => void;
+  const tail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  backupQueues.set(db, tail);
+  try {
+    if (previous) await previous;
+    return await createBackupPoint(db, env, options);
+  } finally {
+    release();
+    if (backupQueues.get(db) === tail) backupQueues.delete(db);
+  }
+}
+
+async function createBackupPoint(
+  db: SqliteDatabase,
+  env: Env,
+  options: RunBackupOptions,
 ): Promise<BackupPointSummary> {
   const now = options.now ?? (() => Date.now());
   const kind: BackupKind = options.kind ?? "manual";

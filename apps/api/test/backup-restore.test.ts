@@ -1,11 +1,10 @@
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { env, reset, runInDurableObject } from "cloudflare:test";
 import { beforeEach, expect, it } from "vitest";
+import { decryptBackupPoint, getBackupStatus, runBackup } from "../src/durable/backup-coordinator";
 import { getHub } from "../src/durable/user-hub";
 import type { Env } from "../src/env";
 import { restoreBackupPoint } from "../src/services/recovery";
-
-import { runBackup } from "../src/durable/backup-coordinator";
 
 const bindings = env as unknown as Env;
 const key = "moments/drill/sample.txt";
@@ -58,7 +57,7 @@ async function makePoint() {
     );
   });
   const targetEnv = { ...bindings, BACKUP_BUCKET: archive, RECOVERY_MODE: "true" };
-  return { files, id: point.id, targetEnv };
+  return { files, id: point.id, targetEnv, sourceMedia };
 }
 
 const freshTarget = async <T>(run: (db: DurableObjectSqliteDatabase) => Promise<T>) => {
@@ -200,5 +199,70 @@ it("reserves a fresh target for only one restore and refuses to reuse it after a
     await expect(restoreBackupPoint(db, targetEnv, id)).rejects.toMatchObject({
       code: "RESTORE_TARGET_NOT_EMPTY",
     });
+  });
+});
+
+it("keeps both concurrent backup points readable when the first object upload stalls", async () => {
+  const { sourceMedia } = await makePoint();
+  await runInDurableObject(getHub(bindings), async (_, state) => {
+    const db = new DurableObjectSqliteDatabase(state.storage);
+    const bucket = bindings.MEDIA;
+    let second: ReturnType<typeof runBackup> | undefined;
+    let writes = 0;
+    const archive = {
+      get: bucket.get.bind(bucket),
+      async put(path: string, data: Uint8Array) {
+        if (path.startsWith("objects/")) {
+          writes++;
+          if (!second) {
+            second = runBackup(db, source, {
+              kind: "daily",
+              now: () => Date.parse("2026-12-29T02:00:00Z"),
+            });
+            // A queued writer cannot finish until the first upload is released.
+            await Promise.race([second, new Promise<void>((resolve) => setTimeout(resolve, 500))]);
+          }
+        }
+        return bucket.put(path, data);
+      },
+    } as unknown as R2Bucket;
+    const source = { ...bindings, MEDIA: sourceMedia, BACKUP_BUCKET: archive };
+    const first = await runBackup(db, source, {
+      kind: "daily",
+      now: () => Date.parse("2026-12-28T02:00:00Z"),
+    });
+    const next = await second!;
+    expect(first.id).not.toEqual(next.id);
+    const retained = (await getBackupStatus(db, source)).points;
+    for (const point of [first, next]) {
+      expect(retained.map((p) => p.id)).toContain(point.id);
+      const restored = await decryptBackupPoint(archive, source, point.id);
+      expect(new TextDecoder().decode(restored.objects.get(key))).toBe("attachment");
+    }
+    expect(writes).toBe(1);
+  });
+});
+
+it("allows the next queued backup to proceed after an earlier upload fails", async () => {
+  const { sourceMedia, targetEnv } = await makePoint();
+  await runInDurableObject(getHub(bindings), async (_, state) => {
+    const db = new DurableObjectSqliteDatabase(state.storage);
+    const source = { ...targetEnv, MEDIA: sourceMedia };
+    const failing = {
+      ...source,
+      BACKUP_BUCKET: {
+        async put() {
+          throw new Error("upload failed");
+        },
+      } as unknown as R2Bucket,
+    };
+    const results = await Promise.allSettled([runBackup(db, failing), runBackup(db, source)]);
+    expect(results[0]).toMatchObject({ status: "rejected", reason: { code: "UPLOAD_FAILED" } });
+    expect(results[1]).toMatchObject({ status: "fulfilled", value: { status: "verified" } });
+    const status = await getBackupStatus(db, source);
+    expect(status.last_attempt?.status).toBe("verified");
+    expect(
+      await decryptBackupPoint(source.BACKUP_BUCKET!, source, status.latest_verified!.id),
+    ).toMatchObject({ objects: new Map([[key, new TextEncoder().encode("attachment")]]) });
   });
 });
