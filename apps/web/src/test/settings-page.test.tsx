@@ -7,6 +7,7 @@ import type {
   ModelConfig,
   ModelDiscoverResponse,
   SettingsOverview,
+  SystemStatus,
 } from "@shiguang/shared";
 import { notifyManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
@@ -305,6 +306,18 @@ describe("Single-user 5-group SettingsPage", () => {
           });
         }
         if (url === "/api/settings/usage") return jsonResponse(overviewFixture.model.usage);
+        if (url === "/api/settings/system-status") {
+          const statusFixture: SystemStatus = {
+            version: "0.1.0-test",
+            checked_at: now,
+            backup: { status: "unknown", verified_at: null },
+            model: { status: "ok", verified_at: now },
+            scheduler: { status: "ok" },
+            machine: { status: "degraded", online_count: 0, total_count: 1 },
+            storage: { sqlite: "ok", r2: "ok" },
+          };
+          return jsonResponse(statusFixture);
+        }
         return jsonResponse({}, 404);
       }),
     );
@@ -356,10 +369,84 @@ describe("Single-user 5-group SettingsPage", () => {
     await renderSettings("/settings?section=other");
 
     await vi.waitFor(() => expect(container.textContent).toContain("探测恢复"));
+    await vi.waitFor(() => expect(container.textContent).toContain("0.1.0-test"));
+    expect(container.textContent).toContain("系统状态");
+    expect(container.textContent).toContain("最近验证备份");
+    expect(container.textContent).toContain("未知");
+    expect(container.textContent).toContain("异常");
+    expect(container.textContent).toContain("0/1");
     expect(container.textContent).toContain("服务状态");
     expect(container.textContent).toContain("快捷键");
     expect(container.textContent).toContain("关于");
     expect(container.textContent).toContain("单人自部署");
+  });
+
+  it("maps system-status anchor into Other and lets mobile navigate in and back", async () => {
+    expect(resolveSettingsSection("system-status")).toBe("other");
+    let statusCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input) => {
+        const url = String(input);
+        if (url === "/api/bootstrap") return jsonResponse(bootstrapFixture);
+        if (url === "/api/settings/usage") return jsonResponse(overviewFixture.model.usage);
+        if (url === "/api/settings/system-status") {
+          statusCalls += 1;
+          return jsonResponse({
+            version: "0.2.0",
+            checked_at: now,
+            backup: { status: "unknown", verified_at: null },
+            model: { status: "unknown", verified_at: null },
+            scheduler: { status: "ok" },
+            machine: { status: "unknown", online_count: 0, total_count: 0 },
+            storage: { sqlite: "ok", r2: "unknown" },
+          } satisfies SystemStatus);
+        }
+        return jsonResponse({}, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/settings"]}>
+            <ShellActionsContext.Provider
+              value={{
+                openSettings: vi.fn(),
+                openProfile: vi.fn(),
+                openRightPanel: vi.fn(),
+                panelCollapsed: false,
+                setPanelCollapsed: vi.fn(),
+                isDesktop: false,
+              }}
+            >
+              <ToastProvider>
+                <SettingsPage />
+              </ToastProvider>
+            </ShellActionsContext.Provider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    const findOtherBtn = () =>
+      [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+        (btn) => btn.textContent?.trim() === "其它",
+      );
+    await vi.waitFor(() => expect(findOtherBtn()).toBeDefined());
+    await act(async () => findOtherBtn()!.click());
+    await vi.waitFor(() => expect(container.textContent).toContain("0.2.0"));
+    expect(statusCalls).toBe(1);
+
+    const refreshBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (btn) => btn.textContent?.trim() === "刷新",
+    )!;
+    await act(async () => refreshBtn.click());
+    await vi.waitFor(() => expect(statusCalls).toBe(2));
+
+    const backBtn = container.querySelector<HTMLButtonElement>('button[aria-label="返回"]')!;
+    await act(async () => backBtn.click());
+    await vi.waitFor(() => expect(container.textContent).toContain("账号"));
   });
 
   it("replaces tier/cost selectors with dynamic thinking_level and default-collapsed advanced routing", async () => {

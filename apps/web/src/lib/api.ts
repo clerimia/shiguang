@@ -75,6 +75,7 @@ import type {
   SettingsUsage,
   SkillItem,
   SkillUpdateRequest,
+  SystemStatus,
   MomentCaptureRotateResponse,
   MomentCaptureSettings,
   Moment,
@@ -425,6 +426,7 @@ export const api = {
     request<ModelTestResponse>("/api/settings/model/test", { method: "POST", body }),
   probeModel: () => request<ModelProbeResponse>("/api/settings/model/probe", { method: "POST" }),
   settingsUsage: () => request<SettingsUsage>("/api/settings/usage"),
+  systemStatus: () => request<SystemStatus>("/api/settings/system-status"),
   profileSettings: () => request<ProfileSettingsResponse>("/api/profile"),
   updateProfileSettings: (input: ProfileSettings) =>
     request<ProfileSettingsResponse>("/api/profile", { method: "PUT", body: input }),

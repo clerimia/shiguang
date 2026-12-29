@@ -12,6 +12,7 @@ export const settingsKeys = {
   overview: ["settings", "overview"] as const,
   model: ["settings", "model"] as const,
   usage: ["settings", "usage"] as const,
+  systemStatus: ["settings", "system-status"] as const,
   capabilities: ["settings", "capabilities"] as const,
   mcp: ["settings", "mcp"] as const,
   skills: ["settings", "skills"] as const,
@@ -41,6 +42,7 @@ export function resolveSettingsSection(
     case "usage":
       return "model";
     case "inspector":
+    case "system-status":
     case "shortcuts":
     case "about":
       return "other";

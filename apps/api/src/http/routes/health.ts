@@ -18,7 +18,7 @@ const aggregateDependencies = (states: HealthState[]): HealthState => {
   return "ok";
 };
 
-const probeR2 = async (bucket: R2Bucket | undefined) => {
+export const probeR2 = async (bucket: R2Bucket | undefined) => {
   const start = Date.now();
   if (!bucket || typeof bucket.head !== "function") {
     return { status: "unknown" as const, latency_ms: 0, detail: "not_bound" };

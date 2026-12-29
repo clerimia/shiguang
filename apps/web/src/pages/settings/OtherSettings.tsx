@@ -1,10 +1,112 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { HealthState } from "@shiguang/shared";
 import { useShortcutHint } from "@ui-sdk/react/shortcuts";
 import { useToast } from "@/components/toast";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
+import { formatDateTime } from "@/lib/utils";
 import { settingsKeys } from "./sections";
 import { Card, LoadingRows, Retry, SectionTitle, Status } from "./SettingsUi";
+
+const healthMeta: Record<HealthState, { label: string; tone: "success" | "error" | "muted" }> = {
+  ok: { label: "正常", tone: "success" },
+  degraded: { label: "异常", tone: "error" },
+  unknown: { label: "未知", tone: "muted" },
+};
+
+function StatusRow({
+  label,
+  state,
+  detail,
+}: {
+  label: string;
+  state: HealthState;
+  detail?: string | null;
+}) {
+  const { label: text, tone } = healthMeta[state];
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-[14px]">
+      <span className="text-heading">{label}</span>
+      <span className="flex min-w-0 items-center gap-2.5">
+        {detail ? (
+          <span className="truncate font-mono text-[12px] text-muted-foreground tabular-nums">
+            {detail}
+          </span>
+        ) : null}
+        <Status tone={tone}>{text}</Status>
+      </span>
+    </div>
+  );
+}
+
+function SystemStatusCard() {
+  const query = useQuery({
+    queryKey: settingsKeys.systemStatus,
+    queryFn: api.systemStatus,
+  });
+  const status = query.data;
+
+  return (
+    <div id="system-status" tabIndex={-1}>
+      <SectionTitle title="系统状态">
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={query.isFetching}
+          onClick={() => void query.refetch()}
+        >
+          刷新
+        </Button>
+      </SectionTitle>
+      <Card>
+        {!status ? (
+          query.isPending ? (
+            <LoadingRows />
+          ) : (
+            <Retry onRetry={() => void query.refetch()} />
+          )
+        ) : (
+          <>
+            <div className="flex items-center justify-between gap-4 px-4 py-3 text-[14px]">
+              <span className="text-heading">版本</span>
+              <span className="font-mono text-[13px] text-muted-foreground tabular-nums">
+                {status.version}
+              </span>
+            </div>
+            <StatusRow
+              label="最近验证备份"
+              state={status.backup.status}
+              detail={status.backup.verified_at ? formatDateTime(status.backup.verified_at) : null}
+            />
+            <StatusRow
+              label="模型"
+              state={status.model.status}
+              detail={status.model.verified_at ? formatDateTime(status.model.verified_at) : null}
+            />
+            <StatusRow label="调度" state={status.scheduler.status} />
+            <StatusRow
+              label="设备"
+              state={status.machine.status}
+              detail={
+                status.machine.total_count > 0
+                  ? `${status.machine.online_count}/${status.machine.total_count}`
+                  : null
+              }
+            />
+            <StatusRow label="数据库" state={status.storage.sqlite} />
+            <StatusRow label="对象存储" state={status.storage.r2} />
+            <div className="flex items-center justify-between gap-4 px-4 py-3 text-[14px]">
+              <span className="text-heading">检查时间</span>
+              <span className="font-mono text-[12px] text-muted-foreground tabular-nums">
+                {formatDateTime(status.checked_at)}
+              </span>
+            </div>
+          </>
+        )}
+      </Card>
+    </div>
+  );
+}
 
 const outcomes = {
   healthy: "服务正常",
@@ -119,6 +221,7 @@ function AboutCard() {
 export function OtherSettings() {
   return (
     <>
+      <SystemStatusCard />
       <ServiceStatusCard />
       <ShortcutsList />
       <AboutCard />

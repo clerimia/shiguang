@@ -23,6 +23,7 @@ import {
   settingsOverviewSchema,
   settingsUsageSchema,
   skillUpdateSchema,
+  systemStatusSchema,
 } from "@shiguang/shared";
 import { z } from "zod";
 import { assertMaintenanceConfirm, assertOwnerBrowserInput } from "../../agent/machine-policy";
@@ -35,6 +36,7 @@ import {
 } from "../../services/avatar";
 import type { AppEnv } from "../types";
 import { readJson, readQuery } from "../validate";
+import { probeR2 } from "./health";
 
 export const settingsRoutes = new Hono<AppEnv>().basePath("/api/settings");
 
@@ -158,6 +160,10 @@ settingsRoutes.post("/model/probe", async (c) => {
 });
 settingsRoutes.get("/usage", async (c) => {
   return c.json(settingsUsageSchema.parse(await getHub(c.env).settingsUsage()));
+});
+settingsRoutes.get("/system-status", async (c) => {
+  const r2 = await probeR2(c.env.MEDIA);
+  return c.json(systemStatusSchema.parse(await getHub(c.env).getSystemStatus(r2.status)));
 });
 
 /* Group 3: Capabilities & Connectors */
