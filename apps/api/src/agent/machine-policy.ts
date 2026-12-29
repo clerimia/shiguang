@@ -38,7 +38,8 @@ export const isMachineOnlineForTask = (
     (node) =>
       node.enabled &&
       node.status === "online" &&
-      (authorizedMachineId ? node.id === authorizedMachineId : node.role === "primary"),
+      node.id === authorizedMachineId &&
+      isEligibleMachineRole(node.role),
   );
 
 export function assertMaintenanceConfirm(id: string, input: MachineMaintenance): void {
@@ -70,7 +71,7 @@ export function resolveMachineTarget(
   } = {},
 ): MachineNode {
   const { target, boundTarget, role } = options;
-  if (boundTarget === null || (boundTarget && role)) {
+  if (boundTarget !== undefined) {
     if (!boundTarget) {
       throw new ApiError(403, "MACHINE_UNAUTHORIZED", "任务尚未获授权使用设备");
     }
@@ -78,7 +79,11 @@ export function resolveMachineTarget(
       throw new ApiError(403, "MACHINE_UNAUTHORIZED", "任务设备授权无效");
     }
     if (target !== undefined && target !== boundTarget) {
-      throw new ApiError(403, "MACHINE_TARGET_MISMATCH", "任务已绑定另一台设备，不能改用模型指定的设备");
+      throw new ApiError(
+        403,
+        "MACHINE_TARGET_MISMATCH",
+        "任务已绑定另一台设备，不能改用模型指定的设备",
+      );
     }
     const node = nodes.find((n) => n.id === boundTarget);
     if (!node) throw notFound("指定的电脑不存在");
@@ -90,9 +95,6 @@ export function resolveMachineTarget(
       throw badRequest(`指定的电脑不支持 ${method}`);
     }
     return node;
-  }
-  if (boundTarget) {
-    throw new ApiError(403, "MACHINE_UNAUTHORIZED", "任务缺少设备角色授权");
   }
   const selected =
     target !== undefined
@@ -125,12 +127,12 @@ export function taskMachine(
   homeId: string | null,
   requested: string | undefined,
   method: MachineRpcMethod,
-  role?: MachineNode["role"] | null,
+  role: MachineNode["role"] | null = "primary",
 ): MachineNode {
   return resolveMachineTarget(nodes, method, {
     target: requested,
-    boundTarget: homeId,
-    role: role ?? "primary",
+    boundTarget: homeId ?? null,
+    role,
   });
 }
 
