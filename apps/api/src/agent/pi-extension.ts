@@ -687,10 +687,7 @@ const createRemainingShiguangExtension = (host: ShiguangHost): Extension => {
           );
         }
         if (effectiveStatus === "expired") {
-          return textResult(
-            `${label}浏览器接管已过期，控制权尚未交还，请勿继续自动化。`,
-            true,
-          );
+          return textResult(`${label}浏览器接管已过期，控制权尚未交还，请勿继续自动化。`, true);
         }
         return textResult(`${label}浏览器接管已取消，未恢复操作。`, true);
       }

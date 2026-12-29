@@ -590,8 +590,7 @@ export class UserHub extends DurableObject<Env> {
         this.db,
         this.now,
         (frame) => this.broadcast(frame),
-        (level, event, opts) =>
-          this.logHubEvent(level, event, { ...opts, recordDiagnostic: true }),
+        (level, event, opts) => this.logHubEvent(level, event, { ...opts, recordDiagnostic: true }),
       );
       const now = this.now();
       await initializeSchema(this.db);
@@ -1204,11 +1203,7 @@ export class UserHub extends DurableObject<Env> {
   async runMomentMediaGc(): Promise<MomentGcResult> {
     await this.ready;
     const result = await this.withMomentLifecycleLock(() =>
-      executeMomentMediaGc(
-        this.db,
-        { delete: (key) => this.env.MEDIA.delete(key) },
-        this.now(),
-      ),
+      executeMomentMediaGc(this.db, { delete: (key) => this.env.MEDIA.delete(key) }, this.now()),
     );
     await this.syncAlarm();
     return result;
@@ -1402,11 +1397,7 @@ export class UserHub extends DurableObject<Env> {
   async runArtifactMediaGc(): Promise<ArtifactGcResult> {
     await this.ready;
     const result = await this.withArtifactLifecycleLock(() =>
-      executeArtifactMediaGc(
-        this.db,
-        { delete: (key) => this.env.MEDIA.delete(key) },
-        this.now(),
-      ),
+      executeArtifactMediaGc(this.db, { delete: (key) => this.env.MEDIA.delete(key) }, this.now()),
     );
     await this.syncAlarm();
     return result;
@@ -1871,17 +1862,13 @@ export class UserHub extends DurableObject<Env> {
         record.delivery_status === "retryable_failed" ||
         record.delivery_status === "unknown_outcome"
       ) {
-        this.logHubEvent(
-          safeError?.includes("缺少") ? "warn" : "error",
-          "feishu.outbound_failed",
-          {
-            correlationId: message.id,
-            durationMs,
-            errorCategory: safeError?.includes("缺少") ? "config" : "upstream_feishu",
-            detail: safeError ?? record.delivery_status,
-            recordDiagnostic: true,
-          },
-        );
+        this.logHubEvent(safeError?.includes("缺少") ? "warn" : "error", "feishu.outbound_failed", {
+          correlationId: message.id,
+          durationMs,
+          errorCategory: safeError?.includes("缺少") ? "config" : "upstream_feishu",
+          detail: safeError ?? record.delivery_status,
+          recordDiagnostic: true,
+        });
       }
     }
     return record;
@@ -3762,10 +3749,12 @@ export class UserHub extends DurableObject<Env> {
     return getBackupStatus(this.db, this.env);
   }
 
-  async runBackup(options: {
-    kind?: BackupKind;
-    idempotencyKey?: string;
-  } = {}): Promise<BackupPointSummary> {
+  async runBackup(
+    options: {
+      kind?: BackupKind;
+      idempotencyKey?: string;
+    } = {},
+  ): Promise<BackupPointSummary> {
     await this.ready;
     return runBackup(this.db, this.env, { ...options, now: this.now });
   }
@@ -3922,9 +3911,19 @@ export class UserHub extends DurableObject<Env> {
         },
         model: { status: "unknown" as HealthState, latency_ms: 0 },
         scheduler: { status: "unknown" as HealthState, latency_ms: 0 },
-        backup: { status: "unknown" as HealthState, latency_ms: 0, wired: false, detail: "not_wired" },
+        backup: {
+          status: "unknown" as HealthState,
+          latency_ms: 0,
+          wired: false,
+          detail: "not_wired",
+        },
         feishu: { status: "unknown" as HealthState, latency_ms: 0, enabled: false },
-        machine: { status: "unknown" as HealthState, latency_ms: 0, online_count: 0, total_count: 0 },
+        machine: {
+          status: "unknown" as HealthState,
+          latency_ms: 0,
+          online_count: 0,
+          total_count: 0,
+        },
         recent_events: [...this.diagnosticEvents],
       };
     }
