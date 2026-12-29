@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { Env } from "../env";
 import { ApiError } from "../lib/errors";
 import { resolveDataKeyring } from "../lib/secrets";
+import { collectReferencedMediaKeys } from "../services/backup";
 import { verifyBackupSnapshotDecryptable } from "../services/key-rotation";
 import { deleteArtifactWithLifecycle } from "./artifact-gc";
 import { revokeArtifactShareForDeletedArtifact } from "./artifact-shares";
@@ -222,19 +223,20 @@ async function applyEvidence(
   };
 }
 
+async function readRecoveryMediaKeys(db: SqliteExecutor): Promise<string[]> {
+  try {
+    return await collectReferencedMediaKeys(db);
+  } catch (error) {
+    if (error instanceof ApiError && error.code === "INVALID_MEDIA_REFERENCE") {
+      // 恢复核验阶段返回独立脱敏错误码，不暴露对象标识、名称、原始引用或内容，便于区分失败阶段。
+      throw new ApiError(409, "RECOVERY_MEDIA_REFERENCE_INVALID", "恢复媒体引用解析失败，保持冻结");
+    }
+    throw error;
+  }
+}
+
 async function checkMedia(db: SqliteExecutor, media: R2Bucket) {
-  const rows = await db.all<{
-    key: string;
-  }>(`SELECT r2_key AS key FROM moment_attachments WHERE r2_key IS NOT NULL
-    UNION SELECT r2_key FROM artifact_revisions WHERE r2_key IS NOT NULL
-    UNION SELECT substr(avatar_url, 12) FROM bot_profile WHERE avatar_url LIKE '/api/media/%'
-    UNION SELECT CASE WHEN ref.type = 'text' THEN ref.value ELSE json_extract(ref.value, '$.r2_key') END
-      FROM tasks, json_each(tasks.memory_import_attachment_refs_json) AS ref
-      WHERE ref.type IN ('text', 'object')
-    UNION SELECT CASE WHEN ref.type = 'text' THEN ref.value ELSE json_extract(ref.value, '$.r2_key') END
-      FROM task_runs, json_each(task_runs.memory_import_attachment_refs_json) AS ref
-      WHERE ref.type IN ('text', 'object')`);
-  const keys = rows.map((row) => row.key).filter((key) => key && !key.startsWith("agent/"));
+  const keys = await readRecoveryMediaKeys(db);
   let missing = 0;
   for (const key of keys) {
     if (!(await media.head(key))) missing++;
@@ -271,6 +273,8 @@ export const reconcileRecoverySnapshot = async (
   await writeState(db, { ...state, reconciliation: null }, now);
   const input = recoveryEvidenceSchema.parse(evidence);
   await checkKeys(db, env);
+  // 在应用审计变更前先校验媒体引用可解析性，避免引用损坏时产生半途状态变更且保持 reconciliation 为空。
+  await db.transaction((tx) => readRecoveryMediaKeys(tx));
   const changes = await db.transaction((tx) => applyEvidence(tx, input, now));
   const objects = await checkMedia(db, env.MEDIA);
   const reconciliation = { ...changes, ...objects, reconciliation_id: crypto.randomUUID() };

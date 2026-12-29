@@ -224,7 +224,47 @@ function isFtsShadowTable(tableName: string, virtualTables: Set<string>): boolea
   return false;
 }
 
-function collectMediaKeysFromTables(
+const invalidMediaReferenceError = () =>
+  new ApiError(409, "INVALID_MEDIA_REFERENCE", "备份引用解析失败，已中止备份");
+
+function parseMemoryImportAttachmentRefs(rawRefs: unknown, addKey: (raw: unknown) => void): void {
+  if (rawRefs === null || rawRefs === undefined) return;
+  if (typeof rawRefs !== "string") {
+    throw invalidMediaReferenceError();
+  }
+  if (!rawRefs.trim()) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawRefs);
+  } catch {
+    throw invalidMediaReferenceError();
+  }
+  if (!Array.isArray(parsed)) {
+    throw invalidMediaReferenceError();
+  }
+  for (const item of parsed) {
+    if (typeof item === "string") {
+      addKey(item);
+    } else if (
+      item !== null &&
+      typeof item === "object" &&
+      !Array.isArray(item) &&
+      "r2_key" in item &&
+      typeof (item as { r2_key: unknown }).r2_key === "string"
+    ) {
+      addKey((item as { r2_key: string }).r2_key);
+    } else {
+      throw invalidMediaReferenceError();
+    }
+  }
+}
+
+/**
+ * 备份快照与恢复对账共享的持久化媒体引用收集规则：
+ * 记忆导入附件取 tasks 与 task_runs 有效引用的并集，统一去空白、排除 agent/ 临时对象并按字典序去重。
+ * 范围内引用无法解析时直接抛脱敏异常，禁止静默吞错导致漏备。
+ */
+export function collectMediaKeysFromTables(
   tables: Record<string, Array<Record<string, unknown>>>,
 ): string[] {
   const keys = new Set<string>();
@@ -248,23 +288,35 @@ function collectMediaKeysFromTables(
     }
   }
   for (const row of tables["tasks"] ?? []) {
-    const rawRefs = row["memory_import_attachment_refs_json"];
-    if (typeof rawRefs !== "string" || !rawRefs.trim()) continue;
-    try {
-      const parsed = JSON.parse(rawRefs);
-      if (Array.isArray(parsed)) {
-        for (const item of parsed) {
-          if (typeof item === "string") addKey(item);
-          else if (item && typeof item === "object" && "r2_key" in item) {
-            addKey((item as { r2_key: unknown }).r2_key);
-          }
-        }
-      }
-    } catch {
-      // Ignore malformed historical ref array; schema guards prevent normal corruption.
-    }
+    parseMemoryImportAttachmentRefs(row["memory_import_attachment_refs_json"], addKey);
+  }
+  for (const row of tables["task_runs"] ?? []) {
+    parseMemoryImportAttachmentRefs(row["memory_import_attachment_refs_json"], addKey);
   }
   return [...keys].sort();
+}
+
+export async function collectReferencedMediaKeys(db: SqliteExecutor): Promise<string[]> {
+  const [momentAttachments, artifactRevisions, botProfiles, tasks, taskRuns] = await Promise.all([
+    db.all<{ r2_key: unknown }>("SELECT r2_key FROM moment_attachments WHERE r2_key IS NOT NULL"),
+    db.all<{ r2_key: unknown }>("SELECT r2_key FROM artifact_revisions WHERE r2_key IS NOT NULL"),
+    db.all<{ avatar_url: unknown }>(
+      "SELECT avatar_url FROM bot_profile WHERE avatar_url LIKE '/api/media/%'",
+    ),
+    db.all<{ memory_import_attachment_refs_json: unknown }>(
+      "SELECT memory_import_attachment_refs_json FROM tasks",
+    ),
+    db.all<{ memory_import_attachment_refs_json: unknown }>(
+      "SELECT memory_import_attachment_refs_json FROM task_runs",
+    ),
+  ]);
+  return collectMediaKeysFromTables({
+    moment_attachments: momentAttachments,
+    artifact_revisions: artifactRevisions,
+    bot_profile: botProfiles,
+    tasks,
+    task_runs: taskRuns,
+  });
 }
 
 async function readSnapshotFromExecutor(

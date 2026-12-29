@@ -1,19 +1,40 @@
+import {
+  CURRENT_SQLITE_SCHEMA_VERSION,
+  SqliteStorage,
+} from "@earendil-works/pi-durable/storage/sqlite";
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { createExecutionContext, env, reset, runInDurableObject } from "cloudflare:test";
-import { beforeEach, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import {
   decryptBackupPoint,
   getBackupStatus,
   runBackup,
   verifyBackupPoint,
+  type BackupManifest,
+  type BackupManifestObject,
 } from "../src/durable/backup-coordinator";
-import { createTaskRow, enqueueTaskRunIdempotent } from "../src/durable/repos/tasks";
+import {
+  CURRENT_BUSINESS_SCHEMA_VERSION,
+  readBusinessSchemaVersion,
+  readRuntimeSchemaVersion,
+} from "../src/durable/migrations";
+import {
+  createTaskRunRow,
+  createTaskRow,
+  enqueueTaskRunIdempotent,
+} from "../src/durable/repos/tasks";
+import { initializeSchema } from "../src/durable/schema";
 import { getHub, UserHub } from "../src/durable/user-hub";
 import type { Env } from "../src/env";
 import worker from "../src/index";
+import { base64UrlEncode } from "../src/lib/crypto";
 import { encryptSecret, sha256Hex } from "../src/lib/secrets";
 import { issueSessionToken, SESSION_COOKIE } from "../src/lib/session";
-import { exportConsistentSqliteSnapshot } from "../src/services/backup";
+import {
+  computeCanonicalChecksum,
+  encryptBackupBytes,
+  exportConsistentSqliteSnapshot,
+} from "../src/services/backup";
 import { restoreBackupPoint } from "../src/services/recovery";
 
 const bindings = env as unknown as Env;
@@ -712,4 +733,851 @@ it("redacts missing memory import attachment errors during backup and blocks unf
   );
   expect(unfreezeOk.status).toBe(200);
   expect(await ownerHub.getRecoveryStatus()).toMatchObject({ frozen: false });
+});
+
+/**
+ * Builds an independent synthetic `shiguang-backup-v1` archive in pre-fix format
+ * (without invoking `runBackup` or new backup collector logic), only including
+ * the explicitly supplied `objectSpecs` in the encrypted archive and manifest.
+ */
+async function buildSyntheticPreFixV1Point(params: {
+  db: DurableObjectSqliteDatabase;
+  archive: R2Bucket;
+  env: Env;
+  backupId: string;
+  objectSpecs: Array<{ key: string; bytes: Uint8Array; contentType: string }>;
+}) {
+  const { db, archive, env: targetEnv, backupId, objectSpecs } = params;
+  const createdAt = "2026-12-27T02:00:00.000Z";
+  const allTables = await db.all<{ name: string; sql: string | null }>(
+    `SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC`,
+  );
+  const virtualTables = new Set(
+    allTables.filter((t) => t.sql?.toUpperCase().includes("VIRTUAL TABLE")).map((t) => t.name),
+  );
+  const isShadow = (name: string) =>
+    [...virtualTables].some(
+      (vt) =>
+        name === vt ||
+        name === `${vt}_data` ||
+        name === `${vt}_idx` ||
+        name === `${vt}_docsize` ||
+        name === `${vt}_config` ||
+        name === `${vt}_content`,
+    );
+
+  const tables: Record<string, Array<Record<string, unknown>>> = {};
+  const tableCounts: Record<string, number> = {};
+  for (const entry of allTables) {
+    if (entry.name.startsWith("_cf_") || isShadow(entry.name)) continue;
+    const rows = await db.all<Record<string, unknown>>(
+      `SELECT * FROM "${entry.name.replaceAll('"', '""')}"`,
+    );
+    tables[entry.name] = rows.map((row) => {
+      const encoded: Record<string, unknown> = {};
+      for (const [col, val] of Object.entries(row)) {
+        if (val instanceof Uint8Array)
+          encoded[col] = { __shiguang_blob_b64u: base64UrlEncode(val) };
+        else if (val instanceof ArrayBuffer)
+          encoded[col] = { __shiguang_blob_b64u: base64UrlEncode(new Uint8Array(val)) };
+        else encoded[col] = val;
+      }
+      return encoded;
+    });
+    tableCounts[entry.name] = rows.length;
+  }
+
+  const snapshot = {
+    format: "shiguang-sqlite-snapshot-v1" as const,
+    captured_at: createdAt,
+    tables,
+    table_counts: tableCounts,
+    referenced_media_keys: objectSpecs.map((spec) => spec.key).sort(),
+  };
+  const snapshotKey = `snapshots/${backupId}.db.enc`;
+  const snapshotEnc = await encryptBackupBytes(
+    new TextEncoder().encode(JSON.stringify(snapshot)),
+    targetEnv,
+    snapshotKey,
+  );
+  await archive.put(snapshotKey, snapshotEnc.ciphertext, {
+    httpMetadata: { contentType: "application/octet-stream" },
+  });
+
+  const manifestObjects: BackupManifestObject[] = [];
+  const keyIds = new Set<string>([snapshotEnc.keyId]);
+  for (const spec of objectSpecs) {
+    const plainSha = await sha256Hex(spec.bytes);
+    const backupKey = `objects/${snapshotEnc.keyId}/${plainSha}.enc`;
+    const enc = await encryptBackupBytes(spec.bytes, targetEnv, backupKey);
+    await archive.put(backupKey, enc.ciphertext, {
+      httpMetadata: { contentType: "application/octet-stream" },
+    });
+    keyIds.add(enc.keyId);
+    manifestObjects.push({
+      source_key: spec.key,
+      backup_key: backupKey,
+      content_type: spec.contentType,
+      plaintext_sha256: enc.plaintextSha256,
+      plaintext_bytes: enc.plaintextBytes,
+      ciphertext_sha256: enc.ciphertextSha256,
+      ciphertext_bytes: enc.ciphertextBytes,
+      key_id: enc.keyId,
+      deduplicated: false,
+    });
+  }
+
+  const [businessSchemaVersion, runtimeSchemaVersion] = await Promise.all([
+    readBusinessSchemaVersion(db),
+    readRuntimeSchemaVersion(db),
+  ]);
+  const draftManifest: Omit<BackupManifest, "manifest_checksum"> = {
+    format: "shiguang-backup-v1",
+    backup_id: backupId,
+    kind: "daily",
+    idempotency_key: `daily:2026-12-27`,
+    created_at: createdAt,
+    verified_at: createdAt,
+    app_version: "0.9.0-prefix",
+    business_schema_version: businessSchemaVersion,
+    runtime_schema_version: runtimeSchemaVersion,
+    encryption: {
+      format: "v1",
+      key_id: snapshotEnc.keyId,
+      object_key_ids: [...keyIds].sort(),
+    },
+    db_snapshot: {
+      object_key: snapshotKey,
+      plaintext_sha256: snapshotEnc.plaintextSha256,
+      plaintext_bytes: snapshotEnc.plaintextBytes,
+      ciphertext_sha256: snapshotEnc.ciphertextSha256,
+      ciphertext_bytes: snapshotEnc.ciphertextBytes,
+      key_id: snapshotEnc.keyId,
+      table_counts: tableCounts,
+    },
+    objects: manifestObjects,
+  };
+  const manifestChecksum = await computeCanonicalChecksum(draftManifest);
+  const fullManifest: BackupManifest = { ...draftManifest, manifest_checksum: manifestChecksum };
+  const manifestKey = `manifests/${backupId}.json.enc`;
+  const manifestEnc = await encryptBackupBytes(
+    new TextEncoder().encode(JSON.stringify(fullManifest)),
+    targetEnv,
+    manifestKey,
+  );
+  await archive.put(manifestKey, manifestEnc.ciphertext, {
+    httpMetadata: { contentType: "application/octet-stream" },
+  });
+  return { backupId, businessSchemaVersion, runtimeSchemaVersion };
+}
+
+describe("DEF-08 (#70): unified memory import attachment backup and recovery integrity", () => {
+  it("backs up, verifies, restores, reconciles, and unfreezes run-only memory import attachment with exact identity, content, and media type", async () => {
+    const runOnlyKey = "media/owner/imports/20000000-0000-4000-8000-000000000002.md";
+    const payload = new TextEncoder().encode("# synthetic-run-only-memory-import");
+    const payloadSha = await sha256Hex(payload);
+    const sourceMedia = createIsolatedR2();
+    const archive = createIsolatedR2();
+    const targetMedia = createIsolatedR2();
+    await sourceMedia.put(runOnlyKey, payload, { httpMetadata: { contentType: "text/markdown" } });
+
+    const sourceEnv: Env = {
+      ...bindings,
+      MEDIA: sourceMedia,
+      BACKUP_BUCKET: archive,
+      DATA_ENCRYPTION_KEY: "def08-runonly-dek-0123456789abcdef",
+      DATA_ENCRYPTION_KEY_ID: "d08k1",
+    };
+
+    const backupId = await freshTarget(async (db, state) => {
+      const hub = new UserHub(state, sourceEnv);
+      await hub.bootstrap();
+      const task = await createTaskRow(
+        db,
+        {
+          kind: "one_off",
+          title: "run-only-import",
+          prompt: "整理运行独有附件",
+          source: "memory_import",
+          memoryImportPath: "导入/run-only.md",
+          memoryImportAttachmentRefs: [],
+        },
+        100,
+      );
+      await createTaskRunRow(
+        db,
+        {
+          taskId: task.id,
+          sessionKind: "task",
+          status: "done",
+          triggerType: "background_task",
+          triggerSource: "memory_import",
+          memoryImportPath: "导入/run-only.md",
+          memoryImportAttachmentRefs: [runOnlyKey],
+        },
+        101,
+      );
+
+      const snapshot = await exportConsistentSqliteSnapshot(db, 200);
+      expect(snapshot.referenced_media_keys).toEqual([runOnlyKey]);
+
+      const first = await runBackup(db, sourceEnv, {
+        kind: "daily",
+        now: () => Date.parse("2026-12-28T02:00:00Z"),
+      });
+      expect(first.status).toBe("verified");
+      expect(first.object_count).toBe(1);
+      expect(first.deduplicated_count).toBe(0);
+
+      const verified = await verifyBackupPoint(db, sourceEnv, first.id, () =>
+        Date.parse("2026-12-28T02:10:00Z"),
+      );
+      expect(verified).toMatchObject({
+        ok: true,
+        backup_id: first.id,
+        object_count: 1,
+        failed_items_count: 0,
+        error_code: null,
+      });
+
+      const decrypted = await decryptBackupPoint(archive, sourceEnv, first.id);
+      expect(decrypted.manifest.format).toBe("shiguang-backup-v1");
+      expect(decrypted.manifest.objects.map((o) => o.source_key)).toEqual([runOnlyKey]);
+
+      const second = await runBackup(db, sourceEnv, {
+        kind: "pre_release",
+        idempotencyKey: "def08-runonly-dedupe",
+        now: () => Date.parse("2026-12-28T02:20:00Z"),
+      });
+      expect(second.object_count).toBe(1);
+      expect(second.deduplicated_count).toBe(1);
+      return first.id;
+    });
+
+    const targetFrozenEnv: Env = { ...sourceEnv, MEDIA: targetMedia, RECOVERY_MODE: "true" };
+    const targetNormalEnv: Env = { ...sourceEnv, MEDIA: targetMedia };
+    await freshTarget(async (db, state) => {
+      const restored = await restoreBackupPoint(db, targetFrozenEnv, backupId);
+      expect(restored).toMatchObject({ backupId, objects: 1 });
+      expect([...targetMedia.store.keys()]).toEqual([runOnlyKey]);
+      const obj = await targetMedia.get(runOnlyKey);
+      expect(obj?.httpMetadata?.contentType).toBe("text/markdown");
+      expect(await sha256Hex(new Uint8Array(await obj!.arrayBuffer()))).toBe(payloadSha);
+
+      const frozenHub = new UserHub(state, targetFrozenEnv);
+      const reconcile = await frozenHub.reconcileRecovery({
+        audit_reference: "def08-runonly-reconcile",
+      });
+      expect(reconcile).toMatchObject({
+        verified_r2_objects: 1,
+        missing_r2_objects: 0,
+      });
+
+      const releasedHub = new UserHub(state, targetNormalEnv);
+      const unfrozen = await releasedHub.unfreezeRecovery({
+        confirm_verified: true,
+        reconciliation_id: reconcile.reconciliation_id,
+      });
+      expect(unfrozen.frozen).toBe(false);
+    });
+  });
+
+  it("collects union of distinct, shared, string, and structured refs across tasks and runs, deduplicates normalized keys, and excludes agent/ temporary objects", async () => {
+    const taskOnlyKey = "media/owner/imports/50000000-0000-4000-8000-000000000001.md";
+    const runOnlyKey = "media/owner/imports/50000000-0000-4000-8000-000000000002.png";
+    const sharedKey = "media/owner/imports/50000000-0000-4000-8000-000000000003.txt";
+    const structTaskKey = "media/owner/imports/50000000-0000-4000-8000-000000000004.json";
+    const structRunKey = "media/owner/imports/50000000-0000-4000-8000-000000000005.csv";
+    const tempKeys = [
+      "agent/tmp/task-scratch.txt",
+      "agent/tmp/run-scratch.txt",
+      "agent/tmp/struct-scratch.txt",
+    ];
+
+    const persistentSpecs = [
+      { key: taskOnlyKey, body: "task-only-body", type: "text/markdown" },
+      { key: runOnlyKey, body: "run-only-png-bytes", type: "image/png" },
+      { key: sharedKey, body: "shared-body", type: "text/plain" },
+      { key: structTaskKey, body: '{"a":1}', type: "application/json" },
+      { key: structRunKey, body: "col1,col2\n1,2", type: "text/csv" },
+    ];
+    const sourceMedia = createIsolatedR2();
+    const archive = createIsolatedR2();
+    const targetMedia = createIsolatedR2();
+    for (const spec of persistentSpecs) {
+      await sourceMedia.put(spec.key, new TextEncoder().encode(spec.body), {
+        httpMetadata: { contentType: spec.type },
+      });
+    }
+    for (const tempKey of tempKeys) {
+      await sourceMedia.put(tempKey, new TextEncoder().encode("ephemeral"), {
+        httpMetadata: { contentType: "text/plain" },
+      });
+    }
+
+    const sourceEnv: Env = {
+      ...bindings,
+      MEDIA: sourceMedia,
+      BACKUP_BUCKET: archive,
+      DATA_ENCRYPTION_KEY: "def08-union-dek-0123456789abcdef01",
+      DATA_ENCRYPTION_KEY_ID: "d08u1",
+    };
+
+    const expectedKeys = persistentSpecs.map((s) => s.key).sort();
+    const backupId = await freshTarget(async (db, state) => {
+      const hub = new UserHub(state, sourceEnv);
+      await hub.bootstrap();
+
+      // Task 1: task-only string + shared string (with whitespace) + structured task ref + agent/ temp
+      const task1 = await createTaskRow(
+        db,
+        {
+          kind: "one_off",
+          title: "union-task-1",
+          prompt: "p1",
+          source: "memory_import",
+          memoryImportPath: "导入/u1.md",
+          memoryImportAttachmentRefs: [],
+        },
+        100,
+      );
+      await db.run(
+        `UPDATE tasks SET memory_import_attachment_refs_json = ? WHERE id = ?`,
+        JSON.stringify([
+          taskOnlyKey,
+          `  ${sharedKey}  `,
+          { r2_key: structTaskKey },
+          tempKeys[0],
+          { r2_key: ` ${tempKeys[2]} ` },
+        ]),
+        task1.id,
+      );
+
+      // Run 1: distinct run-only string + duplicate shared as structured object + agent/ temp
+      await createTaskRunRow(
+        db,
+        {
+          taskId: task1.id,
+          sessionKind: "task",
+          status: "done",
+          triggerType: "background_task",
+          triggerSource: "memory_import",
+          memoryImportPath: "导入/u1.md",
+          memoryImportAttachmentRefs: [],
+        },
+        101,
+      );
+      const run1 = await db.get<{ id: string }>(
+        `SELECT id FROM task_runs WHERE task_id = ? ORDER BY started_at DESC LIMIT 1`,
+        task1.id,
+      );
+      await db.run(
+        `UPDATE task_runs SET memory_import_attachment_refs_json = ? WHERE id = ?`,
+        JSON.stringify([
+          runOnlyKey,
+          { r2_key: sharedKey },
+          sharedKey,
+          { r2_key: `  ${structRunKey}  ` },
+          tempKeys[1],
+        ]),
+        run1!.id,
+      );
+
+      // Second task referencing the same shared object must still deduplicate to 1 copy.
+      const task2 = await createTaskRow(
+        db,
+        {
+          kind: "one_off",
+          title: "union-task-2",
+          prompt: "p2",
+          source: "memory_import",
+          memoryImportPath: "导入/u2.md",
+          memoryImportAttachmentRefs: [sharedKey],
+        },
+        102,
+      );
+      await enqueueTaskRunIdempotent(
+        db,
+        {
+          taskId: task2.id,
+          triggerSource: "memory_import",
+          triggerType: "background_task",
+          memoryImportAttachmentRefs: [structRunKey, tempKeys[0]!],
+        },
+        103,
+      );
+
+      const snapshot = await exportConsistentSqliteSnapshot(db, 200);
+      expect(snapshot.referenced_media_keys).toEqual(expectedKeys);
+
+      const backup = await runBackup(db, sourceEnv, {
+        kind: "manual",
+        now: () => Date.parse("2026-12-28T03:00:00Z"),
+      });
+      expect(backup.object_count).toBe(expectedKeys.length);
+      expect(backup.deduplicated_count).toBe(0);
+
+      const decrypted = await decryptBackupPoint(archive, sourceEnv, backup.id);
+      expect(decrypted.manifest.objects.map((o) => o.source_key).sort()).toEqual(expectedKeys);
+      for (const tempKey of tempKeys) {
+        expect(decrypted.objects.has(tempKey)).toBe(false);
+      }
+      return backup.id;
+    });
+
+    const targetFrozenEnv: Env = { ...sourceEnv, MEDIA: targetMedia, RECOVERY_MODE: "true" };
+    const targetNormalEnv: Env = { ...sourceEnv, MEDIA: targetMedia };
+    await freshTarget(async (db, state) => {
+      const restored = await restoreBackupPoint(db, targetFrozenEnv, backupId);
+      expect(restored.objects).toBe(expectedKeys.length);
+      expect([...targetMedia.store.keys()].sort()).toEqual(expectedKeys);
+      for (const spec of persistentSpecs) {
+        const obj = await targetMedia.get(spec.key);
+        expect(obj?.httpMetadata?.contentType).toBe(spec.type);
+        expect(await obj?.text()).toBe(spec.body);
+      }
+      for (const tempKey of tempKeys) {
+        expect(await targetMedia.head(tempKey)).toBeNull();
+      }
+
+      const frozenHub = new UserHub(state, targetFrozenEnv);
+      const reconcile = await frozenHub.reconcileRecovery({
+        audit_reference: "def08-union-reconcile",
+      });
+      expect(reconcile).toMatchObject({
+        verified_r2_objects: expectedKeys.length,
+        missing_r2_objects: 0,
+      });
+
+      const releasedHub = new UserHub(state, targetNormalEnv);
+      expect(
+        (
+          await releasedHub.unfreezeRecovery({
+            confirm_verified: true,
+            reconciliation_id: reconcile.reconciliation_id,
+          })
+        ).frozen,
+      ).toBe(false);
+    });
+  });
+
+  it("fails closed with redacted diagnostics when a run-only attachment is missing in source media during backup", async () => {
+    const missingRunKey = "media/owner/imports/60000000-0000-4000-8000-000000000001.md";
+    const sourceMedia = createIsolatedR2();
+    const archive = createIsolatedR2();
+    const sourceEnv: Env = {
+      ...bindings,
+      MEDIA: sourceMedia,
+      BACKUP_BUCKET: archive,
+      DATA_ENCRYPTION_KEY: "def08-missing-run-dek-0123456789ab",
+      DATA_ENCRYPTION_KEY_ID: "d08m1",
+    };
+
+    await freshTarget(async (db, state) => {
+      const hub = new UserHub(state, sourceEnv);
+      await hub.bootstrap();
+      const task = await createTaskRow(
+        db,
+        {
+          kind: "one_off",
+          title: "missing-run-only",
+          prompt: "SECRET_PROMPT_DO_NOT_LEAK",
+          source: "memory_import",
+          memoryImportPath: "导入/missing-run.md",
+          memoryImportAttachmentRefs: [],
+        },
+        100,
+      );
+      await createTaskRunRow(
+        db,
+        {
+          taskId: task.id,
+          sessionKind: "task",
+          status: "done",
+          triggerType: "background_task",
+          triggerSource: "memory_import",
+          memoryImportPath: "导入/missing-run.md",
+          memoryImportAttachmentRefs: [missingRunKey],
+        },
+        101,
+      );
+
+      await expect(
+        runBackup(db, sourceEnv, { kind: "manual", now: () => 200 }),
+      ).rejects.toMatchObject({ code: "MISSING_SOURCE_OBJECT", status: 409 });
+
+      const status = await getBackupStatus(db, sourceEnv);
+      expect(status.latest_verified).toBeNull();
+      expect(status.last_attempt).toMatchObject({
+        status: "failed",
+        error_code: "MISSING_SOURCE_OBJECT",
+      });
+      const statusText = JSON.stringify(status);
+      expect(statusText).not.toContain(missingRunKey);
+      expect(statusText).not.toContain("SECRET_PROMPT_DO_NOT_LEAK");
+    });
+  });
+
+  it.each([
+    { label: "malformed JSON in tasks", table: "tasks" as const, raw: "[broken-secret-ref" },
+    { label: "malformed JSON in task_runs", table: "task_runs" as const, raw: "{bad-secret-ref" },
+    {
+      label: "non-array object in task_runs",
+      table: "task_runs" as const,
+      raw: '{"r2_key":"media/owner/imports/secret-obj.md"}',
+    },
+    {
+      label: "invalid array entry in tasks",
+      table: "tasks" as const,
+      raw: '["media/owner/imports/ok.md", 123]',
+    },
+    {
+      label: "structured object missing r2_key in task_runs",
+      table: "task_runs" as const,
+      raw: '[{"name":"secret-name.md"}]',
+    },
+  ])(
+    "rejects unparseable reference ($label) during backup and recovery reconcile without leaking details and blocks unfreeze",
+    async ({ table, raw }) => {
+      const secretToken = raw.includes("secret") ? raw : "secret-name.md";
+      const sourceMedia = createIsolatedR2();
+      const archive = createIsolatedR2();
+      const sourceEnv: Env = {
+        ...bindings,
+        MEDIA: sourceMedia,
+        BACKUP_BUCKET: archive,
+        DATA_ENCRYPTION_KEY: "def08-badref-dek-0123456789abcdef0",
+        DATA_ENCRYPTION_KEY_ID: "d08b1",
+      };
+
+      await freshTarget(async (db, state) => {
+        const hub = new UserHub(state, sourceEnv);
+        await hub.bootstrap();
+        const task = await createTaskRow(
+          db,
+          {
+            kind: "one_off",
+            title: "bad-ref-task",
+            prompt: "p",
+            source: "memory_import",
+            memoryImportPath: "导入/bad-ref.md",
+            memoryImportAttachmentRefs: [],
+          },
+          100,
+        );
+        const run = await createTaskRunRow(
+          db,
+          {
+            taskId: task.id,
+            sessionKind: "task",
+            status: "done",
+            triggerType: "background_task",
+            triggerSource: "memory_import",
+            memoryImportPath: "导入/bad-ref.md",
+            memoryImportAttachmentRefs: [],
+          },
+          101,
+        );
+        const targetId = table === "tasks" ? task.id : run.id;
+        await db.run(
+          `UPDATE ${table} SET memory_import_attachment_refs_json = ? WHERE id = ?`,
+          raw,
+          targetId,
+        );
+
+        await expect(
+          runBackup(db, sourceEnv, { kind: "manual", now: () => 200 }),
+        ).rejects.toMatchObject({ code: "INVALID_MEDIA_REFERENCE", status: 409 });
+
+        const status = await getBackupStatus(db, sourceEnv);
+        expect(status.latest_verified).toBeNull();
+        expect(status.last_attempt).toMatchObject({
+          status: "failed",
+          error_code: "INVALID_MEDIA_REFERENCE",
+        });
+        expect(JSON.stringify(status)).not.toContain(secretToken);
+        expect(JSON.stringify(status)).not.toContain("secret-obj");
+        expect(JSON.stringify(status)).not.toContain("secret-name");
+      });
+
+      // Verify recovery reconcile stage error code, redaction, and unfreeze block via HTTP.
+      const ownerHub = bindings.USER_HUB.get(bindings.USER_HUB.idFromName("owner"));
+      await runInDurableObject(ownerHub, async (instance, state) => {
+        await instance.bootstrap();
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        const task = await createTaskRow(
+          db,
+          {
+            kind: "one_off",
+            title: "bad-ref-http",
+            prompt: "p",
+            source: "memory_import",
+            memoryImportPath: "导入/bad-ref-http.md",
+            memoryImportAttachmentRefs: [],
+          },
+          100,
+        );
+        const run = await createTaskRunRow(
+          db,
+          {
+            taskId: task.id,
+            sessionKind: "task",
+            status: "done",
+            triggerType: "background_task",
+            triggerSource: "memory_import",
+            memoryImportPath: "导入/bad-ref-http.md",
+            memoryImportAttachmentRefs: [],
+          },
+          101,
+        );
+        await instance.freezeRecovery("def08_bad_ref_drill");
+        // Establish a passing reconciliation first, then inject corrupt reference to ensure stale id cannot unfreeze.
+        const firstPass = await instance.reconcileRecovery({
+          audit_reference: "def08-before-corrupt",
+        });
+        const targetId = table === "tasks" ? task.id : run.id;
+        await db.run(
+          `UPDATE ${table} SET memory_import_attachment_refs_json = ? WHERE id = ?`,
+          raw,
+          targetId,
+        );
+
+        const token = await issueSessionToken(bindings.SESSION_SECRET!, 1);
+        const origin = "https://localhost";
+        const headers = {
+          cookie: `${SESSION_COOKIE}=${token}`,
+          origin,
+          "content-type": "application/json",
+        };
+        const reconcileRes = await worker.fetch(
+          new Request(`${origin}/api/settings/security/recovery/reconcile`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ audit_reference: "def08-bad-ref-reconcile" }),
+          }),
+          bindings,
+          createExecutionContext(),
+        );
+        expect(reconcileRes.status).toBe(409);
+        const reconcileText = await reconcileRes.text();
+        expect(reconcileText).not.toContain(raw);
+        expect(reconcileText).not.toContain("secret-obj");
+        expect(reconcileText).not.toContain("secret-name");
+        expect(JSON.parse(reconcileText)).toMatchObject({
+          error: { code: "RECOVERY_MEDIA_REFERENCE_INVALID" },
+        });
+
+        const unfreezeRes = await worker.fetch(
+          new Request(`${origin}/api/settings/security/recovery/unfreeze`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              confirm_verified: true,
+              reconciliation_id: firstPass.reconciliation_id,
+            }),
+          }),
+          bindings,
+          createExecutionContext(),
+        );
+        expect(unfreezeRes.status).toBe(409);
+        expect(await instance.getRecoveryStatus()).toMatchObject({ frozen: true });
+      });
+    },
+  );
+
+  it("maintains read and restore compatibility for independently generated pre-fix shiguang-backup-v1 snapshots and still blocks unfreeze on incomplete snapshots until backfilled", async () => {
+    const sharedKey = "media/owner/imports/70000000-0000-4000-8000-000000000001.md";
+    const missingRunKey = "media/owner/imports/70000000-0000-4000-8000-000000000002.md";
+    const sharedBytes = new TextEncoder().encode("# prefix-shared-doc");
+    const missingRunBytes = new TextEncoder().encode("# prefix-omitted-run-doc");
+    const sharedSha = await sha256Hex(sharedBytes);
+    const archiveComplete = createIsolatedR2();
+    const archiveIncomplete = createIsolatedR2();
+    const targetMediaComplete = createIsolatedR2();
+    const targetMediaIncomplete = createIsolatedR2();
+
+    const drillEnv: Env = {
+      ...bindings,
+      DATA_ENCRYPTION_KEY: "def08-prefix-compat-dek-0123456789",
+      DATA_ENCRYPTION_KEY_ID: "pfk1",
+    };
+
+    // 1. Pre-fix complete v1 snapshot (Task+Run shared attachment present in manifest).
+    const completeId = "bkp_prefix_complete_v1";
+    await freshTarget(async (db) => {
+      await initializeSchema(db);
+      await SqliteStorage.open(db, { prefix: "pi_" });
+      const apiKeyCipher = await encryptSecret("prefix-model-secret", drillEnv);
+      await db.run(
+        `INSERT INTO app_config (key, value_json, encrypted, updated_at) VALUES ('model_config', ?, 1, 100)`,
+        JSON.stringify({ api_key_enc: apiKeyCipher }),
+      );
+      const task = await createTaskRow(
+        db,
+        {
+          kind: "one_off",
+          title: "prefix-complete",
+          prompt: "p",
+          source: "memory_import",
+          memoryImportPath: "导入/prefix-complete.md",
+          memoryImportAttachmentRefs: [sharedKey],
+        },
+        100,
+      );
+      await createTaskRunRow(
+        db,
+        {
+          taskId: task.id,
+          sessionKind: "task",
+          status: "done",
+          triggerType: "background_task",
+          triggerSource: "memory_import",
+          memoryImportPath: "导入/prefix-complete.md",
+          memoryImportAttachmentRefs: [sharedKey],
+        },
+        101,
+      );
+      const built = await buildSyntheticPreFixV1Point({
+        db,
+        archive: archiveComplete,
+        env: drillEnv,
+        backupId: completeId,
+        objectSpecs: [{ key: sharedKey, bytes: sharedBytes, contentType: "text/markdown" }],
+      });
+      expect(built.businessSchemaVersion).toBe(CURRENT_BUSINESS_SCHEMA_VERSION);
+      expect(built.runtimeSchemaVersion).toBe(CURRENT_SQLITE_SCHEMA_VERSION);
+    });
+
+    await freshTarget(async (db, state) => {
+      const frozenEnv: Env = {
+        ...drillEnv,
+        BACKUP_BUCKET: archiveComplete,
+        MEDIA: targetMediaComplete,
+        RECOVERY_MODE: "true",
+      };
+      const normalEnv: Env = {
+        ...drillEnv,
+        BACKUP_BUCKET: archiveComplete,
+        MEDIA: targetMediaComplete,
+      };
+
+      // Wrong key check still fails closed.
+      await expect(
+        restoreBackupPoint(
+          db,
+          { ...frozenEnv, DATA_ENCRYPTION_KEY: "wrong-prefix-compat-key-0123456789" },
+          completeId,
+        ),
+      ).rejects.toMatchObject({ code: "SECRET_DECRYPT_FAILED" });
+
+      const restored = await restoreBackupPoint(db, frozenEnv, completeId);
+      expect(restored).toMatchObject({ backupId: completeId, objects: 1 });
+      const obj = await targetMediaComplete.get(sharedKey);
+      expect(obj?.httpMetadata?.contentType).toBe("text/markdown");
+      expect(await sha256Hex(new Uint8Array(await obj!.arrayBuffer()))).toBe(sharedSha);
+
+      const frozenHub = new UserHub(state, frozenEnv);
+      const reconcile = await frozenHub.reconcileRecovery({
+        audit_reference: "def08-prefix-complete-reconcile",
+      });
+      expect(reconcile).toMatchObject({ verified_r2_objects: 1, missing_r2_objects: 0 });
+      const releasedHub = new UserHub(state, normalEnv);
+      expect(
+        (
+          await releasedHub.unfreezeRecovery({
+            confirm_verified: true,
+            reconciliation_id: reconcile.reconciliation_id,
+          })
+        ).frozen,
+      ).toBe(false);
+    });
+
+    // 2. Pre-fix incomplete v1 snapshot (Run-only attachment omitted from manifest, simulating DEF-08).
+    const incompleteId = "bkp_prefix_incomplete_v1";
+    await freshTarget(async (db) => {
+      await initializeSchema(db);
+      await SqliteStorage.open(db, { prefix: "pi_" });
+      const task = await createTaskRow(
+        db,
+        {
+          kind: "one_off",
+          title: "prefix-incomplete",
+          prompt: "p",
+          source: "memory_import",
+          memoryImportPath: "导入/prefix-incomplete.md",
+          memoryImportAttachmentRefs: [],
+        },
+        100,
+      );
+      await createTaskRunRow(
+        db,
+        {
+          taskId: task.id,
+          sessionKind: "task",
+          status: "done",
+          triggerType: "background_task",
+          triggerSource: "memory_import",
+          memoryImportPath: "导入/prefix-incomplete.md",
+          memoryImportAttachmentRefs: [missingRunKey],
+        },
+        101,
+      );
+      await buildSyntheticPreFixV1Point({
+        db,
+        archive: archiveIncomplete,
+        env: drillEnv,
+        backupId: incompleteId,
+        objectSpecs: [],
+      });
+    });
+
+    await freshTarget(async (db, state) => {
+      const frozenEnv: Env = {
+        ...drillEnv,
+        BACKUP_BUCKET: archiveIncomplete,
+        MEDIA: targetMediaIncomplete,
+        RECOVERY_MODE: "true",
+      };
+      const normalEnv: Env = {
+        ...drillEnv,
+        BACKUP_BUCKET: archiveIncomplete,
+        MEDIA: targetMediaIncomplete,
+      };
+      const restored = await restoreBackupPoint(db, frozenEnv, incompleteId);
+      expect(restored).toMatchObject({ backupId: incompleteId, objects: 0 });
+      const frozenHub = new UserHub(state, frozenEnv);
+      const incompleteReconcile = await frozenHub.reconcileRecovery({
+        audit_reference: "def08-prefix-incomplete-reconcile",
+      });
+      expect(incompleteReconcile).toMatchObject({
+        verified_r2_objects: 0,
+        missing_r2_objects: 1,
+      });
+      const releasedHub = new UserHub(state, normalEnv);
+      await expect(
+        releasedHub.unfreezeRecovery({
+          confirm_verified: true,
+          reconciliation_id: incompleteReconcile.reconciliation_id,
+        }),
+      ).rejects.toMatchObject({ code: "RECOVERY_R2_MISSING" });
+      expect(await releasedHub.getRecoveryStatus()).toMatchObject({ frozen: true });
+
+      // Independently backfilling the missing object and re-reconciling permits explicit unfreeze.
+      await targetMediaIncomplete.put(missingRunKey, missingRunBytes, {
+        httpMetadata: { contentType: "text/markdown" },
+      });
+      const afterBackfill = await releasedHub.reconcileRecovery({
+        audit_reference: "def08-prefix-backfilled-reconcile",
+      });
+      expect(afterBackfill).toMatchObject({ verified_r2_objects: 1, missing_r2_objects: 0 });
+      expect(
+        (
+          await releasedHub.unfreezeRecovery({
+            confirm_verified: true,
+            reconciliation_id: afterBackfill.reconciliation_id,
+          })
+        ).frozen,
+      ).toBe(false);
+    });
+  });
 });
