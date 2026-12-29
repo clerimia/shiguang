@@ -52,17 +52,20 @@ pnpm install
 pnpm dev            # 构建 Web，并行启动 API(8787) + Vite(5173)
 pnpm dev:api        # 仅 Worker；需先构建 Web
 pnpm dev:web        # 仅 Vite
-pnpm build          # Web 构建 + Worker dry-run 打包
-pnpm typecheck      # 四个 workspace
+pnpm build          # 依次构建 machine、Web 静态资源与 Worker dry-run 打包
+pnpm typecheck      # 四个 workspace + E2E 类型检查（CI typecheck 作业执行同一根命令）
+pnpm typecheck:e2e  # 仅 E2E 类型检查（tsconfig.e2e.json）
 pnpm lint           # ESLint flat config
+pnpm format:check   # Prettier 格式检查（CI format 作业执行）
 pnpm test           # Vitest：shared / machine / api / web
 pnpm test:api
 pnpm test:web
-pnpm format         # Prettier
+pnpm test:e2e       # 隔离浏览器 Playwright 套件（尚未接入常规 CI，待 P2-06）
+pnpm format         # Prettier 格式化
 ```
 
 - 本地环境变量在 `apps/api/.dev.vars`（已 gitignore）：passcode/mock 模式需要 `APP_PASSCODE`、`SESSION_SECRET`；离线 Web Push 可选配置 `VAPID_PUBLIC_KEY`、`VAPID_PRIVATE_KEY`、`VAPID_SUBJECT`（未配时自动降级为仅前台 `Notification API`）。
-- 模型与外部能力（Tavily、飞书个人私聊、MCP/Skills 与 VPS Machine）支持在「设置」页内加密配置并热生效，未配置时平滑回退 `.dev.vars`；当前无密钥会回退 Mock；[上线目标](docs/arch/FIRST-MEETING.md)禁止生产 Mock，缺失或失效时引导修复。
+- 模型与外部能力（Tavily、飞书个人私聊、MCP/Skills 与 VPS Machine）支持在「设置」页内加密配置并热生效，未配置时平滑回退 `.dev.vars`；仅显式 `APP_ENV=development` 且 `LLM_PROVIDER=mock` 时启用确定性 Mock，生产及非开发环境禁用 Mock 并引导修复（`APP_ENV=test` 表述差异归 `HD-06` 待人工确认）。
 - 本地数据在仓库根目录 `.wrangler/`（已 gitignore），删除即可重置。
 - 开发地址：<http://localhost:5173>；API：<http://127.0.0.1:8787>。
 
@@ -115,7 +118,7 @@ CLAUDE.md                   指向本索引
 - TypeScript strict + `noUncheckedIndexedAccess` + `noUnusedLocals`；提交前跑 `typecheck`、`lint`、`test`、`build`。
 - 前后端共享 Zod 契约；新增 API 字段先改 `packages/shared/src/contracts.ts`。
 - 前端数据用 TanStack Query；实时用 WSS，断线重连后失效查询。
-- **发布前数据库**：直接维护 `apps/api/src/durable/schema.ts` 的当前结构，验证从空库启动与重复初始化；不引入历史版本链。
+- **数据库 Schema 与迁移（存在冲突 · 待人工确认 `HD-07`）**：当前实现中 `apps/api/src/durable/schema.ts` 委托 `apps/api/src/durable/migrations.ts` 执行 `SHIGUANG_MIGRATIONS`（v1–v3）及冻结校验和 `FROZEN_MIGRATION_CHECKSUMS`，与早期“发布前仅维护单结构”文档表述及 [#26](https://github.com/clerimia/shiguang/issues/26) 存在口径冲突。在 `HD-07` 完成人工决策前，禁止改写既有冻结迁移版本、禁止推断已正式上线，权威状态与冲突依据见 [STANDARDS.md](docs/engineering/STANDARDS.md) 与 [Issue #66](https://github.com/clerimia/shiguang/issues/66)。
 - **单人实例，免 D1**：1 个部署对应 1 个 `UserHub` Durable Object（SQLite）+ R2 媒体与产物存储；所有外部请求统一先经 Worker 网关转发至 DO。
 - **单人边界**：本项目仅服务单人自部署场景，不引入多成员/协管视角或邮件发信链路。
 - **高风险操作走通用审批挂起**：不要绕过 `approvals` 与 `ToolPark` / Signal 挂起确认机制（服务于受限 MCP 工具及 `confirm_high_risk` 协管电脑上的高危操作；Bot 专属 `autonomous` 电脑默认自动执行）。

@@ -1,10 +1,12 @@
 # RFC-0008 · 交付（Artifact）的版本、预览与公开分享
 
-**状态　设计已确认，待实现**　·　2026-12-27　·　[产品 Epic 5](../PRODUCT.md#epic-5交付artifacts) · [存储域](STORAGE.md) · [工具](TOOLS.md) · [任务](TASKS.md)
+**状态：部分实现（`web` 类型、修订快照、并发头校验、私有/版本引用、`/api/artifacts/:id/share`、`/share/:token` 与 `/artifact-preview.html` 隔离壳均已落地；公开分享默认 `PUBLIC_SHARE_ENABLED="false"` 关闭；存在已知缺口 `DEF-02`/`DEF-03` 及真机沙箱验收待完成）。** 对应[产品 Epic 5](../PRODUCT.md#epic-5交付artifacts) · [存储域](STORAGE.md) · [工具](TOOLS.md) · [任务](TASKS.md) · [实现核对 #66](https://github.com/clerimia/shiguang/issues/66)
 
 界面统一称「交付」。一个 Artifact 有稳定 ID，每次显式发布都留下可独立使用的私有静态快照，第一稿也可以交付。继续修改只追加版本。**交给主人和公开给持链接者是两次独立操作。** 不提供 MiniApp、后台服务、持久业务状态或项目部署。
 
-## 1. 实现基线与缺口
+## 1. 实现基线与缺口（2026-12-27 实施前历史基线）
+
+> 本节保留 `2026-12-27` 实施前的基线记录以便追溯。当前实现已落地 `web` 类型、每版独立元数据与 `base_version`、`expected_current_version` 并发校验、`artifact_shares` / `share_epoch` / `binding_id`、`PUBLIC_SHARE_ENABLED` 开关门禁及 `/artifact-preview.html` 沙箱；已知缺口包括：引用旧版本交付时模型上下文标题仍取主表当前头（`DEF-02`）、已受理后删除交付的同 `client_event_id` 重试未返回原回执（`DEF-03`），以及真实浏览器环境下的沙箱与云端公开分享验收。
 
 - [发布服务](../../apps/api/src/durable/artifact-publication.ts)和[仓储](../../apps/api/src/durable/repos/artifacts.ts)已有 SQLite 事务、R2 条件写、失败查引用清理、版本下载和软删除。当前按头递增，缺少基线与并发检查。标题、类型等只在主表，来源任务可能沿用上版，按主表查任务会丢掉早期交付。
 - [详情](../../apps/web/src/pages/ArtifactDetailPage.tsx)用本地状态切版。[消息卡](../../apps/web/src/components/MessageView.tsx)已有 `version`，展开和跳转却读最新。引用草稿保留版本，发送只给 ID。[UserHub](../../apps/api/src/durable/user-hub.ts)按 ID 取最新，Task 首次启动传空引用，排队补充、运行回执也未贯通版本。

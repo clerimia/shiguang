@@ -69,25 +69,27 @@ cp apps/api/.dev.vars.example apps/api/.dev.vars   # PowerShell 用 Copy-Item
 pnpm dev
 ```
 
-打开 <http://localhost:5173>，输入 `APP_PASSCODE` 登录。登录后可在「设置 → 模型」配置真实模型。**当前实现无密钥时会自动回退 Mock，不符合生产要求。** 全屏初见、生产禁用 Mock、交付的隔离网页预览与公开分享均为上线目标，不能据此认定已可用。
+打开 <http://localhost:5173>，输入 `APP_PASSCODE` 登录。登录后可在「设置 → 模型」配置真实模型。**仅在显式配置 `APP_ENV=development` 且 `LLM_PROVIDER=mock` 时启用确定性 Mock**；生产环境及非开发环境下禁止 Mock，未配置或失效时引导修复（`APP_ENV=test` 口径差异见 `HD-06` 待人工确认）。全屏初见、真实模型可用性门禁、交付版本引用、隔离网页预览与公开分享（默认 `PUBLIC_SHARE_ENABLED="false"` 关闭）均已有代码落地，但仍存在已知缺口与待完成的真实云端/真机验收，详见 [GitHub Issue #66](https://github.com/clerimia/shiguang/issues/66)。
 
-> 本地数据在 `.wrangler/`（已 gitignore）。发布前仅支持用当前结构初始化空库，不自动升级已有开发库。若已有本地数据，请先备份并换用新的开发数据目录；浏览器离线队列也不会自动导入。
+> 本地数据在 `.wrangler/`（已 gitignore）。当前 `apps/api/src/durable/migrations.ts` 已包含 `SHIGUANG_MIGRATIONS`（v1–v3）及冻结校验和，与早期“发布前仅维护单结构”的说明存在口径冲突（`HD-07` 待人工确认，未确认前不改写既有版本，也不据此推断已正式上线）；若需清空本地开发状态，请先备份并换用新的开发数据目录，浏览器离线队列不会自动导入。
 
 ---
 
 ## 常用脚本
 
-| 命令                                | 作用                                             |
-| :---------------------------------- | :----------------------------------------------- |
-| `pnpm dev`                          | 构建 Web，并行启动 Worker（8787）与 Vite（5173） |
-| `pnpm dev:api` / `pnpm dev:web`     | 单独启动后端 / 前端                              |
-| `pnpm build`                        | 构建 Web 并 dry-run 打包 Worker                  |
-| `pnpm typecheck`                    | 四个 workspace 类型检查                          |
-| `pnpm lint` / `pnpm lint:fix`       | ESLint（flat config）                            |
-| `pnpm format` / `pnpm format:check` | Prettier                                         |
-| `pnpm test`                         | 运行 shared / machine / api / web 全部测试       |
-| `pnpm test:api` / `pnpm test:web`   | 仅运行后端 / 前端测试                            |
-| `pnpm deploy`                       | 构建 Web 后 `wrangler deploy`                    |
+| 命令                                | 作用                                                                                                            |
+| :---------------------------------- | :-------------------------------------------------------------------------------------------------------------- |
+| `pnpm dev`                          | 构建 Web，并行启动 Worker（8787）与 Vite（5173）                                                                |
+| `pnpm dev:api` / `pnpm dev:web`     | 单独启动后端 / 前端                                                                                             |
+| `pnpm build`                        | 依次构建 `@shiguang/machine`、Web 静态资源，并 dry-run 打包 Worker                                              |
+| `pnpm typecheck`                    | 四个 workspace 类型检查 + E2E 类型检查（`pnpm -r typecheck && pnpm typecheck:e2e`，已接入 CI `typecheck` 作业） |
+| `pnpm typecheck:e2e`                | 仅检查 `playwright.config.ts` 与 `e2e/**/*.ts`（`tsconfig.e2e.json`）                                           |
+| `pnpm lint` / `pnpm lint:fix`       | ESLint（flat config）                                                                                           |
+| `pnpm format` / `pnpm format:check` | Prettier 格式化 / 格式检查（已接入 CI `format` 作业）                                                           |
+| `pnpm test`                         | 运行 shared / machine / api / web 全部单元测试与集成测试                                                        |
+| `pnpm test:api` / `pnpm test:web`   | 仅运行后端（`@cloudflare/vitest-plugin`）/ 前端测试                                                             |
+| `pnpm test:e2e`                     | 构建 Web 后运行隔离环境 Playwright 浏览器 E2E 套件（尚未接入常规 CI，待 P2-06）                                 |
+| `pnpm deploy`                       | 执行 `pnpm build` 后运行 `wrangler deploy`                                                                      |
 
 ---
 
@@ -95,19 +97,21 @@ pnpm dev
 
 > 页内保存的模型与连接器配置优先级高于环境变量；清空页内配置时平滑回退到对应环境变量。
 
-| 变量                                                       | 必需             | 说明                                                   |
-| :--------------------------------------------------------- | :--------------- | :----------------------------------------------------- |
-| `APP_PASSCODE`                                             | 本地口令模式必填 | 单人登录口令                                           |
-| `SESSION_SECRET`                                           | 是               | ≥ 32 字节随机字符串（仅用于 HMAC 会话签名）            |
-| `DATA_ENCRYPTION_KEY`                                      | 是（生产必填）   | ≥ 32 字节随机字符串（独立于会话密钥的数据加密主密钥）  |
-| `DATA_ENCRYPTION_KEY_ID`                                   | 否               | 当前数据加密密钥版本标识，默认 `k1`                    |
-| `DATA_ENCRYPTION_KEYRING`                                  | 否               | JSON 历史密钥环（如 `{"k1":"..."}`），用于轮换与旧备份 |
-| `ANTHROPIC_API_KEY` / `LLM_API_KEY`                        | 否               | Anthropic 或 OpenAI 兼容网关密钥；使用真实模型时配置   |
-| `LLM_PROVIDER` / `LLM_BASE_URL` / `LLM_MODEL`              | 否               | 模型供应商、端点与默认模型（支持分档覆盖）             |
-| `DAILY_TOKEN_BUDGET`                                       | 否               | 每日 Token 预算上限                                    |
-| `TAVILY_API_KEY`                                           | 否               | 联网搜索密钥（缺失时仍可读取已知 URL）                 |
-| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | 否               | 离线 Web Push 密钥；未配时自动降级为仅前台通知         |
-| `TIMEZONE`                                                 | 否               | 定时任务、双简报与 Dreaming 时区，默认 `Asia/Shanghai` |
+| 变量                                                       | 必需             | 说明                                                                                                        |
+| :--------------------------------------------------------- | :--------------- | :---------------------------------------------------------------------------------------------------------- |
+| `APP_PASSCODE`                                             | 本地口令模式必填 | 单人登录口令                                                                                                |
+| `SESSION_SECRET`                                           | 是               | ≥ 32 字节随机字符串（仅用于 HMAC 会话签名）                                                                 |
+| `DATA_ENCRYPTION_KEY`                                      | 是（生产必填）   | ≥ 32 字节随机字符串（独立于会话密钥的数据加密主密钥）                                                       |
+| `DATA_ENCRYPTION_KEY_ID`                                   | 否               | 当前数据加密密钥版本标识，默认 `k1`                                                                         |
+| `DATA_ENCRYPTION_KEYRING`                                  | 否               | JSON 历史密钥环（如 `{"k1":"..."}`），用于轮换与旧备份                                                      |
+| `ANTHROPIC_API_KEY` / `LLM_API_KEY`                        | 否               | Anthropic 或 OpenAI 兼容网关密钥；使用真实模型时配置                                                        |
+| `APP_ENV`                                                  | 否               | 运行环境标识（`wrangler.jsonc` 默认 `production`）；仅显式 `development` 且 `LLM_PROVIDER=mock` 时允许 Mock |
+| `LLM_PROVIDER` / `LLM_BASE_URL` / `LLM_MODEL`              | 否               | 模型供应商、端点与默认模型（支持分档覆盖）；生产环境禁用 `mock`                                             |
+| `PUBLIC_SHARE_ENABLED`                                     | 否               | 是否开启 `/share/*` 交付公开分享（`wrangler.jsonc` 默认 `"false"` 关闭）                                    |
+| `DAILY_TOKEN_BUDGET`                                       | 否               | 每日 Token 预算上限                                                                                         |
+| `TAVILY_API_KEY`                                           | 否               | 联网搜索密钥（缺失时仍可读取已知 URL）                                                                      |
+| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | 否               | 离线 Web Push 密钥；未配时自动降级为仅前台通知                                                              |
+| `TIMEZONE`                                                 | 否               | 定时任务、双简报与 Dreaming 时区，默认 `Asia/Shanghai`                                                      |
 
 飞书个人私聊、MCP/Skills 与 VPS Machine（`apps/machine`）均可在「设置 → 能力」页内配置；人格文件 `SOUL.md` 与「拾光外部速记」Webhook 位于「设置 → 通用」。
 
@@ -118,6 +122,7 @@ pnpm dev
 ## 文档导航
 
 - [Agent 索引](AGENTS.md)（`CLAUDE.md` 引入同一份）
+- [通用工程规范与权威出处索引](docs/engineering/STANDARDS.md)
 - [产品定义](docs/PRODUCT.md)
 - [系统架构](docs/ARCHITECTURE.md)
 - [初见与记忆](docs/arch/FIRST-MEETING.md) · [交付与公开分享](docs/arch/ARTIFACTS.md) · [离线交互稿](docs/design/first-meeting.html)
