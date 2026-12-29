@@ -18,7 +18,11 @@ import {
   listTriggersForTask,
 } from "../src/durable/repos/triggers";
 import { initializeSchema, seedDatabase } from "../src/durable/schema";
-import { MAX_CONCURRENT_TASK_RUNS, TaskScheduler } from "../src/durable/task-scheduler";
+import {
+  MAX_CONCURRENT_TASK_RUNS,
+  TaskScheduler,
+  type SchedulerGuard,
+} from "../src/durable/task-scheduler";
 import { getHub } from "../src/durable/user-hub";
 import type { Env } from "../src/env";
 import { app } from "../src/http/app";
@@ -477,6 +481,309 @@ describe("RFC-0004 TaskScheduler (Timer -> Inbox -> Scheduler)", () => {
         { cron_expr: "0 9 * * *", target_channel: "feishu" },
       ]);
       expect(await getTriggerRow(db, once.id)).toMatchObject({ trigger_kind: "once", enabled: 1 });
+    });
+  });
+
+  it("blocks tickTriggers and drainQueue under SchedulerGuard freeze for both normal and scheduled tasks", async () => {
+    const stub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
+    await runInDurableObject(stub, async (instance, state) => {
+      await instance.bootstrap();
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      const now = BASE_NOW + 60_000;
+      let frozen = false;
+      let epoch = 0;
+      const executed: string[] = [];
+      const launchFailures: string[] = [];
+
+      const guard: SchedulerGuard = {
+        capture: () => (frozen ? null : epoch),
+        isActive: (token) => !frozen && token === epoch,
+        runIfActive: (token, fn) =>
+          db.transaction(async (tx) => {
+            if (frozen || token !== epoch) return { ok: false as const };
+            return { ok: true as const, value: await fn(tx) };
+          }),
+      };
+
+      const oneOff = await createTaskRow(
+        db,
+        { kind: "one_off", title: "普通任务", prompt: "执行", status: "queued" },
+        BASE_NOW,
+      );
+      const oneOffRun = await createTaskRunRow(
+        db,
+        { taskId: oneOff.id, sessionKind: "task", status: "queued", plannedAt: BASE_NOW },
+        BASE_NOW,
+      );
+      const routine = await createTaskRow(
+        db,
+        { kind: "routine", title: "定时巡检", prompt: "巡检", crons: ["0 * * * *"] },
+        BASE_NOW,
+      );
+      const trigger = await createTriggerRow(
+        db,
+        {
+          taskId: routine.id,
+          triggerKind: "cron",
+          cronExpr: "0 * * * *",
+          timezone: "UTC",
+          nextFireAt: BASE_NOW,
+          enabled: true,
+        },
+        BASE_NOW,
+      );
+
+      const scheduler = new TaskScheduler({
+        db,
+        now: () => now,
+        guard,
+        isModelBlocked: async () => false,
+        executeTaskRun: async (run) => {
+          executed.push(run.id);
+        },
+        onLaunchFailed: (runId) => {
+          launchFailures.push(runId);
+        },
+        cancelActiveRunsForTask: async () => undefined,
+      });
+
+      frozen = true;
+      epoch = 1;
+      expect(await scheduler.tickTriggers()).toEqual({
+        enqueued: 0,
+        skippedMisfire: 0,
+        skippedModel: 0,
+        deduplicated: 0,
+      });
+      expect(await scheduler.drainQueue()).toMatchObject({ started: 0, skippedOverlap: 0 });
+      expect((await getTriggerRow(db, trigger.id))?.next_fire_at).toBe(BASE_NOW);
+      expect((await getTriggerRow(db, trigger.id))?.last_fired_at).toBeNull();
+      expect((await getTaskRunRow(db, oneOffRun.id))?.status).toBe("queued");
+      expect(await listTaskRunRows(db, routine.id)).toHaveLength(0);
+      expect(executed).toEqual([]);
+      expect(launchFailures).toEqual([]);
+
+      // Normal mode resumes after explicit unfreeze with fresh epoch.
+      frozen = false;
+      epoch = 2;
+      expect(await scheduler.tickTriggers()).toMatchObject({ enqueued: 1 });
+      expect(await scheduler.drainQueue()).toMatchObject({ started: 2 });
+      expect(executed).toHaveLength(2);
+    });
+  });
+
+  it("stops mid-tick, mid-drain, and cross-cycle stale continuations without claiming or advancing triggers", async () => {
+    const stub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
+    await runInDurableObject(stub, async (instance, state) => {
+      await instance.bootstrap();
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      const now = BASE_NOW + 60_000;
+      let frozen = false;
+      let epoch = 0;
+      const executed: string[] = [];
+
+      const createDeferred = () => {
+        let resolve!: () => void;
+        const promise = new Promise<void>((res) => {
+          resolve = res;
+        });
+        return { promise, resolve };
+      };
+
+      const guard: SchedulerGuard = {
+        capture: () => (frozen ? null : epoch),
+        isActive: (token) => !frozen && token === epoch,
+        runIfActive: (token, fn) =>
+          db.transaction(async (tx) => {
+            if (frozen || token !== epoch) return { ok: false as const };
+            return { ok: true as const, value: await fn(tx) };
+          }),
+      };
+
+      const oneOff = await createTaskRow(
+        db,
+        { kind: "one_off", title: "竞态普通任务", prompt: "执行", status: "queued" },
+        BASE_NOW,
+      );
+      const oneOffRun = await createTaskRunRow(
+        db,
+        { taskId: oneOff.id, sessionKind: "task", status: "queued", plannedAt: BASE_NOW },
+        BASE_NOW,
+      );
+      const routine = await createTaskRow(
+        db,
+        { kind: "routine", title: "竞态定时任务", prompt: "巡检", crons: ["0 * * * *"] },
+        BASE_NOW,
+      );
+      const trigger = await createTriggerRow(
+        db,
+        {
+          taskId: routine.id,
+          triggerKind: "cron",
+          cronExpr: "0 * * * *",
+          timezone: "UTC",
+          nextFireAt: BASE_NOW,
+          enabled: true,
+        },
+        BASE_NOW,
+      );
+
+      let gateEntered = createDeferred();
+      let releaseGate = createDeferred();
+      const scheduler = new TaskScheduler({
+        db,
+        now: () => now,
+        guard,
+        getModelAvailability: async () => {
+          gateEntered.resolve();
+          await releaseGate.promise;
+          return { availability: "ready" };
+        },
+        executeTaskRun: async (run) => {
+          executed.push(run.id);
+        },
+        cancelActiveRunsForTask: async () => undefined,
+      });
+
+      // Mid-tick freeze -> no trigger advancement, no enqueued run.
+      const tickPromise = scheduler.tickTriggers();
+      await gateEntered.promise;
+      frozen = true;
+      epoch = 1;
+      releaseGate.resolve();
+      expect(await tickPromise).toEqual({
+        enqueued: 0,
+        skippedMisfire: 0,
+        skippedModel: 0,
+        deduplicated: 0,
+      });
+      expect((await getTriggerRow(db, trigger.id))?.next_fire_at).toBe(BASE_NOW);
+      expect(await listTaskRunRows(db, routine.id)).toHaveLength(0);
+
+      // Cross-cycle stale drainQueue (freeze -> unfreeze while awaiting gate) -> must NOT claim!
+      frozen = false;
+      epoch = 2;
+      gateEntered = createDeferred();
+      releaseGate = createDeferred();
+      const staleDrainPromise = scheduler.drainQueue();
+      await gateEntered.promise;
+      frozen = true;
+      epoch = 3;
+      frozen = false;
+      epoch = 4;
+      releaseGate.resolve();
+      expect(await staleDrainPromise).toMatchObject({ started: 0 });
+      expect((await getTaskRunRow(db, oneOffRun.id))?.status).toBe("queued");
+      expect(executed).toEqual([]);
+
+      // Fresh drainQueue after unfreeze claims normally.
+      gateEntered = createDeferred();
+      releaseGate = createDeferred();
+      const freshDrainPromise = scheduler.drainQueue();
+      await gateEntered.promise;
+      releaseGate.resolve();
+      expect(await freshDrainPromise).toMatchObject({ started: 1 });
+      expect(executed).toEqual([oneOffRun.id]);
+    });
+  });
+
+  it("suppresses failure status writes and onLaunchFailed when a delayed executeTaskRun rejects after freeze", async () => {
+    const stub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
+    await runInDurableObject(stub, async (instance, state) => {
+      await instance.bootstrap();
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      let frozen = false;
+      let epoch = 0;
+      const launchFailures: string[] = [];
+
+      const guard: SchedulerGuard = {
+        capture: () => (frozen ? null : epoch),
+        isActive: (token) => !frozen && token === epoch,
+        runIfActive: (token, fn) =>
+          db.transaction(async (tx) => {
+            if (frozen || token !== epoch) return { ok: false as const };
+            return { ok: true as const, value: await fn(tx) };
+          }),
+      };
+
+      const taskA = await createTaskRow(
+        db,
+        { kind: "one_off", title: "延迟失败-冻结", prompt: "a", status: "queued" },
+        BASE_NOW,
+      );
+      const runA = await createTaskRunRow(
+        db,
+        { taskId: taskA.id, sessionKind: "task", status: "queued", plannedAt: BASE_NOW },
+        BASE_NOW,
+      );
+
+      let execEntered!: () => void;
+      const enteredPromise = new Promise<void>((res) => {
+        execEntered = res;
+      });
+      let rejectExec!: (err: Error) => void;
+      const execPromise = new Promise<void>((_, rej) => {
+        rejectExec = rej;
+      });
+
+      const scheduler = new TaskScheduler({
+        db,
+        now: () => BASE_NOW,
+        guard,
+        isModelBlocked: async () => false,
+        executeTaskRun: async () => {
+          execEntered();
+          await execPromise;
+        },
+        onLaunchFailed: (runId) => {
+          launchFailures.push(runId);
+        },
+        cancelActiveRunsForTask: async () => undefined,
+      });
+
+      const drainPromise = scheduler.drainQueue();
+      await enteredPromise;
+      frozen = true;
+      epoch = 1;
+      rejectExec(new Error("late failure after freeze"));
+      await drainPromise;
+
+      const afterFreeze = await getTaskRunRow(db, runA.id);
+      expect(afterFreeze?.status).toBe("running");
+      expect(afterFreeze?.conclusion_json).toBeNull();
+      expect(launchFailures).toEqual([]);
+
+      // Positive control: in normal mode, failure conclusion and callback are still recorded.
+      frozen = false;
+      epoch = 2;
+      const taskB = await createTaskRow(
+        db,
+        { kind: "one_off", title: "正常失败对照", prompt: "b", status: "queued" },
+        BASE_NOW + 10,
+      );
+      const runB = await createTaskRunRow(
+        db,
+        { taskId: taskB.id, sessionKind: "task", status: "queued", plannedAt: BASE_NOW + 10 },
+        BASE_NOW + 10,
+      );
+      const controlScheduler = new TaskScheduler({
+        db,
+        now: () => BASE_NOW + 10,
+        guard,
+        isModelBlocked: async () => false,
+        executeTaskRun: async () => {
+          throw new Error("normal launch error");
+        },
+        onLaunchFailed: (runId) => {
+          launchFailures.push(runId);
+        },
+        cancelActiveRunsForTask: async () => undefined,
+      });
+      await controlScheduler.drainQueue();
+      const afterControl = await getTaskRunRow(db, runB.id);
+      expect(afterControl?.status).toBe("failed");
+      expect(afterControl?.conclusion_json).not.toBeNull();
+      expect(launchFailures).toEqual([runB.id]);
     });
   });
 });

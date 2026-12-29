@@ -30,6 +30,7 @@ export interface OutboundCoordinatorDeps {
   publicBaseUrl?: string | null;
   broadcast: (frame: WsFrame) => Promise<boolean>;
   pushOffline: (message: OutboxMessage) => Promise<void>;
+  shouldStop?: () => boolean | Promise<boolean>;
   defaultSupportsDedupe?: boolean;
   maxAttempts?: number;
   baseBackoffMs?: number;
@@ -377,6 +378,7 @@ export const dispatchDueOutbound = async (
   const dueMessages = await listDueOutboundOutbox(deps.db, channel, now, limit);
   const results: OutboundDeliveryRecord[] = [];
   for (const message of dueMessages) {
+    if (deps.shouldStop && (await deps.shouldStop())) break;
     const rec = await dispatchOutboundMessage(deps, channel, message);
     results.push(rec);
   }

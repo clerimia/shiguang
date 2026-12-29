@@ -1,7 +1,8 @@
 import { Cron } from "croner";
 import { ModelError } from "../agent/pi-providers";
+import { ApiError } from "../lib/errors";
 import { modelFailureMessages, type ModelFailureReason } from "../services/model-availability";
-import type { SqliteDatabase } from "./sqlite";
+import type { SqliteDatabase, SqliteExecutor } from "./sqlite";
 import {
   claimQueuedTaskRun,
   countRunningTaskRuns,
@@ -92,14 +93,27 @@ const planSkipReason = (trigger: TaskTriggerRow, plannedAt: number | null, now: 
   return null;
 };
 
+export interface SchedulerGuard {
+  /** Capture the current operating fence token (e.g. recovery epoch). Returns null if frozen. */
+  capture(): Promise<unknown> | unknown;
+  /** True when the captured token is still active (not frozen, same recovery generation). */
+  isActive(token: unknown, executor?: SqliteExecutor): Promise<boolean> | boolean;
+  /** Execute a SQLite transaction serialized with freeze/unfreeze iff token is still active. */
+  runIfActive<T>(
+    token: unknown,
+    fn: (tx: SqliteExecutor) => Promise<T>,
+  ): Promise<{ ok: true; value: T } | { ok: false }>;
+}
+
 export interface TaskSchedulerDeps {
   db: SqliteDatabase;
   now: () => number;
+  guard?: SchedulerGuard;
   getModelAvailability?: () => SchedulerModelAvailability | Promise<SchedulerModelAvailability>;
   /** Legacy ModelGuard only knows temporary blocking. Ignored when a snapshot is supplied. */
   isModelBlocked?: () => Promise<boolean>;
   disableSystemRhythms?: boolean;
-  executeTaskRun: (run: TaskRunRow, task: TaskRow) => Promise<void>;
+  executeTaskRun: (run: TaskRunRow, task: TaskRow, guardToken?: unknown) => Promise<void>;
   onLaunchFailed?: (runId: string, reason: ModelFailureReason | "launch_failed") => void;
   cancelActiveRunsForTask: (taskId: string) => Promise<void>;
 }
@@ -175,24 +189,55 @@ export class TaskScheduler {
     return modelGate({ availability: "blocked", reason: "unavailable" }, now());
   }
 
+  private async captureGuard(): Promise<{ active: boolean; token: unknown }> {
+    const { guard } = this.deps;
+    if (!guard) return { active: true, token: null };
+    const token = await guard.capture();
+    return { active: token !== null, token };
+  }
+
+  private async isGuardActive(token: unknown): Promise<boolean> {
+    const { guard } = this.deps;
+    return guard ? Boolean(await guard.isActive(token)) : true;
+  }
+
+  private async runGuarded<T>(
+    token: unknown,
+    fn: (tx: SqliteExecutor) => Promise<T>,
+  ): Promise<{ ok: true; value: T } | { ok: false }> {
+    const { guard, db } = this.deps;
+    if (guard) return guard.runIfActive(token, fn);
+    return { ok: true, value: await db.transaction(fn) };
+  }
+
   async tickTriggers(): Promise<TickResult> {
     const { db } = this.deps;
+    const result: TickResult = { enqueued: 0, skippedMisfire: 0, skippedModel: 0, deduplicated: 0 };
+    const captured = await this.captureGuard();
+    if (!captured.active) return result;
+    const { token } = captured;
     const now = this.deps.now();
     const due = await dueTriggers(db, now);
-    const result: TickResult = { enqueued: 0, skippedMisfire: 0, skippedModel: 0, deduplicated: 0 };
     if (!due.length) return result;
+    if (!(await this.isGuardActive(token))) return result;
     const gate = await this.gate("timer");
-    if (gate.action === "skip") result.skippedModel = await this.skipPending(gate.reason, now);
+    if (!(await this.isGuardActive(token))) return result;
+    if (gate.action === "skip") {
+      const skipped = await this.skipPending(gate.reason, now, token);
+      if (skipped === null) return result;
+      result.skippedModel = skipped;
+    }
 
     for (const { id } of due) {
-      await db.transaction(async (tx) => {
+      if (!(await this.isGuardActive(token))) return result;
+      const txRes = await this.runGuarded(token, async (tx) => {
         const trigger = await getTriggerRow(tx, id);
         if (!trigger?.enabled || trigger.next_fire_at === null || trigger.next_fire_at > now)
-          return;
+          return null;
         const task = await getTaskRow(tx, trigger.task_id);
         if (!task) {
           await advanceTriggerAfterFire(tx, id, null, now, true);
-          return;
+          return null;
         }
         const once = trigger.trigger_kind === "once";
         let plannedAt = trigger.fire_at ?? trigger.next_fire_at;
@@ -207,14 +252,14 @@ export class TaskScheduler {
           if (!window) {
             await advanceTriggerAfterFire(tx, id, null, now, true);
             await syncTaskScheduleSummary(tx, task.id, now);
-            return;
+            return null;
           }
           plannedAt = window.latestDue;
           nextFireAt = window.nextFuture;
         }
         if (this.deps.disableSystemRhythms && SYSTEM_RHYTHM_SET.has(task.id)) {
           await advanceTriggerAfterFire(tx, id, nextFireAt, now, once);
-          return;
+          return null;
         }
         const skipReason =
           gate.action === "skip"
@@ -247,40 +292,48 @@ export class TaskScheduler {
         if (!once && !skipReason) await collapseQueuedTriggerRuns(tx, now, id);
         await advanceTriggerAfterFire(tx, id, nextFireAt, now, once);
         await syncTaskScheduleSummary(tx, task.id, now);
-        if (!inserted) {
-          result.deduplicated++;
-        } else if (skipReason === "misfire") {
-          result.skippedMisfire++;
-        } else if (skipReason) {
-          result.skippedModel++;
-        } else {
-          result.enqueued++;
-        }
+        if (!inserted) return "deduplicated" as const;
+        if (skipReason === "misfire") return "skippedMisfire" as const;
+        if (skipReason) return "skippedModel" as const;
+        return "enqueued" as const;
       });
+      if (!txRes.ok) return result;
+      if (txRes.value) result[txRes.value]++;
     }
 
     return result;
   }
 
   /** A repaired configuration must never revive work that was pending when it was lost. */
-  private async skipPending(reason: RepairReason, now: number): Promise<number> {
-    return this.deps.db.transaction(async (tx) => {
+  private async skipPending(
+    reason: RepairReason,
+    now: number,
+    token: unknown,
+  ): Promise<number | null> {
+    const res = await this.runGuarded(token, async (tx) => {
       const pending = await tx.all<{ id: string }>(
         "SELECT id FROM task_runs WHERE status = 'queued' AND session_kind IN ('task', 'dreaming')",
       );
       for (const { id } of pending) await markTaskRunSkipped(tx, id, reason, now);
       return pending.length;
     });
+    return res.ok ? res.value : null;
   }
 
-  private async stopIfBlocked(result: DrainResult, gate: ModelGate): Promise<boolean> {
+  private async stopIfBlocked(
+    result: DrainResult,
+    gate: ModelGate,
+    token: unknown,
+  ): Promise<boolean> {
     if (gate.action === "allow") return false;
     result.blocked = true;
     result.modelReason = gate.reason;
     if (gate.action === "defer") {
       result.retryAt = gate.retryAt;
     } else {
-      result.skippedModel = await this.skipPending(gate.reason, this.deps.now());
+      const skipped = await this.skipPending(gate.reason, this.deps.now(), token);
+      if (skipped === null) return true;
+      result.skippedModel = skipped;
     }
     return true;
   }
@@ -295,12 +348,20 @@ export class TaskScheduler {
       modelReason: null,
       retryAt: null,
     };
+    const captured = await this.captureGuard();
+    if (!captured.active) return result;
+    const { token } = captured;
     if (!(await listQueuedTaskRuns(db, 1)).length) return result;
+    if (!(await this.isGuardActive(token))) return result;
     const gate = await this.gate("claim");
+    if (!(await this.isGuardActive(token))) return result;
     if (gate.action !== "skip") {
-      await db.transaction((tx) => collapseQueuedTriggerRuns(tx, this.deps.now()));
+      const collapsed = await this.runGuarded(token, (tx) =>
+        collapseQueuedTriggerRuns(tx, this.deps.now()),
+      );
+      if (!collapsed.ok) return result;
     }
-    if (await this.stopIfBlocked(result, gate)) return result;
+    if (await this.stopIfBlocked(result, gate, token)) return result;
 
     const running = await countRunningTaskRuns(db);
     let slots = MAX_CONCURRENT_TASK_RUNS - running;
@@ -309,49 +370,69 @@ export class TaskScheduler {
     // after removing them so a manual run behind them needs no extra alarm.
     let queued: TaskRunRow[];
     do {
+      if (!(await this.isGuardActive(token))) return result;
       queued = await listQueuedTaskRuns(db, QUEUE_PAGE_SIZE);
       for (const run of queued) {
         const countsAgainstCap = run.session_kind === "task";
         if (countsAgainstCap && slots <= 0) continue;
-        if (await this.stopIfBlocked(result, await this.gate("claim"))) return result;
+        if (!(await this.isGuardActive(token))) return result;
+        if (await this.stopIfBlocked(result, await this.gate("claim"), token)) return result;
+        if (!(await this.isGuardActive(token))) return result;
 
         const now = this.deps.now();
         const task = await getTaskRow(db, run.task_id);
         if (!task) {
-          await markTaskRunSkipped(db, run.id, "task_deleted", now);
+          const skipped = await this.runGuarded(token, (tx) =>
+            markTaskRunSkipped(tx, run.id, "task_deleted", now),
+          );
+          if (!skipped.ok) return result;
           continue;
         }
 
         if (run.trigger_id || run.dedupe_key?.startsWith("trigger:")) {
           const trigger = run.trigger_id ? await getTriggerRow(db, run.trigger_id) : null;
           if (!trigger || trigger.task_id !== run.task_id) {
-            await markTaskRunSkipped(db, run.id, "trigger_deleted", now);
+            const skipped = await this.runGuarded(token, (tx) =>
+              markTaskRunSkipped(tx, run.id, "trigger_deleted", now),
+            );
+            if (!skipped.ok) return result;
             continue;
           }
           const reason = planSkipReason(trigger, run.planned_at, now);
           if (reason) {
-            await markTaskRunSkipped(db, run.id, reason, now);
+            const skipped = await this.runGuarded(token, (tx) =>
+              markTaskRunSkipped(tx, run.id, reason, now),
+            );
+            if (!skipped.ok) return result;
             continue;
           }
           const hasActive = await hasActiveRunForTask(db, run.task_id, run.id);
           if (hasActive) {
             const policy = trigger.overlap_policy;
             if (policy === "skip") {
-              await markTaskRunSkipped(db, run.id, "overlap", now);
+              const skipped = await this.runGuarded(token, (tx) =>
+                markTaskRunSkipped(tx, run.id, "overlap", now),
+              );
+              if (!skipped.ok) return result;
               result.skippedOverlap++;
               continue;
             }
             if (policy === "cancel_previous") {
+              if (!(await this.isGuardActive(token))) return result;
               await this.deps.cancelActiveRunsForTask(run.task_id);
             }
           }
         }
 
-        const claimed = await claimQueuedTaskRun(db, run.id, now);
-        if (!claimed) continue;
+        const claimedRes = await this.runGuarded(token, (tx) =>
+          claimQueuedTaskRun(tx, run.id, now),
+        );
+        if (!claimedRes.ok) return result;
+        if (!claimedRes.value) continue;
 
         if (countsAgainstCap) slots--;
         result.started++;
+        if (!(await this.isGuardActive(token))) return result;
         const claimedRun: TaskRunRow = { ...run, status: "running", updated_at: now };
         try {
           const late =
@@ -361,20 +442,26 @@ export class TaskScheduler {
           await this.deps.executeTaskRun(
             claimedRun,
             late ? { ...task, prompt: `${task.prompt}\n\n${late}` } : task,
+            token,
           );
         } catch (error) {
+          const isFreeze = error instanceof ApiError && error.code === "RECOVERY_MODE";
+          if (isFreeze || !(await this.isGuardActive(token))) return result;
           const reason = error instanceof ModelError ? error.reason : "launch_failed";
-          const now = this.deps.now();
-          await recordRunConclusion(
-            db,
-            run.id,
-            {
-              kind: "failed",
-              summary: reason === "launch_failed" ? "启动失败" : modelFailureMessages[reason],
-            },
-            now,
-          );
-          await updateTaskRunStatus(db, run.id, "failed", now);
+          const failedAt = this.deps.now();
+          const recorded = await this.runGuarded(token, async (tx) => {
+            await recordRunConclusion(
+              tx,
+              run.id,
+              {
+                kind: "failed",
+                summary: reason === "launch_failed" ? "启动失败" : modelFailureMessages[reason],
+              },
+              failedAt,
+            );
+            await updateTaskRunStatus(tx, run.id, "failed", failedAt);
+          });
+          if (!recorded.ok || !(await this.isGuardActive(token))) return result;
           this.deps.onLaunchFailed?.(run.id, reason);
           if (countsAgainstCap) slots++;
         }

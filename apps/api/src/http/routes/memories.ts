@@ -42,10 +42,11 @@ memoryRoutes.post("/api/memories/import", async (c) => {
   const folder = options.data.folder ?? classifyImport(name, text);
   const key = `media/owner/imports/${crypto.randomUUID()}.${extension}`;
   const hub = getHub(c.env);
+  const expectedEpoch = await hub.captureOperatingEpoch();
   await c.env.MEDIA.put(key, file.stream(), { httpMetadata: { contentType: type } });
   let saved;
   try {
-    saved = await hub.importMemory({ name, key, folder, text, warning });
+    saved = await hub.importMemory({ name, key, folder, text, warning, expectedEpoch });
   } catch (error) {
     await c.env.MEDIA.delete(key);
     throw error;
@@ -64,6 +65,7 @@ memoryRoutes.post("/api/memories/import", async (c) => {
         path: saved.path,
         imageKey: type.startsWith("image/") ? key : null,
         automatic: !options.data.folder,
+        expectedEpoch,
       });
       result.task_id = task.id;
       if (text.length > 14_000) result.warning = "全文已保存，自动整理读取前 1.4 万字";

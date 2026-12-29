@@ -197,6 +197,7 @@ import { buildTaskTerminalParts } from "../agent/extensions/messaging";
 import { callMcpTool, listMcpTools, testMcpServer } from "../services/mcp";
 import {
   freezeRecoveryMode,
+  getRecoveryEpoch,
   getRecoveryStatus,
   isEnvRecoveryMode,
   operatingModeError,
@@ -453,7 +454,7 @@ import { publishBriefing } from "./briefing-publication";
 import { cleanupAvatarUpload, isAvatarOwnedBy } from "../services/avatar";
 import { limitContext, formatProfileContext, parseProfileMarkdown } from "../services/profile";
 import { TaskCoordinator } from "./task-coordinator";
-import { TaskScheduler } from "./task-scheduler";
+import { TaskScheduler, type SchedulerGuard } from "./task-scheduler";
 
 const DREAMING_TASK_ID = "sys_dreaming";
 const MORNING_BRIEFING_TASK_ID = "sys_morning_briefing";
@@ -524,6 +525,19 @@ interface WebSocketAttachment {
   session: SessionPayload;
 }
 
+interface OperatingFence {
+  runtimeFence: number;
+  epoch: number;
+}
+
+const isOperatingFence = (value: unknown): value is OperatingFence =>
+  typeof value === "object" &&
+  value !== null &&
+  "runtimeFence" in value &&
+  "epoch" in value &&
+  typeof (value as OperatingFence).runtimeFence === "number" &&
+  typeof (value as OperatingFence).epoch === "number";
+
 type SocketAttachment = MachineAttachment | WebSocketAttachment;
 
 export class UserHub extends DurableObject<Env> {
@@ -549,6 +563,8 @@ export class UserHub extends DurableObject<Env> {
   private readonly ready: Promise<void>;
   private recoveryQueue = Promise.resolve();
   private operatingFrozen = false;
+  private runtimeFence = 0;
+  private harnessFrozen = false;
 
   private get appVersion(): string {
     return resolveAppVersion(this.env as unknown as Parameters<typeof resolveAppVersion>[0]);
@@ -646,6 +662,7 @@ export class UserHub extends DurableObject<Env> {
           };
         },
         notify: async (id, text) => {
+          if (this.operatingFrozen) return;
           this.logHubEvent("warn", "model.outage_entered", {
             correlationId: id,
             errorCategory: "upstream_model",
@@ -655,6 +672,7 @@ export class UserHub extends DurableObject<Env> {
           await this.syncAlarm();
         },
         recovered: async (since) => {
+          if (this.operatingFrozen) return;
           this.logHubEvent("info", "model.recovered", {
             correlationId: `outage:${since}`,
             errorCategory: "none",
@@ -669,6 +687,7 @@ export class UserHub extends DurableObject<Env> {
       this.scheduler = new TaskScheduler({
         db: this.db,
         now: this.now,
+        guard: this.createSchedulerGuard(),
         disableSystemRhythms: isAutoRhythmDisabled(this.env),
         getModelAvailability: async () => {
           const { view, retryAt } = await resolveRuntimeModel(
@@ -705,7 +724,7 @@ export class UserHub extends DurableObject<Env> {
               return { availability: "unconfigured" };
           }
         },
-        executeTaskRun: (run, task) => this.executeScheduledRun(run, task),
+        executeTaskRun: (run, task, guardToken) => this.executeScheduledRun(run, task, guardToken),
         onLaunchFailed: (runId, reason) =>
           this.logHubEvent("error", "task.launch_failed", {
             correlationId: runId,
@@ -719,6 +738,7 @@ export class UserHub extends DurableObject<Env> {
       });
 
       await this.openHarness();
+      this.harnessFrozen = this.operatingFrozen;
       if (this.operatingFrozen) await this.syncAlarm();
       else await this.resumeOperatingRuntime();
     });
@@ -772,6 +792,7 @@ export class UserHub extends DurableObject<Env> {
       harness: this.harness,
       now: () => this.now(),
       timezone: this.timezone,
+      guard: this.createSchedulerGuard(),
       ensureChannelRoot: (channel) => this.ensureChannelRoot(channel),
       resolveRootConfig: () => this.resolveAgentConfig("channel_root", "user_request"),
       syncAlarm: (force) => this.syncAlarm(force),
@@ -826,13 +847,86 @@ export class UserHub extends DurableObject<Env> {
     if (this.operatingFrozen) throw operatingModeError();
   }
 
-  private async assertOperatingPersisted(executor: SqliteExecutor = this.db) {
-    // 关键写入前复核内存标志与 SQLite/外部开关，确保冻结状态跨异步边界仍可靠阻断。
-    this.assertOperating();
-    if ((await getRecoveryStatus(this.env, executor)).frozen) {
+  private async isFenceActiveInTx(
+    executor: SqliteExecutor,
+    fence: OperatingFence,
+  ): Promise<boolean> {
+    if (this.operatingFrozen || this.runtimeFence !== fence.runtimeFence) return false;
+    const [status, persistedEpoch] = await Promise.all([
+      getRecoveryStatus(this.env, executor),
+      getRecoveryEpoch(executor),
+    ]);
+    if (status.frozen) {
       this.operatingFrozen = true;
-      throw operatingModeError();
+      return false;
     }
+    return persistedEpoch === fence.epoch && this.runtimeFence === fence.runtimeFence;
+  }
+
+  private async isFenceActive(fence: OperatingFence): Promise<boolean> {
+    return this.isFenceActiveInTx(this.db, fence);
+  }
+
+  private async assertOperatingFence(executor: SqliteExecutor, fence: OperatingFence) {
+    if (!(await this.isFenceActiveInTx(executor, fence))) throw operatingModeError();
+  }
+
+  private async captureOperatingFenceOrNull(
+    expectedEpoch?: number,
+  ): Promise<OperatingFence | null> {
+    if (this.operatingFrozen) return null;
+    const runtimeFence = this.runtimeFence;
+    const [status, epoch] = await Promise.all([
+      getRecoveryStatus(this.env, this.db),
+      getRecoveryEpoch(this.db),
+    ]);
+    if (status.frozen) {
+      this.operatingFrozen = true;
+      return null;
+    }
+    if (this.operatingFrozen || this.runtimeFence !== runtimeFence) return null;
+    if (expectedEpoch !== undefined && epoch !== expectedEpoch) return null;
+    return { runtimeFence, epoch };
+  }
+
+  private async captureOperatingFence(expectedEpoch?: number): Promise<OperatingFence> {
+    const fence = await this.captureOperatingFenceOrNull(expectedEpoch);
+    if (!fence) throw operatingModeError();
+    return fence;
+  }
+
+  private async resolveOperatingFence(guardToken?: unknown): Promise<OperatingFence | null> {
+    if (isOperatingFence(guardToken)) {
+      return (await this.isFenceActive(guardToken)) ? guardToken : null;
+    }
+    return this.captureOperatingFenceOrNull();
+  }
+
+  private async runIfFenceActive<T>(
+    fence: OperatingFence,
+    fn: (tx: SqliteExecutor) => Promise<T>,
+  ): Promise<{ ok: true; value: T } | { ok: false }> {
+    return this.queueRecovery(() =>
+      this.db.transaction(async (tx) => {
+        if (!(await this.isFenceActiveInTx(tx, fence))) return { ok: false as const };
+        return { ok: true as const, value: await fn(tx) };
+      }),
+    );
+  }
+
+  private createSchedulerGuard(): SchedulerGuard {
+    return {
+      capture: () => this.captureOperatingFenceOrNull(),
+      isActive: (token, executor) =>
+        isOperatingFence(token) ? this.isFenceActiveInTx(executor ?? this.db, token) : false,
+      runIfActive: (token, fn) =>
+        isOperatingFence(token) ? this.runIfFenceActive(token, fn) : Promise.resolve({ ok: false }),
+    };
+  }
+
+  async captureOperatingEpoch(): Promise<number> {
+    await this.ready;
+    return (await this.captureOperatingFence()).epoch;
   }
 
   private queueRecovery<T>(operation: () => Promise<T>): Promise<T> {
@@ -854,14 +948,19 @@ export class UserHub extends DurableObject<Env> {
 
   async freezeRecovery(reason: string) {
     await this.ready;
+    // Synchronously trip the in-memory freeze flag and generation fence before awaiting the queue
+    // so no in-flight continuation can claim work or update run associations after freeze starts.
+    this.operatingFrozen = true;
+    this.runtimeFence++;
+    this.machineRuntime.disconnectAll();
     return this.queueRecovery(async () => {
-      const wasFrozen = this.operatingFrozen;
       this.operatingFrozen = true;
       const status = await freezeRecoveryMode(this.env, this.db, reason, this.now());
       this.machineRuntime.disconnectAll();
-      if (!wasFrozen) {
+      if (!this.harnessFrozen) {
         await this.harness.close(BACKGROUND_CONTEXT);
         await this.openHarness();
+        this.harnessFrozen = true;
       }
       await this.syncAlarm();
       return status;
@@ -890,10 +989,15 @@ export class UserHub extends DurableObject<Env> {
         await seedDatabase(this.db, this.now());
         await bootstrapMachines(this.db, this.env.MACHINE_TOKEN, this.now());
         this.operatingFrozen = false;
+        this.harnessFrozen = false;
         await this.resumeOperatingRuntime();
       } catch (error) {
         this.operatingFrozen = true;
+        this.runtimeFence++;
         await freezeRecoveryMode(this.env, this.db, "runtime_resume_failed", this.now());
+        await this.harness.close(BACKGROUND_CONTEXT);
+        await this.openHarness();
+        this.harnessFrozen = true;
         throw error;
       }
       return status;
@@ -903,7 +1007,7 @@ export class UserHub extends DurableObject<Env> {
   private async drainTasks() {
     this.assertOperating();
     const drain = await this.scheduler.drainQueue();
-    this.modelRetryAt = drain.retryAt;
+    if (!this.operatingFrozen) this.modelRetryAt = drain.retryAt;
     return drain;
   }
 
@@ -1967,6 +2071,7 @@ export class UserHub extends DurableObject<Env> {
     return {
       db: this.db,
       now: this.now,
+      shouldStop: () => this.operatingFrozen,
       getFeishuSecrets: async () => {
         this.assertOperating();
         return (await resolveFeishuConfig(this.db, this.env)).secrets;
@@ -1975,6 +2080,7 @@ export class UserHub extends DurableObject<Env> {
       publicBaseUrl: this.env.PUBLIC_BASE_URL ?? null,
       broadcast: (frame) => this.broadcast(frame),
       pushOffline: async (msg) => {
+        if (this.operatingFrozen) return;
         this.ctx.waitUntil(
           this.pushOffline(msg).catch(() =>
             this.logHubEvent("warn", "push.settings_unavailable", {
@@ -1992,7 +2098,8 @@ export class UserHub extends DurableObject<Env> {
     channel: Channel,
     message: OutboxMessage,
   ): Promise<OutboundDeliveryRecord> {
-    this.assertOperating();
+    const fence = await this.captureOperatingFence();
+    if (!(await this.isFenceActive(fence))) throw operatingModeError();
     const start = Date.now();
     const record = await dispatchOutboundMessage(this.outboundDeps(), channel, message);
     if (channel === "feishu") {
@@ -2226,32 +2333,42 @@ export class UserHub extends DurableObject<Env> {
     return { name: safePath.split("/").at(-1) ?? safePath, path: safePath, imageKey };
   }
 
-  private async executeScheduledRun(run: TaskRunRow, task: TaskRow): Promise<void> {
-    if (this.operatingFrozen) return;
+  private async executeScheduledRun(
+    run: TaskRunRow,
+    task: TaskRow,
+    guardToken?: unknown,
+  ): Promise<void> {
+    const fence = await this.resolveOperatingFence(guardToken);
+    if (!fence) return;
     const now = this.now();
     if (task.id === MORNING_BRIEFING_TASK_ID || task.id === EVENING_BRIEFING_TASK_ID) {
       const period: BriefingPeriod = task.id === EVENING_BRIEFING_TASK_ID ? "evening" : "morning";
-      await this.runScheduledBriefing(period, run, task, now);
+      await this.runScheduledBriefing(period, run, task, now, fence);
       return;
     }
     if (task.id === COMPANION_DIARY_TASK_ID) {
-      await this.runScheduledDiary(run, task, now);
+      await this.runScheduledDiary(run, task, now, fence);
       return;
     }
     if (task.id === DREAMING_TASK_ID) {
-      await this.startDreaming("scheduler", undefined, run.id);
+      await this.startDreaming("scheduler", undefined, run.id, fence);
       return;
     }
 
     const attachment = await this.recoverMemoryImportAttachment(run, task);
-    if (this.operatingFrozen) return;
+    if (!(await this.isFenceActive(fence))) return;
     const isScheduled = task.kind === "routine" || run.trigger_id !== null;
-    await this.startWorkerConversation(run, task, {
-      isScheduled,
-      prompt: scheduledInput(task.prompt || task.title, run.planned_at, now),
-      requestId: run.dedupe_key ?? `task-run:${run.id}`,
-      ...(attachment ? { attachment } : {}),
-    });
+    await this.startWorkerConversation(
+      run,
+      task,
+      {
+        isScheduled,
+        prompt: scheduledInput(task.prompt || task.title, run.planned_at, now),
+        requestId: run.dedupe_key ?? `task-run:${run.id}`,
+        ...(attachment ? { attachment } : {}),
+      },
+      fence,
+    );
   }
 
   private async startWorkerConversation(
@@ -2263,7 +2380,10 @@ export class UserHub extends DurableObject<Env> {
       requestId: string;
       attachment?: { name: string; path: string; imageKey: string | null };
     },
+    passedFence?: OperatingFence,
   ): Promise<void> {
+    const fence = passedFence ?? (await this.captureOperatingFenceOrNull());
+    if (!fence || !(await this.isFenceActive(fence))) return;
     const now = this.now();
     const { profile, agentChange, homeId } = await this.resolveAgentConfig(
       "task",
@@ -2281,47 +2401,9 @@ export class UserHub extends DurableObject<Env> {
       ? `${options.prompt}\n\n以下是引用的交付：\n\n${formatArtifactHandoff(prior)}`
       : options.prompt;
 
-    if (this.operatingFrozen) return;
+    if (!(await this.isFenceActive(fence))) return;
     await this.syncAlarm(true);
-    if (this.operatingFrozen) return;
-    const conv = await this.harness.createConversation(
-      {
-        ownership: { kind: "ownerless" },
-        agent: agentChange,
-        init: async (tx, convId) => {
-          const meta = await tx.doc(ShiguangSessionMetaDoc, convId);
-          meta.sessionId = runRow.id;
-          meta.taskId = taskRow.id;
-          meta.runId = runRow.id;
-          meta.homeId = homeId;
-          meta.machineRole = runRow.authorized_machine_role;
-          meta.kind = "task";
-          meta.source = taskRow.source;
-          meta.title = taskRow.title;
-          meta.channel = `task:${taskRow.id}`;
-          meta.sourceChannel = runRow.source_channel;
-          meta.targetChannel = runRow.target_channel;
-          meta.effort = taskRow.effort;
-          meta.isScheduled = options.isScheduled;
-          meta.importPath = options.attachment?.path ?? null;
-          meta.importImageKey = options.attachment?.imageKey ?? null;
-          meta.inTimeline = false;
-          meta.notifyToTimeline = true;
-          meta.turnId = runRow.turn_id ?? newId("turn");
-          meta.triggerType = runRow.trigger_type;
-          meta.triggerSource = runRow.trigger_source;
-          meta.originMessageId = runRow.origin_message_id;
-          meta.sourceArtifactRefs = priorRefs;
-          meta.routineTaskId = options.isScheduled ? taskRow.id : null;
-          meta.profileModelTier = profile.model_tier;
-          meta.profileCostTier = profile.cost_tier;
-          meta.toolSet = profile.tool_set;
-          meta.timezone = taskRow.timezone || this.timezone;
-        },
-      },
-      BACKGROUND_CONTEXT,
-    );
-    await setTaskRunConversationId(this.db, runRow.id, Number(conv.id), now);
+    if (!(await this.isFenceActive(fence))) return;
 
     const inputData: ShiguangUserInputData = {
       message_id: newId("msg"),
@@ -2335,20 +2417,72 @@ export class UserHub extends DurableObject<Env> {
       source_artifact_refs: priorRefs,
       created_at: now,
     };
-    if (this.operatingFrozen) return;
-    await conv.submit(
-      {
-        type: "input",
-        requestId: options.requestId,
-        content: modelContent,
-        entry: {
-          kind: UserInputEntry.kind,
-          data: copyJson(inputData, { omitUndefinedProperties: true }),
+
+    const started = await this.queueRecovery(async () => {
+      if (!(await this.isFenceActiveInTx(this.db, fence))) return false;
+      const conv = await this.harness.createConversation(
+        {
+          ownership: { kind: "ownerless" },
+          agent: agentChange,
+          init: async (tx, convId) => {
+            const meta = await tx.doc(ShiguangSessionMetaDoc, convId);
+            meta.sessionId = runRow.id;
+            meta.taskId = taskRow.id;
+            meta.runId = runRow.id;
+            meta.homeId = homeId;
+            meta.machineRole = runRow.authorized_machine_role;
+            meta.kind = "task";
+            meta.source = taskRow.source;
+            meta.title = taskRow.title;
+            meta.channel = `task:${taskRow.id}`;
+            meta.sourceChannel = runRow.source_channel;
+            meta.targetChannel = runRow.target_channel;
+            meta.effort = taskRow.effort;
+            meta.isScheduled = options.isScheduled;
+            meta.importPath = options.attachment?.path ?? null;
+            meta.importImageKey = options.attachment?.imageKey ?? null;
+            meta.inTimeline = false;
+            meta.notifyToTimeline = true;
+            meta.turnId = runRow.turn_id ?? newId("turn");
+            meta.triggerType = runRow.trigger_type;
+            meta.triggerSource = runRow.trigger_source;
+            meta.originMessageId = runRow.origin_message_id;
+            meta.sourceArtifactRefs = priorRefs;
+            meta.routineTaskId = options.isScheduled ? taskRow.id : null;
+            meta.profileModelTier = profile.model_tier;
+            meta.profileCostTier = profile.cost_tier;
+            meta.toolSet = profile.tool_set;
+            meta.timezone = taskRow.timezone || this.timezone;
+          },
         },
-      },
-      BACKGROUND_CONTEXT,
+        BACKGROUND_CONTEXT,
+      );
+      const linked = await this.db.transaction(async (tx) => {
+        if (!(await this.isFenceActiveInTx(tx, fence))) return false;
+        await setTaskRunConversationId(tx, runRow.id, Number(conv.id), now);
+        return true;
+      });
+      if (!linked || !(await this.isFenceActiveInTx(this.db, fence))) return false;
+      await conv.submit(
+        {
+          type: "input",
+          requestId: options.requestId,
+          content: modelContent,
+          entry: {
+            kind: UserInputEntry.kind,
+            data: copyJson(inputData, { omitUndefinedProperties: true }),
+          },
+        },
+        BACKGROUND_CONTEXT,
+      );
+      return true;
+    });
+    if (!started || !(await this.isFenceActive(fence))) return;
+    this.ctx.waitUntil(
+      this.waitUntilQuiescent().then(async () => {
+        if (await this.isFenceActive(fence)) await this.syncAlarm();
+      }),
     );
-    this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm()));
   }
 
   private async enqueueAndMaybeStartTask(input: {
@@ -2362,7 +2496,9 @@ export class UserHub extends DurableObject<Env> {
     postInitialStatusCard: boolean;
     dedupeKey?: string | null;
     attachment?: { name: string; path: string; imageKey: string | null };
+    fence?: OperatingFence;
   }): Promise<{ task: Task; run: TaskRun }> {
+    const fence = input.fence ?? (await this.captureOperatingFence());
     const now = this.now();
     const turnId = input.turnId ?? newId("turn");
     const triggerType =
@@ -2370,25 +2506,29 @@ export class UserHub extends DurableObject<Env> {
       (input.taskRow.kind === "routine" ? "routine_schedule" : "background_task");
     const triggerSource = input.triggerSource ?? input.taskRow.source;
 
-    const { run: runRow } = await enqueueTaskRunIdempotent(
-      this.db,
-      {
-        taskId: input.taskRow.id,
-        dedupeKey: input.dedupeKey ?? null,
-        sessionKind: "task",
-        status: "queued",
-        triggerType,
-        triggerSource,
-        sourceChannel: input.sourceChannel,
-        targetChannel: input.targetChannel,
-        plannedAt: now,
-        turnId,
-        originMessageId: input.originMessageId ?? null,
-      },
-      now,
+    const enqueued = await this.runIfFenceActive(fence, (tx) =>
+      enqueueTaskRunIdempotent(
+        tx,
+        {
+          taskId: input.taskRow.id,
+          dedupeKey: input.dedupeKey ?? null,
+          sessionKind: "task",
+          status: "queued",
+          triggerType,
+          triggerSource,
+          sourceChannel: input.sourceChannel,
+          targetChannel: input.targetChannel,
+          plannedAt: now,
+          turnId,
+          originMessageId: input.originMessageId ?? null,
+        },
+        now,
+      ),
     );
+    if (!enqueued.ok) throw operatingModeError();
+    const { run: runRow } = enqueued.value;
 
-    if (input.postInitialStatusCard) {
+    if (input.postInitialStatusCard && (await this.isFenceActive(fence))) {
       await this.postMessage({
         channel: `chat:${input.targetChannel}`,
         sourceChannel: input.targetChannel,
@@ -2415,12 +2555,17 @@ export class UserHub extends DurableObject<Env> {
           is_final: true,
         },
         runAnswerId: `task-init:${runRow.id}`,
+        fence,
       });
     }
 
-    await this.drainTasks();
-    await this.syncTaskParts(input.taskRow.id);
-    await this.syncAlarm();
+    if (await this.isFenceActive(fence)) {
+      await this.drainTasks();
+    }
+    if (await this.isFenceActive(fence)) {
+      await this.syncTaskParts(input.taskRow.id, fence);
+      await this.syncAlarm();
+    }
 
     const task = (await getTask(this.db, input.taskRow.id))!;
     const run = mapTaskRun((await getTaskRunRow(this.db, runRow.id))!);
@@ -2429,7 +2574,7 @@ export class UserHub extends DurableObject<Env> {
 
   async createTask(input: CreateTaskRequest): Promise<Task> {
     await this.ready;
-    this.assertOperating();
+    const fence = await this.captureOperatingFence();
     const now = this.now();
     const targetChannel: Channel = input.target_channel ?? "web";
     const effort: TaskEffort = input.effort ?? "medium";
@@ -2439,90 +2584,98 @@ export class UserHub extends DurableObject<Env> {
       const fireAtMs = input.fire_at ? Date.parse(input.fire_at) : null;
       const crons = input.crons ?? [];
       const isOnce = Boolean(input.once) || (crons.length === 0 && fireAtMs !== null);
-      const taskRow = await createTaskRow(
-        this.db,
-        {
-          kind: "routine",
-          title: input.title.trim(),
-          prompt: input.prompt.trim(),
-          status: "scheduled",
-          source: "routine_schedule",
-          sourceChannel: targetChannel,
-          originChannel: targetChannel,
-          targetChannel,
-          effort,
-          crons,
-          times: input.times ?? [],
-          timezone: tz,
-          scheduleStatus: "active",
-          once: isOnce,
-          nextRunAt: fireAtMs ?? undefined,
-          sourceMomentIds: input.source_moment_ids ?? [],
-          sourceArtifactRefs: input.source_artifact_refs ?? [],
-          authorizedMachineId: input.authorized_machine_id ?? null,
-        },
-        now,
-      );
-
-      if (fireAtMs !== null && crons.length === 0) {
-        await createTriggerRow(
-          this.db,
+      const created = await this.runIfFenceActive(fence, async (tx) => {
+        const taskRow = await createTaskRow(
+          tx,
           {
-            taskId: taskRow.id,
-            triggerKind: "once",
-            fireAt: fireAtMs,
-            timezone: tz,
+            kind: "routine",
+            title: input.title.trim(),
+            prompt: input.prompt.trim(),
+            status: "scheduled",
+            source: "routine_schedule",
+            sourceChannel: targetChannel,
+            originChannel: targetChannel,
             targetChannel,
-            enabled: true,
+            effort,
+            crons,
+            times: input.times ?? [],
+            timezone: tz,
+            scheduleStatus: "active",
+            once: isOnce,
+            nextRunAt: fireAtMs ?? undefined,
+            sourceMomentIds: input.source_moment_ids ?? [],
+            sourceArtifactRefs: input.source_artifact_refs ?? [],
+            authorizedMachineId: input.authorized_machine_id ?? null,
           },
           now,
         );
-      } else {
-        for (const expr of crons) {
+
+        if (fireAtMs !== null && crons.length === 0) {
           await createTriggerRow(
-            this.db,
+            tx,
             {
               taskId: taskRow.id,
-              triggerKind: isOnce ? "once" : "cron",
-              cronExpr: expr,
-              fireAt: isOnce ? fireAtMs : null,
+              triggerKind: "once",
+              fireAt: fireAtMs,
               timezone: tz,
               targetChannel,
               enabled: true,
             },
             now,
           );
+        } else {
+          for (const expr of crons) {
+            await createTriggerRow(
+              tx,
+              {
+                taskId: taskRow.id,
+                triggerKind: isOnce ? "once" : "cron",
+                cronExpr: expr,
+                fireAt: isOnce ? fireAtMs : null,
+                timezone: tz,
+                targetChannel,
+                enabled: true,
+              },
+              now,
+            );
+          }
         }
-      }
-      await syncTaskScheduleSummary(this.db, taskRow.id, now);
-      await this.syncAlarm();
-      return (await getTask(this.db, taskRow.id))!;
+        await syncTaskScheduleSummary(tx, taskRow.id, now);
+        return (await getTask(tx, taskRow.id))!;
+      });
+      if (!created.ok) throw operatingModeError();
+      if (await this.isFenceActive(fence)) await this.syncAlarm();
+      return created.value;
     }
 
-    const taskRow = await createTaskRow(
-      this.db,
-      {
-        kind: "one_off",
-        title: input.title.trim(),
-        prompt: input.prompt.trim(),
-        status: "queued",
-        source: "user_request",
-        sourceChannel: targetChannel,
-        originChannel: targetChannel,
-        targetChannel,
-        effort,
-        sourceMomentIds: input.source_moment_ids ?? [],
-        sourceArtifactRefs: input.source_artifact_refs ?? [],
-        authorizedMachineId: input.authorized_machine_id ?? null,
-      },
-      now,
+    const created = await this.runIfFenceActive(fence, (tx) =>
+      createTaskRow(
+        tx,
+        {
+          kind: "one_off",
+          title: input.title.trim(),
+          prompt: input.prompt.trim(),
+          status: "queued",
+          source: "user_request",
+          sourceChannel: targetChannel,
+          originChannel: targetChannel,
+          targetChannel,
+          effort,
+          sourceMomentIds: input.source_moment_ids ?? [],
+          sourceArtifactRefs: input.source_artifact_refs ?? [],
+          authorizedMachineId: input.authorized_machine_id ?? null,
+        },
+        now,
+      ),
     );
+    if (!created.ok) throw operatingModeError();
     const { task } = await this.enqueueAndMaybeStartTask({
-      taskRow,
+      taskRow: created.value,
       sourceChannel: targetChannel,
       targetChannel,
       dedupeKey: input.client_event_id ? `task:${input.client_event_id}` : null,
       postInitialStatusCard: true,
+      fence,
     });
     return task;
   }
@@ -3044,15 +3197,16 @@ export class UserHub extends DurableObject<Env> {
     folder: string;
     text: string;
     warning: string | undefined;
+    expectedEpoch?: number;
   }): Promise<MemoryFile> {
     await this.ready;
-    this.assertOperating();
+    const fence = await this.captureOperatingFence(input.expectedEpoch);
     const stem =
       input.name
         .replace(/\.[^.]+$/, "")
         .replace(/[^\p{L}\p{N}_-]+/gu, "-")
         .slice(0, 90) || "文件";
-    return this.db.transaction(async (tx) => {
+    const committed = await this.runIfFenceActive(fence, async (tx) => {
       const base = `${input.folder}/${stem}`;
       let path = safeMemoryPath(`${base}.md`);
       let suffix = 2;
@@ -3074,6 +3228,8 @@ export class UserHub extends DurableObject<Env> {
       );
       return (await getMemoryFile(tx, path))!;
     });
+    if (!committed.ok) throw operatingModeError();
+    return committed.value;
   }
 
   async organizeImport(input: {
@@ -3081,9 +3237,10 @@ export class UserHub extends DurableObject<Env> {
     path: string;
     imageKey: string | null;
     automatic: boolean;
+    expectedEpoch?: number;
   }): Promise<Task> {
     await this.ready;
-    this.assertOperating();
+    const fence = await this.captureOperatingFence(input.expectedEpoch);
     await this.requireModel();
     const path = safeMemoryPath(input.path);
     const note = await getMemoryFile(this.db, path);
@@ -3114,10 +3271,10 @@ export class UserHub extends DurableObject<Env> {
       "用 report_result 的 user_facing_message 告知整理结果。",
     ].join("\n");
 
-    // 经 recoveryQueue 串行并与冻结复核同处单一 SQLite 事务，确保提交与冻结切换严格有序且无半成品。
+    // 经 recoveryQueue 串行并在单一 SQLite 事务内校验运行代际与冻结状态，杜绝跨恢复周期旧请求迟到提交。
     const committed = await this.queueRecovery(() =>
       this.db.transaction(async (tx) => {
-        await this.assertOperatingPersisted(tx);
+        await this.assertOperatingFence(tx, fence);
         const now = this.now();
         const taskRow = await createTaskRow(
           tx,
@@ -3188,13 +3345,13 @@ export class UserHub extends DurableObject<Env> {
       }),
     );
 
-    if (this.operatingFrozen) return committed.task;
+    if (!(await this.isFenceActive(fence))) return committed.task;
     if (committed.inserted) {
       if (await this.broadcast({ type: "outbox.message", message: committed.message })) {
-        if (!this.operatingFrozen) await markOutboxSent(this.db, [committed.message.id]);
-      } else if (committed.message.notified && !this.operatingFrozen) {
+        await this.runIfFenceActive(fence, (tx) => markOutboxSent(tx, [committed.message.id]));
+      } else if (committed.message.notified && (await this.isFenceActive(fence))) {
         this.ctx.waitUntil(
-          this.pushOffline(committed.message).catch(() =>
+          this.pushOffline(committed.message, fence).catch(() =>
             this.logHubEvent("warn", "push.delivery_failed", {
               correlationId: committed.message.id,
               errorCategory: "network",
@@ -3204,11 +3361,16 @@ export class UserHub extends DurableObject<Env> {
         );
       }
     }
-    if (this.operatingFrozen) return committed.task;
-    await this.drainTasks();
-    if (this.operatingFrozen) return committed.task;
-    await this.syncTaskParts(committed.task.id);
-    await this.syncAlarm();
+    if (!(await this.isFenceActive(fence))) return committed.task;
+    try {
+      await this.drainTasks();
+    } catch (error) {
+      if (error instanceof ApiError && error.code === "RECOVERY_MODE") return committed.task;
+      throw error;
+    }
+    if (!(await this.isFenceActive(fence))) return committed.task;
+    await this.syncTaskParts(committed.task.id, fence);
+    if (await this.isFenceActive(fence)) await this.syncAlarm();
     return (await getTask(this.db, committed.task.id)) ?? committed.task;
   }
 
@@ -3285,7 +3447,10 @@ export class UserHub extends DurableObject<Env> {
     triggerSource: string,
     customPrompt?: string,
     existingRunId?: string,
+    passedFence?: OperatingFence,
   ): Promise<string> {
+    const fence = passedFence ?? (await this.captureOperatingFenceOrNull());
+    if (!fence || !(await this.isFenceActive(fence))) return existingRunId ?? "";
     const now = this.now();
     const runId = existingRunId ?? newId("dreaming");
     const turnId = newId("turn");
@@ -3302,10 +3467,13 @@ export class UserHub extends DurableObject<Env> {
         })
       : customPrompt!;
 
+    if (!(await this.isFenceActive(fence))) return runId;
     const { conv: root } = await this.ensureChannelRoot("web");
+    if (!(await this.isFenceActive(fence))) return runId;
     const latest = await root.entries({ order: "descending" }, 1, undefined, BACKGROUND_CONTEXT);
     let forkAt = latest.items[0]?.id;
     if (forkAt === undefined) {
+      if (!(await this.isFenceActive(fence))) return runId;
       const anchor = await root.submit(
         { type: "write", entry: { kind: AnchorEntry.kind, data: { created_at: now } } },
         BACKGROUND_CONTEXT,
@@ -3318,57 +3486,28 @@ export class UserHub extends DurableObject<Env> {
     }
 
     if (!existingRunId) {
-      await createTaskRunRow(
-        this.db,
-        {
-          id: runId,
-          taskId: DREAMING_TASK_ID,
-          sessionKind: "dreaming",
-          status: "running",
-          triggerType: "dreaming",
-          triggerSource,
-          turnId,
-        },
-        now,
+      const createdRun = await this.runIfFenceActive(fence, (tx) =>
+        createTaskRunRow(
+          tx,
+          {
+            id: runId,
+            taskId: DREAMING_TASK_ID,
+            sessionKind: "dreaming",
+            status: "running",
+            triggerType: "dreaming",
+            triggerSource,
+            turnId,
+          },
+          now,
+        ),
       );
+      if (!createdRun.ok) return runId;
     }
 
     const { profile, agentChange } = await this.resolveAgentConfig("dreaming", "dreaming_schedule");
+    if (!(await this.isFenceActive(fence))) return runId;
     await this.syncAlarm(true);
-
-    const dreamConv = await root.fork(
-      forkAt,
-      {
-        ownership: { kind: "ownerless" },
-        agent: agentChange,
-        init: async (tx, convId) => {
-          const meta = await tx.doc(ShiguangSessionMetaDoc, convId);
-          meta.sessionId = runId;
-          meta.taskId = DREAMING_TASK_ID;
-          meta.runId = runId;
-          meta.kind = "dreaming";
-          meta.dreamingProgress = batch?.progress ?? null;
-          meta.source = "dreaming_schedule";
-          meta.title = "Dreaming 记忆整理";
-          meta.channel = `dreaming:${runId}`;
-          meta.sourceChannel = "web";
-          meta.targetChannel = "web";
-          meta.effort = "medium";
-          meta.isScheduled = true;
-          meta.inTimeline = false;
-          meta.notifyToTimeline = false;
-          meta.turnId = turnId;
-          meta.triggerType = "dreaming";
-          meta.triggerSource = triggerSource;
-          meta.profileModelTier = profile.model_tier;
-          meta.profileCostTier = profile.cost_tier;
-          meta.toolSet = profile.tool_set;
-          meta.timezone = this.timezone;
-        },
-      },
-      BACKGROUND_CONTEXT,
-    );
-    await setTaskRunConversationId(this.db, runId, Number(dreamConv.id), now);
+    if (!(await this.isFenceActive(fence))) return runId;
 
     const inputData: ShiguangUserInputData = {
       message_id: newId("msg"),
@@ -3382,19 +3521,68 @@ export class UserHub extends DurableObject<Env> {
       source_artifact_refs: [],
       created_at: now,
     };
-    await dreamConv.submit(
-      {
-        type: "input",
-        requestId: `dreaming:${runId}`,
-        content: prompt,
-        entry: {
-          kind: UserInputEntry.kind,
-          data: copyJson(inputData, { omitUndefinedProperties: true }),
+
+    const started = await this.queueRecovery(async () => {
+      if (!(await this.isFenceActiveInTx(this.db, fence))) return false;
+      const dreamConv = await root.fork(
+        forkAt,
+        {
+          ownership: { kind: "ownerless" },
+          agent: agentChange,
+          init: async (tx, convId) => {
+            const meta = await tx.doc(ShiguangSessionMetaDoc, convId);
+            meta.sessionId = runId;
+            meta.taskId = DREAMING_TASK_ID;
+            meta.runId = runId;
+            meta.kind = "dreaming";
+            meta.dreamingProgress = batch?.progress ?? null;
+            meta.source = "dreaming_schedule";
+            meta.title = "Dreaming 记忆整理";
+            meta.channel = `dreaming:${runId}`;
+            meta.sourceChannel = "web";
+            meta.targetChannel = "web";
+            meta.effort = "medium";
+            meta.isScheduled = true;
+            meta.inTimeline = false;
+            meta.notifyToTimeline = false;
+            meta.turnId = turnId;
+            meta.triggerType = "dreaming";
+            meta.triggerSource = triggerSource;
+            meta.profileModelTier = profile.model_tier;
+            meta.profileCostTier = profile.cost_tier;
+            meta.toolSet = profile.tool_set;
+            meta.timezone = this.timezone;
+          },
         },
-      },
-      BACKGROUND_CONTEXT,
-    );
-    this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm()));
+        BACKGROUND_CONTEXT,
+      );
+      const linked = await this.db.transaction(async (tx) => {
+        if (!(await this.isFenceActiveInTx(tx, fence))) return false;
+        await setTaskRunConversationId(tx, runId, Number(dreamConv.id), now);
+        return true;
+      });
+      if (!linked || !(await this.isFenceActiveInTx(this.db, fence))) return false;
+      await dreamConv.submit(
+        {
+          type: "input",
+          requestId: `dreaming:${runId}`,
+          content: prompt,
+          entry: {
+            kind: UserInputEntry.kind,
+            data: copyJson(inputData, { omitUndefinedProperties: true }),
+          },
+        },
+        BACKGROUND_CONTEXT,
+      );
+      return true;
+    });
+    if (started && (await this.isFenceActive(fence))) {
+      this.ctx.waitUntil(
+        this.waitUntilQuiescent().then(async () => {
+          if (await this.isFenceActive(fence)) await this.syncAlarm();
+        }),
+      );
+    }
     return runId;
   }
 
@@ -3435,7 +3623,9 @@ export class UserHub extends DurableObject<Env> {
     period: BriefingPeriod,
     now: number,
     source: "manual" | "scheduled" = "manual",
+    passedFence?: OperatingFence,
   ): Promise<{ briefing: DailyBriefing }> {
+    const fence = passedFence ?? (await this.captureOperatingFence());
     const model = await this.requireModel();
     const bot = await getBotProfile(this.db);
     const preferenceKey =
@@ -3447,6 +3637,7 @@ export class UserHub extends DurableObject<Env> {
     const tasks = await listTasks(this.db, { kind: "one_off" });
     const routines = await listTasks(this.db, { kind: "routine" });
     const memoryIndex = (await getMemoryFile(this.db, MEMORY_INDEX_PATH))?.content_md ?? "";
+    if (!(await this.isFenceActive(fence))) throw operatingModeError();
     const generated = await generateDailyBriefing(
       {
         guard: this.guard,
@@ -3467,22 +3658,27 @@ export class UserHub extends DurableObject<Env> {
       },
     );
     let online = false;
-    const { briefing } = await publishBriefing({
-      db: this.db,
-      date: targetDate,
-      period,
-      content: generated,
-      source,
-      now,
-      emitWss: async (frame) => {
-        online = await this.broadcast(frame);
-      },
-      sendNotify: async (event) => {
-        if (!online && !this.operatingFrozen)
-          await sendBriefingPush({ db: this.db, env: this.env, event });
-      },
+    const published = await this.queueRecovery(async () => {
+      if (!(await this.isFenceActiveInTx(this.db, fence))) return null;
+      return publishBriefing({
+        db: this.db,
+        date: targetDate,
+        period,
+        content: generated,
+        source,
+        now,
+        emitWss: async (frame) => {
+          if (!(await this.isFenceActive(fence))) return;
+          online = await this.broadcast(frame);
+        },
+        sendNotify: async (event) => {
+          if (!online && (await this.isFenceActive(fence)))
+            await sendBriefingPush({ db: this.db, env: this.env, event });
+        },
+      });
     });
-    return { briefing };
+    if (!published) throw operatingModeError();
+    return { briefing: published.briefing };
   }
 
   async generateBriefing(
@@ -3490,10 +3686,10 @@ export class UserHub extends DurableObject<Env> {
     period: BriefingPeriod = "morning",
   ): Promise<{ briefing: DailyBriefing }> {
     await this.ready;
-    this.assertOperating();
+    const fence = await this.captureOperatingFence();
     const now = this.now();
     const targetDate = date ?? localDateKey(this.timezone, now);
-    const { briefing } = await this.generateBriefingFor(targetDate, period, now);
+    const { briefing } = await this.generateBriefingFor(targetDate, period, now, "manual", fence);
     return { briefing };
   }
 
@@ -3502,26 +3698,44 @@ export class UserHub extends DurableObject<Env> {
     run: TaskRunRow,
     _task: TaskRow,
     now: number,
+    fence: OperatingFence,
   ): Promise<void> {
+    if (!(await this.isFenceActive(fence))) return;
     const targetDate = localDateKey(this.timezone, now);
-    const { briefing } = await this.generateBriefingFor(targetDate, period, now, "scheduled");
-    await recordRunConclusion(
-      this.db,
-      run.id,
-      {
-        kind: "success",
-        summary: briefing.summary || briefing.title,
-      },
+    const { briefing } = await this.generateBriefingFor(
+      targetDate,
+      period,
       now,
+      "scheduled",
+      fence,
     );
-    await updateTaskRunStatus(this.db, run.id, "done", now);
+    await this.runIfFenceActive(fence, async (tx) => {
+      await recordRunConclusion(
+        tx,
+        run.id,
+        {
+          kind: "success",
+          summary: briefing.summary || briefing.title,
+        },
+        now,
+      );
+      await updateTaskRunStatus(tx, run.id, "done", now);
+    });
   }
 
-  private async runScheduledDiary(run: TaskRunRow, _task: TaskRow, now: number): Promise<void> {
+  private async runScheduledDiary(
+    run: TaskRunRow,
+    _task: TaskRow,
+    now: number,
+    fence: OperatingFence,
+  ): Promise<void> {
+    if (!(await this.isFenceActive(fence))) return;
     const targetDate = localDateKey(this.timezone, now);
     const { diary } = await this.generateDiary(targetDate);
-    await recordRunConclusion(this.db, run.id, { kind: "success", summary: diary.title }, now);
-    await updateTaskRunStatus(this.db, run.id, "done", now);
+    await this.runIfFenceActive(fence, async (tx) => {
+      await recordRunConclusion(tx, run.id, { kind: "success", summary: diary.title }, now);
+      await updateTaskRunStatus(tx, run.id, "done", now);
+    });
   }
 
   async listDiaries(): Promise<DiaryListResponse> {
@@ -4647,20 +4861,27 @@ export class UserHub extends DurableObject<Env> {
     return deletePushSubscription(this.db, endpoint);
   }
 
-  private async pushOffline(message: OutboxMessage) {
+  private async pushOffline(message: OutboxMessage, passedFence?: OperatingFence) {
     if (this.operatingFrozen || isOutboundDeliveryDisabled(this.env)) return;
     if (message.target_channel === "chat:feishu") return;
+    const fence = passedFence ?? (await this.captureOperatingFenceOrNull());
+    if (!fence || !(await this.isFenceActive(fence))) return;
     const config = vapidConfig(this.env);
     if (!config) return;
     const payload = notificationFor(message, await getNotificationPreferences(this.db));
     if (!payload) return;
+    if (!(await this.isFenceActive(fence))) return;
     const subscriptions = await getPushSubscriptions(this.db);
     await Promise.all(
       subscriptions.map(async (subscription) => {
+        if (!(await this.isFenceActive(fence))) return;
         try {
           const status = await sendWebPush(config, subscription, payload);
-          if (status === 404 || status === 410) {
-            await deletePushSubscription(this.db, subscription.endpoint);
+          if ((status === 404 || status === 410) && (await this.isFenceActive(fence))) {
+            await this.queueRecovery(async () => {
+              if (!(await this.isFenceActiveInTx(this.db, fence))) return;
+              await deletePushSubscription(this.db, subscription.endpoint);
+            });
           }
         } catch {
           this.logHubEvent("warn", "push.delivery_failed", {
@@ -4780,15 +5001,18 @@ export class UserHub extends DurableObject<Env> {
   }
 
   private async broadcast(frame: WsFrame): Promise<boolean> {
+    if (this.operatingFrozen) return false;
     const sockets = this.getWebSockets();
     if (!sockets.length) return false;
     const serialized = JSON.stringify(frame);
     let delivered = false;
     for (const socket of sockets) {
+      if (this.operatingFrozen) return delivered;
       const attachment = socket.deserializeAttachment() as WebSocketAttachment | null;
       if (!attachment || attachment.kind !== "web") continue;
       try {
         if (!(await this.validateWebSocket(socket, attachment.session))) continue;
+        if (this.operatingFrozen) return delivered;
         socket.send(serialized);
         delivered = true;
       } catch {
@@ -4817,41 +5041,57 @@ export class UserHub extends DurableObject<Env> {
     blocked: boolean;
   }> {
     await this.ready;
-    this.assertOperating();
+    const fence = await this.captureOperatingFence();
     const tick = await this.scheduler.tickTriggers();
-    const drain = await this.drainTasks();
-    await this.syncAlarm();
+    const drain = (await this.isFenceActive(fence))
+      ? await this.drainTasks()
+      : {
+          started: 0,
+          skippedOverlap: 0,
+          blocked: false,
+          skippedModel: 0,
+          modelReason: null,
+          retryAt: null,
+        };
+    if (await this.isFenceActive(fence)) await this.syncAlarm();
     return { ...tick, ...drain };
   }
 
   override async alarm(): Promise<void> {
     await this.ready;
-    if (this.operatingFrozen) return;
+    const fence = await this.captureOperatingFenceOrNull();
+    if (!fence) return;
     await this.syncAlarm(true);
     const now = this.now();
 
     for (const approval of await dueApprovals(this.db, now)) {
+      if (!(await this.isFenceActive(fence))) return;
       await this.finalizeApproval(approval.id, "expired", now);
     }
+    if (!(await this.isFenceActive(fence))) return;
     await this.resumeReleasedHandoffs();
     for (const handoff of await dueBrowserHandoffs(this.db, now)) {
+      if (!(await this.isFenceActive(fence))) return;
       await settleBrowserHandoff(this.db, handoff.id, "expired", now);
     }
 
-    if (this.operatingFrozen) return;
+    if (!(await this.isFenceActive(fence))) return;
     await this.guard.probe();
-    if (this.operatingFrozen) return;
+    if (!(await this.isFenceActive(fence))) return;
     await this.scheduler.tickTriggers();
+    if (!(await this.isFenceActive(fence))) return;
     await this.drainTasks();
+    if (!(await this.isFenceActive(fence))) return;
     await this.runMomentMediaGc().catch((error) => {
       console.warn("[shiguang] moment media GC failed", error);
     });
+    if (!(await this.isFenceActive(fence))) return;
     await this.runArtifactMediaGc().catch((error) => {
       console.warn("[shiguang] artifact media GC failed", error);
     });
-    if (this.operatingFrozen) return;
+    if (!(await this.isFenceActive(fence))) return;
     await dispatchDueOutbound(this.outboundDeps(), "feishu", now);
-    if (this.operatingFrozen) return;
+    if (!(await this.isFenceActive(fence))) return;
     await this.evaluateSystemAlerts().catch((error) => {
       this.logHubEvent("warn", "system_alerts.failed", {
         errorCategory: "internal",
@@ -4859,9 +5099,14 @@ export class UserHub extends DurableObject<Env> {
         recordDiagnostic: true,
       });
     });
+    if (!(await this.isFenceActive(fence))) return;
     this.harness.resume();
     await this.syncAlarm();
-    this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm()));
+    this.ctx.waitUntil(
+      this.waitUntilQuiescent().then(async () => {
+        if (await this.isFenceActive(fence)) await this.syncAlarm();
+      }),
+    );
   }
 
   /* ---------------------------------------------------------------- */
@@ -4870,8 +5115,11 @@ export class UserHub extends DurableObject<Env> {
 
   private async handleRunFailure(conversationId: number, failure: RunFailure): Promise<void> {
     await this.ready;
+    const fence = await this.captureOperatingFenceOrNull();
+    if (!fence) return;
     const run = await getTaskRunByConversationId(this.db, conversationId);
     if (!run || run.status === "cancelled") return;
+    if (!(await this.isFenceActive(fence))) return;
     const now = this.now();
     const isTurnLimit = failure.reason === "turn_limit";
     const limited = failure.detail === "daily_limit";
@@ -4880,6 +5128,7 @@ export class UserHub extends DurableObject<Env> {
       failure.detail === "hold" ||
       failure.detail === "billing" ||
       (await this.guard.isHeld());
+    if (!(await this.isFenceActive(fence))) return;
     const summary = isTurnLimit
       ? "已达到本次执行的步数上限。"
       : limited
@@ -4890,18 +5139,25 @@ export class UserHub extends DurableObject<Env> {
     let taskRow: TaskRow | null = null;
     if (run.session_kind === "task") {
       taskRow = await getTaskRow(this.db, run.task_id);
-      await recordRunConclusion(
-        this.db,
-        run.id,
-        { kind: productionKind, summary, user_facing_message: summary },
-        now,
-      );
-      await updateTaskRunStatus(this.db, run.id, "failed", now);
-      await this.syncTaskParts(run.task_id);
+      const updated = await this.runIfFenceActive(fence, async (tx) => {
+        await recordRunConclusion(
+          tx,
+          run.id,
+          { kind: productionKind, summary, user_facing_message: summary },
+          now,
+        );
+        await updateTaskRunStatus(tx, run.id, "failed", now);
+      });
+      if (!updated.ok) return;
+      await this.syncTaskParts(run.task_id, fence);
     } else if (run.session_kind !== "channel_root") {
-      await updateTaskRunStatus(this.db, run.id, "failed", now);
+      const updated = await this.runIfFenceActive(fence, (tx) =>
+        updateTaskRunStatus(tx, run.id, "failed", now),
+      );
+      if (!updated.ok) return;
     }
 
+    if (!(await this.isFenceActive(fence))) return;
     const targetOutboxChannel =
       run.session_kind === "channel_root"
         ? `chat:${run.target_channel}`
@@ -4925,26 +5181,30 @@ export class UserHub extends DurableObject<Env> {
           is_final: true,
         },
         runAnswerId: `fail:${conversationId}:${Number(failure.taskId)}`,
+        fence,
       });
     }
 
-    await recordRunTrace(
-      this.db,
-      {
-        id: `run_${conversationId}_${Number(failure.first ?? failure.taskId)}`,
-        sessionId: run.id,
-        taskId: run.task_id,
-        runId: run.id,
-        triggerSource: run.trigger_source,
-        batchedEventCount: Math.max(1, failure.inputs.length),
-        stepsCount: 0,
-        durationMs: Math.max(0, now - run.started_at),
-        tokensUsed: 0,
-        outcome: "failed",
-        productionKind,
-      },
-      now,
+    const traced = await this.runIfFenceActive(fence, (tx) =>
+      recordRunTrace(
+        tx,
+        {
+          id: `run_${conversationId}_${Number(failure.first ?? failure.taskId)}`,
+          sessionId: run.id,
+          taskId: run.task_id,
+          runId: run.id,
+          triggerSource: run.trigger_source,
+          batchedEventCount: Math.max(1, failure.inputs.length),
+          stepsCount: 0,
+          durationMs: Math.max(0, now - run.started_at),
+          tokensUsed: 0,
+          outcome: "failed",
+          productionKind,
+        },
+        now,
+      ),
     );
+    if (!traced.ok) return;
     this.logHubEvent("error", "run.failed", {
       correlationId: run.id,
       durationMs: Math.max(0, now - run.started_at),
@@ -4956,6 +5216,7 @@ export class UserHub extends DurableObject<Env> {
 
     // Mixed-tier callback & slot release on background task failure.
     if (run.session_kind === "task" && !suppressed && taskRow) {
+      if (!(await this.isFenceActive(fence))) return;
       if (run.target_channel === "feishu") {
         await this.postMessage({
           channel: "chat:feishu",
@@ -4979,8 +5240,10 @@ export class UserHub extends DurableObject<Env> {
             is_final: true,
           },
           runAnswerId: `task-term:${run.id}:failed`,
+          fence,
         });
       }
+      if (!(await this.isFenceActive(fence))) return;
       await this.taskCoordinator.deliverCallback({
         taskId: taskRow.id,
         runId: run.id,
@@ -4993,13 +5256,20 @@ export class UserHub extends DurableObject<Env> {
         targetChannel: run.target_channel,
         isScheduled: taskRow.kind === "routine" || run.trigger_id !== null,
         now,
+        guardToken: fence,
       });
     }
 
+    if (!(await this.isFenceActive(fence))) return;
     if (run.session_kind === "task") {
-      await this.drainTasks();
+      try {
+        await this.drainTasks();
+      } catch (error) {
+        if (error instanceof ApiError && error.code === "RECOVERY_MODE") return;
+        throw error;
+      }
     }
-    await this.syncAlarm();
+    if (await this.isFenceActive(fence)) await this.syncAlarm();
   }
 
   private async postMessage(input: {
@@ -5010,45 +5280,56 @@ export class UserHub extends DurableObject<Env> {
     isFinal: boolean;
     lineage: MessageLineage;
     runAnswerId?: string;
+    fence?: OperatingFence;
   }): Promise<OutboxMessage> {
-    this.assertOperating();
+    const fence = input.fence ?? (await this.captureOperatingFence());
     const sourceChannel: Channel = input.sourceChannel ?? input.lineage.source_channel ?? "web";
     const targetChannel = normalizeOutboxChannel(input.channel, sourceChannel);
-    const { message, inserted } = await appendOutboxMessageIdempotent(
-      this.db,
-      {
-        targetChannel,
-        channel: sourceChannel,
-        parts: input.parts,
-        lineage: { ...input.lineage, source_channel: sourceChannel },
-        notified: input.notified,
-        ...(input.runAnswerId ? { runAnswerId: input.runAnswerId } : {}),
-      },
-      this.now(),
-    );
-    if (inserted) {
-      const outboundChannel = resolveOutboxTargetChannel(targetChannel);
+    const outboundChannel = resolveOutboxTargetChannel(targetChannel);
+    const committed = await this.runIfFenceActive(fence, async (tx) => {
+      const appended = await appendOutboxMessageIdempotent(
+        tx,
+        {
+          targetChannel,
+          channel: sourceChannel,
+          parts: input.parts,
+          lineage: { ...input.lineage, source_channel: sourceChannel },
+          notified: input.notified,
+          ...(input.runAnswerId ? { runAnswerId: input.runAnswerId } : {}),
+        },
+        this.now(),
+      );
+      if (appended.inserted && outboundChannel === "feishu") {
+        await enqueueOutboundDelivery(tx, "feishu", appended.message.id, this.now());
+      }
+      return appended;
+    });
+    if (!committed.ok) throw operatingModeError();
+    const { message, inserted } = committed.value;
+    if (inserted && (await this.isFenceActive(fence))) {
       if (outboundChannel === "feishu") {
-        await enqueueOutboundDelivery(this.db, "feishu", message.id, this.now());
         this.ctx.waitUntil(
           this.dispatchChannelOutbound(outboundChannel, message)
-            .then(() => this.syncAlarm())
-            .catch((err) =>
+            .then(async () => {
+              if (await this.isFenceActive(fence)) await this.syncAlarm();
+            })
+            .catch((err) => {
+              if (err instanceof ApiError && err.code === "RECOVERY_MODE") return;
               this.logHubEvent("error", "feishu.outbound_failed", {
                 correlationId: message.id,
                 errorCategory: "upstream_feishu",
                 meta: { error: err },
                 recordDiagnostic: true,
-              }),
-            ),
+              });
+            }),
         );
       } else if (outboundChannel) {
         await this.dispatchChannelOutbound(outboundChannel, message);
       } else if (await this.broadcast({ type: "outbox.message", message })) {
-        await markOutboxSent(this.db, [message.id]);
-      } else if (message.notified) {
+        await this.runIfFenceActive(fence, (tx) => markOutboxSent(tx, [message.id]));
+      } else if (message.notified && (await this.isFenceActive(fence))) {
         this.ctx.waitUntil(
-          this.pushOffline(message).catch(() =>
+          this.pushOffline(message, fence).catch(() =>
             this.logHubEvent("warn", "push.delivery_failed", {
               correlationId: message.id,
               errorCategory: "network",
@@ -5061,13 +5342,18 @@ export class UserHub extends DurableObject<Env> {
     return message;
   }
 
-  private async syncTaskParts(taskId: string): Promise<void> {
+  private async syncTaskParts(taskId: string, passedFence?: OperatingFence): Promise<void> {
+    const fence = passedFence ?? (await this.captureOperatingFenceOrNull());
+    if (!fence || !(await this.isFenceActive(fence))) return;
     const task = await getTask(this.db, taskId);
     if (!task) return;
     const summary = task.latest_conclusion?.summary ?? statusSummary(task.status);
     const runId = task.latest_run_id ?? null;
     const artifactRef = runId ? (await listArtifactRefsForRun(this.db, runId)).at(-1) : undefined;
-    await updateTaskStatusParts(this.db, taskId, runId, task.status, summary, artifactRef);
+    const updated = await this.runIfFenceActive(fence, (tx) =>
+      updateTaskStatusParts(tx, taskId, runId, task.status, summary, artifactRef),
+    );
+    if (!updated.ok || !(await this.isFenceActive(fence))) return;
     await this.broadcast({
       type: "task.status_update",
       task_id: taskId,
@@ -5746,14 +6032,35 @@ export class UserHub extends DurableObject<Env> {
         return result.record ? { status: result.record.status } : null;
       },
       postOutboxMessage: (input) => this.postMessage(input),
-      updateRunStatus: (runId, status, now) => updateTaskRunStatus(this.db, runId, status, now),
-      saveTaskConclusion: (runId, conclusion, now) =>
-        recordRunConclusion(this.db, runId, conclusion, now),
+      updateRunStatus: async (runId, status, now) => {
+        const fence = await this.captureOperatingFenceOrNull();
+        if (!fence) return;
+        await this.runIfFenceActive(fence, (tx) => updateTaskRunStatus(tx, runId, status, now));
+      },
+      saveTaskConclusion: async (runId, conclusion, now) => {
+        const fence = await this.captureOperatingFenceOrNull();
+        if (!fence) return;
+        await this.runIfFenceActive(fence, (tx) => recordRunConclusion(tx, runId, conclusion, now));
+      },
       syncTaskParts: (taskId) => this.syncTaskParts(taskId),
-      recordRunTrace: (input) => recordRunTrace(this.db, input, input.now).then(() => undefined),
-      confirmDreamingBatch: (batch, now) => confirmDreamingBatch(this.db, batch, now),
+      recordRunTrace: async (input) => {
+        const fence = await this.captureOperatingFenceOrNull();
+        if (!fence) return;
+        await this.runIfFenceActive(fence, (tx) => recordRunTrace(tx, input, input.now));
+      },
+      confirmDreamingBatch: async (batch, now) => {
+        const fence = await this.captureOperatingFenceOrNull();
+        if (!fence) return;
+        await this.queueRecovery(async () => {
+          if (!(await this.isFenceActiveInTx(this.db, fence))) return;
+          await confirmDreamingBatch(this.db, batch, now);
+        });
+      },
       notifyDreamingCompleted: async (runId) => {
+        const fence = await this.captureOperatingFenceOrNull();
+        if (!fence) return;
         const revisions = await memoryRevisionsForRun(this.db, runId);
+        if (!(await this.isFenceActive(fence))) return;
         await this.broadcast({
           type: "dreaming.completed",
           run_id: runId,

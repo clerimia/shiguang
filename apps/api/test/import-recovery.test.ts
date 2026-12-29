@@ -14,7 +14,9 @@ import {
   getTaskRunRow,
   isMemoryImportBindingValid,
 } from "../src/durable/repos/tasks";
+import { createTriggerRow, getTriggerRow } from "../src/durable/repos/triggers";
 import { UserHub } from "../src/durable/user-hub";
+import * as pushService from "../src/services/push";
 import type { Env } from "../src/env";
 import worker from "../src/index";
 import { issueSessionToken, SESSION_COOKIE } from "../src/lib/session";
@@ -88,6 +90,119 @@ const createDeferred = <T = void>() => {
     resolve = res;
   });
   return { promise, resolve };
+};
+
+const attachLifecycleObservers = () => {
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  let modelCalls = 0;
+  let execCalls = 0;
+  let startConvCalls = 0;
+  let sendWebPushCalls = 0;
+  let sendBriefingPushCalls = 0;
+  const wrappedModels = new WeakSet<object>();
+  const wrapModels = (models: UserHub["models"]) => {
+    if (!models || wrappedModels.has(models)) return;
+    wrappedModels.add(models);
+    const origStream = models.stream.bind(models);
+    vi.spyOn(models, "stream").mockImplementation((...args: Parameters<typeof models.stream>) => {
+      modelCalls++;
+      return origStream(...args);
+    });
+    const origStreamSimple = models.streamSimple.bind(models);
+    vi.spyOn(models, "streamSimple").mockImplementation(
+      (...args: Parameters<typeof models.streamSimple>) => {
+        modelCalls++;
+        return origStreamSimple(...args);
+      },
+    );
+    const origCompleteSimple = models.completeSimple.bind(models);
+    vi.spyOn(models, "completeSimple").mockImplementation(
+      (...args: Parameters<typeof models.completeSimple>) => {
+        modelCalls++;
+        return origCompleteSimple(...args);
+      },
+    );
+    const origGetProvider = models.getProvider.bind(models);
+    vi.spyOn(models, "getProvider").mockImplementation((id) => {
+      const provider = origGetProvider(id);
+      if (!provider) return provider;
+      return {
+        ...provider,
+        stream: (...args: Parameters<typeof provider.stream>) => {
+          modelCalls++;
+          return provider.stream(...args);
+        },
+        streamSimple: (...args: Parameters<typeof provider.streamSimple>) => {
+          modelCalls++;
+          return provider.streamSimple(...args);
+        },
+      };
+    });
+  };
+  const origOpenHarness = UserHub.prototype["openHarness"];
+  vi.spyOn(
+    UserHub.prototype as unknown as { openHarness: () => Promise<void> },
+    "openHarness",
+  ).mockImplementation(async function (this: UserHub) {
+    wrapModels(this["models"]);
+    return origOpenHarness.call(this);
+  });
+  const origExec = UserHub.prototype["executeScheduledRun"];
+  vi.spyOn(
+    UserHub.prototype as unknown as { executeScheduledRun: (...args: unknown[]) => Promise<void> },
+    "executeScheduledRun",
+  ).mockImplementation(async function (this: UserHub, ...args: unknown[]) {
+    execCalls++;
+    return (origExec as (...a: unknown[]) => Promise<void>).apply(this, args);
+  });
+  const origStartConv = UserHub.prototype["startWorkerConversation"];
+  vi.spyOn(
+    UserHub.prototype as unknown as {
+      startWorkerConversation: (...args: unknown[]) => Promise<void>;
+    },
+    "startWorkerConversation",
+  ).mockImplementation(async function (this: UserHub, ...args: unknown[]) {
+    startConvCalls++;
+    return (origStartConv as (...a: unknown[]) => Promise<void>).apply(this, args);
+  });
+  const broadcastSpy = vi.spyOn(
+    UserHub.prototype as unknown as { broadcast: (...args: unknown[]) => Promise<boolean> },
+    "broadcast",
+  );
+  const pushSpy = vi.spyOn(
+    UserHub.prototype as unknown as { pushOffline: (...args: unknown[]) => Promise<void> },
+    "pushOffline",
+  );
+  const outboundSpy = vi.spyOn(
+    UserHub.prototype as unknown as {
+      dispatchChannelOutbound: (...args: unknown[]) => Promise<unknown>;
+    },
+    "dispatchChannelOutbound",
+  );
+  const origSendWebPush = pushService.sendWebPush;
+  vi.spyOn(pushService, "sendWebPush").mockImplementation((...args) => {
+    sendWebPushCalls++;
+    return origSendWebPush(...args);
+  });
+  const origSendBriefingPush = pushService.sendBriefingPush;
+  vi.spyOn(pushService, "sendBriefingPush").mockImplementation((...args) => {
+    sendBriefingPushCalls++;
+    return origSendBriefingPush(...args);
+  });
+  return {
+    attachExisting: (hub: UserHub) => wrapModels(hub["models"]),
+    snapshot: () => ({
+      fetch: fetchSpy.mock.calls.length,
+      model: modelCalls,
+      exec: execCalls,
+      startConv: startConvCalls,
+      broadcast: broadcastSpy.mock.calls.length,
+      push: pushSpy.mock.calls.length,
+      outbound: outboundSpy.mock.calls.length,
+      webPush: sendWebPushCalls,
+      briefingPush: sendBriefingPushCalls,
+    }),
+  };
 };
 
 const attachSideEffectSpies = (hub: UserHub) => {
@@ -1306,6 +1421,491 @@ describe("memory import organize freeze consistency (#68 / STR-14)", () => {
           delivery_status: "unknown_outcome",
           next_retry_at: null,
         });
+      });
+    },
+  );
+
+  rawIt(
+    "rejects a stale in-flight organizeImport spanning a full freeze -> reconcile -> unfreeze cycle while preserving saved files and accepting a fresh owner request",
+    async () => {
+      const stub = USER_HUB.get(USER_HUB.idFromName("str14-cross-cycle-organize"));
+      const key = "media/owner/imports/81111111-1111-4111-8111-111111111111.md";
+      await MEDIA.put(key, "# 跨恢复周期旧请求\n小满喜欢去海边散步。", {
+        httpMetadata: { contentType: "text/markdown" },
+      });
+
+      await runInDurableObject(stub, async (hub, state) => {
+        await hub.bootstrap();
+        const note = await hub.importMemory({
+          name: "cross-cycle.md",
+          key,
+          folder: "资料",
+          text: "小满喜欢去海边散步。",
+          warning: undefined,
+        });
+        const db = new DurableObjectSqliteDatabase(state.storage);
+
+        const origHead = MEDIA.head.bind(MEDIA);
+        const headEntered = createDeferred<void>();
+        const releaseHead = createDeferred<void>();
+        vi.spyOn(MEDIA, "head").mockImplementation(async (targetKey: string) => {
+          if (targetKey === key) {
+            headEntered.resolve();
+            await releaseHead.promise;
+          }
+          return origHead(targetKey);
+        });
+
+        const observers = attachLifecycleObservers();
+        observers.attachExisting(hub);
+
+        // Start pre-freeze organizeImport and suspend before commit.
+        const stalePromise = hub.organizeImport({
+          name: "cross-cycle.md",
+          path: note.path,
+          imageKey: null,
+          automatic: false,
+        });
+        await headEntered.promise;
+
+        // Run a full recovery cycle: freeze -> reconcile -> unfreeze.
+        await hub.freezeRecovery("str14_full_cycle_freeze");
+        const rec = await hub.reconcileRecovery({ audit_reference: "str14-full-cycle-audit" });
+        const unfrozen = await hub.unfreezeRecovery({
+          confirm_verified: true,
+          reconciliation_id: rec.reconciliation_id,
+        });
+        expect(unfrozen.frozen).toBe(false);
+
+        const beforeRelease = await snapshotCounts(db);
+        const beforeEffects = observers.snapshot();
+
+        // Release the stale pre-freeze continuation after unfreeze.
+        releaseHead.resolve();
+        await expect(stalePromise).rejects.toMatchObject({ status: 503, code: "RECOVERY_MODE" });
+        await hub["waitUntilQuiescent"]();
+
+        expect(await snapshotCounts(db)).toEqual(beforeRelease);
+        expect(await snapshotImportTaskCounts(db)).toEqual({ importTasks: 0, importRuns: 0 });
+        expect(observers.snapshot()).toEqual(beforeEffects);
+        expect(await MEDIA.head(key)).not.toBeNull();
+        expect(await hub.memoryFile(note.path)).not.toBeNull();
+
+        // A fresh owner request after unfreeze executes normally (positive control).
+        const freshTask = await hub.organizeImport({
+          name: "cross-cycle.md",
+          path: note.path,
+          imageKey: null,
+          automatic: false,
+        });
+        await hub["waitUntilQuiescent"]();
+        const afterFresh = observers.snapshot();
+        expect(afterFresh.model).toBeGreaterThan(beforeEffects.model);
+        expect(afterFresh.exec).toBeGreaterThan(beforeEffects.exec);
+        expect(afterFresh.startConv).toBeGreaterThan(beforeEffects.startConv);
+        expect(await getTaskRow(db, freshTask.id)).toMatchObject({
+          source: "memory_import",
+          memory_import_path: note.path,
+          memory_import_attachment_refs_json: JSON.stringify([key]),
+        });
+      });
+    },
+  );
+
+  rawIt(
+    "does not start organizeImport after a full freeze -> reconcile -> unfreeze cycle occurs mid-HTTP POST /api/memories/import",
+    async () => {
+      const { importUpload } = await makeOwner();
+      const hub = USER_HUB.get(USER_HUB.idFromName("owner"));
+      await runInDurableObject(hub, async (instance) => {
+        await instance.bootstrap();
+      });
+
+      const origImportMemory = UserHub.prototype.importMemory;
+      vi.spyOn(UserHub.prototype, "importMemory").mockImplementationOnce(async function (
+        this: UserHub,
+        input,
+      ) {
+        const saved = await origImportMemory.call(this, input);
+        await this.freezeRecovery("str14_http_full_cycle");
+        const rec = await this.reconcileRecovery({ audit_reference: "str14-http-cycle-audit" });
+        const unfrozen = await this.unfreezeRecovery({
+          confirm_verified: true,
+          reconciliation_id: rec.reconciliation_id,
+        });
+        expect(unfrozen.frozen).toBe(false);
+        return saved;
+      });
+
+      const res = await importUpload("http-cross-cycle.md", "# HTTP 跨周期\n小满喜欢看云。");
+      expect(res.status).toBe(201);
+      const body = (await res.json()) as {
+        file: { path: string };
+        r2_key: string;
+        task_id?: string;
+        warning?: string;
+      };
+      expect(body.task_id).toBeUndefined();
+      expect(body.warning).toBeTruthy();
+      expect(await MEDIA.head(body.r2_key)).not.toBeNull();
+
+      await runInDurableObject(hub, async (instance, state) => {
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        expect(await instance.memoryFile(body.file.path)).not.toBeNull();
+        expect(await snapshotImportTaskCounts(db)).toEqual({ importTasks: 0, importRuns: 0 });
+        expect((await snapshotCounts(db)).outbox).toBe(0);
+      });
+    },
+  );
+
+  rawIt(
+    "prevents run-session association updates and stale resumption when freeze -> reconcile -> unfreeze spans startWorkerConversation",
+    async () => {
+      const stub = USER_HUB.get(USER_HUB.idFromName("str14-stale-worker-conv"));
+      const key = "media/owner/imports/82222222-2222-4222-8222-222222222222.md";
+      await MEDIA.put(key, "# 关联更新竞态\n合成内容。", {
+        httpMetadata: { contentType: "text/markdown" },
+      });
+
+      await runInDurableObject(stub, async (hub, state) => {
+        await hub.bootstrap();
+        const note = await hub.importMemory({
+          name: "assoc-race.md",
+          key,
+          folder: "资料",
+          text: "合成内容。",
+          warning: undefined,
+        });
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        const task = await createTaskRow(
+          db,
+          {
+            kind: "one_off",
+            title: "整理导入的记忆",
+            prompt: `读取导入笔记 ${note.path}`,
+            status: "queued",
+            source: "memory_import",
+            originChannel: "web",
+            targetChannel: "web",
+            memoryImportPath: note.path,
+            memoryImportAttachmentRefs: [key],
+          },
+          Date.now(),
+        );
+        const { run } = await enqueueTaskRunIdempotent(
+          db,
+          {
+            taskId: task.id,
+            sessionKind: "task",
+            status: "queued",
+            triggerType: "background_task",
+            triggerSource: "memory_import",
+            sourceChannel: "web",
+            targetChannel: "web",
+          },
+          Date.now(),
+        );
+
+        const origResolve = hub["resolveAgentConfig"].bind(hub);
+        const resolveEntered = createDeferred<void>();
+        const releaseResolve = createDeferred<void>();
+        vi.spyOn(
+          hub as unknown as { resolveAgentConfig: typeof origResolve },
+          "resolveAgentConfig",
+        ).mockImplementationOnce(async (...args) => {
+          resolveEntered.resolve();
+          await releaseResolve.promise;
+          return origResolve(...args);
+        });
+
+        const observers = attachLifecycleObservers();
+        observers.attachExisting(hub);
+        const convBefore = (await snapshotCounts(db)).piConversations;
+
+        const drainPromise = hub["drainTasks"]();
+        await resolveEntered.promise;
+
+        await hub.freezeRecovery("str14_freeze_mid_start_worker");
+        const rec = await hub.reconcileRecovery({ audit_reference: "str14-worker-audit" });
+        const unfrozen = await hub.unfreezeRecovery({
+          confirm_verified: true,
+          reconciliation_id: rec.reconciliation_id,
+        });
+        expect(unfrozen.frozen).toBe(false);
+
+        const effectsAfterUnfreeze = observers.snapshot();
+        releaseResolve.resolve();
+        await drainPromise;
+        await hub["waitUntilQuiescent"]();
+
+        expect((await snapshotCounts(db)).piConversations).toBe(convBefore);
+        expect(await getTaskRunRow(db, run.id)).toMatchObject({
+          status: "cancelled",
+          conversation_id: null,
+        });
+        expect(observers.snapshot().model).toBe(effectsAfterUnfreeze.model);
+        expect(observers.snapshot().outbound).toBe(effectsAfterUnfreeze.outbound);
+        expect(observers.snapshot().broadcast).toBe(effectsAfterUnfreeze.broadcast);
+        expect(observers.snapshot().push).toBe(effectsAfterUnfreeze.push);
+      });
+    },
+  );
+
+  rawIt(
+    "suppresses post-commit broadcast follow-ups, markOutboxSent, drainTasks, and syncTaskParts when freeze activates during organizeImport broadcast",
+    async () => {
+      const stub = USER_HUB.get(USER_HUB.idFromName("str14-post-commit-freeze"));
+      const key = "media/owner/imports/83333333-3333-4333-8333-333333333333.md";
+      await MEDIA.put(key, "# 提交后冻结\n合成内容。", {
+        httpMetadata: { contentType: "text/markdown" },
+      });
+
+      await runInDurableObject(stub, async (hub, state) => {
+        await hub.bootstrap();
+        const note = await hub.importMemory({
+          name: "post-commit.md",
+          key,
+          folder: "资料",
+          text: "合成内容。",
+          warning: undefined,
+        });
+        const db = new DurableObjectSqliteDatabase(state.storage);
+
+        const drainSpy = vi.spyOn(
+          hub as unknown as { drainTasks: () => Promise<unknown> },
+          "drainTasks",
+        );
+        const syncPartsSpy = vi.spyOn(
+          hub as unknown as { syncTaskParts: (id: string) => Promise<void> },
+          "syncTaskParts",
+        );
+        vi.spyOn(
+          hub as unknown as { broadcast: (frame: unknown) => Promise<boolean> },
+          "broadcast",
+        ).mockImplementationOnce(async () => {
+          await hub.freezeRecovery("str14_freeze_mid_broadcast");
+          return true;
+        });
+
+        const task = await hub.organizeImport({
+          name: "post-commit.md",
+          path: note.path,
+          imageKey: null,
+          automatic: false,
+        });
+
+        expect(drainSpy).not.toHaveBeenCalled();
+        expect(syncPartsSpy).not.toHaveBeenCalled();
+        expect(await state.storage.getAlarm()).toBeNull();
+
+        const run = await db.get<{ status: string; conversation_id: number | null }>(
+          `SELECT status, conversation_id FROM task_runs WHERE task_id = ?`,
+          task.id,
+        );
+        expect(run).toMatchObject({ status: "queued", conversation_id: null });
+        const outbox = await db.get<{ dispatch_status: string }>(
+          `SELECT dispatch_status FROM outbox ORDER BY created_at DESC LIMIT 1`,
+        );
+        expect(outbox?.dispatch_status).toBe("pending");
+      });
+    },
+  );
+
+  rawIt("suppresses writes and notifications when handleRunFailure runs after freeze", async () => {
+    const stub = USER_HUB.get(USER_HUB.idFromName("str14-handle-failure-frozen"));
+    await runInDurableObject(stub, async (hub, state) => {
+      await hub.bootstrap();
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      const now = Date.now();
+      const task = await createTaskRow(
+        db,
+        { kind: "one_off", title: "失败回调冻结", prompt: "合成", status: "running" },
+        now,
+      );
+      const { run } = await enqueueTaskRunIdempotent(
+        db,
+        { taskId: task.id, sessionKind: "task", status: "queued", triggerType: "background_task" },
+        now,
+      );
+      await db.run(
+        `UPDATE task_runs SET status = 'running', conversation_id = 9999 WHERE id = ?`,
+        run.id,
+      );
+
+      const observers = attachLifecycleObservers();
+      observers.attachExisting(hub);
+      await hub.freezeRecovery("str14_failure_handler_frozen");
+      const before = await snapshotCounts(db);
+
+      await hub["handleRunFailure"](9999, {
+        reason: "error",
+        detail: "upstream_error",
+        taskId: 1 as never,
+        first: 1 as never,
+        inputs: [],
+      } as never);
+
+      expect(await snapshotCounts(db)).toEqual(before);
+      expect((await getTaskRunRow(db, run.id))?.status).toBe("running");
+      expect(observers.snapshot()).toEqual({
+        fetch: 0,
+        model: 0,
+        exec: 0,
+        startConv: 0,
+        broadcast: 0,
+        push: 0,
+        outbound: 0,
+        webPush: 0,
+        briefingPush: 0,
+      });
+    });
+  });
+
+  rawIt(
+    "observes zero inference, outbound, claims, and run-association updates from BEFORE freeze switch and BEFORE cold-start DO construction",
+    async () => {
+      const stub = USER_HUB.get(USER_HUB.idFromName("str14-pre-coldstart-observe"));
+      const key = "media/owner/imports/84444444-4444-4444-8444-444444444444.md";
+      await MEDIA.put(key, "# 冷启动观测\n小满喜欢看星星。", {
+        httpMetadata: { contentType: "text/markdown" },
+      });
+
+      await runInDurableObject(stub, async (hub, state) => {
+        await hub.bootstrap();
+        const note = await hub.importMemory({
+          name: "coldstart.md",
+          key,
+          folder: "资料",
+          text: "小满喜欢看星星。",
+          warning: undefined,
+        });
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        const now = Date.now();
+
+        // Seed queued import run, queued normal one-off run, and due cron trigger.
+        const importTask = await createTaskRow(
+          db,
+          {
+            kind: "one_off",
+            title: "整理导入的记忆",
+            prompt: `读取导入笔记 ${note.path}`,
+            status: "queued",
+            source: "memory_import",
+            memoryImportPath: note.path,
+            memoryImportAttachmentRefs: [key],
+          },
+          now,
+        );
+        const { run: importRun } = await enqueueTaskRunIdempotent(
+          db,
+          { taskId: importTask.id, triggerSource: "memory_import", triggerType: "background_task" },
+          now,
+        );
+        const normalTask = await createTaskRow(
+          db,
+          { kind: "one_off", title: "普通任务", prompt: "普通执行", status: "queued" },
+          now,
+        );
+        const { run: normalRun } = await enqueueTaskRunIdempotent(
+          db,
+          { taskId: normalTask.id, triggerSource: "user_request", triggerType: "background_task" },
+          now,
+        );
+        const routineTask = await createTaskRow(
+          db,
+          { kind: "routine", title: "定时巡检", prompt: "巡检", crons: ["0 * * * *"] },
+          now,
+        );
+        const trigger = await createTriggerRow(
+          db,
+          {
+            taskId: routineTask.id,
+            triggerKind: "cron",
+            cronExpr: "0 * * * *",
+            timezone: "UTC",
+            nextFireAt: now - 60_000,
+            enabled: true,
+          },
+          now,
+        );
+
+        // Mount observers BEFORE freeze switch and BEFORE cold-start DO construction.
+        const observers = attachLifecycleObservers();
+        observers.attachExisting(hub);
+
+        await hub.freezeRecovery("str14_pre_coldstart_freeze");
+        const beforeColdStart = await snapshotCounts(db);
+
+        const coldExt = new UserHub(state, { ...bindings, RECOVERY_MODE: "true" });
+        await coldExt.bootstrap();
+        await coldExt.alarm();
+        await expect(coldExt.tickScheduler()).rejects.toMatchObject({
+          status: 503,
+          code: "RECOVERY_MODE",
+        });
+
+        const coldSticky = new UserHub(state, bindings);
+        await coldSticky.bootstrap();
+        await coldSticky.alarm();
+        await expect(coldSticky.tickScheduler()).rejects.toMatchObject({
+          status: 503,
+          code: "RECOVERY_MODE",
+        });
+
+        expect(await snapshotCounts(db)).toEqual(beforeColdStart);
+        expect(await getTaskRunRow(db, importRun.id)).toMatchObject({
+          status: "queued",
+          conversation_id: null,
+        });
+        expect(await getTaskRunRow(db, normalRun.id)).toMatchObject({
+          status: "queued",
+          conversation_id: null,
+        });
+        expect((await getTriggerRow(db, trigger.id))?.next_fire_at).toBe(now - 60_000);
+        expect(observers.snapshot()).toEqual({
+          fetch: 0,
+          model: 0,
+          exec: 0,
+          startConv: 0,
+          broadcast: 0,
+          push: 0,
+          outbound: 0,
+          webPush: 0,
+          briefingPush: 0,
+        });
+
+        // Reconcile and unfreeze -> prior queued runs cancelled, fresh owner organize succeeds (positive control).
+        const rec = await coldSticky.reconcileRecovery({
+          audit_reference: "str14-coldstart-audit",
+        });
+        expect(
+          (
+            await coldSticky.unfreezeRecovery({
+              confirm_verified: true,
+              reconciliation_id: rec.reconciliation_id,
+            })
+          ).frozen,
+        ).toBe(false);
+        expect(await getTaskRunRow(db, importRun.id)).toMatchObject({
+          status: "cancelled",
+          conversation_id: null,
+        });
+        expect(await getTaskRunRow(db, normalRun.id)).toMatchObject({
+          status: "cancelled",
+          conversation_id: null,
+        });
+
+        const fresh = await coldSticky.organizeImport({
+          name: "coldstart.md",
+          path: note.path,
+          imageKey: null,
+          automatic: false,
+        });
+        await coldSticky["waitUntilQuiescent"]();
+        expect(observers.snapshot().model).toBeGreaterThan(0);
+        expect(observers.snapshot().exec).toBeGreaterThan(0);
+        expect(observers.snapshot().startConv).toBeGreaterThan(0);
+        expect((await getTaskRow(db, fresh.id))?.source).toBe("memory_import");
       });
     },
   );

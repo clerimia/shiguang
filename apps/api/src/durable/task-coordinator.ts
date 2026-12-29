@@ -29,12 +29,14 @@ import {
 } from "./repos/browser-handoffs";
 import { cancelActiveTaskRuns, getTaskRow, markTaskRunCallbackDelivered } from "./repos/tasks";
 import type { SqliteDatabase } from "./sqlite";
+import type { SchedulerGuard } from "./task-scheduler";
 
 interface TaskCoordinatorDeps {
   db: SqliteDatabase;
   harness: Harness;
   now(): number;
   timezone: string;
+  guard?: SchedulerGuard;
   ensureChannelRoot(
     channel: Channel,
   ): Promise<{ conv: Conversation; taskId: string; runId: string; outboxChannel: string }>;
@@ -90,10 +92,16 @@ export class TaskCoordinator {
     targetChannel: Channel;
     isScheduled: boolean;
     now: number;
+    guardToken?: unknown;
   }): Promise<"steer" | "followUp"> {
+    const guard = this.deps.guard;
+    const token =
+      payload.guardToken !== undefined ? payload.guardToken : guard ? await guard.capture() : null;
+    if (guard && (token === null || !(await guard.isActive(token)))) return "followUp";
     const { conv, taskId, runId, outboxChannel } = await this.deps.ensureChannelRoot(
       payload.targetChannel,
     );
+    if (guard && !(await guard.isActive(token))) return "followUp";
     const live = await this.deps.harness.snapshot(LiveDoc, conv.id, BACKGROUND_CONTEXT);
     const pausedOnApproval = Boolean(live?.tools?.some((t) => t.status === "sleeping"));
     const isBusy = Boolean(live?.run) && !pausedOnApproval;
@@ -130,9 +138,11 @@ export class TaskCoordinator {
     ].filter(Boolean);
 
     const { profile, agentChange } = await this.deps.resolveRootConfig();
+    if (guard && !(await guard.isActive(token))) return "followUp";
     const requestId = `task-cb:${payload.runId}:${payload.status}`;
 
     await this.deps.syncAlarm(true);
+    if (guard && !(await guard.isActive(token))) return "followUp";
     const inserted = await this.deps.harness.commit(async (tx) => {
       const existing = await tx.submissionByRequest(conv.id, requestId);
       if (existing) return false;
@@ -171,12 +181,24 @@ export class TaskCoordinator {
       return true;
     }, BACKGROUND_CONTEXT);
 
-    await markTaskRunCallbackDelivered(this.deps.db, payload.runId, payload.now);
-    if (inserted && !pausedOnApproval) this.deps.syncAlarmAfterRun();
+    if (guard) {
+      const marked = await guard.runIfActive(token, (tx) =>
+        markTaskRunCallbackDelivered(tx, payload.runId, payload.now),
+      );
+      if (!marked.ok) return whenBusy;
+    } else {
+      await markTaskRunCallbackDelivered(this.deps.db, payload.runId, payload.now);
+    }
+    if (inserted && !pausedOnApproval && (!guard || (await guard.isActive(token)))) {
+      this.deps.syncAlarmAfterRun();
+    }
     return whenBusy;
   }
 
   async finish(payload: Parameters<TaskExtensionHost["onTaskRunFinished"]>[0]): Promise<void> {
+    const guard = this.deps.guard;
+    const token = guard ? await guard.capture() : null;
+    if (guard && token === null) return;
     const shouldDeliver =
       !payload.hasQuestion &&
       (payload.isScheduled
@@ -200,10 +222,13 @@ export class TaskCoordinator {
         targetChannel: payload.targetChannel,
         isScheduled: payload.isScheduled,
         now: payload.now,
+        guardToken: token,
       });
     }
 
+    if (guard && !(await guard.isActive(token))) return;
     await this.deps.drainTasks();
+    if (guard && !(await guard.isActive(token))) return;
     await this.deps.syncAlarm();
   }
 }

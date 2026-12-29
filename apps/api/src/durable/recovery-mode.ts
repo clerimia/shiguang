@@ -62,6 +62,7 @@ const stateSchema = z.object({
   reconciliation: summarySchema.nullable(),
   auditReference: z.string().optional(),
   verifiedAt: z.number().optional(),
+  epoch: z.number().int().nonnegative().optional(),
 });
 type State = z.infer<typeof stateSchema>;
 
@@ -89,6 +90,11 @@ export const getRecoveryStatus = async (env: Env, db: SqliteExecutor) => {
   } as const;
 };
 
+export const getRecoveryEpoch = async (db: SqliteExecutor): Promise<number> => {
+  const state = await readState(db);
+  return state?.epoch ?? 0;
+};
+
 export const freezeRecoveryMode = async (
   env: Env,
   db: SqliteExecutor,
@@ -96,8 +102,11 @@ export const freezeRecoveryMode = async (
   now: number,
 ) => {
   // A cold start with the external gate resets any proof carried by a restored snapshot.
+  // Advance the persisted monotonic epoch so pre-freeze requests cannot commit even after unfreeze.
   // Keep the sticky freeze when the environment flag is later removed.
-  await writeState(db, { frozen: true, reason, reconciliation: null }, now);
+  const previous = await readState(db);
+  const epoch = (previous?.epoch ?? 0) + 1;
+  await writeState(db, { frozen: true, reason, reconciliation: null, epoch }, now);
   return getRecoveryStatus(env, db);
 };
 
@@ -311,6 +320,7 @@ export const unfreezeRecoveryMode = async (
   ) {
     throw new ApiError(409, "RECOVERY_R2_MISSING", "R2 对象缺失，恢复保持冻结");
   }
-  await writeState(db, { ...state, frozen: false, verifiedAt: now }, now);
+  const epoch = (state.epoch ?? 0) + 1;
+  await writeState(db, { ...state, frozen: false, verifiedAt: now, epoch }, now);
   return getRecoveryStatus(env, db);
 };
