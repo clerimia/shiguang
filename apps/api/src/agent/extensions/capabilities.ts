@@ -28,9 +28,10 @@ import {
   matchesApprovedMachineArguments,
   matchesApprovedMcpArguments,
   normalizeMcpApprovalScope,
-  parseApprovalJson,
+  parseApprovalEditRecord,
   readMcpArgumentsObject,
-  stripInternalApprovalParams,
+  resolveMcpEditedArguments,
+  sanitizeApprovalPublicPayload,
   validateMachineApprovalSnapshot,
   validateMcpApprovalSnapshot,
   type ApprovalDecision,
@@ -318,7 +319,10 @@ export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension =
       const expiresAt = await api.memo("expiresAt", api.now() + 48 * 60 * 60 * 1000, context);
       const state = await api.readSignal(ApprovalSignal, approvalId, context);
       if (state === undefined) {
-        const publicPayload = stripInternalApprovalParams(gate.payload as Record<string, unknown>);
+        const publicPayload = sanitizeApprovalPublicPayload(
+          call.name,
+          gate.payload as Record<string, unknown>,
+        );
         const persistedParams = attachApprovalScopeDigest(publicPayload, gate.scopeDigest);
         const inserted = await host.createApprovalIfAbsent({
           id: approvalId,
@@ -404,12 +408,29 @@ export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension =
           : state.value.approved
             ? "approved"
             : "rejected";
-      const edits = state.kind !== "expired" && state.value.edited_params_json;
+      // 严格区分未编辑 / 合法编辑 / 损坏或违约编辑，避免把损坏的编辑记录吞成“未编辑”并回退原参数。
+      const signalEdit =
+        state.kind === "expired" || state.value.edited_params_json === undefined
+          ? ({ status: "unedited" } as const)
+          : parseApprovalEditRecord(state.value.edited_params_json);
+      const signalEditError =
+        decision !== "approved"
+          ? null
+          : signalEdit.status === "invalid"
+            ? signalEdit.reason
+            : signalEdit.status === "edited" && isMachine
+              ? "设备审批不支持编辑参数，已拒绝执行。"
+              : signalEdit.status === "edited"
+                ? (() => {
+                    const mcpEdit = resolveMcpEditedArguments(JSON.stringify(signalEdit.params));
+                    return mcpEdit.status === "invalid" ? mcpEdit.reason : null;
+                  })()
+                : null;
       const approval = await host.finalizeApproval(
         approvalId,
-        decision,
+        signalEditError ? "rejected" : decision,
         api.now(),
-        edits ? parseApprovalJson<Record<string, string> | undefined>(edits, undefined) : undefined,
+        signalEditError || signalEdit.status !== "edited" ? undefined : signalEdit.params,
       );
       const boundRun =
         meta.kind === "task" && meta.runId && host.getRunBinding
@@ -425,6 +446,9 @@ export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension =
         (approval && approval.expires_at <= api.now())
       ) {
         return { block: "审批已超过 48 小时有效期，未执行高风险操作。" };
+      }
+      if (signalEditError) {
+        return { block: signalEditError };
       }
       // A signal alone cannot override a concurrent cancellation or expiry.
       if (decision !== "approved" || approval?.status !== "approved") {
@@ -472,19 +496,18 @@ export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension =
         if (!server || !isMcpToolAllowed(server, toolName)) {
           return { block: "MCP 工具未授权。" };
         }
-        const edited = parseApprovalJson<Record<string, unknown> | null>(
-          approval.edited_params_json,
-          null,
-        );
-        if (edited && typeof edited.arguments_json === "string") {
-          try {
-            readMcpArgumentsObject(edited.arguments_json);
-          } catch {
-            return { block: "编辑后的 arguments_json 不是合法 JSON 对象。" };
-          }
-          return { arguments: { ...args, arguments_json: edited.arguments_json } };
+        const editedResult = resolveMcpEditedArguments(approval.edited_params_json);
+        if (editedResult.status === "invalid") {
+          return { block: editedResult.reason };
+        }
+        if (editedResult.status === "edited") {
+          return { arguments: { ...args, arguments_json: editedResult.argumentsJson } };
         }
         return undefined;
+      }
+      const machineEdit = parseApprovalEditRecord(approval.edited_params_json);
+      if (machineEdit.status !== "unedited") {
+        return { block: "设备审批不支持编辑参数，已拒绝执行。" };
       }
       const bindingCheck = validateMachineApprovalSnapshot(approval, {
         taskId: meta.kind === "task" ? meta.taskId : null,

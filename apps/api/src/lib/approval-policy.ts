@@ -49,6 +49,26 @@ const nonEmpty = (value: unknown): value is string =>
 const readPayloadNodeId = (params: Record<string, unknown>): string | null =>
   nonEmpty(params.node_id) ? params.node_id.trim() : null;
 
+export type ApprovalEditParseResult =
+  | { status: "unedited" }
+  | { status: "edited"; params: Record<string, string> }
+  | { status: "invalid"; reason: string };
+
+export type McpEditedArgumentsResult =
+  | { status: "unedited" }
+  | { status: "edited"; argumentsJson: string; arguments: Record<string, unknown> }
+  | { status: "invalid"; reason: string };
+
+const PUBLIC_PAYLOAD_ALLOWLIST: Record<string, readonly string[]> = {
+  machine_exec: ["node_id", "name", "command", "cwd"],
+  machine_write: ["node_id", "name", "path", "append"],
+  machine_browser: ["node_id", "name", "action", "spaceId"],
+  mcp_call: ["server_id", "server_name", "tool_name"],
+};
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
 export const parseApprovalJson = <T>(raw: string | null | undefined, fallback: T): T => {
   if (!raw) return fallback;
   try {
@@ -58,6 +78,74 @@ export const parseApprovalJson = <T>(raw: string | null | undefined, fallback: T
   }
 };
 
+export const parseApprovalPlainObject = (
+  raw: string | null | undefined,
+): Record<string, unknown> | null => {
+  if (typeof raw !== "string" || raw.trim().length === 0) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isPlainRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * 严格区分审批编辑记录的三态：
+ * - unedited: 真正未编辑（null / undefined）
+ * - edited: 合法非空字符串键值对象
+ * - invalid: 已存在编辑标记但无法解析、为空白/空对象或违背契约（必须拒绝执行，严禁回退原参数）
+ */
+export const parseApprovalEditRecord = (raw: unknown): ApprovalEditParseResult => {
+  if (raw === null || raw === undefined) return { status: "unedited" };
+  if (typeof raw !== "string") {
+    return { status: "invalid", reason: "审批编辑记录格式无效，已拒绝执行。" };
+  }
+  if (raw.trim().length === 0) {
+    return { status: "invalid", reason: "审批编辑记录为空或格式损坏，已拒绝执行。" };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { status: "invalid", reason: "审批编辑记录无法解析，已拒绝执行。" };
+  }
+  if (!isPlainRecord(parsed)) {
+    return { status: "invalid", reason: "审批编辑记录不是合法 JSON 对象，已拒绝执行。" };
+  }
+  const entries = Object.entries(parsed);
+  if (entries.length === 0) {
+    return { status: "invalid", reason: "审批编辑记录为空对象，已拒绝执行。" };
+  }
+  const params: Record<string, string> = {};
+  for (const [key, value] of entries) {
+    if (typeof value !== "string") {
+      return { status: "invalid", reason: "审批编辑记录字段值类型无效，已拒绝执行。" };
+    }
+    params[key] = value;
+  }
+  return { status: "edited", params };
+};
+
+export const resolveMcpEditedArguments = (raw: unknown): McpEditedArgumentsResult => {
+  const edit = parseApprovalEditRecord(raw);
+  if (edit.status !== "edited") return edit;
+  if (!Object.prototype.hasOwnProperty.call(edit.params, "arguments_json")) {
+    return { status: "invalid", reason: "MCP 审批编辑记录缺少 arguments_json，已拒绝执行。" };
+  }
+  const argumentsJson = edit.params.arguments_json!;
+  if (argumentsJson.trim().length === 0) {
+    return { status: "invalid", reason: "编辑后的 arguments_json 不能为空。" };
+  }
+  let parsedArgs: Record<string, unknown>;
+  try {
+    parsedArgs = readMcpArgumentsObject(argumentsJson);
+  } catch {
+    return { status: "invalid", reason: "编辑后的 arguments_json 不是合法 JSON 对象。" };
+  }
+  return { status: "edited", argumentsJson, arguments: parsedArgs };
+};
+
 export const stripInternalApprovalParams = (
   params: Record<string, unknown>,
 ): Record<string, unknown> => {
@@ -65,6 +153,25 @@ export const stripInternalApprovalParams = (
   const copy = { ...params };
   delete copy[APPROVAL_SCOPE_DIGEST_KEY];
   return copy;
+};
+
+/**
+ * 过滤对外可见的审批卡片 payload，仅保留白名单脱敏字段并始终剔除 _scope_digest。
+ */
+export const sanitizeApprovalPublicPayload = (
+  toolName: string,
+  params: Record<string, unknown>,
+): Record<string, unknown> => {
+  const stripped = stripInternalApprovalParams(params);
+  const allowlist = PUBLIC_PAYLOAD_ALLOWLIST[toolName];
+  if (!allowlist) return stripped;
+  const sanitized: Record<string, unknown> = {};
+  for (const key of allowlist) {
+    if (Object.prototype.hasOwnProperty.call(stripped, key) && stripped[key] !== undefined) {
+      sanitized[key] = stripped[key];
+    }
+  }
+  return sanitized;
 };
 
 export const attachApprovalScopeDigest = (
@@ -94,6 +201,9 @@ export const canonicalizeApprovalValue = (value: unknown): unknown => {
 };
 
 export const readMcpArgumentsObject = (value: unknown): Record<string, unknown> => {
+  if (value !== undefined && typeof value !== "string") {
+    throw new Error("arguments_json 不是合法 JSON 对象。");
+  }
   const parsed: unknown = typeof value === "string" && value.trim() ? JSON.parse(value) : {};
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("arguments_json 不是合法 JSON 对象。");
@@ -186,7 +296,8 @@ export const isValidScopeDigest = (value: unknown): value is string =>
   typeof value === "string" && SHA256_HEX_PATTERN.test(value);
 
 export const readStoredScopeDigest = (paramsJson: string): string | null => {
-  const payload = parseApprovalJson<Record<string, unknown>>(paramsJson, {});
+  const payload = parseApprovalPlainObject(paramsJson);
+  if (!payload) return null;
   const digest = payload[APPROVAL_SCOPE_DIGEST_KEY];
   return isValidScopeDigest(digest) ? digest : null;
 };
@@ -266,7 +377,10 @@ export function validateMachineApprovalSnapshot(
     return { ok: false, reason: "审批缺少必需的设备授权绑定，请重新发起审批" };
   }
   const machineId = approval.authorized_machine_id.trim();
-  const payload = parseApprovalJson<Record<string, unknown>>(approval.params_json, {});
+  const payload = parseApprovalPlainObject(approval.params_json);
+  if (!payload) {
+    return { ok: false, reason: "审批参数快照无法解析，请重新发起审批" };
+  }
   const payloadNodeId = readPayloadNodeId(payload);
   if (!payloadNodeId || payloadNodeId !== machineId) {
     return { ok: false, reason: "审批参数目标设备与授权绑定不一致" };
@@ -309,7 +423,8 @@ export async function matchesApprovedMachineArguments(
   args: Record<string, unknown>,
   expectedNodeId?: string,
 ): Promise<boolean> {
-  const approved = parseApprovalJson<Record<string, unknown>>(paramsJson, {});
+  const approved = parseApprovalPlainObject(paramsJson);
+  if (!approved) return false;
   const approvedNodeId = readPayloadNodeId(approved);
   if (!approvedNodeId) return false;
   if (expectedNodeId !== undefined && expectedNodeId.trim() !== approvedNodeId) return false;
@@ -388,7 +503,10 @@ export function validateMcpApprovalSnapshot(
   if (context.now !== undefined && approval.expires_at <= context.now) {
     return { ok: false, reason: "审批已超过 48 小时有效期，未执行高风险操作。" };
   }
-  const payload = parseApprovalJson<Record<string, unknown>>(approval.params_json, {});
+  const payload = parseApprovalPlainObject(approval.params_json);
+  if (!payload) {
+    return { ok: false, reason: "MCP 审批参数快照无法解析，请重新发起审批" };
+  }
   const serverId = nonEmpty(payload.server_id) ? payload.server_id.trim() : null;
   const toolName = nonEmpty(payload.tool_name) ? payload.tool_name.trim() : null;
   if (!serverId || !toolName) {
@@ -445,7 +563,8 @@ export async function matchesApprovedMcpArguments(
   toolName: string,
   args: Record<string, unknown>,
 ): Promise<boolean> {
-  const payload = parseApprovalJson<Record<string, unknown>>(paramsJson, {});
+  const payload = parseApprovalPlainObject(paramsJson);
+  if (!payload) return false;
   const approvedServerId = nonEmpty(payload.server_id) ? payload.server_id.trim() : null;
   const approvedToolName = nonEmpty(payload.tool_name) ? payload.tool_name.trim() : null;
   if (!approvedServerId || !approvedToolName) return false;
@@ -459,8 +578,10 @@ export async function matchesApprovedMcpArguments(
 }
 
 /**
- * 校验实际发往外部 MCP 服务的参数：若主人通过 edited_params_json 显式修改了 arguments_json，
- * 则以编辑后规范化的 JSON 参数为权威范围，否则严格比对原审批的 _scope_digest。
+ * 校验实际发往外部 MCP 服务的参数：
+ * - unedited (null / undefined): 严格比对原审批的 _scope_digest；
+ * - edited: 以编辑后规范化的 JSON 参数为权威范围；
+ * - invalid (损坏 / 非对象 / 空白 / 缺 arguments_json / 非法类型): 严格 fail closed，严禁回退原参数。
  */
 export async function matchesApprovedMcpExecution(
   approval: Pick<ApprovalSnapshot, "params_json" | "edited_params_json">,
@@ -468,7 +589,8 @@ export async function matchesApprovedMcpExecution(
   toolName: string,
   actualArgs: Record<string, unknown>,
 ): Promise<boolean> {
-  const payload = parseApprovalJson<Record<string, unknown>>(approval.params_json, {});
+  const payload = parseApprovalPlainObject(approval.params_json);
+  if (!payload) return false;
   const approvedServerId = nonEmpty(payload.server_id) ? payload.server_id.trim() : null;
   const approvedToolName = nonEmpty(payload.tool_name) ? payload.tool_name.trim() : null;
   if (!approvedServerId || !approvedToolName) return false;
@@ -477,19 +599,11 @@ export async function matchesApprovedMcpExecution(
   const storedDigest = payload[APPROVAL_SCOPE_DIGEST_KEY];
   if (!isValidScopeDigest(storedDigest)) return false;
 
-  const edited = parseApprovalJson<Record<string, unknown> | null>(
-    approval.edited_params_json,
-    null,
-  );
-  if (edited && typeof edited.arguments_json === "string") {
-    let editedArgs: Record<string, unknown>;
-    try {
-      editedArgs = readMcpArgumentsObject(edited.arguments_json);
-    } catch {
-      return false;
-    }
+  const editedResult = resolveMcpEditedArguments(approval.edited_params_json);
+  if (editedResult.status === "invalid") return false;
+  if (editedResult.status === "edited") {
     const editedDigest = await computeApprovalScopeDigest(
-      normalizeMcpApprovalScope(approvedServerId, approvedToolName, editedArgs),
+      normalizeMcpApprovalScope(approvedServerId, approvedToolName, editedResult.arguments),
     );
     const actualDigest = await computeApprovalScopeDigest(
       normalizeMcpApprovalScope(approvedServerId, approvedToolName, actualArgs),

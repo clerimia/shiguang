@@ -9,6 +9,9 @@ import {
   matchesApprovedMcpExecution,
   normalizeMachineApprovalScope,
   normalizeMcpApprovalScope,
+  parseApprovalEditRecord,
+  resolveMcpEditedArguments,
+  sanitizeApprovalPublicPayload,
   stripInternalApprovalParams,
   validateMachineApprovalSnapshot,
   validateMcpApprovalSnapshot,
@@ -264,6 +267,180 @@ describe("approval-policy pure module", () => {
         {},
       ),
     ).toBe(false);
+  });
+
+  it("strictly distinguishes unedited, valid edit, and unreadable/malformed edit records without falling back", async () => {
+    const originalArgs = { a: { x: 0, y: 1 }, b: 2 };
+    const digest = await computeApprovalScopeDigest(
+      normalizeMcpApprovalScope("mcp_1", "create_issue", originalArgs),
+    );
+    const paramsJson = JSON.stringify(
+      attachApprovalScopeDigest({ server_id: "mcp_1", tool_name: "create_issue" }, digest),
+    );
+
+    // State A: truly unedited
+    for (const unedited of [null, undefined]) {
+      expect(parseApprovalEditRecord(unedited)).toEqual({ status: "unedited" });
+      expect(resolveMcpEditedArguments(unedited)).toEqual({ status: "unedited" });
+      expect(
+        await matchesApprovedMcpExecution(
+          { params_json: paramsJson, edited_params_json: unedited },
+          "mcp_1",
+          "create_issue",
+          originalArgs,
+        ),
+      ).toBe(true);
+    }
+
+    // State B: valid edit
+    const validEditJson = JSON.stringify({ arguments_json: '{"a":{"y":9,"x":0},"b":3}' });
+    expect(parseApprovalEditRecord(validEditJson)).toEqual({
+      status: "edited",
+      params: { arguments_json: '{"a":{"y":9,"x":0},"b":3}' },
+    });
+    expect(resolveMcpEditedArguments(validEditJson)).toEqual({
+      status: "edited",
+      argumentsJson: '{"a":{"y":9,"x":0},"b":3}',
+      arguments: { a: { x: 0, y: 9 }, b: 3 },
+    });
+    expect(
+      await matchesApprovedMcpExecution(
+        { params_json: paramsJson, edited_params_json: validEditJson },
+        "mcp_1",
+        "create_issue",
+        { a: { x: 0, y: 9 }, b: 3 },
+      ),
+    ).toBe(true);
+    expect(
+      await matchesApprovedMcpExecution(
+        { params_json: paramsJson, edited_params_json: validEditJson },
+        "mcp_1",
+        "create_issue",
+        originalArgs,
+      ),
+    ).toBe(false);
+
+    // State C: unreadable / malformed / contract-violating MUST fail closed even when actualArgs matches originalArgs
+    const malformedCases: unknown[] = [
+      "",
+      "   ",
+      "\n\t",
+      "{corrupt json",
+      "null",
+      "[]",
+      "123",
+      "true",
+      '"plain-string"',
+      "{}",
+      JSON.stringify({ other: "value" }),
+      JSON.stringify({ tool_name: "delete_repo" }),
+      JSON.stringify({ arguments_json: 123 }),
+      JSON.stringify({ arguments_json: null }),
+      JSON.stringify({ arguments_json: { nested: true } }),
+      JSON.stringify({ arguments_json: ["a"] }),
+      JSON.stringify({ arguments_json: "" }),
+      JSON.stringify({ arguments_json: "   " }),
+      JSON.stringify({ arguments_json: "[]" }),
+      JSON.stringify({ arguments_json: "null" }),
+      JSON.stringify({ arguments_json: "{bad" }),
+      123,
+      { arguments_json: "{}" },
+    ];
+    for (const bad of malformedCases) {
+      expect(resolveMcpEditedArguments(bad).status).toBe("invalid");
+      expect(
+        await matchesApprovedMcpExecution(
+          { params_json: paramsJson, edited_params_json: bad as string },
+          "mcp_1",
+          "create_issue",
+          originalArgs,
+        ),
+      ).toBe(false);
+    }
+  });
+
+  it("sanitizes public approval payloads strictly by tool allowlist and rejects corrupt params_json", async () => {
+    const digest = "a".repeat(64);
+    expect(
+      sanitizeApprovalPublicPayload("machine_write", {
+        node_id: "n1",
+        name: "vps",
+        path: "deploy.sh",
+        append: true,
+        content: "SECRET_BODY",
+        extra: "leak",
+        [APPROVAL_SCOPE_DIGEST_KEY]: digest,
+      }),
+    ).toEqual({ node_id: "n1", name: "vps", path: "deploy.sh", append: true });
+
+    expect(
+      sanitizeApprovalPublicPayload("machine_browser", {
+        node_id: "n1",
+        name: "vps",
+        action: "fill",
+        spaceId: 2,
+        url: "https://private.example/login",
+        ref: "secret-ref",
+        text: "secret-text",
+        [APPROVAL_SCOPE_DIGEST_KEY]: digest,
+      }),
+    ).toEqual({ node_id: "n1", name: "vps", action: "fill", spaceId: 2 });
+
+    expect(
+      sanitizeApprovalPublicPayload("machine_exec", {
+        node_id: "n1",
+        name: "vps",
+        command: "systemctl restart demo",
+        cwd: ".",
+        timeout_ms: 5000,
+        [APPROVAL_SCOPE_DIGEST_KEY]: digest,
+      }),
+    ).toEqual({ node_id: "n1", name: "vps", command: "systemctl restart demo", cwd: "." });
+
+    expect(
+      sanitizeApprovalPublicPayload("mcp_call", {
+        server_id: "mcp_1",
+        server_name: "Demo",
+        tool_name: "create_issue",
+        arguments_json: '{"secret":"value"}',
+        [APPROVAL_SCOPE_DIGEST_KEY]: digest,
+      }),
+    ).toEqual({ server_id: "mcp_1", server_name: "Demo", tool_name: "create_issue" });
+
+    for (const corruptParams of ["", "   ", "{bad", "[]", "null", "123"]) {
+      expect(
+        validateMachineApprovalSnapshot({
+          task_id: "t1",
+          run_id: "r1",
+          tool_task_id: 1,
+          authorized_machine_id: "n1",
+          tool_name: "machine_exec",
+          tool_call_id: "c1",
+          params_json: corruptParams,
+          expires_at: 9_999,
+        }).ok,
+      ).toBe(false);
+      expect(
+        validateMcpApprovalSnapshot({
+          session_id: "main",
+          task_id: null,
+          run_id: null,
+          tool_task_id: 1,
+          authorized_machine_id: null,
+          tool_name: "mcp_call",
+          tool_call_id: "c1",
+          params_json: corruptParams,
+          expires_at: 9_999,
+        }).ok,
+      ).toBe(false);
+      expect(
+        await matchesApprovedMachineArguments("machine_exec", corruptParams, {
+          node_id: "n1",
+          command: "id",
+        }),
+      ).toBe(false);
+      expect(await matchesApprovedMcpArguments(corruptParams, "mcp_1", "ping", {})).toBe(false);
+    }
   });
 
   it("validates snapshot context including tool_task_id, expiry, boundRun status, and unbound MCP", async () => {

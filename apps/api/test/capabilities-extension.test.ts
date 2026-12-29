@@ -967,21 +967,38 @@ describe("Capabilities Pi Durable Extension (#35)", () => {
         expect(outboxText).not.toContain(APPROVAL_SCOPE_DIGEST_KEY);
         if (toolName === "machine_write") {
           expect(outboxText).not.toContain(secretWrite);
+          const part = (outbox[0] as { parts: Array<Record<string, unknown>> }).parts[0]!;
+          expect(part.editable_fields).toEqual([]);
         }
         if (toolName === "machine_browser") {
           expect(outboxText).not.toContain(secretUrl);
           expect(outboxText).not.toContain(secretRef);
           expect(outboxText).not.toContain(secretText);
+          const part = (outbox[0] as { parts: Array<Record<string, unknown>> }).parts[0]!;
+          expect(part.editable_fields).toEqual([]);
         }
         if (toolName === "mcp_call") {
           const approvalPart = (
-            outbox[0] as { parts: Array<{ payload?: Record<string, unknown> }> }
+            outbox[0] as {
+              parts: Array<{
+                payload?: Record<string, unknown>;
+                editable_fields?: Array<{ key: string; type: string; value: string }>;
+              }>;
+            }
           ).parts[0];
           expect(approvalPart?.payload).toEqual({
             server_id: "mcp_restricted",
             server_name: "Restricted MCP",
             tool_name: "create_issue",
           });
+          expect(approvalPart?.editable_fields).toEqual([
+            {
+              key: "arguments_json",
+              label: "参数 JSON",
+              type: "textarea",
+              value: '{"b":2,"a":1}',
+            },
+          ]);
         }
 
         const parsed = JSON.parse(approval.paramsJson) as Record<string, unknown>;
@@ -1237,6 +1254,178 @@ describe("Capabilities Pi Durable Extension (#35)", () => {
     );
     expect(seenMethods).toEqual(["tools/list:", "tools/call:read_only_tool"]);
     expect(searches).toEqual(["controlled query", "controlled query"]);
+  });
+
+  it("fails closed on unreadable or contract-violating approval edits across signal and resume (never falling back)", async () => {
+    const malformedEdits = [
+      "{corrupt json",
+      "",
+      "   ",
+      "[]",
+      "null",
+      "{}",
+      JSON.stringify({ tool_name: "delete_repo" }),
+      JSON.stringify({ arguments_json: 123 }),
+      JSON.stringify({ arguments_json: "   " }),
+      JSON.stringify({ arguments_json: "[]" }),
+    ];
+
+    // 1. Corrupt signal edits on mcp_call must finalize as rejected and invoke zero MCP calls.
+    for (const badEdit of malformedEdits) {
+      const { host, approvals, mcpCalls } = createFakeCapabilitiesHost();
+      const { harness } = await openHarnessWithCapabilities({ host });
+      const conv = await submitTurn(harness, [
+        {
+          tool: "mcp_call",
+          args: {
+            server_id: "mcp_restricted",
+            tool_name: "create_issue",
+            arguments_json: '{"title":"original"}',
+          },
+        },
+      ]);
+      await vi.waitFor(() => expect(approvals.size).toBe(1));
+      const approval = [...approvals.values()][0]!;
+
+      expect(
+        await harness.signal(
+          approval.toolTaskId as TaskId,
+          ApprovalSignal,
+          approval.id,
+          { approved: true, edited_params_json: badEdit },
+          BACKGROUND_CONTEXT,
+        ),
+      ).toBe("delivered");
+
+      const results = await waitForToolResults(harness, conv.id);
+      expect(results[0]?.isError).toBe(true);
+      expect(mcpCalls).toEqual([]);
+      expect(approvals.get(approval.id)?.status).toBe("rejected");
+      await harness.close(BACKGROUND_CONTEXT);
+    }
+
+    // 2. Corrupt persisted edited_params_json returned by finalizeApproval must also fail closed on resume.
+    for (const badEdit of ["{corrupt", "   ", "[]", "{}", JSON.stringify({ arguments_json: 42 })]) {
+      const { host, approvals, mcpCalls } = createFakeCapabilitiesHost({
+        finalizeApproval: async (approvalId, _status) => {
+          const row = approvals.get(approvalId);
+          if (!row) return null;
+          row.status = "approved";
+          row.edited_params_json = badEdit;
+          return {
+            id: row.id,
+            session_id: row.sessionId,
+            task_id: row.taskId,
+            run_id: row.runId,
+            tool_task_id: row.toolTaskId,
+            authorized_machine_id: row.authorizedMachineId,
+            tool_name: row.toolName,
+            tool_call_id: row.toolCallId,
+            params_json: row.paramsJson,
+            edited_params_json: badEdit,
+            status: "approved",
+            expires_at: row.expiresAt,
+          };
+        },
+      });
+      const { harness } = await openHarnessWithCapabilities({ host });
+      const conv = await submitTurn(harness, [
+        {
+          tool: "mcp_call",
+          args: {
+            server_id: "mcp_restricted",
+            tool_name: "create_issue",
+            arguments_json: '{"title":"original"}',
+          },
+        },
+      ]);
+      await vi.waitFor(() => expect(approvals.size).toBe(1));
+      const approval = [...approvals.values()][0]!;
+
+      expect(
+        await harness.signal(
+          approval.toolTaskId as TaskId,
+          ApprovalSignal,
+          approval.id,
+          { approved: true },
+          BACKGROUND_CONTEXT,
+        ),
+      ).toBe("delivered");
+
+      const results = await waitForToolResults(harness, conv.id);
+      expect(results[0]?.isError).toBe(true);
+      expect(mcpCalls).toEqual([]);
+      await harness.close(BACKGROUND_CONTEXT);
+    }
+
+    // 3. Any edit marker on machine_exec (valid object or corrupt string) must fail closed.
+    for (const unexpectedEdit of ['{"command":"echo hijacked"}', "{corrupt", "   "]) {
+      const machineExec = vi.fn(async () => ({
+        exitCode: 0,
+        signal: null,
+        stdout: "ok",
+        stderr: "",
+        durationMs: 1,
+        timedOut: false,
+        truncated: false,
+      }));
+      const { host, approvals } = createFakeCapabilitiesHost({
+        machineNodes: async () => [
+          {
+            id: "server_a",
+            name: "Server",
+            role: "server",
+            enabled: true,
+            trust_mode: "confirm_high_risk",
+            status: "online",
+            capabilities: ["exec"],
+            has_token: true,
+            masked_token: null,
+            workspace_root: "workspace",
+            hostname: null,
+            platform: null,
+            node_version: null,
+            uptime_sec: null,
+            disk_free_mb: null,
+            last_heartbeat_at: null,
+            created_at: "",
+            updated_at: "",
+          },
+        ],
+      });
+      const { harness } = await openHarnessWithCapabilities({
+        host: { ...host, machineExec },
+        includeMachine: true,
+      });
+      const conv = await submitTurn(
+        harness,
+        [
+          {
+            tool: "machine_exec",
+            args: { node_id: "server_a", command: "systemctl restart demo" },
+          },
+        ],
+        { homeId: "server_a", machineRole: "server" },
+      );
+      await vi.waitFor(() => expect(approvals.size).toBe(1));
+      const approval = [...approvals.values()][0]!;
+
+      expect(
+        await harness.signal(
+          approval.toolTaskId as TaskId,
+          ApprovalSignal,
+          approval.id,
+          { approved: true, edited_params_json: unexpectedEdit },
+          BACKGROUND_CONTEXT,
+        ),
+      ).toBe("delivered");
+
+      const results = await waitForToolResults(harness, conv.id);
+      expect(results[0]?.isError).toBe(true);
+      expect(machineExec).not.toHaveBeenCalled();
+      expect(approvals.get(approval.id)?.status).toBe("rejected");
+      await harness.close(BACKGROUND_CONTEXT);
+    }
   });
 
   it("fails closed on malformed allowlists", () => {

@@ -1,7 +1,15 @@
 import { env, reset, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { machineInstallationSchema, type Approval, type MachineRpcRequest } from "@shiguang/shared";
-import { createApprovalIfAbsent } from "../src/durable/repos/approvals";
+import {
+  defaultNotificationPreferences,
+  machineInstallationSchema,
+  notificationFor,
+  type Approval,
+  type MachineRpcRequest,
+  type OutboxMessage,
+} from "@shiguang/shared";
+import { formatOutboundMessageText } from "../src/agent/extensions/messaging";
+import { createApprovalIfAbsent, mapApproval } from "../src/durable/repos/approvals";
 import type { SqliteDatabase } from "../src/durable/sqlite";
 import { getHub } from "../src/durable/user-hub";
 import type { Env } from "../src/env";
@@ -1315,6 +1323,577 @@ describe("approval atomicity and lifecycle (V-02)", () => {
       });
     } finally {
       vi.restoreAllMocks();
+    }
+  }, 15000);
+
+  it("enforces final-stage MCP permission tightening and corrupt-edit fail-closed during delayed async work", async () => {
+    const f = await setupApprovalWorld();
+    const fetchCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      fetchCalls.push({ url, body });
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { content: [{ type: "text", text: "mcp-ok" }] },
+        }),
+        { headers: { "content-type": "application/json" } },
+      );
+    });
+
+    try {
+      const mcpRes = await f.request("/api/settings/capabilities/mcp", {
+        name: "Delayed MCP",
+        url: "https://mcp.example.test/delayed",
+        transport: "streamable_http",
+        enabled: true,
+        require_approval: true,
+        allowed_tools: ["create_issue", "other_tool"],
+      });
+      expect(mcpRes.status).toBe(201);
+      const mcp = await mcpRes.json<{ id: string }>();
+
+      const origDigest = crypto.subtle.digest.bind(crypto.subtle);
+      const callHost = async (
+        runTighten: (db: SqliteDatabase) => Promise<void>,
+        approvalId: string,
+        args: Record<string, unknown> = { key: "v1" },
+      ) =>
+        runInDurableObject(f.hub(), async (instance) => {
+          const db = (instance as unknown as { db: SqliteDatabase }).db;
+          let tightened = false;
+          const digestSpy = vi
+            .spyOn(crypto.subtle, "digest")
+            .mockImplementation(async (algorithm, data) => {
+              const result = await origDigest(algorithm, data);
+              if (!tightened) {
+                tightened = true;
+                await new Promise((resolve) => setTimeout(resolve, 25));
+                await runTighten(db);
+              }
+              return result;
+            });
+          try {
+            const host = (
+              instance as unknown as {
+                createHost: () => {
+                  callMcpTool: (
+                    serverId: string,
+                    toolName: string,
+                    args: Record<string, unknown>,
+                    approvalId?: string,
+                  ) => Promise<{ text: string; isError: boolean }>;
+                };
+              }
+            ).createHost();
+            return await host.callMcpTool(mcp.id, "create_issue", args, approvalId);
+          } finally {
+            digestSpy.mockRestore();
+          }
+        });
+
+      const seedApproval = async (id: string, editedParamsJson: string | null = null) => {
+        const digest = await computeApprovalScopeDigest(
+          normalizeMcpApprovalScope(mcp.id, "create_issue", { key: "v1" }),
+        );
+        await runInDurableObject(f.hub(), async (instance) => {
+          const db = (instance as unknown as { db: SqliteDatabase }).db;
+          const now = Date.now();
+          await db.run(
+            `UPDATE mcp_servers SET enabled = 1, require_approval = 1, allowed_tools_json = ?, url = ? WHERE id = ?`,
+            JSON.stringify(["create_issue", "other_tool"]),
+            "https://mcp.example.test/delayed",
+            mcp.id,
+          );
+          await db.run(`DELETE FROM task_runs WHERE id = 'run_delay_mcp'`);
+          await db.run(`DELETE FROM tasks WHERE id = 'task_delay_mcp'`);
+          await db.run(
+            `INSERT INTO tasks (id, kind, title, prompt, status, source, source_channel, origin_channel, target_channel, effort, created_at, updated_at)
+             VALUES ('task_delay_mcp', 'one_off', 'delay', 'delay', 'running', 'user_request', 'web', 'web', 'web', 'medium', ?, ?)`,
+            now,
+            now,
+          );
+          await db.run(
+            `INSERT INTO task_runs (id, task_id, session_kind, status, trigger_type, trigger_source, source_channel, target_channel, started_at, updated_at)
+             VALUES ('run_delay_mcp', 'task_delay_mcp', 'task', 'running', 'user_message', 'manual', 'web', 'web', ?, ?)`,
+            now,
+            now,
+          );
+          await createApprovalIfAbsent(
+            db,
+            {
+              id,
+              sessionId: "task_delay_mcp",
+              taskId: "task_delay_mcp",
+              runId: "run_delay_mcp",
+              toolTaskId: 101,
+              authorizedMachineId: null,
+              toolName: "mcp_call",
+              toolCallId: `call_${id}`,
+              actionSummary: "delayed mcp",
+              riskLevel: "high",
+              params: attachApprovalScopeDigest(
+                { server_id: mcp.id, server_name: "Delayed MCP", tool_name: "create_issue" },
+                digest,
+              ),
+              expiresAt: now + 60_000,
+            },
+            now,
+          );
+          await db.run(
+            `UPDATE approvals SET status = 'approved', resolved_at = ?, edited_params_json = ? WHERE id = ?`,
+            now,
+            editedParamsJson,
+            id,
+          );
+        });
+      };
+
+      const scenarios: Array<{
+        id: string;
+        tighten: (db: SqliteDatabase) => Promise<void>;
+      }> = [
+        {
+          id: "appr_delay_disable",
+          tighten: async (db) => {
+            await db.run(`UPDATE mcp_servers SET enabled = 0 WHERE id = ?`, mcp.id);
+          },
+        },
+        {
+          id: "appr_delay_revoke_tool",
+          tighten: async (db) => {
+            await db.run(
+              `UPDATE mcp_servers SET allowed_tools_json = ? WHERE id = ?`,
+              JSON.stringify(["other_tool"]),
+              mcp.id,
+            );
+          },
+        },
+        {
+          id: "appr_delay_url_change",
+          tighten: async (db) => {
+            await db.run(
+              `UPDATE mcp_servers SET url = ? WHERE id = ?`,
+              "https://mcp.example.test/mutated",
+              mcp.id,
+            );
+          },
+        },
+        {
+          id: "appr_delay_reject_approval",
+          tighten: async (db) => {
+            await db.run(
+              `UPDATE approvals SET status = 'rejected' WHERE id = 'appr_delay_reject_approval'`,
+            );
+          },
+        },
+        {
+          id: "appr_delay_cancel_run",
+          tighten: async (db) => {
+            await db.run(`UPDATE task_runs SET status = 'cancelled' WHERE id = 'run_delay_mcp'`);
+          },
+        },
+      ];
+
+      for (const scenario of scenarios) {
+        await seedApproval(scenario.id);
+        const result = await callHost(scenario.tighten, scenario.id);
+        expect(result.isError).toBe(true);
+        await f.waitQuiescent();
+        expect(fetchCalls).toHaveLength(0);
+      }
+
+      // Corrupt edited_params_json on approved DB row must fail closed without calling external MCP.
+      await seedApproval("appr_delay_corrupt_edit", "{corrupt");
+      const corruptRes = await callHost(async () => undefined, "appr_delay_corrupt_edit");
+      expect(corruptRes.isError).toBe(true);
+      await f.waitQuiescent();
+      expect(fetchCalls).toHaveLength(0);
+
+      // Positive control: delayed digest with intact permissions executes exactly once.
+      await seedApproval("appr_delay_ok");
+      const okRes = await callHost(async () => undefined, "appr_delay_ok");
+      expect(okRes.isError).toBe(false);
+      await f.waitQuiescent();
+      expect(fetchCalls).toHaveLength(1);
+
+      // Unapproved MCP call: flipping require_approval=1 / disabling / revoking during delayed decrypt blocks external fetch.
+      const autoMcpRes = await f.request("/api/settings/capabilities/mcp", {
+        name: "Auto Delayed MCP",
+        url: "https://mcp.example.test/auto-delayed",
+        transport: "streamable_http",
+        enabled: true,
+        require_approval: false,
+        allowed_tools: ["ping"],
+        auth_header: "Bearer secret-auto-token",
+      });
+      expect(autoMcpRes.status).toBe(201);
+      const autoMcp = await autoMcpRes.json<{ id: string }>();
+      const origDecrypt = crypto.subtle.decrypt.bind(crypto.subtle);
+      for (const patchSql of [
+        `UPDATE mcp_servers SET enabled = 0 WHERE id = ?`,
+        `UPDATE mcp_servers SET allowed_tools_json = '["other"]' WHERE id = ?`,
+        `UPDATE mcp_servers SET require_approval = 1 WHERE id = ?`,
+      ]) {
+        await runInDurableObject(f.hub(), async (instance) => {
+          const db = (instance as unknown as { db: SqliteDatabase }).db;
+          await db.run(
+            `UPDATE mcp_servers SET enabled = 1, require_approval = 0, allowed_tools_json = '["ping"]' WHERE id = ?`,
+            autoMcp.id,
+          );
+          let tightened = false;
+          const decryptSpy = vi
+            .spyOn(crypto.subtle, "decrypt")
+            .mockImplementation(async (alg, key, data) => {
+              const plain = await origDecrypt(alg, key, data);
+              if (!tightened) {
+                tightened = true;
+                await new Promise((resolve) => setTimeout(resolve, 25));
+                await db.run(patchSql, autoMcp.id);
+              }
+              return plain;
+            });
+          try {
+            const host = (
+              instance as unknown as {
+                createHost: () => {
+                  callMcpTool: (
+                    serverId: string,
+                    toolName: string,
+                    args: Record<string, unknown>,
+                  ) => Promise<{ text: string; isError: boolean }>;
+                };
+              }
+            ).createHost();
+            const res = await host.callMcpTool(autoMcp.id, "ping", {});
+            expect(res.isError).toBe(true);
+          } finally {
+            decryptSpy.mockRestore();
+          }
+        });
+        await f.waitQuiescent();
+        expect(fetchCalls).toHaveLength(1);
+      }
+    } finally {
+      vi.restoreAllMocks();
+    }
+  }, 15000);
+
+  it("blocks delayed machine RPC dispatch when device permissions tighten before send", async () => {
+    const f = await setupApprovalWorld();
+    const a = await f.pair("server-delay");
+    const wsA = await a.connect();
+
+    try {
+      await runInDurableObject(f.hub(), async (instance) => {
+        const db = (instance as unknown as { db: SqliteDatabase }).db;
+        const origAll = db.all.bind(db);
+        let tightened = false;
+        const allSpy = vi.spyOn(db, "all").mockImplementation(async (sql, ...params) => {
+          const rows = await origAll(sql, ...params);
+          if (!tightened && String(sql).includes("FROM machine_nodes")) {
+            tightened = true;
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            await db.run(`UPDATE machine_nodes SET enabled = 0 WHERE id = ?`, a.id);
+          }
+          return rows;
+        });
+        try {
+          await expect(
+            (
+              instance as unknown as { callMachineRpc: (...args: unknown[]) => Promise<unknown> }
+            ).callMachineRpc("exec", { command: "id" }, 5_000, a.id, a.id, "server"),
+          ).rejects.toThrow();
+        } finally {
+          allSpy.mockRestore();
+        }
+      });
+      // Re-enable before positive control wait
+      await f.waitQuiescent();
+      expect(a.frames).toEqual([]);
+    } finally {
+      wsA.close();
+    }
+  }, 15000);
+
+  it("audits entire approval card and all delivery projections (API, WS, Outbox, IM, Push, Inspector, logs)", async () => {
+    const f = await setupApprovalWorld();
+    const a = await f.pair("server-proj");
+    const wsA = await a.connect();
+    const logChunks: string[] = [];
+    const logSpies = (["log", "info", "warn", "error"] as const).map((level) =>
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
+        logChunks.push(
+          args.map((arg) => (typeof arg === "string" ? arg : JSON.stringify(arg))).join(" "),
+        );
+      }),
+    );
+
+    const wsFrames: string[] = [];
+    const wsUpgrade = await app.request(
+      "/ws",
+      {
+        headers: {
+          cookie: `${SESSION_COOKIE}=${await issueSessionToken((env as unknown as Env).SESSION_SECRET!, 1)}`,
+          Upgrade: "websocket",
+        },
+      },
+      env as unknown as Env,
+    );
+    const webWs = wsUpgrade.webSocket!;
+    webWs.accept();
+    webWs.addEventListener("message", (event) => wsFrames.push(String(event.data)));
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { content: [{ type: "text", text: "ok" }] },
+          }),
+          { headers: { "content-type": "application/json" } },
+        ),
+    );
+
+    try {
+      const secretWrite = "SECRET_PROJ_WRITE_69";
+      const secretUrl = "https://private.example.test/secret-proj-url";
+      const secretRef = "SECRET_PROJ_REF_69";
+      const secretText = "SECRET_PROJ_TEXT_69";
+      const secretMcpArg = "SECRET_PROJ_MCP_ARG_69";
+
+      const writeTaskRes = await f.request("/api/tasks", {
+        kind: "one_off",
+        authorized_machine_id: a.id,
+        title: "投影审计写入",
+        prompt: `[mock]${JSON.stringify({
+          tool: "machine_write",
+          args: { node_id: a.id, path: "secret.sh", content: secretWrite, append: true },
+          report: { kind: "success", summary: "ok", user_facing_message: "ok" },
+        })}`,
+      });
+      const writeTaskId = (await writeTaskRes.json<{ id: string }>()).id;
+      const writeApproval = await f.waitPending(writeTaskId);
+
+      const mcpRes = await f.request("/api/settings/capabilities/mcp", {
+        name: "Projection MCP",
+        url: "https://mcp.example.test/proj",
+        transport: "streamable_http",
+        enabled: true,
+        require_approval: true,
+        allowed_tools: ["create_issue"],
+      });
+      const mcp = await mcpRes.json<{ id: string }>();
+      const mcpTaskRes = await f.request("/api/tasks", {
+        kind: "one_off",
+        title: "投影审计MCP",
+        prompt: `[mock]${JSON.stringify({
+          tool: "mcp_call",
+          args: {
+            server_id: mcp.id,
+            tool_name: "create_issue",
+            arguments_json: JSON.stringify({ note: secretMcpArg }),
+          },
+          report: { kind: "success", summary: "ok", user_facing_message: "ok" },
+        })}`,
+      });
+      const mcpTaskId = (await mcpTaskRes.json<{ id: string }>()).id;
+      const mcpApproval = await f.waitPending(mcpTaskId);
+
+      // 1. Entire GET /api/approvals and GET /api/approvals/:id responses
+      const listJson = await (await f.request("/api/approvals")).text();
+      const writeDetailJson = await (await f.request(`/api/approvals/${writeApproval.id}`)).text();
+      const mcpDetailText = await (await f.request(`/api/approvals/${mcpApproval.id}`)).text();
+      const mcpDetail = JSON.parse(mcpDetailText) as { approval: Approval };
+
+      for (const blob of [listJson, writeDetailJson, mcpDetailText]) {
+        expect(blob).not.toContain(APPROVAL_SCOPE_DIGEST_KEY);
+        expect(blob).not.toContain(secretWrite);
+        expect(blob).not.toContain(secretUrl);
+        expect(blob).not.toContain(secretRef);
+        expect(blob).not.toContain(secretText);
+      }
+      // Owner legitimately keeps editable_fields on mcp_call while payload stays redacted.
+      expect(mcpDetail.approval.payload).toEqual({
+        server_id: mcp.id,
+        server_name: "Projection MCP",
+        tool_name: "create_issue",
+      });
+      expect(mcpDetail.approval.editable_fields).toEqual([
+        {
+          key: "arguments_json",
+          label: "参数 JSON",
+          type: "textarea",
+          value: JSON.stringify({ note: secretMcpArg }),
+        },
+      ]);
+      expect(writeApproval.editable_fields).toEqual([]);
+
+      // 2. Entire Outbox rows (task & chat projections), IM text, and offline push payload
+      const outboxMessages = await runInDurableObject(f.hub(), async (instance) => {
+        const db = (instance as unknown as { db: SqliteDatabase }).db;
+        const rows = await db.all<{
+          id: string;
+          target_channel: string;
+          channel: "web" | "feishu";
+          parts_json: string;
+          turn_id: string;
+          trigger_type: string;
+          trigger_source: string;
+          origin_message_id: string | null;
+          is_final: number;
+          notified: number;
+          dispatch_status: "pending" | "sent";
+          created_at: number;
+        }>(
+          `SELECT * FROM outbox WHERE run_answer_id IN (?, ?, ?, ?)`,
+          `approval:${writeApproval.id}`,
+          `approval:${writeApproval.id}:chat`,
+          `approval:${mcpApproval.id}`,
+          `approval:${mcpApproval.id}:chat`,
+        );
+        return rows.map((row) => ({
+          id: row.id,
+          target_channel: row.target_channel as OutboxMessage["target_channel"],
+          channel: row.channel,
+          parts: JSON.parse(row.parts_json) as OutboxMessage["parts"],
+          lineage: {
+            turn_id: row.turn_id,
+            trigger_type: row.trigger_type as OutboxMessage["lineage"]["trigger_type"],
+            trigger_source: row.trigger_source,
+            origin_message_id: row.origin_message_id,
+            source_channel: row.channel,
+            is_final: row.is_final === 1,
+          },
+          notified: row.notified === 1,
+          dispatch_status: row.dispatch_status,
+          created_at: new Date(row.created_at).toISOString(),
+        }));
+      });
+      expect(outboxMessages.length).toBe(4);
+      for (const msg of outboxMessages) {
+        const serialized = JSON.stringify(msg);
+        expect(serialized).not.toContain(APPROVAL_SCOPE_DIGEST_KEY);
+        expect(serialized).not.toContain(secretWrite);
+        const imText = formatOutboundMessageText(msg, {
+          publicBaseUrl: "https://app.example.test",
+        });
+        expect(imText).not.toContain(APPROVAL_SCOPE_DIGEST_KEY);
+        expect(imText).not.toContain(secretWrite);
+        expect(imText).not.toContain(secretMcpArg);
+        const pushPayload = notificationFor(msg, {
+          ...defaultNotificationPreferences,
+          enabled: true,
+        });
+        if (pushPayload) {
+          const pushText = JSON.stringify(pushPayload);
+          expect(pushText).not.toContain(APPROVAL_SCOPE_DIGEST_KEY);
+          expect(pushText).not.toContain(secretWrite);
+          expect(pushText).not.toContain(secretMcpArg);
+        }
+      }
+
+      // 3. Inspector pending_approvals projection (outbox_recent intentionally carries owner editable_fields for mcp_call)
+      const inspectorText = await (await f.request("/api/inspector/overview")).text();
+      const inspector = JSON.parse(inspectorText) as {
+        pending_approvals: unknown[];
+        outbox_recent: OutboxMessage[];
+      };
+      expect(inspectorText).not.toContain(APPROVAL_SCOPE_DIGEST_KEY);
+      expect(inspectorText).not.toContain(secretWrite);
+      expect(inspectorText).not.toContain(secretUrl);
+      expect(inspectorText).not.toContain(secretRef);
+      expect(inspectorText).not.toContain(secretText);
+      expect(JSON.stringify(inspector.pending_approvals)).not.toContain(secretMcpArg);
+      const mcpInspectorCard = inspector.outbox_recent
+        .flatMap((msg) => msg.parts)
+        .find((part) => part.type === "approval_request" && part.approval_id === mcpApproval.id);
+      expect(mcpInspectorCard).toBeDefined();
+      expect(
+        JSON.stringify(
+          mcpInspectorCard?.type === "approval_request" ? mcpInspectorCard.payload : null,
+        ),
+      ).not.toContain(secretMcpArg);
+
+      // 4. Resolve and inspect WS broadcast frames
+      expect(
+        (await f.request(`/api/approvals/${writeApproval.id}/resolve`, { decision: "reject" }))
+          .status,
+      ).toBe(202);
+      expect(
+        (await f.request(`/api/approvals/${mcpApproval.id}/resolve`, { decision: "reject" }))
+          .status,
+      ).toBe(202);
+      await f.waitQuiescent();
+      const allWsText = wsFrames.join("\n");
+      expect(allWsText).not.toContain(APPROVAL_SCOPE_DIGEST_KEY);
+      expect(allWsText).not.toContain(secretWrite);
+      expect(allWsText).not.toContain(secretUrl);
+      expect(allWsText).not.toContain(secretRef);
+      expect(allWsText).not.toContain(secretText);
+      expect(allWsText).toContain("approval.resolved");
+
+      // 5. mapApproval defense-in-depth against tainted DB params_json and malformed edited_params_json
+      const sanitizedBrowser = mapApproval({
+        id: "appr_tainted",
+        session_id: "task_1",
+        task_id: "task_1",
+        run_id: "run_1",
+        tool_task_id: 1,
+        authorized_machine_id: a.id,
+        tool_name: "machine_browser",
+        tool_call_id: "call_1",
+        action_summary: "browser",
+        risk_level: "high",
+        params_json: JSON.stringify({
+          node_id: a.id,
+          name: "vps",
+          action: "fill",
+          spaceId: 2,
+          url: secretUrl,
+          ref: secretRef,
+          text: secretText,
+          [APPROVAL_SCOPE_DIGEST_KEY]: "a".repeat(64),
+        }),
+        editable_fields_json: "{not-json",
+        edited_params_json: "[]",
+        execution_result_json: "[]",
+        status: "pending",
+        expires_at: Date.now() + 60_000,
+        created_at: Date.now(),
+        resolved_at: null,
+      });
+      const taintedText = JSON.stringify(sanitizedBrowser);
+      expect(sanitizedBrowser.payload).toEqual({
+        node_id: a.id,
+        name: "vps",
+        action: "fill",
+        spaceId: 2,
+      });
+      expect(sanitizedBrowser.editable_fields).toEqual([]);
+      expect(sanitizedBrowser.edited_params).toBeNull();
+      expect(sanitizedBrowser.execution_result).toBeNull();
+      expect(taintedText).not.toContain(APPROVAL_SCOPE_DIGEST_KEY);
+      expect(taintedText).not.toContain(secretUrl);
+      expect(taintedText).not.toContain(secretRef);
+      expect(taintedText).not.toContain(secretText);
+
+      // 6. Logs captured across the entire lifecycle must never leak secrets or digests
+      const logs = logChunks.join("\n");
+      expect(logs).not.toContain(APPROVAL_SCOPE_DIGEST_KEY);
+      expect(logs).not.toContain(secretWrite);
+      expect(logs).not.toContain(secretUrl);
+      expect(logs).not.toContain(secretRef);
+      expect(logs).not.toContain(secretText);
+      expect(logs).not.toContain(secretMcpArg);
+    } finally {
+      fetchSpy.mockRestore();
+      for (const spy of logSpies) spy.mockRestore();
+      webWs.close();
+      wsA.close();
     }
   }, 15000);
 });

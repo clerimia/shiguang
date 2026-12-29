@@ -176,7 +176,8 @@ import {
   isMachineApprovalTool,
   isTerminalRunStatus,
   matchesApprovedMcpExecution,
-  readMcpArgumentsObject,
+  parseApprovalEditRecord,
+  resolveMcpEditedArguments,
   validateMachineApprovalSnapshot,
   validateMcpApprovalSnapshot,
   type ApprovalDecision,
@@ -2232,20 +2233,32 @@ export class UserHub extends DurableObject<Env> {
       throw new ApiError(500, "MISSING_TASK", "审批关联的任务标识缺失");
     }
 
-    const edited =
-      input.edited_params && Object.keys(input.edited_params).length > 0
-        ? input.edited_params
-        : undefined;
+    let edited: Record<string, string> | undefined;
+    if (input.edited_params !== undefined) {
+      const parsedEdit = parseApprovalEditRecord(
+        typeof input.edited_params === "string"
+          ? input.edited_params
+          : JSON.stringify(input.edited_params),
+      );
+      if (parsedEdit.status !== "edited") {
+        throw badRequest(parsedEdit.status === "invalid" ? parsedEdit.reason : "审批编辑参数无效");
+      }
+      edited = parsedEdit.params;
+    }
+    if (approval.edited_params_json !== null && input.decision === "approve") {
+      throw conflict("审批已包含异常编辑记录，请重新发起审批");
+    }
     if (edited) {
       const editableKeys = new Set(mapApproval(approval).editable_fields.map((field) => field.key));
       if (Object.keys(edited).some((key) => !editableKeys.has(key))) {
         throw badRequest("审批参数包含不可编辑字段");
       }
-      if (approval.tool_name === "mcp_call" && edited.arguments_json !== undefined) {
-        try {
-          readMcpArgumentsObject(edited.arguments_json);
-        } catch {
-          throw badRequest("arguments_json 不是合法 JSON 对象");
+      if (approval.tool_name === "mcp_call") {
+        const mcpEdit = resolveMcpEditedArguments(JSON.stringify(edited));
+        if (mcpEdit.status !== "edited") {
+          throw badRequest(
+            mcpEdit.status === "invalid" ? mcpEdit.reason : "arguments_json 不是合法 JSON 对象",
+          );
         }
       }
     }
@@ -4999,7 +5012,12 @@ export class UserHub extends DurableObject<Env> {
     }
     const target = await this.machineRuntime.select(method, nodeId, authorizedMachineId, role);
     this.assertOperating();
-    return this.machineRuntime.call(target, method, params, timeoutMs);
+    const finalTarget = await this.machineRuntime.select(method, nodeId, authorizedMachineId, role);
+    if (finalTarget !== target) {
+      throw conflict("设备授权状态已变化，请重试");
+    }
+    this.assertOperating();
+    return this.machineRuntime.call(finalTarget, method, params, timeoutMs);
   }
 
   override async fetch(request: Request): Promise<Response> {
@@ -5793,6 +5811,50 @@ export class UserHub extends DurableObject<Env> {
           current.auth_header_enc !== row.auth_header_enc
         ) {
           return { text: "MCP 服务连接已变更，请重新确认。", isError: true };
+        }
+        // 最终外部调用前再次核验实时权限、审批快照与运行状态，防止异步解密/摘要期间权限收紧。
+        const [finalServer, finalApproval, finalBoundRun] = await Promise.all([
+          getMcpServerRow(this.db, serverId),
+          approvalId ? getApprovalRow(this.db, approvalId) : Promise.resolve(null),
+          approval?.run_id ? getTaskRunRow(this.db, approval.run_id) : Promise.resolve(undefined),
+        ]);
+        if (!finalServer || !isMcpToolAllowed(mcpPolicy(finalServer), toolName)) {
+          return { text: "MCP 工具未授权。", isError: true };
+        }
+        if (
+          finalServer.url !== row.url ||
+          finalServer.transport !== row.transport ||
+          finalServer.auth_header_enc !== row.auth_header_enc
+        ) {
+          return { text: "MCP 服务连接已变更，请重新确认。", isError: true };
+        }
+        if (!approvalId && finalServer.require_approval === 1) {
+          return { text: "MCP 工具需要有效审批。", isError: true };
+        }
+        if (approvalId) {
+          if (
+            !finalApproval ||
+            finalApproval.status !== "approved" ||
+            finalApproval.run_id !== approval?.run_id ||
+            finalApproval.params_json !== approval?.params_json ||
+            finalApproval.edited_params_json !== approval?.edited_params_json
+          ) {
+            return { text: "MCP 工具需要有效审批。", isError: true };
+          }
+          const finalCheck = validateMcpApprovalSnapshot(finalApproval, {
+            serverId,
+            mcpToolName: toolName,
+            ...(finalBoundRun !== undefined ? { boundRun: finalBoundRun } : {}),
+            now: this.now(),
+            requireScopeDigest: true,
+            requireActiveRun: true,
+          });
+          if (!finalCheck.ok) {
+            return { text: finalCheck.reason, isError: true };
+          }
+        }
+        if (signal?.aborted) {
+          return { text: "MCP 调用已取消。", isError: true };
         }
         this.assertOperating();
         return callMcpTool(

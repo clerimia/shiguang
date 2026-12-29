@@ -2,8 +2,10 @@ import type { Approval, EditableField, RiskLevel } from "@shiguang/shared";
 import { toIso } from "@shiguang/shared";
 import {
   isMachineApprovalTool,
+  parseApprovalEditRecord,
   parseApprovalJson,
-  stripInternalApprovalParams,
+  parseApprovalPlainObject,
+  sanitizeApprovalPublicPayload,
   validateMachineApprovalSnapshot,
   type ApprovalDecision,
   type ApprovalStatus,
@@ -35,30 +37,36 @@ export interface ApprovalRow {
 const nonEmpty = (value: unknown): value is string =>
   typeof value === "string" && value.trim().length > 0;
 
-export const mapApproval = (row: ApprovalRow): Approval => ({
-  id: row.id,
-  session_id: row.session_id,
-  task_id: row.task_id,
-  run_id: row.run_id,
-  authorized_machine_id: row.authorized_machine_id,
-  tool_name: row.tool_name,
-  tool_call_id: row.tool_call_id,
-  action_summary: row.action_summary,
-  risk_level: row.risk_level,
-  payload: stripInternalApprovalParams(
-    parseApprovalJson<Record<string, unknown>>(row.params_json, {}),
-  ),
-  editable_fields: parseApprovalJson<EditableField[]>(row.editable_fields_json, []),
-  edited_params: parseApprovalJson<Record<string, string> | null>(row.edited_params_json, null),
-  execution_result: parseApprovalJson<Record<string, unknown> | null>(
-    row.execution_result_json,
-    null,
-  ),
-  status: row.status,
-  expires_at: toIso(row.expires_at)!,
-  created_at: toIso(row.created_at)!,
-  resolved_at: toIso(row.resolved_at),
-});
+const parseEditableFields = (raw: string | null | undefined): EditableField[] => {
+  const parsed = parseApprovalJson<unknown>(raw, []);
+  return Array.isArray(parsed) ? (parsed as EditableField[]) : [];
+};
+
+export const mapApproval = (row: ApprovalRow): Approval => {
+  const editedResult = parseApprovalEditRecord(row.edited_params_json);
+  return {
+    id: row.id,
+    session_id: row.session_id,
+    task_id: row.task_id,
+    run_id: row.run_id,
+    authorized_machine_id: row.authorized_machine_id,
+    tool_name: row.tool_name,
+    tool_call_id: row.tool_call_id,
+    action_summary: row.action_summary,
+    risk_level: row.risk_level,
+    payload: sanitizeApprovalPublicPayload(
+      row.tool_name,
+      parseApprovalPlainObject(row.params_json) ?? {},
+    ),
+    editable_fields: parseEditableFields(row.editable_fields_json),
+    edited_params: editedResult.status === "edited" ? editedResult.params : null,
+    execution_result: parseApprovalPlainObject(row.execution_result_json),
+    status: row.status,
+    expires_at: toIso(row.expires_at)!,
+    created_at: toIso(row.created_at)!,
+    resolved_at: toIso(row.resolved_at),
+  };
+};
 
 export const createApprovalIfAbsent = async (
   db: SqliteExecutor,
