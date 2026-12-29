@@ -156,6 +156,8 @@ import {
   assertOwnerBrowserInput,
   filterToolsForMemoryImport,
   isMachineOnlineForTask,
+  assertTaskDispatch,
+  resolveMachineTarget,
   MEMORY_IMPORT_TOOL_NAMES,
 } from "../agent/machine-policy";
 import { maxTurnsFor, profileFor } from "../agent/profile";
@@ -176,8 +178,10 @@ import {
   isMachineApprovalTool,
   isTerminalRunStatus,
   matchesApprovedMcpExecution,
-  parseApprovalEditRecord,
-  resolveMcpEditedArguments,
+  inspectorOutboxMessage,
+  sameApprovedOperation,
+  sameMcpConnection,
+  validateApprovalEdit,
   validateMachineApprovalSnapshot,
   validateMcpApprovalSnapshot,
   type ApprovalDecision,
@@ -645,9 +649,13 @@ export class UserHub extends DurableObject<Env> {
       this.momentFtsVirtual = await isMomentFtsVirtual(this.db);
       this.memoryFtsVirtual = await isMemoryFtsVirtual(this.db);
 
-      this.models = createRuntimeModels(
-        async () => (await resolveRuntimeModel(this.db, this.env, {}, false, this.now())).modelEnv,
-      );
+      this.models = createRuntimeModels(async () => {
+        // 运行时注册表会异步加载配置，派发前再检查，防止恢复切换期间启动新的模型请求。
+        const fence = await this.captureOperatingFence();
+        const { modelEnv } = await resolveRuntimeModel(this.db, this.env, {}, false, this.now());
+        await this.assertOperatingFence(this.db, fence);
+        return modelEnv;
+      });
       this.guard = new ModelGuard(this.db, {
         now: this.now,
         timezone: this.timezone,
@@ -2080,19 +2088,13 @@ export class UserHub extends DurableObject<Env> {
     }
   }
 
-  private outboundDeps(fence?: OperatingFence): OutboundCoordinatorDeps {
-    const isStopped = async () =>
-      fence ? !(await this.isFenceActive(fence)) : !(await this.captureOperatingFenceOrNull());
+  private outboundDeps(fence: OperatingFence): OutboundCoordinatorDeps {
+    const isStopped = async () => !(await this.isFenceActive(fence));
     return {
       db: this.db,
       now: this.now,
       shouldStop: isStopped,
-      ...(fence
-        ? {
-            runGuarded: <T>(fn: (tx: SqliteExecutor) => Promise<T>) =>
-              this.runIfFenceActive(fence, fn),
-          }
-        : {}),
+      runGuarded: (fn) => this.runIfFenceActive(fence, fn),
       getFeishuSecrets: async () => {
         if (await isStopped()) throw operatingModeError();
         return (await resolveFeishuConfig(this.db, this.env)).secrets;
@@ -2233,18 +2235,13 @@ export class UserHub extends DurableObject<Env> {
       throw new ApiError(500, "MISSING_TASK", "审批关联的任务标识缺失");
     }
 
-    let edited: Record<string, string> | undefined;
-    if (input.edited_params !== undefined) {
-      const parsedEdit = parseApprovalEditRecord(
-        typeof input.edited_params === "string"
-          ? input.edited_params
-          : JSON.stringify(input.edited_params),
-      );
-      if (parsedEdit.status !== "edited") {
-        throw badRequest(parsedEdit.status === "invalid" ? parsedEdit.reason : "审批编辑参数无效");
-      }
-      edited = parsedEdit.params;
-    }
+    const changes = input.edited_params;
+    const edit = validateApprovalEdit(
+      approval.tool_name,
+      changes && Object.keys(changes).length ? JSON.stringify(changes) : undefined,
+    );
+    if (edit.status === "invalid") throw badRequest(edit.reason);
+    const edited = edit.status === "edited" ? edit.params : undefined;
     if (approval.edited_params_json !== null && input.decision === "approve") {
       throw conflict("审批已包含异常编辑记录，请重新发起审批");
     }
@@ -2252,14 +2249,6 @@ export class UserHub extends DurableObject<Env> {
       const editableKeys = new Set(mapApproval(approval).editable_fields.map((field) => field.key));
       if (Object.keys(edited).some((key) => !editableKeys.has(key))) {
         throw badRequest("审批参数包含不可编辑字段");
-      }
-      if (approval.tool_name === "mcp_call") {
-        const mcpEdit = resolveMcpEditedArguments(JSON.stringify(edited));
-        if (mcpEdit.status !== "edited") {
-          throw badRequest(
-            mcpEdit.status === "invalid" ? mcpEdit.reason : "arguments_json 不是合法 JSON 对象",
-          );
-        }
       }
     }
 
@@ -3628,8 +3617,9 @@ export class UserHub extends DurableObject<Env> {
         await setTaskRunConversationId(tx, runId, Number(dreamConv.id), now);
         return true;
       });
+      // 新 Run 和会话关联已一起提交时，冻结只阻止启动。保留受理结果，由恢复对账取消该 Run。
       if (!linked || !(await this.isFenceActiveInTx(this.db, fence))) {
-        return { started: false, persisted: Boolean(existingRunId) };
+        return { started: false, persisted: linked || Boolean(existingRunId) };
       }
       await dreamConv.submit(
         {
@@ -3688,6 +3678,15 @@ export class UserHub extends DurableObject<Env> {
     return { preference, period };
   }
 
+  private dailyGuard(fence: OperatingFence): Pick<ModelGuard, "text"> {
+    return {
+      text: (source, system, input, maxTokens) =>
+        this.guard.text(source, system, input, maxTokens, (tx) =>
+          this.assertOperatingFence(tx, fence),
+        ),
+    };
+  }
+
   private async generateBriefingFor(
     targetDate: string,
     period: BriefingPeriod,
@@ -3710,7 +3709,7 @@ export class UserHub extends DurableObject<Env> {
     if (!(await this.isFenceActive(fence))) throw operatingModeError();
     const generated = await generateDailyBriefing(
       {
-        guard: this.guard,
+        guard: this.dailyGuard(fence),
         db: this.db,
         env: this.env,
         isMock: model.isMock,
@@ -3832,9 +3831,8 @@ export class UserHub extends DurableObject<Env> {
   private async generateDiaryFor(
     targetDate: string,
     now: number,
-    passedFence?: OperatingFence,
+    fence: OperatingFence,
   ): Promise<{ diary: CompanionDiary }> {
-    const fence = passedFence ?? (await this.captureOperatingFence());
     const bot = await getBotProfile(this.db);
     const recentMoments = (
       await listMoments(this.db, { limit: 30, ftsVirtual: this.momentFtsVirtual })
@@ -3855,7 +3853,7 @@ export class UserHub extends DurableObject<Env> {
     if (!(await this.isFenceActive(fence))) throw operatingModeError();
     const generated = await generateCompanionDiary(
       {
-        guard: this.guard,
+        guard: this.dailyGuard(fence),
         db: this.db,
         env: this.env,
         isMock: model.isMock,
@@ -4538,7 +4536,7 @@ export class UserHub extends DurableObject<Env> {
     }));
     return {
       active_timers: activeTimers,
-      outbox_recent: outboxRecent,
+      outbox_recent: outboxRecent.map(inspectorOutboxMessage),
       pending_approvals: pendingApprovalRows.map((row) => ({
         id: row.id,
         session_id: row.session_id,
@@ -5005,6 +5003,19 @@ export class UserHub extends DurableObject<Env> {
     authorizedMachineId?: string | null,
     role?: MachineNode["role"] | null,
   ): Promise<MachineRpcResultMap[M]> {
+    const binding =
+      authorizedMachineId === undefined ? undefined : { id: authorizedMachineId, role };
+    return this.dispatchMachineRpc(method, params, timeoutMs, nodeId, binding);
+  }
+
+  private async dispatchMachineRpc<M extends MachineRpcMethod>(
+    method: M,
+    params: MachineRpcParamsMap[M],
+    timeoutMs: number,
+    nodeId?: string,
+    binding?: { id: string | null; role?: MachineNode["role"] | null; approvalId?: string },
+  ): Promise<MachineRpcResultMap[M]> {
+    const { id: authorizedMachineId, role, approvalId } = binding ?? {};
     await this.ready;
     this.assertOperating();
     if (method === "browser" && authorizedMachineId === undefined) {
@@ -5012,12 +5023,19 @@ export class UserHub extends DurableObject<Env> {
     }
     const target = await this.machineRuntime.select(method, nodeId, authorizedMachineId, role);
     this.assertOperating();
-    const finalTarget = await this.machineRuntime.select(method, nodeId, authorizedMachineId, role);
-    if (finalTarget !== target) {
-      throw conflict("设备授权状态已变化，请重试");
-    }
+    const approval = approvalId ? await getApprovalRow(this.db, approvalId) : null;
+    const boundRun = approval?.run_id ? await getTaskRunRow(this.db, approval.run_id) : null;
+    // 设备 ID 不变时信任档位也可能收紧。最后一次读取后同步裁决并发送，不再跨异步边界。
+    const node = resolveMachineTarget(await this.machineRuntime.list(), method, {
+      target: nodeId,
+      boundTarget: authorizedMachineId,
+      role,
+    });
     this.assertOperating();
-    return this.machineRuntime.call(finalTarget, method, params, timeoutMs);
+    if (node.id !== target) throw conflict("设备授权状态已变化，请重试");
+    if (binding)
+      assertTaskDispatch(node, method, params, { approvalId, approval, boundRun, now: this.now() });
+    return this.machineRuntime.call(node.id, method, params, timeoutMs);
   }
 
   override async fetch(request: Request): Promise<Response> {
@@ -5688,9 +5706,9 @@ export class UserHub extends DurableObject<Env> {
 
       machineNodes: () => this.listMachineNodes(),
       machineBrowser: (nodeId, input, binding) =>
-        this.callMachineRpc("browser", input, 35_000, nodeId, binding.id, binding.role),
+        this.dispatchMachineRpc("browser", input, 35_000, nodeId, binding),
       machineList: (input) =>
-        this.callMachineRpc(
+        this.dispatchMachineRpc(
           "list",
           {
             path: input.path ?? ".",
@@ -5699,11 +5717,10 @@ export class UserHub extends DurableObject<Env> {
           },
           35_000,
           input.nodeId,
-          input.binding.id,
-          input.binding.role,
+          input.binding,
         ),
       machineRead: (input) =>
-        this.callMachineRpc(
+        this.dispatchMachineRpc(
           "read",
           {
             path: input.path,
@@ -5713,11 +5730,10 @@ export class UserHub extends DurableObject<Env> {
           },
           35_000,
           input.nodeId,
-          input.binding.id,
-          input.binding.role,
+          input.binding,
         ),
       machineWrite: (input) =>
-        this.callMachineRpc(
+        this.dispatchMachineRpc(
           "write",
           {
             path: input.path,
@@ -5728,11 +5744,10 @@ export class UserHub extends DurableObject<Env> {
           },
           35_000,
           input.nodeId,
-          input.binding.id,
-          input.binding.role,
+          input.binding,
         ),
       machineExec: (input) =>
-        this.callMachineRpc(
+        this.dispatchMachineRpc(
           "exec",
           {
             command: input.command,
@@ -5742,8 +5757,7 @@ export class UserHub extends DurableObject<Env> {
           },
           (input.timeoutMs ?? 30_000) + 5000,
           input.nodeId,
-          input.binding.id,
-          input.binding.role,
+          input.binding,
         ),
 
       listMcpServersInfo: async () =>
@@ -5805,11 +5819,7 @@ export class UserHub extends DurableObject<Env> {
             return { text: "MCP 实际执行参数与已批准范围不一致，已拒绝执行。", isError: true };
           }
         }
-        if (
-          current.url !== row.url ||
-          current.transport !== row.transport ||
-          current.auth_header_enc !== row.auth_header_enc
-        ) {
+        if (!sameMcpConnection(row, current)) {
           return { text: "MCP 服务连接已变更，请重新确认。", isError: true };
         }
         // 最终外部调用前再次核验实时权限、审批快照与运行状态，防止异步解密/摘要期间权限收紧。
@@ -5821,24 +5831,14 @@ export class UserHub extends DurableObject<Env> {
         if (!finalServer || !isMcpToolAllowed(mcpPolicy(finalServer), toolName)) {
           return { text: "MCP 工具未授权。", isError: true };
         }
-        if (
-          finalServer.url !== row.url ||
-          finalServer.transport !== row.transport ||
-          finalServer.auth_header_enc !== row.auth_header_enc
-        ) {
+        if (!sameMcpConnection(row, finalServer)) {
           return { text: "MCP 服务连接已变更，请重新确认。", isError: true };
         }
         if (!approvalId && finalServer.require_approval === 1) {
           return { text: "MCP 工具需要有效审批。", isError: true };
         }
         if (approvalId) {
-          if (
-            !finalApproval ||
-            finalApproval.status !== "approved" ||
-            finalApproval.run_id !== approval?.run_id ||
-            finalApproval.params_json !== approval?.params_json ||
-            finalApproval.edited_params_json !== approval?.edited_params_json
-          ) {
+          if (!approval || !finalApproval || !sameApprovedOperation(approval, finalApproval)) {
             return { text: "MCP 工具需要有效审批。", isError: true };
           }
           const finalCheck = validateMcpApprovalSnapshot(finalApproval, {

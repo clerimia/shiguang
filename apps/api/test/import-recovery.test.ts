@@ -5,6 +5,7 @@ import { env, reset, runInDurableObject, createExecutionContext } from "cloudfla
 import { afterEach, beforeEach, describe, expect, it as rawIt, vi } from "vitest";
 import { ShiguangSessionMetaDoc } from "../src/agent/pi-extension";
 import { MEMORY_IMPORT_TOOL_NAMES } from "../src/agent/profile";
+import { emptyUsage } from "../src/agent/pi-providers";
 import { getOutboundDelivery, appendOutboxMessage } from "../src/durable/repos/outbox";
 import { getDiary } from "../src/durable/repos/daily";
 import { upsertPushSubscription } from "../src/durable/repos/push";
@@ -673,6 +674,12 @@ describe("memory import under Recovery Mode (#58)", () => {
           const before = await snapshotCounts(db);
           const r2Before = (await MEDIA.list({ prefix: "media/owner/imports/" })).objects.length;
 
+          const anonymous = await worker.fetch(
+            new Request(`${origin}/api/memories/import`, { method: "POST" }),
+            mode.env,
+            createExecutionContext(),
+          );
+          expect(anonymous.status).toBe(401);
           const res = await importUpload("blocked.md", "# Should not persist");
           expect(res.status).toBe(503);
           expect(await res.json()).toMatchObject({ error: { code: "RECOVERY_MODE" } });
@@ -1917,6 +1924,36 @@ describe("memory import organize freeze consistency (#68 / STR-14)", () => {
 });
 
 describe("memory import HTTP full lifecycle across recovery cycle (#68)", () => {
+  rawIt("rejects an import spanning recovery during owner authentication", async () => {
+    const { importUpload } = await makeOwner();
+    const sessionVersion = UserHub.prototype.currentSessionVersion;
+    const read = vi
+      .spyOn(UserHub.prototype, "currentSessionVersion")
+      .mockImplementationOnce(async function (this: UserHub) {
+        const version = await sessionVersion.call(this);
+        await this.freezeRecovery("import_auth");
+        const rec = await this.reconcileRecovery({ audit_reference: "auth-cycle" });
+        await this.unfreezeRecovery({
+          confirm_verified: true,
+          reconciliation_id: rec.reconciliation_id,
+        });
+        return version;
+      });
+    const put = vi.spyOn(MEDIA, "put");
+    const response = await importUpload("stale.md", "synthetic note");
+    expect(read).toHaveBeenCalled();
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ error: { code: "RECOVERY_MODE" } });
+    expect(put).not.toHaveBeenCalled();
+    await runInDurableObject(USER_HUB.get(USER_HUB.idFromName("owner")), async (hub, state) => {
+      await hub["waitUntilQuiescent"]();
+      expect(
+        await snapshotImportTaskCounts(new DurableObjectSqliteDatabase(state.storage)),
+      ).toEqual({ importTasks: 0, importRuns: 0 });
+    });
+    expect((await importUpload("fresh.md", "synthetic note")).status).toBe(201);
+  });
+
   rawIt(
     "rejects an HTTP import when freeze -> reconcile -> unfreeze completes during async file parsing, while a fresh request after unfreeze succeeds",
     async () => {
@@ -2126,6 +2163,123 @@ describe("memory import HTTP full lifecycle across recovery cycle (#68)", () => 
 });
 
 describe("shared-path freeze regressions: scheduled diary & manual dreaming (#68)", () => {
+  rawIt.each(["resolve", "reply", "failure"] as const)(
+    "fences scheduled diary dispatch and accounting across delayed %s",
+    async (phase) => {
+      const stub = USER_HUB.get(USER_HUB.idFromName(`diary-${phase}`));
+      await runInDurableObject(stub, async (hub, state) => {
+        await hub.bootstrap();
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        const host = hub["guard"]["host"];
+        const model = await hub["requireModel"]();
+        vi.spyOn(
+          hub as unknown as { requireModel: () => Promise<typeof model> },
+          "requireModel",
+        ).mockResolvedValue({ ...model, isMock: false });
+        // 只替换最终模型调用，保留真实的配置读取、调度、用量与轨迹记录。
+        const reply = {
+          role: "assistant",
+          content: [
+            {
+              type: "text" as const,
+              text: JSON.stringify({ title: "日记", content_md: "合成正文" }),
+            },
+          ],
+          api: "test",
+          provider: "test",
+          model: "test",
+          stopReason: "stop",
+          usage: emptyUsage(),
+          timestamp: Date.now(),
+        } as const;
+        const complete = vi
+          .spyOn(host, "complete")
+          .mockResolvedValue({ ...reply, content: [...reply.content] });
+        await hub.generateDiary("2026-01-01");
+        expect(complete).toHaveBeenCalledTimes(1);
+        const entered = createDeferred();
+        const release = createDeferred();
+        if (phase === "resolve") {
+          const resolve = host.resolveModel!.bind(host);
+          vi.spyOn(host, "resolveModel").mockImplementationOnce(async () => {
+            const snapshot = await resolve();
+            entered.resolve();
+            await release.promise;
+            return snapshot;
+          });
+        } else {
+          complete.mockImplementationOnce(async () => {
+            entered.resolve();
+            await release.promise;
+            if (phase === "failure") throw new Error("delayed failure");
+            return { ...reply, content: [...reply.content] };
+          });
+        }
+        await enqueueTaskRunIdempotent(
+          db,
+          {
+            taskId: "sys_companion_diary",
+            sessionKind: "task",
+            status: "queued",
+            triggerType: "background_task",
+          },
+          Date.now(),
+        );
+        const pending = hub["drainTasks"]();
+        await entered.promise;
+        await hub.freezeRecovery("diary-guard");
+        const before = await snapshotCounts(db);
+        const diaries = await hub.listDiaries();
+        release.resolve();
+        await pending;
+        expect(complete).toHaveBeenCalledTimes(phase === "resolve" ? 1 : 2);
+        expect(await snapshotCounts(db)).toEqual(before);
+        expect(await hub.listDiaries()).toEqual(diaries);
+      });
+    },
+  );
+
+  rawIt("returns the committed Dreaming run when freeze stops dispatch after linking", async () => {
+    const stub = USER_HUB.get(USER_HUB.idFromName("dream-committed"));
+    await runInDurableObject(stub, async (hub, state) => {
+      await hub.bootstrap();
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      const entered = createDeferred<string>();
+      const release = createDeferred();
+      const check = hub["isFenceActiveInTx"].bind(hub);
+      const target = hub as unknown as { isFenceActiveInTx: typeof check };
+      let held = false;
+      vi.spyOn(target, "isFenceActiveInTx").mockImplementation(async (...args) => {
+        if (!held && args[0] === hub["db"]) {
+          const row = await db.get<{ id: string }>(
+            "SELECT id FROM task_runs WHERE session_kind='dreaming' AND trigger_source='manual' AND conversation_id IS NOT NULL",
+          );
+          if (row) {
+            held = true;
+            entered.resolve(row.id);
+            await release.promise;
+          }
+        }
+        return check(...args);
+      });
+      const pending = hub.triggerDreaming({ prompt: "合成整理" }).catch((error: unknown) => error);
+      const runId = await entered.promise;
+      const freeze = hub.freezeRecovery("after-commit");
+      expect((await hub.getRecoveryStatus()).frozen).toBe(true);
+      release.resolve();
+      await freeze;
+      await expect(pending).resolves.toEqual({ accepted: true, run_id: runId });
+      const rec = await hub.reconcileRecovery({ audit_reference: "after-commit" });
+      await hub.unfreezeRecovery({
+        confirm_verified: true,
+        reconciliation_id: rec.reconciliation_id,
+      });
+      await hub.tickScheduler();
+      await hub["waitUntilQuiescent"]();
+      expect((await getTaskRunRow(db, runId))?.status).toBe("cancelled");
+    });
+  });
+
   rawIt(
     "writes diary in normal mode, and skips persistence with zero new writes when freeze activates during scheduled diary generation",
     async () => {
@@ -2256,6 +2410,45 @@ describe("shared-path freeze regressions: scheduled diary & manual dreaming (#68
 });
 
 describe("final-write & actual-send freeze boundaries (#68)", () => {
+  rawIt("rejects an in-flight memory write after a complete recovery cycle", async () => {
+    const stub = USER_HUB.get(USER_HUB.idFromName("memory-cycle"));
+    await runInDurableObject(stub, async (hub) => {
+      await hub.bootstrap();
+      const host = hub["createHost"]();
+      const file = { path: "notes/cycle.md", actor: "agent" as const, sourceRunId: "review" };
+      expect(await host.writeMemoryFile({ ...file, contentMd: "original" })).toMatchObject({
+        status: "written",
+      });
+      const before = await host.peekMemoryFile(file.path);
+      const entered = createDeferred();
+      const release = createDeferred();
+      const guarded = hub["runIfFenceActive"].bind(hub);
+      vi.spyOn(
+        hub as unknown as { runIfFenceActive: typeof guarded },
+        "runIfFenceActive",
+      ).mockImplementationOnce(async (fence, write) => {
+        entered.resolve();
+        await release.promise;
+        return guarded(fence, write);
+      });
+      const pending = host.writeMemoryFile({
+        ...file,
+        contentMd: "stale",
+        expectedVersion: before!.version,
+      });
+      await entered.promise;
+      await hub.freezeRecovery("memory-cycle");
+      const rec = await hub.reconcileRecovery({ audit_reference: "memory-cycle" });
+      await hub.unfreezeRecovery({
+        confirm_verified: true,
+        reconciliation_id: rec.reconciliation_id,
+      });
+      release.resolve();
+      await expect(pending).rejects.toMatchObject({ code: "RECOVERY_MODE" });
+      expect(await host.peekMemoryFile(file.path)).toEqual(before);
+    });
+  });
+
   const createVapidPair = async () => {
     const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
       "sign",

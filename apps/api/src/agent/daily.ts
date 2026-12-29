@@ -6,6 +6,7 @@ import type {
   Task,
   UserMessage,
 } from "@shiguang/shared";
+import { ApiError } from "../lib/errors";
 import { truncate } from "../lib/text";
 import { localDateKey } from "../lib/time";
 import type { ModelGuard } from "../durable/model-guard";
@@ -555,6 +556,7 @@ export const generateDailyBriefing = async (
     if (!parsed) throw new ModelError("invalid response");
     return parsed;
   } catch (error) {
+    if (error instanceof ApiError && error.code === "RECOVERY_MODE") throw error;
     throw error instanceof ModelError ? error : new ModelError("unavailable");
   }
 };
@@ -603,6 +605,7 @@ export const generateCompanionDiary = async (
     if (!parsed) throw new ModelError("invalid response");
     return parsed;
   } catch (error) {
+    if (error instanceof ApiError && error.code === "RECOVERY_MODE") throw error;
     throw error instanceof ModelError ? error : new ModelError("unavailable");
   }
 };

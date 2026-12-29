@@ -333,6 +333,7 @@ describe("approval-policy pure module", () => {
       '"plain-string"',
       "{}",
       JSON.stringify({ other: "value" }),
+      JSON.stringify({ arguments_json: "{}", other: "unexpected" }),
       JSON.stringify({ tool_name: "delete_repo" }),
       JSON.stringify({ arguments_json: 123 }),
       JSON.stringify({ arguments_json: null }),

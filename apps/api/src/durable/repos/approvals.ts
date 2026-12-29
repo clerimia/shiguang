@@ -1,8 +1,8 @@
 import type { Approval, EditableField, RiskLevel } from "@shiguang/shared";
-import { toIso } from "@shiguang/shared";
+import { editableFieldSchema, toIso } from "@shiguang/shared";
 import {
   isMachineApprovalTool,
-  parseApprovalEditRecord,
+  validateApprovalEdit,
   parseApprovalJson,
   parseApprovalPlainObject,
   sanitizeApprovalPublicPayload,
@@ -39,11 +39,12 @@ const nonEmpty = (value: unknown): value is string =>
 
 const parseEditableFields = (raw: string | null | undefined): EditableField[] => {
   const parsed = parseApprovalJson<unknown>(raw, []);
-  return Array.isArray(parsed) ? (parsed as EditableField[]) : [];
+  const fields = editableFieldSchema.array().safeParse(parsed);
+  return fields.success ? fields.data : [];
 };
 
 export const mapApproval = (row: ApprovalRow): Approval => {
-  const editedResult = parseApprovalEditRecord(row.edited_params_json);
+  const editedResult = validateApprovalEdit(row.tool_name, row.edited_params_json);
   return {
     id: row.id,
     session_id: row.session_id,

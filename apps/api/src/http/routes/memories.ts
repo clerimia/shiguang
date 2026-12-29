@@ -11,6 +11,7 @@ import {
 } from "@shiguang/shared";
 import { z } from "zod";
 import { isProtectedMemory } from "../../durable/repos/memory";
+import { operatingModeError } from "../../durable/recovery-mode";
 import { getHub } from "../../durable/user-hub";
 import { ApiError, badRequest, conflict, notFound } from "../../lib/errors";
 import { safeMemoryPath } from "../../lib/text";
@@ -27,8 +28,10 @@ memoryRoutes.post("/api/memories/import", async (c) => {
     throw badRequest("文件不能超过 10 MB");
   }
   const hub = getHub(c.env);
-  // Capture generation at HTTP entry (before async formData/file parsing and R2 upload).
-  const expectedEpoch = c.get("operatingEpoch") ?? (await hub.captureOperatingEpoch());
+  // 请求不能在鉴权或解析之后重新取得新代际，否则旧请求会在解冻后自行提交。
+  const expectedEpoch = c.get("operatingEpoch");
+  if (expectedEpoch === undefined) throw operatingModeError();
+  await hub.assertOperatingEpoch(expectedEpoch);
   const form = await c.req.formData().catch(() => null);
   const file = form?.get("file");
   if (!form || !(file instanceof File) || form.getAll("file").length !== 1) {
@@ -44,7 +47,7 @@ memoryRoutes.post("/api/memories/import", async (c) => {
   const { name, extension, type, text, warning } = await parseMemoryImport(file);
   const folder = options.data.folder ?? classifyImport(name, text);
   const key = `media/owner/imports/${crypto.randomUUID()}.${extension}`;
-  // Fail closed before uploading to R2 if a recovery freeze/cycle occurred while parsing.
+  // 解析可能横跨恢复周期，写入原件前再次核对入口代际。
   await hub.assertOperatingEpoch(expectedEpoch);
   await c.env.MEDIA.put(key, file.stream(), { httpMetadata: { contentType: type } });
   let saved;

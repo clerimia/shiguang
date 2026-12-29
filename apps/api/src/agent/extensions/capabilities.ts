@@ -28,7 +28,7 @@ import {
   matchesApprovedMachineArguments,
   matchesApprovedMcpArguments,
   normalizeMcpApprovalScope,
-  parseApprovalEditRecord,
+  validateApprovalEdit,
   readMcpArgumentsObject,
   resolveMcpEditedArguments,
   sanitizeApprovalPublicPayload,
@@ -258,7 +258,8 @@ export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension =
           label: "参数 JSON",
           type: "textarea",
           value:
-            typeof call.arguments.arguments_json === "string"
+            typeof call.arguments.arguments_json === "string" &&
+            call.arguments.arguments_json.trim()
               ? call.arguments.arguments_json
               : "{}",
         },
@@ -408,24 +409,13 @@ export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension =
           : state.value.approved
             ? "approved"
             : "rejected";
-      // 严格区分未编辑 / 合法编辑 / 损坏或违约编辑，避免把损坏的编辑记录吞成“未编辑”并回退原参数。
-      const signalEdit =
-        state.kind === "expired" || state.value.edited_params_json === undefined
-          ? ({ status: "unedited" } as const)
-          : parseApprovalEditRecord(state.value.edited_params_json);
+      // 只接受本工具允许的编辑字段，损坏的批准信号不能按未编辑执行。
+      const signalEdit = validateApprovalEdit(
+        call.name,
+        state.kind === "expired" ? undefined : state.value.edited_params_json,
+      );
       const signalEditError =
-        decision !== "approved"
-          ? null
-          : signalEdit.status === "invalid"
-            ? signalEdit.reason
-            : signalEdit.status === "edited" && isMachine
-              ? "设备审批不支持编辑参数，已拒绝执行。"
-              : signalEdit.status === "edited"
-                ? (() => {
-                    const mcpEdit = resolveMcpEditedArguments(JSON.stringify(signalEdit.params));
-                    return mcpEdit.status === "invalid" ? mcpEdit.reason : null;
-                  })()
-                : null;
+        decision === "approved" && signalEdit.status === "invalid" ? signalEdit.reason : null;
       const approval = await host.finalizeApproval(
         approvalId,
         signalEditError ? "rejected" : decision,
@@ -505,7 +495,7 @@ export const createCapabilitiesExtension = (host: CapabilitiesHost): Extension =
         }
         return undefined;
       }
-      const machineEdit = parseApprovalEditRecord(approval.edited_params_json);
+      const machineEdit = validateApprovalEdit(call.name, approval.edited_params_json);
       if (machineEdit.status !== "unedited") {
         return { block: "设备审批不支持编辑参数，已拒绝执行。" };
       }

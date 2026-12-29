@@ -1,4 +1,4 @@
-import type { RiskLevel } from "@shiguang/shared";
+import type { OutboxMessage, RiskLevel } from "@shiguang/shared";
 
 export type ApprovalStatus = "pending" | "approved" | "rejected" | "expired";
 export type ApprovalDecision = Exclude<ApprovalStatus, "pending">;
@@ -117,7 +117,7 @@ export const parseApprovalEditRecord = (raw: unknown): ApprovalEditParseResult =
   if (entries.length === 0) {
     return { status: "invalid", reason: "审批编辑记录为空对象，已拒绝执行。" };
   }
-  const params: Record<string, string> = {};
+  const params: Record<string, string> = Object.create(null);
   for (const [key, value] of entries) {
     if (typeof value !== "string") {
       return { status: "invalid", reason: "审批编辑记录字段值类型无效，已拒绝执行。" };
@@ -130,8 +130,8 @@ export const parseApprovalEditRecord = (raw: unknown): ApprovalEditParseResult =
 export const resolveMcpEditedArguments = (raw: unknown): McpEditedArgumentsResult => {
   const edit = parseApprovalEditRecord(raw);
   if (edit.status !== "edited") return edit;
-  if (!Object.prototype.hasOwnProperty.call(edit.params, "arguments_json")) {
-    return { status: "invalid", reason: "MCP 审批编辑记录缺少 arguments_json，已拒绝执行。" };
+  if (Object.keys(edit.params).length !== 1 || !Object.hasOwn(edit.params, "arguments_json")) {
+    return { status: "invalid", reason: "MCP 审批仅允许编辑 arguments_json。" };
   }
   const argumentsJson = edit.params.arguments_json!;
   if (argumentsJson.trim().length === 0) {
@@ -145,6 +145,59 @@ export const resolveMcpEditedArguments = (raw: unknown): McpEditedArgumentsResul
   }
   return { status: "edited", argumentsJson, arguments: parsedArgs };
 };
+
+/** 信号和持久化记录必须完整；空的 HTTP 编辑集合在进入持久化前按未编辑处理。 */
+export function validateApprovalEdit(tool: string, raw: unknown): ApprovalEditParseResult {
+  if (tool === "mcp_call") {
+    const edit = resolveMcpEditedArguments(raw);
+    return edit.status === "edited"
+      ? { status: "edited", params: { arguments_json: edit.argumentsJson } }
+      : edit;
+  }
+  const edit = parseApprovalEditRecord(raw);
+  if (isMachineApprovalTool(tool) && edit.status !== "unedited") {
+    return { status: "invalid", reason: "设备审批不支持编辑参数，已拒绝执行。" };
+  }
+  return edit;
+}
+
+// Inspector 用于排障。只有主人实际操作的卡片才需要携带完整编辑值。
+export function inspectorOutboxMessage(message: OutboxMessage): OutboxMessage {
+  return {
+    ...message,
+    parts: message.parts.map((part) =>
+      part.type === "approval_request"
+        ? {
+            ...part,
+            payload: sanitizeApprovalPublicPayload(part.tool_name, part.payload ?? {}),
+            editable_fields: [],
+          }
+        : part,
+    ),
+  };
+}
+
+type McpConnection = { url: string; transport: string; auth_header_enc: string | null };
+export const sameMcpConnection = (a: McpConnection, b: McpConnection) =>
+  a.url === b.url && a.transport === b.transport && a.auth_header_enc === b.auth_header_enc;
+
+export function sameApprovedOperation(a: ApprovalSnapshot, b: ApprovalSnapshot): boolean {
+  return (
+    a.status === "approved" &&
+    b.status === "approved" &&
+    a.id === b.id &&
+    a.session_id === b.session_id &&
+    a.task_id === b.task_id &&
+    a.run_id === b.run_id &&
+    a.authorized_machine_id === b.authorized_machine_id &&
+    a.tool_task_id === b.tool_task_id &&
+    a.tool_name === b.tool_name &&
+    a.tool_call_id === b.tool_call_id &&
+    a.expires_at === b.expires_at &&
+    a.params_json === b.params_json &&
+    a.edited_params_json === b.edited_params_json
+  );
+}
 
 export const stripInternalApprovalParams = (
   params: Record<string, unknown>,

@@ -543,76 +543,86 @@ describe("Capabilities Pi Durable Extension (#35)", () => {
     await second.harness.close(BACKGROUND_CONTEXT);
   });
 
-  it("handles restricted MCP approval approve+edit across DO hibernation, plus duplicate signal", async () => {
-    const { host, approvals, mcpCalls, outbox, servers } = createFakeCapabilitiesHost();
-    const storage = new PersistentMemoryStorage();
-    const first = await openHarnessWithCapabilities({
-      storage,
-      host,
-    });
-    const conv = await submitTurn(first.harness, [
-      {
-        tool: "mcp_call",
-        args: {
-          server_id: " mcp_restricted ",
-          tool_name: " create_issue ",
-          arguments_json: '{"title":"old"}',
+  it.each(["valid", "unexpected_field"] as const)(
+    "checks restricted MCP approval edits across DO hibernation and duplicate signals (%s)",
+    async (mode) => {
+      const { host, approvals, mcpCalls, outbox, servers } = createFakeCapabilitiesHost();
+      const storage = new PersistentMemoryStorage();
+      const first = await openHarnessWithCapabilities({
+        storage,
+        host,
+      });
+      const conv = await submitTurn(first.harness, [
+        {
+          tool: "mcp_call",
+          args: {
+            server_id: " mcp_restricted ",
+            tool_name: " create_issue ",
+            arguments_json: '{"title":"old"}',
+          },
         },
-      },
-    ]);
+      ]);
 
-    await vi.waitFor(() => {
-      expect(approvals.size).toBe(1);
-    });
-    const approval = [...approvals.values()][0]!;
-    expect(approval.status).toBe("pending");
-    expect(mcpCalls).toHaveLength(0);
-    expect(outbox.length).toBeGreaterThanOrEqual(1);
+      await vi.waitFor(() => {
+        expect(approvals.size).toBe(1);
+      });
+      const approval = [...approvals.values()][0]!;
+      expect(approval.status).toBe("pending");
+      expect(mcpCalls).toHaveLength(0);
+      expect(outbox.length).toBeGreaterThanOrEqual(1);
 
-    // Changing the policy cannot release an already parked operation.
-    servers[0]!.requireApproval = false;
-    await first.harness.close(BACKGROUND_CONTEXT);
+      // Changing the policy cannot release an already parked operation.
+      servers[0]!.requireApproval = false;
+      await first.harness.close(BACKGROUND_CONTEXT);
 
-    const second = await openHarnessWithCapabilities({
-      storage,
-      host,
-    });
-    expect(mcpCalls).toHaveLength(0);
-    const sig1 = await second.harness.signal(
-      approval.toolTaskId as TaskId,
-      ApprovalSignal,
-      approval.id,
-      {
-        approved: true,
-        edited_params_json: JSON.stringify({
-          arguments_json: '{"title":"edited"}',
-          tool_name: "delete_repo",
-        }),
-      },
-      BACKGROUND_CONTEXT,
-    );
-    const sig2 = await second.harness.signal(
-      approval.toolTaskId as TaskId,
-      ApprovalSignal,
-      approval.id,
-      {
-        approved: true,
-        edited_params_json: JSON.stringify({ arguments_json: '{"title":"duplicate"}' }),
-      },
-      BACKGROUND_CONTEXT,
-    );
-    expect(sig1).toBe("delivered");
-    expect(sig2).not.toBe("delivered");
+      const second = await openHarnessWithCapabilities({
+        storage,
+        host,
+      });
+      expect(mcpCalls).toHaveLength(0);
+      const sig1 = await second.harness.signal(
+        approval.toolTaskId as TaskId,
+        ApprovalSignal,
+        approval.id,
+        {
+          approved: true,
+          edited_params_json: JSON.stringify({
+            arguments_json: '{"title":"edited"}',
+            ...(mode === "unexpected_field" ? { tool_name: "delete_repo" } : {}),
+          }),
+        },
+        BACKGROUND_CONTEXT,
+      );
+      const sig2 = await second.harness.signal(
+        approval.toolTaskId as TaskId,
+        ApprovalSignal,
+        approval.id,
+        {
+          approved: true,
+          edited_params_json: JSON.stringify({ arguments_json: '{"title":"duplicate"}' }),
+        },
+        BACKGROUND_CONTEXT,
+      );
+      expect(sig1).toBe("delivered");
+      expect(sig2).not.toBe("delivered");
 
-    const results = await waitForToolResults(second.harness, conv.id);
-    expect(results[0]?.isError).toBe(false);
-    expect(mcpCalls).toEqual([
-      { serverId: "mcp_restricted", toolName: "create_issue", args: { title: "edited" } },
-    ]);
-    expect(approvals.get(approval.id)?.status).toBe("approved");
-    expect(approvals.get(approval.id)?.execution_result).toMatchObject({ ok: true });
-    await second.harness.close(BACKGROUND_CONTEXT);
-  });
+      const results = await waitForToolResults(second.harness, conv.id);
+      if (mode === "unexpected_field") {
+        expect(results[0]?.isError).toBe(true);
+        expect(mcpCalls).toEqual([]);
+        expect(approvals.get(approval.id)?.status).toBe("rejected");
+        await second.harness.close(BACKGROUND_CONTEXT);
+        return;
+      }
+      expect(results[0]?.isError).toBe(false);
+      expect(mcpCalls).toEqual([
+        { serverId: "mcp_restricted", toolName: "create_issue", args: { title: "edited" } },
+      ]);
+      expect(approvals.get(approval.id)?.status).toBe("approved");
+      expect(approvals.get(approval.id)?.execution_result).toMatchObject({ ok: true });
+      await second.harness.close(BACKGROUND_CONTEXT);
+    },
+  );
 
   it("blocks execution when restricted MCP approval is rejected or expires", async () => {
     for (const mode of ["reject", "expire"] as const) {

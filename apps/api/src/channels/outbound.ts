@@ -165,13 +165,6 @@ const resolveSecretsForChannel = async (
   return undefined;
 };
 
-/**
- * Dispatches one Outbox message through its channel adapter with persistent state tracking:
- * - Already `delivered` -> idempotent no-op.
- * - `unknown_outcome` without `forceRetry` -> paused for owner reconciliation.
- * - Without receiver deduplication, persists `unknown_outcome (IN_FLIGHT)` before HTTP send
- *   so even a hard DO crash mid-request never triggers a blind duplicate send.
- */
 const isStopped = async (deps: OutboundCoordinatorDeps): Promise<boolean> =>
   Boolean(deps.shouldStop && (await deps.shouldStop()));
 
@@ -188,6 +181,7 @@ const runOutboundDb = async <T>(
   return fn(deps.db);
 };
 
+/** 已投递时幂等返回，结果未知时仅允许主人显式重试。 */
 export const dispatchOutboundMessage = async (
   deps: OutboundCoordinatorDeps,
   channel: Channel,
@@ -198,17 +192,19 @@ export const dispatchOutboundMessage = async (
   const now = deps.now();
   const adapter = getChannelAdapter(channel);
 
+  const delivery = {
+    broadcast: deps.broadcast,
+    markOutboxSent: async (ids: string[]) => {
+      await runOutboundDb(deps, (tx) => markOutboxSent(tx, ids));
+    },
+    pushOffline: deps.pushOffline,
+    shouldStop: deps.shouldStop,
+    getLastInboundTarget: (ch: Channel) => getLastInboundChannelTarget(deps.db, ch),
+    // 投递结果统一由本协调器持久化，适配器不重复记录。
+    recordOutboundEvent: async () => undefined,
+  };
   if (channel === "web") {
-    const res = await adapter.deliverOutbound(message, {
-      broadcast: deps.broadcast,
-      markOutboxSent: async (ids) => {
-        await runOutboundDb(deps, (tx) => markOutboxSent(tx, ids));
-      },
-      pushOffline: deps.pushOffline,
-      ...(deps.shouldStop ? { shouldStop: deps.shouldStop } : {}),
-      getLastInboundTarget: (ch) => getLastInboundChannelTarget(deps.db, ch),
-      recordOutboundEvent: async () => undefined,
-    });
+    const res = await adapter.deliverOutbound(message, delivery);
     return {
       id: `web:${message.id}`,
       channel: "web",
@@ -249,7 +245,7 @@ export const dispatchOutboundMessage = async (
   const lastTarget = await getLastInboundChannelTarget(deps.db, channel);
   const targetId = lastTarget?.chat_id ?? secrets?.allowedOpenId ?? existing?.target_id ?? null;
 
-  // Crash-safe pre-send checkpoint, fenced against freeze/recovery switches.
+  // 发送前在原代际内记录检查点。接收方不支持去重时预记结果未知，防止崩溃后盲目重发。
   await runOutboundDb(deps, (tx) =>
     upsertOutboundDeliveryState(
       tx,
@@ -279,15 +275,7 @@ export const dispatchOutboundMessage = async (
     dryRun: deps.dryRun,
     publicBaseUrl: deps.publicBaseUrl,
     dedupeKey,
-    broadcast: deps.broadcast,
-    markOutboxSent: async (ids) => {
-      await runOutboundDb(deps, (tx) => markOutboxSent(tx, ids));
-    },
-    pushOffline: deps.pushOffline,
-    ...(deps.shouldStop ? { shouldStop: deps.shouldStop } : {}),
-    getLastInboundTarget: (ch) => getLastInboundChannelTarget(deps.db, ch),
-    // Authoritative state is persisted exclusively by this coordinator.
-    recordOutboundEvent: async () => undefined,
+    ...delivery,
   });
 
   const finishedAt = deps.now();

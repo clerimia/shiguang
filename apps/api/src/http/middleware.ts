@@ -90,13 +90,24 @@ export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
   const secret = sessionSecret(c);
   const cookie = getCookie(c, SESSION_COOKIE);
   const bearer = c.req.header("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
-  const currentVer = await getHub(c.env).currentSessionVersion();
+  const hub = getHub(c.env);
+  // 导入从第一次异步读取起绑定代际。鉴权成功后才返回冻结错误，避免泄露运行状态。
+  let epochError: unknown;
+  if (method === "POST" && path === "/api/memories/import") {
+    try {
+      c.set("operatingEpoch", await hub.captureOperatingEpoch());
+    } catch (error) {
+      epochError = error;
+    }
+  }
+  const currentVer = await hub.currentSessionVersion();
 
   // A bearer must never rescue a missing, expired or revoked owner cookie.
   for (const token of shareManagement || recoveryControl ? [cookie] : [cookie, bearer]) {
     const session = await verifySessionToken(token, secret);
     if (!session) continue;
     if (session.ver !== currentVer) continue;
+    if (epochError !== undefined) throw epochError;
     const renew =
       token === cookie &&
       Date.now() - session.iat >= RENEW_AFTER_MS &&

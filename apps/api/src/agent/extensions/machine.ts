@@ -45,7 +45,14 @@ export const BrowserHandoffSignal = defineSignal({
   }),
 });
 
-type MachineBinding = Pick<MachineNode, "id" | "role">;
+type MachineBinding = Pick<MachineNode, "id" | "role"> & { approvalId?: string };
+
+// 审批标识仅来自当前工具任务的持久化上下文，不能从模型输入或设备响应推断。
+const executionBinding = (node: MachineNode, approvalId?: string): MachineBinding => ({
+  id: node.id,
+  role: node.role,
+  ...(approvalId ? { approvalId } : {}),
+});
 
 export interface MachineHost extends Pick<MemoryMomentHost, "readRunInputs"> {
   /* VPS Machine */
@@ -305,7 +312,7 @@ export const createMachineExtension = (host: MachineHost): Extension => {
         const label = `${node.name} (${node.id})\n`;
         const res = await host.machineWrite({
           nodeId: node.id,
-          binding: { id: node.id, role: node.role },
+          binding: executionBinding(node, approvalId),
           path: args.path,
           content: args.content,
           createDirs: true,
@@ -351,7 +358,7 @@ export const createMachineExtension = (host: MachineHost): Extension => {
         const label = `${node.name} (${node.id})\n`;
         const res = await host.machineExec({
           nodeId: node.id,
-          binding: { id: node.id, role: node.role },
+          binding: executionBinding(node, approvalId),
           command: args.command,
           ...(args.cwd ? { cwd: args.cwd } : {}),
           ...(args.timeout_ms !== undefined ? { timeoutMs: args.timeout_ms } : {}),
@@ -454,7 +461,11 @@ export const createMachineExtension = (host: MachineHost): Extension => {
         label = `${node.name} (${node.id})\n`;
         if (approval && !approvalId)
           return textResult(label + "设备权限已变化，请重新发起审批。", true);
-        const result = await host.machineBrowser(node.id, input, { id: node.id, role: node.role });
+        const result = await host.machineBrowser(
+          node.id,
+          input,
+          executionBinding(node, approvalId),
+        );
         if (approvalId) await host.recordApprovalExecution(approvalId, { ok: true });
         if (
           input.action === "handoff" &&

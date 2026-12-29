@@ -1140,6 +1140,54 @@ describe("approval atomicity and lifecycle (V-02)", () => {
     wsA.close();
   }, 15000);
 
+  it.each([
+    { args: "{}", emptyEdit: false },
+    { args: "  ", emptyEdit: false },
+    { args: undefined, emptyEdit: false },
+    { args: "{}", emptyEdit: true },
+  ])(
+    "accepts an unchanged owner card with empty MCP arguments ($args, empty edit $emptyEdit)",
+    async ({ args, emptyEdit }) => {
+      const f = await setupApprovalWorld();
+      const send = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(async () => Response.json({ result: { content: [] } }));
+      try {
+        const server = await f.request("/api/settings/capabilities/mcp", {
+          name: "Empty input",
+          url: "https://mcp.example.test/empty",
+          transport: "streamable_http",
+          enabled: true,
+          require_approval: true,
+          allowed_tools: ["ping"],
+        });
+        const { id } = await server.json<{ id: string }>();
+        const task = await f.request("/api/tasks", {
+          kind: "one_off",
+          title: "空参数审批",
+          prompt: `[mock]${JSON.stringify({ tool: "mcp_call", args: { server_id: id, tool_name: "ping", arguments_json: args }, report: { kind: "success", summary: "ok", user_facing_message: "ok" } })}`,
+        });
+        const taskId = (await task.json<{ id: string }>()).id;
+        const card = await f.waitPending(taskId);
+        // 主人不改动输入时，Web 仍按卡片默认值回传可编辑字段。
+        const fields = Object.fromEntries(
+          card.editable_fields.map((field) => [field.key, field.value]),
+        );
+        const response = await f.request(`/api/approvals/${card.id}/resolve`, {
+          decision: "approve",
+          edited_params: emptyEdit ? {} : fields,
+        });
+        expect(response.status).toBe(202);
+        await f.waitDone(taskId);
+        await f.waitQuiescent();
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(JSON.parse(String(send.mock.calls[0]?.[1]?.body)).params.arguments).toEqual({});
+      } finally {
+        send.mockRestore();
+      }
+    },
+  );
+
   it("enforces MCP approval scope, confirmation checks, unbound approval support, and UserHub callMcpTool defense-in-depth", async () => {
     const f = await setupApprovalWorld();
     const fetchCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
@@ -1581,6 +1629,39 @@ describe("approval atomicity and lifecycle (V-02)", () => {
     }
   }, 15000);
 
+  it("rechecks trust after the tool selected a previously autonomous device", async () => {
+    const f = await setupApprovalWorld();
+    const a = await f.pair("trust-change", "primary");
+    const ws = await a.connect();
+    try {
+      await runInDurableObject(f.hub(), async (hub) => {
+        const runtime = hub["machineRuntime"];
+        const list = runtime.list.bind(runtime);
+        const change = vi.spyOn(runtime, "list").mockImplementationOnce(async () => {
+          const nodes = await list();
+          expect(nodes.find((node) => node.id === a.id)?.trust_mode).toBe("autonomous");
+          await hub.patchMachineNode(a.id, { trust_mode: "confirm_high_risk" });
+          return nodes;
+        });
+        try {
+          await expect(
+            hub["createHost"]().machineExec({
+              nodeId: a.id,
+              binding: { id: a.id, role: "primary" },
+              command: "systemctl restart demo",
+            }),
+          ).rejects.toThrow(/审批/);
+        } finally {
+          change.mockRestore();
+        }
+      });
+      await f.waitQuiescent();
+      expect(a.frames).toEqual([]);
+    } finally {
+      ws.close();
+    }
+  }, 15000);
+
   it("blocks delayed machine RPC dispatch when device permissions tighten before send", async () => {
     const f = await setupApprovalWorld();
     const a = await f.pair("server-delay");
@@ -1796,7 +1877,7 @@ describe("approval atomicity and lifecycle (V-02)", () => {
         }
       }
 
-      // 3. Inspector pending_approvals projection (outbox_recent intentionally carries owner editable_fields for mcp_call)
+      // 诊断视图不承担审批编辑职责，近期消息也不能带出编辑框的原始值。
       const inspectorText = await (await f.request("/api/inspector/overview")).text();
       const inspector = JSON.parse(inspectorText) as {
         pending_approvals: unknown[];
@@ -1804,6 +1885,7 @@ describe("approval atomicity and lifecycle (V-02)", () => {
       };
       expect(inspectorText).not.toContain(APPROVAL_SCOPE_DIGEST_KEY);
       expect(inspectorText).not.toContain(secretWrite);
+      expect(inspectorText).not.toContain(secretMcpArg);
       expect(inspectorText).not.toContain(secretUrl);
       expect(inspectorText).not.toContain(secretRef);
       expect(inspectorText).not.toContain(secretText);
@@ -1835,6 +1917,18 @@ describe("approval atomicity and lifecycle (V-02)", () => {
       expect(allWsText).not.toContain(secretRef);
       expect(allWsText).not.toContain(secretText);
       expect(allWsText).toContain("approval.resolved");
+      // 认证后的 Web 消息直接渲染主人可编辑的审批卡，只有该字段允许携带原始参数。
+      const ownerCards = wsFrames
+        .map((frame) => JSON.parse(frame) as { message?: OutboxMessage })
+        .flatMap((frame) => frame.message?.parts ?? [])
+        .filter((part) => part.type === "approval_request" && part.approval_id === mcpApproval.id);
+      expect(ownerCards.length).toBeGreaterThan(0);
+      for (const part of ownerCards) {
+        if (part.type !== "approval_request") throw new Error("missing approval");
+        const { editable_fields, ...summary } = part;
+        expect(editable_fields).toEqual(mcpDetail.approval.editable_fields);
+        expect(JSON.stringify(summary)).not.toContain(secretMcpArg);
+      }
 
       // 5. mapApproval defense-in-depth against tainted DB params_json and malformed edited_params_json
       const sanitizedBrowser = mapApproval({

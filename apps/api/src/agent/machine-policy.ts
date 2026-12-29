@@ -4,9 +4,15 @@ import {
   type MachineMaintenance,
   type MachineNode,
   type MachineRpcMethod,
+  type MachineRpcParamsMap,
 } from "@shiguang/shared";
 import { z } from "zod";
-import { ApiError, badRequest, notFound } from "../lib/errors";
+import {
+  validateMachineApprovalSnapshot,
+  type ApprovalSnapshot,
+  type ApprovalRunBinding,
+} from "../lib/approval-policy";
+import { ApiError, badRequest, conflict, notFound } from "../lib/errors";
 import { classifyCommandRisk, classifyWriteRisk } from "../lib/machine-risk";
 import { isSafeExternalUrl } from "../services/link-preview";
 
@@ -190,6 +196,57 @@ export function taskBrowser(
           payload: { node_id: node.id, name: node.name, action, spaceId },
         };
   return { node, input, approval };
+}
+
+/** 工具层已核对调用身份和参数。这里按派发时的设备信任策略重判，并核对审批是否仍有效。 */
+export function assertTaskDispatch<M extends MachineRpcMethod>(
+  node: MachineNode,
+  method: M,
+  params: MachineRpcParamsMap[M],
+  context: {
+    approvalId?: string;
+    approval: ApprovalSnapshot | null;
+    boundRun: ApprovalRunBinding | null;
+    now: number;
+  },
+) {
+  const { approvalId, approval, boundRun, now } = context;
+  if (!approvalId && !requiresTaskApproval(node, method, params)) return;
+  if (
+    !approval ||
+    approval.id !== approvalId ||
+    approval.status !== "approved" ||
+    approval.edited_params_json !== null
+  ) {
+    throw conflict("设备权限已变化，请重新发起审批。");
+  }
+  const check = validateMachineApprovalSnapshot(approval, {
+    toolName: `machine_${method}`,
+    machineId: node.id,
+    boundRun,
+    now,
+    requireActiveRun: true,
+  });
+  if (!check.ok) throw conflict(check.reason);
+}
+
+function requiresTaskApproval<M extends MachineRpcMethod>(
+  node: MachineNode,
+  method: M,
+  params: MachineRpcParamsMap[M],
+): boolean {
+  switch (method) {
+    case "exec":
+      return Boolean(
+        machineApproval(node, method, (params as MachineRpcParamsMap["exec"]).command),
+      );
+    case "write":
+      return Boolean(machineApproval(node, method, (params as MachineRpcParamsMap["write"]).path));
+    case "browser":
+      return Boolean(taskBrowser([node], node.id, params, node.role).approval);
+    default:
+      return false;
+  }
 }
 
 export function machineApproval(node: MachineNode, method: "exec" | "write", input: string) {

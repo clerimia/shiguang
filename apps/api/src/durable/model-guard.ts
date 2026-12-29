@@ -21,6 +21,9 @@ const DAILY_NOTICE = "model_guard_daily_notice";
 const OUTAGE_NOTICE_KEY = "model_guard_outage_notice";
 const OUTAGE_NOTICE = "我暂时连不上模型，稍后会自动尝试恢复。";
 
+// 日记和简报跨越模型解析、实际调用及记账，三处必须沿用同一次请求的代际。
+type AssertActive = (executor: SqliteExecutor) => Promise<void>;
+
 interface GuardModel {
   view: ModelStatus;
   verificationId?: string;
@@ -123,6 +126,7 @@ export class ModelGuard {
       Partial<ModelFailure>,
     run: GuardGeneration | string,
     snapshot?: GuardModel,
+    assertActive?: AssertActive,
   ): Promise<void> {
     const now = this.host.now();
     const error =
@@ -138,6 +142,7 @@ export class ModelGuard {
 
     const accepted = await this.db.transaction(
       async (tx): Promise<ObservationResult | undefined> => {
+        if (assertActive) await assertActive(tx);
         const inputTokens =
           message.usage.input + message.usage.cacheRead + message.usage.cacheWrite;
         const outputTokens = message.usage.output;
@@ -245,12 +250,14 @@ export class ModelGuard {
     maxTokens: number,
     snapshot?: GuardModel,
     probe?: () => Promise<AssistantMessage>,
+    assertActive?: AssertActive,
   ) {
     if (snapshot?.isCurrent && !(await snapshot.isCurrent(this.db))) {
       if (source === "outage_probe") return;
       throw new ModelError("unavailable");
     }
     if (snapshot && source !== "outage_probe") requireModelReady(snapshot.view);
+    if (assertActive) await assertActive(this.db);
     let reply: AssistantMessage;
     try {
       reply = probe ? await probe() : await this.host.complete(system, input, maxTokens);
@@ -264,12 +271,13 @@ export class ModelGuard {
         },
         source,
         snapshot,
+        assertActive,
       );
       if (source !== "outage_probe")
         throw error instanceof ModelError ? error : new ModelError("unavailable");
       return;
     }
-    await this.observe(reply, source, snapshot);
+    await this.observe(reply, source, snapshot, assertActive);
     return reply;
   }
 
@@ -278,10 +286,19 @@ export class ModelGuard {
     system: string,
     input: string,
     maxTokens = 4096,
+    assertActive?: AssertActive,
   ): Promise<string | undefined> {
     const snapshot = await this.host.resolveModel?.();
     if (!snapshot) await this.check(false);
-    const message = await this.complete(source, system, input, maxTokens, snapshot);
+    const message = await this.complete(
+      source,
+      system,
+      input,
+      maxTokens,
+      snapshot,
+      undefined,
+      assertActive,
+    );
     if (message?.stopReason === "stop") return messageText(message).trim() || undefined;
     const failure = modelFailureFrom(message);
     throw new ModelError(failure.reason, message?.usage, failure.retry_after);
