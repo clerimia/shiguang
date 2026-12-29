@@ -1855,9 +1855,8 @@ export const machinePairingSchema = z.object({
   pairing_code: z.string(),
   expires_at: isoTimestampSchema,
   ws_path: z.string(),
-  install_sh_path: machineInstallationSchema.shape.install_sh_path.default(
-    "/api/machine/install.sh",
-  ),
+  install_sh_path:
+    machineInstallationSchema.shape.install_sh_path.default("/api/machine/install.sh"),
   install_ps1_path: z.string().default("/api/machine/install.ps1"),
   bundle_sha256: z.string().optional(),
 });

@@ -110,11 +110,9 @@ describe("machine authorization", () => {
       publishArtifact: publish,
     } as unknown as ShiguangHost).tools!;
     const execute = (name: string, args: Record<string, unknown>) =>
-      tools.find((tool) => tool.name === name)!.execute(
-        args as never,
-        toolApi(a.id, a.role),
-        BACKGROUND_CONTEXT,
-      );
+      tools
+        .find((tool) => tool.name === name)!
+        .execute(args as never, toolApi(a.id, a.role), BACKGROUND_CONTEXT);
     expect(JSON.stringify(await execute("device_list", {}))).toContain(b.id);
     await execute("machine_read", { path: "a.md" });
     expect(machineRead).toHaveBeenCalledWith({
@@ -126,12 +124,14 @@ describe("machine authorization", () => {
       isError: true,
     });
     expect(machineRead).toHaveBeenCalledTimes(1);
-    const delivery = await Promise.resolve(execute("publish_artifact", {
-      title: "report",
-      type: "document",
-      source_machine_id: b.id,
-      source_machine_path: "b.md",
-    })).catch((error: unknown) => error);
+    const delivery = await Promise.resolve(
+      execute("publish_artifact", {
+        title: "report",
+        type: "document",
+        source_machine_id: b.id,
+        source_machine_path: "b.md",
+      }),
+    ).catch((error: unknown) => error);
     expect(delivery instanceof Error || (delivery as { isError?: boolean }).isError).toBe(true);
     expect(publish).not.toHaveBeenCalled();
   });
@@ -140,15 +140,19 @@ describe("machine authorization", () => {
     "denies a mismatched publication before reading bytes with a grant of %s",
     async (authorizedMachineId) => {
       const readMachine = vi.fn();
-      const context = { authorizedMachineId, readMachine } as unknown as Parameters<typeof publishArtifact>[0];
-      await expect(publishArtifact(context, {
-        title: "report",
-        type: "file",
-        taskId: "task_a",
-        runId: "run_a",
-        source_machine_id: "server_b",
-        source_machine_path: "b.bin",
-      })).rejects.toThrow(/设备/);
+      const context = { authorizedMachineId, readMachine } as unknown as Parameters<
+        typeof publishArtifact
+      >[0];
+      await expect(
+        publishArtifact(context, {
+          title: "report",
+          type: "file",
+          taskId: "task_a",
+          runId: "run_a",
+          source_machine_id: "server_b",
+          source_machine_path: "b.bin",
+        }),
+      ).rejects.toThrow(/设备/);
       expect(readMachine).not.toHaveBeenCalled();
     },
   );

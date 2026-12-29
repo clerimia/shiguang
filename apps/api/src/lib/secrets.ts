@@ -156,13 +156,9 @@ export function parseCiphertextEnvelope(ciphertext: string): CiphertextEnvelope 
 }
 
 async function deriveAesGcmKeyV2(secret: string, keyId: string, usage: "encrypt" | "decrypt") {
-  const material = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(secret),
-    "HKDF",
-    false,
-    ["deriveKey"],
-  );
+  const material = await crypto.subtle.importKey("raw", encoder.encode(secret), "HKDF", false, [
+    "deriveKey",
+  ]);
   return crypto.subtle.deriveKey(
     {
       name: "HKDF",

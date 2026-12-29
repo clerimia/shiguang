@@ -1,4 +1,5 @@
-const badRequest = (message: string) => Object.assign(new Error(message), {status: 400, code: "BAD_REQUEST"});
+const badRequest = (message: string) =>
+  Object.assign(new Error(message), { status: 400, code: "BAD_REQUEST" });
 
 export const DEFAULT_SOUL_MD = `# SOUL
 

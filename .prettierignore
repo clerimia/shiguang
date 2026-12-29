@@ -1,4 +1,6 @@
 .claude/worktrees/
+# Externally maintained third-party skill locked by skills-lock.json (vercel-labs/ui)
+.agents/skills/ui-sdk/
 node_modules
 dist
 coverage

@@ -115,12 +115,21 @@ describe("Ticket #27: Key rotation interrupt/resume, re-encryption verification,
 
     await runInDurableObject(hub, async (_instance, state) => {
       const db = new DurableObjectSqliteDatabase(state.storage);
-      for (const key of ["model_config", "search_config", "feishu_config", "moment_capture_config"]) {
+      for (const key of [
+        "model_config",
+        "search_config",
+        "feishu_config",
+        "moment_capture_config",
+      ]) {
         const row = await getConfigRow(db, key);
         if (row) k1BackupSnapshot.app_config[key] = row.value_json;
       }
       const mcpRow = await getMcpServerRow(db, mcp.id);
-      if (mcpRow) k1BackupSnapshot.mcp_servers.push({ id: mcpRow.id, auth_header_enc: mcpRow.auth_header_enc });
+      if (mcpRow)
+        k1BackupSnapshot.mcp_servers.push({
+          id: mcpRow.id,
+          auth_header_enc: mcpRow.auth_header_enc,
+        });
     });
 
     // Check HTTP status endpoint before rotation

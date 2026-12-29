@@ -40,7 +40,14 @@ describe("pinned machine target", () => {
   it("rechecks the run's ID, role and live capabilities at RPC dispatch", () => {
     const a = node("A", "server");
     const b = node("B", "server");
-    for (const method of ["list", "read", "write", "exec", "browser", "read_artifact_bytes"] as const) {
+    for (const method of [
+      "list",
+      "read",
+      "write",
+      "exec",
+      "browser",
+      "read_artifact_bytes",
+    ] as const) {
       expect(selectMachine([a, b], method, undefined, a.id, "server")).toBe(a.id);
       expect(() => selectMachine([a, b], method, b.id, a.id, "server")).toThrow();
       expect(() => selectMachine([a, b], method, a.id, a.id, "primary")).toThrow();

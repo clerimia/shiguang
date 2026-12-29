@@ -300,7 +300,10 @@ export const RoutineDetailPage = () => {
                   {runArtifactRefs(run).length > 0 && (
                     <div className="flex flex-wrap gap-x-3 gap-y-1 px-4 pb-3 text-[11px] text-info">
                       {runArtifactRefs(run).map((ref) => (
-                        <Link key={`${ref.artifact_id}:${ref.version}`} to={artifactPath(ref.artifact_id, ref.version)}>
+                        <Link
+                          key={`${ref.artifact_id}:${ref.version}`}
+                          to={artifactPath(ref.artifact_id, ref.version)}
+                        >
                           交付 v{ref.version}
                         </Link>
                       ))}

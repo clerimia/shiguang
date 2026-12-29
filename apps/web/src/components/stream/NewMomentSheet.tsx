@@ -32,10 +32,7 @@ import {
   toLocalDateInput,
   toLocalTimeInput,
 } from "@/lib/stream-helpers";
-import {
-  momentStreamStore,
-  type UploadedMomentAttachment,
-} from "@/lib/moment-stream-store";
+import { momentStreamStore, type UploadedMomentAttachment } from "@/lib/moment-stream-store";
 import { invalidateStreamQueries } from "@/lib/query-keys";
 import { cn } from "@/lib/utils";
 

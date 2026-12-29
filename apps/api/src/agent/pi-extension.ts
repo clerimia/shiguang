@@ -10,12 +10,7 @@ import {
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import type {
-  ArtifactDetail,
-  ArtifactSummary,
-  ArtifactType,
-  ToolSet,
-} from "@shiguang/shared";
+import type { ArtifactDetail, ArtifactSummary, ArtifactType, ToolSet } from "@shiguang/shared";
 import { artifactTypeSchema, publishArtifactInputSchema } from "@shiguang/shared";
 import type { ModelGuard } from "../durable/model-guard";
 import { MEMORY_INDEX_PATH } from "../durable/repos/memory";
@@ -25,10 +20,7 @@ import {
   createCapabilitiesExtension,
   type CapabilitiesHost,
 } from "./extensions/capabilities";
-import {
-  createMachineExtension,
-  type MachineHost,
-} from "./extensions/machine";
+import { createMachineExtension, type MachineHost } from "./extensions/machine";
 import {
   attachImportImage,
   createMemoryMomentExtension,
@@ -301,7 +293,6 @@ const createRemainingShiguangExtension = (host: ShiguangHost): Extension => {
     },
   });
 
-
   const compactionHooks = hook(CompactionTask, {
     beforeCompact: async ({ messages, instructions }) => {
       let summary;
@@ -359,7 +350,6 @@ const createRemainingShiguangExtension = (host: ShiguangHost): Extension => {
       });
     },
   });
-
 
   return defineExtension({
     name: "shiguang.core",

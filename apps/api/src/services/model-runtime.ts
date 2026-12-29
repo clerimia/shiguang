@@ -11,7 +11,12 @@ import type { SqliteExecutor } from "../durable/sqlite";
 import type { Env } from "../env";
 import { ApiError, badRequest } from "../lib/errors";
 import { isPaidModelsDisabled } from "../lib/staging-safety";
-import { readConnectorSecret, readJsonConfig, saveJsonConfig, updateEncryptedSecret } from "./config-store";
+import {
+  readConnectorSecret,
+  readJsonConfig,
+  saveJsonConfig,
+  updateEncryptedSecret,
+} from "./config-store";
 import {
   evaluateModelLimits,
   getModelStatus,
@@ -276,7 +281,13 @@ export async function resolveRuntimeModel(
     ? (["fast", "balanced", "deep"] as const).map((tier) => resolveModelRef(modelEnv, tier).modelId)
     : null;
   const fingerprint = tierModelList
-    ? await modelFingerprint(provider, baseUrl, secret.value!, tierModelList, modelEnv.LLM_THINKING_LEVEL)
+    ? await modelFingerprint(
+        provider,
+        baseUrl,
+        secret.value!,
+        tierModelList,
+        modelEnv.LLM_THINKING_LEVEL,
+      )
     : undefined;
   const hasDraftInput = Object.keys(input).length > 0 && !persist;
   const inputChangesCredentials =

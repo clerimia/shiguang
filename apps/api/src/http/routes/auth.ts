@@ -47,10 +47,18 @@ authRoutes.get("/api/bootstrap", async (c) => {
 
 authRoutes.post("/api/onboarding/complete", async (c) => {
   const input = await readJson(c, onboardingCompleteSchema);
-  const hub=getHub(c.env);
-  try {return c.json(await hub.completeOnboarding(input));}
-  catch(error){
-    if((error as {code?:string}).code==='VERSION_CONFLICT')return c.json({error:{code:'VERSION_CONFLICT',message:'画像已被修改'},file:await hub.memoryFile('PROFILE.md')},409);
+  const hub = getHub(c.env);
+  try {
+    return c.json(await hub.completeOnboarding(input));
+  } catch (error) {
+    if ((error as { code?: string }).code === "VERSION_CONFLICT")
+      return c.json(
+        {
+          error: { code: "VERSION_CONFLICT", message: "画像已被修改" },
+          file: await hub.memoryFile("PROFILE.md"),
+        },
+        409,
+      );
     throw error;
   }
 });

@@ -1,5 +1,6 @@
 import type {
-  ArtifactRef, MachineRole,
+  ArtifactRef,
+  MachineRole,
   Channel,
   RunConclusion,
   RunOutcome,
@@ -455,7 +456,8 @@ export const updateTaskRow = async (
     patch.authorized_machine_id !== undefined
       ? patch.authorized_machine_id
       : existing.authorized_machine_id,
-    patch.authorized_machine_id===undefined?0:1,patch.authorized_machine_id??null,
+    patch.authorized_machine_id === undefined ? 0 : 1,
+    patch.authorized_machine_id ?? null,
     patch.source_artifact_refs === undefined
       ? existing.source_artifact_refs_json
       : encodeArtifactRefs(patch.source_artifact_refs),
@@ -592,11 +594,17 @@ export const ensureSystemTaskRow = async (
 };
 
 // A run retains its exact authorization even if the owner edits the routine later.
-const runBinding=async(db:SqliteExecutor,task:TaskRow|null,id?:string|null)=>{
-  const explicit=id??task?.authorized_machine_id;
-  if(explicit)return {id:explicit,role:task?.authorized_machine_id===explicit ? task.authorized_machine_role : null};
-  if(task?.source==='memory_import')return null;
-  return db.get<{id:string;role:string}>("SELECT id,role FROM machine_nodes WHERE role='primary' AND enabled=1 LIMIT 1");
+const runBinding = async (db: SqliteExecutor, task: TaskRow | null, id?: string | null) => {
+  const explicit = id ?? task?.authorized_machine_id;
+  if (explicit)
+    return {
+      id: explicit,
+      role: task?.authorized_machine_id === explicit ? task.authorized_machine_role : null,
+    };
+  if (task?.source === "memory_import") return null;
+  return db.get<{ id: string; role: string }>(
+    "SELECT id,role FROM machine_nodes WHERE role='primary' AND enabled=1 LIMIT 1",
+  );
 };
 
 const completionTime = (status: TaskRunStatus, now: number): number | null =>
@@ -647,7 +655,7 @@ export const createTaskRunRow = async (
   const sourceChannel = input.sourceChannel ?? "web";
   const targetChannel = input.targetChannel ?? sourceChannel;
   const task = await getTaskRow(db, input.taskId);
-  const binding=await runBinding(db,task,input.authorizedMachineId);
+  const binding = await runBinding(db, task, input.authorizedMachineId);
   const memoryImportPath = input.memoryImportPath ?? task?.memory_import_path ?? null;
   const memoryImportAttachmentRefs =
     input.memoryImportAttachmentRefs ??
@@ -675,7 +683,8 @@ export const createTaskRunRow = async (
     input.triggerSource ?? "manual",
     sourceChannel,
     targetChannel,
-    binding?.id??null,binding?.role??null,
+    binding?.id ?? null,
+    binding?.role ?? null,
     memoryImportPath,
     JSON.stringify(memoryImportAttachmentRefs),
     priorRefs,
@@ -732,7 +741,7 @@ export const enqueueTaskRunIdempotent = async (
   const sourceChannel = input.sourceChannel ?? "web";
   const targetChannel = input.targetChannel ?? sourceChannel;
   const task = await getTaskRow(db, input.taskId);
-  const binding=await runBinding(db,task,input.authorizedMachineId);
+  const binding = await runBinding(db, task, input.authorizedMachineId);
   const memoryImportPath = input.memoryImportPath ?? task?.memory_import_path ?? null;
   const memoryImportAttachmentRefs =
     input.memoryImportAttachmentRefs ??
@@ -760,7 +769,8 @@ export const enqueueTaskRunIdempotent = async (
     input.triggerSource ?? input.triggerId ?? "scheduler",
     sourceChannel,
     targetChannel,
-    binding?.id??null,binding?.role??null,
+    binding?.id ?? null,
+    binding?.role ?? null,
     memoryImportPath,
     JSON.stringify(memoryImportAttachmentRefs),
     priorRefs,

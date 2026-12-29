@@ -357,7 +357,7 @@ const providerError = (response: Response, body: unknown, raw: string): ModelErr
   return new ModelError(failure.reason, undefined, failure.retry_after);
 };
 
-const readResponse = async <T,>(response: Response): Promise<{ data: T; usage: Usage }> => {
+const readResponse = async <T>(response: Response): Promise<{ data: T; usage: Usage }> => {
   const raw = await response.text();
   let data;
   try {

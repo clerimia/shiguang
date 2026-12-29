@@ -124,9 +124,7 @@ function Installation({
       <div role="status" className="flex flex-col gap-4">
         {visible.map((key) => (
           <Status key={key} tone={key === phase.stage ? "warning" : "success"}>
-            {key === "verifying" && !platform.isGoInstaller
-              ? "校验安装包"
-              : ONBOARDING_STAGES[key]}
+            {key === "verifying" && !platform.isGoInstaller ? "校验安装包" : ONBOARDING_STAGES[key]}
           </Status>
         ))}
       </div>

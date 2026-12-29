@@ -1,9 +1,6 @@
 import type { Tag } from "@shiguang/shared";
 import { useCallback, useMemo, useRef, useState } from "react";
-import {
-  uploadMomentAttachment,
-  type UploadedMomentAttachment,
-} from "@/lib/moment-stream-store";
+import { uploadMomentAttachment, type UploadedMomentAttachment } from "@/lib/moment-stream-store";
 import { extractHashtags, isSafeHttpUrl, normalizeTagName } from "@/lib/stream-helpers";
 
 export const MOMENT_IMAGE_ACCEPT = "image/png,image/jpeg,image/webp,image/gif";

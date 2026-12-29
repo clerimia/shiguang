@@ -1,6 +1,1 @@
-export {
-  browserActions,
-  machineApproval,
-  taskBrowser,
-  taskMachine,
-} from "./machine-policy";
+export { browserActions, machineApproval, taskBrowser, taskMachine } from "./machine-policy";

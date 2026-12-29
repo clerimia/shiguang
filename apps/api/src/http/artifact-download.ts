@@ -1,4 +1,8 @@
-export const safeArtifactFilename = (title: string, version: number, fallback = "artifact"): string => {
+export const safeArtifactFilename = (
+  title: string,
+  version: number,
+  fallback = "artifact",
+): string => {
   const clean =
     Array.from(title.replace(/[^\p{L}\p{N}_.-]+/gu, "_"))
       .slice(0, 80)

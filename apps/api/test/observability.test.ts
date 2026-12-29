@@ -617,10 +617,7 @@ describe("Synthetic faults and recovery observability across model, Feishu, R2, 
     try {
       const cookie = await loginOwner();
       const uploadForm = new FormData();
-      uploadForm.set(
-        "file",
-        new File(["私人附件文本内容"], "note.txt", { type: "text/plain" }),
-      );
+      uploadForm.set("file", new File(["私人附件文本内容"], "note.txt", { type: "text/plain" }));
       const uploadRes = await app.request(
         "/api/moments/media",
         { method: "POST", headers: { cookie }, body: uploadForm },

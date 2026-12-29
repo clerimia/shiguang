@@ -59,11 +59,7 @@ import {
 } from "@/lib/moment-stream-store";
 import { invalidateStreamQueries, queryKeys } from "@/lib/query-keys";
 import { DESKTOP_MEDIA_QUERY } from "@/lib/shell-actions";
-import {
-  dayHeaderWithDate,
-  entryPreviewText,
-  groupByHappenedDay,
-} from "@/lib/stream-helpers";
+import { dayHeaderWithDate, entryPreviewText, groupByHappenedDay } from "@/lib/stream-helpers";
 import { cn, dayKey, firstLine } from "@/lib/utils";
 
 type ActivePill =
@@ -301,7 +297,16 @@ export const MomentStreamPage = () => {
         selectedDate,
         search: deferredSearch,
       }),
-    [offlineItems, serverEntries, threads, pill.kind, activeTag, kindFilter, selectedDate, deferredSearch],
+    [
+      offlineItems,
+      serverEntries,
+      threads,
+      pill.kind,
+      activeTag,
+      kindFilter,
+      selectedDate,
+      deferredSearch,
+    ],
   );
 
   const offlineMap = useMemo(() => {

@@ -1,8 +1,5 @@
 import { Hono } from "hono";
-import {
-  machineInstallationProgressSchema,
-  machinePairSchema,
-} from "@shiguang/shared";
+import { machineInstallationProgressSchema, machinePairSchema } from "@shiguang/shared";
 import {
   buildInstallPs1,
   buildInstallSh,

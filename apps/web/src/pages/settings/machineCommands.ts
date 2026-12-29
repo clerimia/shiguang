@@ -145,9 +145,7 @@ export interface ResolvedInstallPlatform {
   isGoInstaller: boolean;
 }
 
-export function resolveInstallPlatform(
-  input: InstallTicketPlatformInput,
-): ResolvedInstallPlatform {
+export function resolveInstallPlatform(input: InstallTicketPlatformInput): ResolvedInstallPlatform {
   // The deployment's current installer can differ from an existing client's platform.
   const platform = input.isExistingNode ? input.platform?.toLowerCase() : "linux";
   const windows = Boolean(platform?.startsWith("win"));

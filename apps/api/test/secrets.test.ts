@@ -57,9 +57,10 @@ describe("Data encryption key separation & envelope keyring", () => {
     await expect(decryptSecret(ctK2, envK2)).resolves.toBe("tavily-secret-2");
 
     // expectedKeyId enforces that ciphertext is encrypted under the target key version.
-    await expect(
-      decryptSecret(ctK1, envK2, { expectedKeyId: "k2" }),
-    ).rejects.toMatchObject({ code: "SECRET_DECRYPT_FAILED", status: 409 });
+    await expect(decryptSecret(ctK1, envK2, { expectedKeyId: "k2" })).rejects.toMatchObject({
+      code: "SECRET_DECRYPT_FAILED",
+      status: 409,
+    });
   });
 
   it("fails explicitly in production when DATA_ENCRYPTION_KEY is missing and never falls back to SESSION_SECRET", async () => {

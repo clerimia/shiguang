@@ -44,13 +44,21 @@ interface PublicationContext {
   media: Pick<R2Bucket, "put" | "delete">;
   now: number;
   authorizedMachineId?: string | null;
-  authorizedMachineRole?:MachineRole|null;
+  authorizedMachineRole?: MachineRole | null;
   readMachine: (params: MachineReadArtifactBytesParams) => Promise<MachineReadArtifactBytesResult>;
   broadcast: (frame: Extract<WsFrame, { type: "artifact.published" }>) => Promise<boolean>;
 }
 
 export async function publishArtifact(
-  { db, media, now, authorizedMachineId, authorizedMachineRole, readMachine, broadcast }: PublicationContext,
+  {
+    db,
+    media,
+    now,
+    authorizedMachineId,
+    authorizedMachineRole,
+    readMachine,
+    broadcast,
+  }: PublicationContext,
   input: PublishArtifactInput & { taskId?: string | null; runId?: string | null },
 ) {
   const artifactId = input.artifact_id ?? newId("art");
@@ -60,7 +68,14 @@ export async function publishArtifact(
   let sha256: string | null = null;
   let r2Key: string | null = null;
 
-  if (input.source_machine_path && contentText===null && authorizedMachineId!==undefined && (!authorizedMachineId || !['primary','server'].includes(authorizedMachineRole??'') || input.source_machine_id!==authorizedMachineId)) {
+  if (
+    input.source_machine_path &&
+    contentText === null &&
+    authorizedMachineId !== undefined &&
+    (!authorizedMachineId ||
+      !["primary", "server"].includes(authorizedMachineRole ?? "") ||
+      input.source_machine_id !== authorizedMachineId)
+  ) {
     throw forbidden("交付来源未获任务设备授权");
   }
 
@@ -141,6 +156,10 @@ export async function publishArtifact(
     }
     throw error;
   }
-  try { await broadcast({ type: "artifact.published", artifact: published.artifact }); } catch { /* Reconnect reloads the committed snapshot. */ }
+  try {
+    await broadcast({ type: "artifact.published", artifact: published.artifact });
+  } catch {
+    /* Reconnect reloads the committed snapshot. */
+  }
   return published;
 }

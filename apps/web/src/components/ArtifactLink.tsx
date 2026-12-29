@@ -10,8 +10,11 @@ type ArtifactLinkProps = Omit<ComponentProps<typeof Link>, "to" | "state"> & {
 export const ArtifactLink = ({ targetRevision, ...props }: ArtifactLinkProps) => (
   <Link
     {...props}
-    to={typeof targetRevision === "string" ? artifactPath(targetRevision) : artifactPath(targetRevision.artifact_id, targetRevision.version)}
+    to={
+      typeof targetRevision === "string"
+        ? artifactPath(targetRevision)
+        : artifactPath(targetRevision.artifact_id, targetRevision.version)
+    }
     state={{ fromArtifactSource: true }}
   />
 );
-

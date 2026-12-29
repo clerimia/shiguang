@@ -190,7 +190,11 @@ async function readRotationState(db: SqliteExecutor): Promise<StoredRotationStat
   if (!row) return null;
   try {
     const parsed = JSON.parse(row.value_json) as Partial<StoredRotationState>;
-    if (!parsed || typeof parsed.rotation_id !== "string" || typeof parsed.target_key_id !== "string") {
+    if (
+      !parsed ||
+      typeof parsed.rotation_id !== "string" ||
+      typeof parsed.target_key_id !== "string"
+    ) {
       return null;
     }
     return {
@@ -218,10 +222,7 @@ async function readRotationState(db: SqliteExecutor): Promise<StoredRotationStat
   }
 }
 
-async function persistRotationState(
-  db: SqliteExecutor,
-  state: StoredRotationState,
-): Promise<void> {
+async function persistRotationState(db: SqliteExecutor, state: StoredRotationState): Promise<void> {
   await setConfig(db, ROTATION_STATE_KEY, JSON.stringify(state), false, state.updated_at);
 }
 
@@ -473,7 +474,9 @@ export interface BackupSlotDecrypted extends BackupSlotVerification {
   plaintext?: string;
 }
 
-function collectBackupSlots(snapshot: EncryptedBackupSnapshot): Array<{ slot: string; ciphertext: string }> {
+function collectBackupSlots(
+  snapshot: EncryptedBackupSnapshot,
+): Array<{ slot: string; ciphertext: string }> {
   const entries: Array<{ slot: string; ciphertext: string }> = [];
   if (snapshot.app_config) {
     for (const spec of APP_CONFIG_SECRET_SPECS) {

@@ -30,7 +30,8 @@ export const artifactVersionQuery = (id: string, version: number | null) =>
     queryFn: async () => {
       if (version === null) throw new Error("版本参数无效");
       const revision = await api.artifactVersion(id, version);
-      if (revision.artifact_id !== id || revision.version !== version) throw new Error("交付版本不匹配");
+      if (revision.artifact_id !== id || revision.version !== version)
+        throw new Error("交付版本不匹配");
       return revision;
     },
     enabled: Boolean(id) && version !== null,

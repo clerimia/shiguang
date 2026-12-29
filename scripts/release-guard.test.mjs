@@ -26,17 +26,40 @@ function makeDrillEvidence(overrides = {}) {
     artifactSha256: BASE_DIGEST,
     acceptance: {
       environment: "isolated-staging",
-      virtualDesktop: "disabled", sshInstall: "disabled",
-      checks: Object.fromEntries([
-        "importRestart", "deviceIsolation", "shareRevocation", "pinnedDelivery", "modelOutage",
-        "recovery", "signedDeviceAndTakeover", "feishu", "approvedRollback", "operationsPrivacy",
-        "offlineReplay", "clientUpgrade", "approval", "realModel", "productionNoMock",
-      ].map((name) => [name, {
-        version: "v1.0.0", commitSha: BASE_SHA, artifactSha256: BASE_DIGEST,
-        environment: "isolated-staging", status: "passed", expected: "fixture expectation",
-        actual: "fixture observation", evidenceRef: `private/${name}`,
-        ...(name === "recovery" ? {rpoSeconds:86400, rtoSeconds:7200} : {}),
-      }])),
+      virtualDesktop: "disabled",
+      sshInstall: "disabled",
+      checks: Object.fromEntries(
+        [
+          "importRestart",
+          "deviceIsolation",
+          "shareRevocation",
+          "pinnedDelivery",
+          "modelOutage",
+          "recovery",
+          "signedDeviceAndTakeover",
+          "feishu",
+          "approvedRollback",
+          "operationsPrivacy",
+          "offlineReplay",
+          "clientUpgrade",
+          "approval",
+          "realModel",
+          "productionNoMock",
+        ].map((name) => [
+          name,
+          {
+            version: "v1.0.0",
+            commitSha: BASE_SHA,
+            artifactSha256: BASE_DIGEST,
+            environment: "isolated-staging",
+            status: "passed",
+            expected: "fixture expectation",
+            actual: "fixture observation",
+            evidenceRef: `private/${name}`,
+            ...(name === "recovery" ? { rpoSeconds: 86400, rtoSeconds: 7200 } : {}),
+          },
+        ]),
+      ),
     },
     evaluatedAt: NOW,
     maxEvidenceAgeHours: 24,
@@ -179,10 +202,18 @@ test("production rejects a valid-looking receipt for a different build or a dril
   verify({ ...recent, backupManifest: { ...recent.backupManifest, bucketName: "other-bucket" } });
   verify({ ...recent, acceptance: undefined });
   for (const patch of [
-    { status: "not_run" }, { status: "disabled" }, { status: "failed" }, { actual: " " },
-    { evidenceRef: "" }, { environment: "other" }, { version: "v1.0.1" },
-    { commitSha: "b".repeat(40) }, { artifactSha256: "c".repeat(64) },
-    { rpoSeconds: 86401 }, { rtoSeconds: 7201 }, { rtoSeconds: null },
+    { status: "not_run" },
+    { status: "disabled" },
+    { status: "failed" },
+    { actual: " " },
+    { evidenceRef: "" },
+    { environment: "other" },
+    { version: "v1.0.1" },
+    { commitSha: "b".repeat(40) },
+    { artifactSha256: "c".repeat(64) },
+    { rpoSeconds: 86401 },
+    { rtoSeconds: 7201 },
+    { rtoSeconds: null },
   ]) {
     const mixed = globalThis.structuredClone(recent);
     Object.assign(mixed.acceptance.checks.recovery, patch);

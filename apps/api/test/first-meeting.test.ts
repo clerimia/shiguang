@@ -69,7 +69,8 @@ const fixture = async (modelAvailable = true) => {
   const service = new FirstMeetingService({
     db,
     now: () => NOW,
-    hasStartedSession:async tx=>Boolean(await tx.get('SELECT 1 FROM sessions WHERE started_at IS NOT NULL')),
+    hasStartedSession: async (tx) =>
+      Boolean(await tx.get("SELECT 1 FROM sessions WHERE started_at IS NOT NULL")),
     resolveAvatar: async (avatar) => `avatar://${avatar.kind}/${avatar.id}`,
     model: {
       isAvailable: async () => modelAvailable,

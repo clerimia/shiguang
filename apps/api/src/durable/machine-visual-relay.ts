@@ -164,7 +164,12 @@ export class MachineVisualRelay {
         return this.closeView(data.viewId);
       }
       const bytes = new Uint8Array(raw);
-      if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes.at(-2) !== 0xff || bytes.at(-1) !== 0xd9) {
+      if (
+        bytes[0] !== 0xff ||
+        bytes[1] !== 0xd8 ||
+        bytes.at(-2) !== 0xff ||
+        bytes.at(-1) !== 0xd9
+      ) {
         return this.closeView(data.viewId);
       }
       peer.send(raw);

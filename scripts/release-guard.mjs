@@ -251,7 +251,10 @@ export function verifyReleaseEvidence({ evidence, wranglerConfig, nowIso }) {
           `Acceptance check ${name} artifactSha256 does not match release artifactSha256.`,
         );
       }
-      if (isNonEmptyString(acceptance.environment) && entry.environment !== acceptance.environment) {
+      if (
+        isNonEmptyString(acceptance.environment) &&
+        entry.environment !== acceptance.environment
+      ) {
         errors.push(`Acceptance check ${name} environment does not match acceptance.environment.`);
       }
       if (!isNonEmptyString(entry.expected)) {

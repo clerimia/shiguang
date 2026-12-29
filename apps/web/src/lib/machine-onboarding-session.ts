@@ -143,7 +143,8 @@ export function useMachineInstallationSession(ticket: MachineTicket) {
       return stage === "paired" || (awaitingPairing(stage) && (!atExpiry || !state.data));
     },
     refetchInterval: ({ state }) =>
-      state.data?.stage === "paired" || state.dataUpdatedAt + ONBOARDING_POLL_INTERVAL_MS < expiresAt
+      state.data?.stage === "paired" ||
+      state.dataUpdatedAt + ONBOARDING_POLL_INTERVAL_MS < expiresAt
         ? ONBOARDING_POLL_INTERVAL_MS
         : false,
     retry: false,

@@ -134,8 +134,20 @@ describe("routeWsFrame", () => {
       parts: [
         { type: "memory_update", paths: ["people/a.md"] },
         { type: "briefing", date: "2026-12-28", highlights: [], pending_reminders: [] },
-        { type: "artifact", artifact_id: "art_1", artifact_type: "document", title: "A", version: 2 },
-        { type: "artifact", artifact_id: "art_1", artifact_type: "document", title: "A", version: 2 },
+        {
+          type: "artifact",
+          artifact_id: "art_1",
+          artifact_type: "document",
+          title: "A",
+          version: 2,
+        },
+        {
+          type: "artifact",
+          artifact_id: "art_1",
+          artifact_type: "document",
+          title: "A",
+          version: 2,
+        },
       ],
     });
 

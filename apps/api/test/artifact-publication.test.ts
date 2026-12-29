@@ -351,7 +351,15 @@ describe("artifact publication", () => {
     const hub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
     await runInDurableObject(hub, async (instance) => {
       await instance.bootstrap();
-      const host = (instance as unknown as { createHost(): { publishArtifact(input: Record<string, unknown>): Promise<{ artifact: { id: string; current_version: number }; isNew: boolean }> } }).createHost();
+      const host = (
+        instance as unknown as {
+          createHost(): {
+            publishArtifact(
+              input: Record<string, unknown>,
+            ): Promise<{ artifact: { id: string; current_version: number }; isNew: boolean }>;
+          };
+        }
+      ).createHost();
       const v1 = await host.publishArtifact({
         title: "draft",
         type: "document",
@@ -594,7 +602,11 @@ describe("artifact publication", () => {
       const internal = instance as unknown as {
         steerOrUpdateTask: (
           id: string,
-          input: { message: string; callerChannel: "web"; priorArtifactRefs?: Array<{ artifact_id: string; version: number }> },
+          input: {
+            message: string;
+            callerChannel: "web";
+            priorArtifactRefs?: Array<{ artifact_id: string; version: number }>;
+          },
         ) => Promise<{ ok: boolean; mode: string }>;
         startWorkerConversation: (
           run: typeof runRow,
@@ -603,9 +615,27 @@ describe("artifact publication", () => {
         ) => Promise<void>;
         syncTaskParts: (taskId: string) => Promise<void>;
         harness: {
-          snapshot: (doc: unknown, convId: number, ctx: unknown) => Promise<{ sourceArtifactRefs: unknown[] } | null>;
-          conversation: (convId: number, ctx: unknown) => Promise<{
-            entries: (opts: unknown, limit: number, cursor: undefined, ctx: unknown) => Promise<{ items: Array<{ kind: string; data?: { source_artifact_refs?: unknown[] }; model?: Array<{ content?: unknown }> }> }>;
+          snapshot: (
+            doc: unknown,
+            convId: number,
+            ctx: unknown,
+          ) => Promise<{ sourceArtifactRefs: unknown[] } | null>;
+          conversation: (
+            convId: number,
+            ctx: unknown,
+          ) => Promise<{
+            entries: (
+              opts: unknown,
+              limit: number,
+              cursor: undefined,
+              ctx: unknown,
+            ) => Promise<{
+              items: Array<{
+                kind: string;
+                data?: { source_artifact_refs?: unknown[] };
+                model?: Array<{ content?: unknown }>;
+              }>;
+            }>;
           } | null>;
         };
       };
@@ -653,8 +683,16 @@ describe("artifact publication", () => {
         BACKGROUND_CONTEXT,
       );
       expect(meta?.sourceArtifactRefs).toEqual([v1Ref, v2Ref]);
-      const conv = await internal.harness.conversation(startedRun.conversation_id!, BACKGROUND_CONTEXT);
-      const entries = await conv!.entries({ order: "ascending" }, 20, undefined, BACKGROUND_CONTEXT);
+      const conv = await internal.harness.conversation(
+        startedRun.conversation_id!,
+        BACKGROUND_CONTEXT,
+      );
+      const entries = await conv!.entries(
+        { order: "ascending" },
+        20,
+        undefined,
+        BACKGROUND_CONTEXT,
+      );
       const inputEntry = entries.items.find((entry) => entry.kind === UserInputEntry.kind);
       expect(inputEntry?.data?.source_artifact_refs).toEqual([v1Ref, v2Ref]);
       const promptText = JSON.stringify(inputEntry?.model ?? []);
@@ -667,13 +705,29 @@ describe("artifact publication", () => {
         `INSERT INTO outbox (id, target_channel, channel, parts_json, turn_id, trigger_type, trigger_source, is_final, notified, dispatch_status, created_at)
          VALUES ('out_ts', 'chat:web', 'web', ?, 'turn_ts', 'background_task', 'test', 0, 1, 'sent', ?)`,
         JSON.stringify([
-          { type: "task_status", task_id: taskRow.id, title: "pinned task", status: "running", summary: "running" },
-          { type: "task_status", task_id: taskRow.id, run_id: "prior_run", title: "previous run", status: "done", summary: "prior result", artifact_ref: v1Ref },
+          {
+            type: "task_status",
+            task_id: taskRow.id,
+            title: "pinned task",
+            status: "running",
+            summary: "running",
+          },
+          {
+            type: "task_status",
+            task_id: taskRow.id,
+            run_id: "prior_run",
+            title: "previous run",
+            status: "done",
+            summary: "prior result",
+            artifact_ref: v1Ref,
+          },
         ]),
         now,
       );
       await internal.syncTaskParts(taskRow.id);
-      const beforeOut = await db.get<{ parts_json: string }>(`SELECT parts_json FROM outbox WHERE id = 'out_ts'`);
+      const beforeOut = await db.get<{ parts_json: string }>(
+        `SELECT parts_json FROM outbox WHERE id = 'out_ts'`,
+      );
       expect(JSON.parse(beforeOut!.parts_json)[0].artifact_ref).toBeUndefined();
 
       const output = await instance.publishArtifact({
@@ -684,9 +738,14 @@ describe("artifact publication", () => {
         runId: runRow.id,
       });
       await internal.syncTaskParts(taskRow.id);
-      const afterOut = await db.get<{ parts_json: string }>(`SELECT parts_json FROM outbox WHERE id = 'out_ts'`);
+      const afterOut = await db.get<{ parts_json: string }>(
+        `SELECT parts_json FROM outbox WHERE id = 'out_ts'`,
+      );
       expect(JSON.parse(afterOut!.parts_json)[1]).toMatchObject({
-        run_id: "prior_run", status: "done", summary: "prior result", artifact_ref: v1Ref,
+        run_id: "prior_run",
+        status: "done",
+        summary: "prior result",
+        artifact_ref: v1Ref,
       });
       expect(JSON.parse(afterOut!.parts_json)[0].artifact_ref).toEqual({
         artifact_id: output.artifact.id,

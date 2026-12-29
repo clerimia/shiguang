@@ -235,7 +235,9 @@ export async function evaluateModelLimits(
   now: number,
 ): Promise<{ status: ModelStatus; retryAt: number | null }> {
   const baseRetryAt =
-    status.availability === "blocked" && verificationRetryAt !== undefined && verificationRetryAt > now
+    status.availability === "blocked" &&
+    verificationRetryAt !== undefined &&
+    verificationRetryAt > now
       ? verificationRetryAt
       : null;
   if (status.availability !== "ready") return { status, retryAt: baseRetryAt };

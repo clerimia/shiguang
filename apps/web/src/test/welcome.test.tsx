@@ -28,9 +28,16 @@ const makeBootstrap = (needsOnboarding = true): Bootstrap => ({
 
 const agent = createAgent();
 const model: ModelConfig = {
-  availability: "ready", provider: "openai", configured: true, source: "env",
-  base_url: "https://example.test/v1", model: "demo", masked_key: null,
-  daily_token_budget: null, thinking_level: null, tier_models: { fast: "", balanced: "", deep: "" },
+  availability: "ready",
+  provider: "openai",
+  configured: true,
+  source: "env",
+  base_url: "https://example.test/v1",
+  model: "demo",
+  masked_key: null,
+  daily_token_budget: null,
+  thinking_level: null,
+  tier_models: { fast: "", balanced: "", deep: "" },
 };
 
 const jsonResponse = (body: unknown, status = 200) =>
@@ -60,7 +67,10 @@ describe("WelcomePage", () => {
   });
 
   async function mount({
-    config = model, bootstrap = makeBootstrap(), route = "/welcome", respond,
+    config = model,
+    bootstrap = makeBootstrap(),
+    route = "/welcome",
+    respond,
   }: {
     config?: ModelConfig;
     bootstrap?: Bootstrap;
@@ -97,16 +107,20 @@ describe("WelcomePage", () => {
   }
 
   async function press(label: string) {
-    const button = () => Array.from(document.querySelectorAll("button")).find(
-      (item) => (item.getAttribute("aria-label") ?? item.textContent?.trim()) === label && !item.disabled,
-    );
+    const button = () =>
+      Array.from(document.querySelectorAll("button")).find(
+        (item) =>
+          (item.getAttribute("aria-label") ?? item.textContent?.trim()) === label && !item.disabled,
+      );
     await vi.waitFor(() => expect(button(), `找不到可用的「${label}」`).toBeTruthy());
     await act(async () => button()!.click());
   }
 
   async function fill(label: string, text: string) {
     await act(async () => {
-      const field = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[aria-label="${label}"]`)!;
+      const field = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+        `[aria-label="${label}"]`,
+      )!;
       field.value = text;
       field.dispatchEvent(new Event("input", { bubbles: true }));
     });
@@ -123,7 +137,9 @@ describe("WelcomePage", () => {
     await mount();
     const entries = agent.snapshot().filter((part) => !part.offPage && part.component !== "more");
     for (const part of entries) expect(part.label).toBeTruthy();
-    expect(entries.map((part) => part.label)).toEqual(expect.arrayContaining(["你的称呼", "继续", "跳过初见"]));
+    expect(entries.map((part) => part.label)).toEqual(
+      expect.arrayContaining(["你的称呼", "继续", "跳过初见"]),
+    );
     await toTopics();
     await act(async () => {
       const result = await agent.act({ steps: [{ ref: "跳过这一步", action: "press" }] });
@@ -131,7 +147,9 @@ describe("WelcomePage", () => {
     });
     await vi.waitFor(() => expect(container.textContent).toContain("连接你的 Linux 电脑"));
     await act(async () => {
-      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      document.activeElement!.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
     });
     expect(container.textContent).toContain("一聊就停不下来");
   });
@@ -141,17 +159,20 @@ describe("WelcomePage", () => {
     { ...model, availability: "unconfigured" as const, configured: false, source: "none" as const },
     { ...model, availability: "blocked" as const, reason: "auth_failed" as const },
     { ...model, availability: "unverified" as const },
-  ])("lets $provider / $availability defer without reporting a connection or submitting", async (config) => {
-    const requests = await mount({ config });
-    await toTopics();
-    await press("跳过这一步");
-    await press("稍后设置");
-    expect(container.textContent).toContain("连接你的 Linux 电脑");
-    await press("返回");
-    expect(container.textContent).toContain("测试并连接");
-    expect(container.textContent).not.toContain("连接正常");
-    expect(requests.mock.calls.some(([, init]) => !!init?.method)).toBe(false);
-  });
+  ])(
+    "lets $provider / $availability defer without reporting a connection or submitting",
+    async (config) => {
+      const requests = await mount({ config });
+      await toTopics();
+      await press("跳过这一步");
+      await press("稍后设置");
+      expect(container.textContent).toContain("连接你的 Linux 电脑");
+      await press("返回");
+      expect(container.textContent).toContain("测试并连接");
+      expect(container.textContent).not.toContain("连接正常");
+      expect(requests.mock.calls.some(([, init]) => !!init?.method)).toBe(false);
+    },
+  );
 
   it("keeps a draft when moving back from the second screen", async () => {
     vi.stubGlobal(

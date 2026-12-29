@@ -36,7 +36,12 @@ export const ArtifactsPage = () => {
 
   const query = useQuery({
     queryKey: [...queryKeys.artifacts, filter, deferredSearch],
-    queryFn: () => api.listArtifacts({ ...(filter === "all" ? {} : { category: filter }), q: deferredSearch || undefined, limit: 50 }),
+    queryFn: () =>
+      api.listArtifacts({
+        ...(filter === "all" ? {} : { category: filter }),
+        q: deferredSearch || undefined,
+        limit: 50,
+      }),
   });
   const items = query.data?.items ?? [];
 
@@ -44,7 +49,9 @@ export const ArtifactsPage = () => {
     <div className="scroll-pad-nav h-full min-h-0 overflow-y-auto px-3 pt-2 sm:px-4">
       <div className="single-col space-y-4">
         <header className="flex items-center justify-between gap-2">
-          <h1 className="text-[20px] leading-7 font-medium tracking-[-0.02em] text-heading">交付</h1>
+          <h1 className="text-[20px] leading-7 font-medium tracking-[-0.02em] text-heading">
+            交付
+          </h1>
           <button
             type="button"
             aria-label="鎼滅储交付"
@@ -105,7 +112,9 @@ export const ArtifactsPage = () => {
         </div>
 
         {query.isPending && (
-          <div className="flex justify-center py-16"><Spinner className="text-muted-foreground/50" /></div>
+          <div className="flex justify-center py-16">
+            <Spinner className="text-muted-foreground/50" />
+          </div>
         )}
 
         {!query.isPending && items.length === 0 && (
@@ -118,22 +127,38 @@ export const ArtifactsPage = () => {
         {items.length > 0 && (
           <div className="grid grid-cols-1 gap-3 @[560px]/panel:grid-cols-2">
             {items.map((item) => (
-              <article key={item.id} className="today-card flex flex-col rounded-[20px] p-4 transition-colors hover:bg-white/95">
+              <article
+                key={item.id}
+                className="today-card flex flex-col rounded-[20px] p-4 transition-colors hover:bg-white/95"
+              >
                 <Link to={artifactPath(item.id)} className="block min-w-0 flex-1">
                   <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                    <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", artifactTypeDotClass(item.type))} />
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "size-1.5 shrink-0 rounded-full",
+                        artifactTypeDotClass(item.type),
+                      )}
+                    />
                     <span>{typeLabel(item.type)}</span>
                     <span className="font-mono tabular-nums">v{item.current_version}</span>
                     <span className="ml-auto tabular-nums">{timeAgo(item.updated_at)}</span>
                   </div>
-                  <h2 className="mt-1.5 line-clamp-2 text-[15px] leading-5 font-medium text-heading">{item.title}</h2>
+                  <h2 className="mt-1.5 line-clamp-2 text-[15px] leading-5 font-medium text-heading">
+                    {item.title}
+                  </h2>
                   <p className="mt-1 line-clamp-2 text-[13px] leading-5 text-muted-foreground">
-                    {item.type === "file" ? `${item.mime_type} 路 ${formatBytes(item.size_bytes)}` : item.summary || item.mime_type}
+                    {item.type === "file"
+                      ? `${item.mime_type} 路 ${formatBytes(item.size_bytes)}`
+                      : item.summary || item.mime_type}
                   </p>
                 </Link>
                 {item.task_id && (
                   <div className="mt-2.5">
-                    <Link to={`/tasks/${encodeURIComponent(item.task_id)}`} className="text-[11px] text-muted-foreground transition-colors hover:text-heading">
+                    <Link
+                      to={`/tasks/${encodeURIComponent(item.task_id)}`}
+                      className="text-[11px] text-muted-foreground transition-colors hover:text-heading"
+                    >
                       来自任务 →
                     </Link>
                   </div>
