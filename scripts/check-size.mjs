@@ -181,27 +181,55 @@ function ensureDirectory({ targetPath, errorCode, displayPath, label, errors }) 
   return true;
 }
 
+function countNewlines(text) {
+  let count = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) count += 1;
+  }
+  return count;
+}
+
 /**
- * Inspect only the leading comment header block for explicit generator markers so
- * mid-file comments cannot exempt hand-written declarations from size budgets.
+ * Inspect only contiguous leading comment trivia before the very first non-comment,
+ * non-whitespace token (bounded to the first GENERATED_HEADER_MAX_LINES physical lines)
+ * for explicit generator markers. Uses the TypeScript lexical scanner so code starting
+ * on the same line after a closing block comment (or any mid-file/trailing comment)
+ * stops scanning immediately and cannot exempt hand-written declarations.
  */
 export function hasGeneratedHeaderMarker(content) {
   const normalized = content
     .replace(/^\uFEFF/, "")
     .replace(/\r\n/g, "\n")
     .replace(/\r/g, "\n");
-  const lines = normalized.split("\n", GENERATED_HEADER_MAX_LINES);
-  let inBlockComment = false;
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (line.length === 0) continue;
-    if (line.startsWith("//")) {
-      if (GENERATED_MARKER_PATTERN.test(line)) return true;
+  if (normalized.length === 0) return false;
+
+  const shebang = ts.getShebang(normalized);
+  const startPos = shebang ? shebang.length : 0;
+  const scanner = ts.createScanner(
+    ts.ScriptTarget.Latest,
+    false,
+    ts.LanguageVariant.Standard,
+    normalized,
+  );
+  scanner.setTextPos(startPos);
+
+  let lineIndex = 0;
+  while (lineIndex < GENERATED_HEADER_MAX_LINES) {
+    const kind = scanner.scan();
+    if (kind === ts.SyntaxKind.WhitespaceTrivia || kind === ts.SyntaxKind.NewLineTrivia) {
+      lineIndex += countNewlines(scanner.getTokenText());
       continue;
     }
-    if (inBlockComment || line.startsWith("/*")) {
-      if (GENERATED_MARKER_PATTERN.test(line)) return true;
-      inBlockComment = !line.includes("*/");
+    if (
+      kind === ts.SyntaxKind.SingleLineCommentTrivia ||
+      kind === ts.SyntaxKind.MultiLineCommentTrivia
+    ) {
+      const commentLines = scanner.getTokenText().split("\n");
+      const limit = Math.min(commentLines.length, GENERATED_HEADER_MAX_LINES - lineIndex);
+      for (let i = 0; i < limit; i += 1) {
+        if (GENERATED_MARKER_PATTERN.test(commentLines[i] ?? "")) return true;
+      }
+      lineIndex += commentLines.length - 1;
       continue;
     }
     break;
