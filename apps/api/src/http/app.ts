@@ -71,13 +71,16 @@ app.use("*", securityHeaders);
 app.use("/api/*", requireAuth);
 app.use("/api/*", async (c, next) => {
   const { path, method } = c.req;
+  const isMachineWsPath =
+    path === "/api/machine/ws" ||
+    /^\/api\/settings\/capabilities\/machines\/[a-zA-Z0-9_-]+\/view$/.test(path);
   if (
     path === "/api/auth/login" ||
     (method === "POST" &&
       ["freeze", "reconcile", "unfreeze"].some(
         (action) => path === `/api/settings/security/recovery/${action}`,
       )) ||
-    ((method === "GET" || method === "HEAD") && path !== "/api/machine/ws")
+    ((method === "GET" || method === "HEAD") && !isMachineWsPath)
   ) {
     return next();
   }

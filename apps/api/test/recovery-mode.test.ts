@@ -1,7 +1,12 @@
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { createExecutionContext, env, reset, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
-import { createArtifactShareResponseSchema } from "@shiguang/shared";
+import {
+  createArtifactShareResponseSchema,
+  machineInstallationSchema,
+  machineRpcRequestSchema,
+  type MachineRpcRequest,
+} from "@shiguang/shared";
 import {
   isEnvMaintenanceMode,
   isEnvRecoveryMode,
@@ -349,5 +354,137 @@ describe("Recovery Mode and disaster recovery drill (#32)", () => {
         next_retry_at: null,
       });
     });
+  });
+
+  it("disconnects active machine and view sockets on freeze and blocks view WS upgrades without sending browser.view or desktop.open RPCs", async () => {
+    const { api, cookie } = await makeOwner();
+    const session = machineInstallationSchema.parse(
+      await (
+        await api("/api/settings/capabilities/machines/installations", "POST", { role: "server" })
+      ).json(),
+    );
+    const { node_id, token } = (await (
+      await api("/api/machine/pair", "POST", {
+        pairing_code: session.pairing_code,
+        hostname: "recovery-drill-host",
+      })
+    ).json()) as { node_id: string; token: string };
+
+    const machineUpgrade = await worker.fetch(
+      new Request(`${origin}/api/machine/ws`, {
+        headers: { Authorization: `Bearer ${token}`, Upgrade: "websocket" },
+      }),
+      bindings,
+      createExecutionContext(),
+    );
+    expect(machineUpgrade.status).toBe(101);
+    const machineWs = machineUpgrade.webSocket!;
+    machineWs.accept();
+    const machineClosed = new Promise<CloseEvent>((resolve) => {
+      machineWs.addEventListener("close", (event) => resolve(event));
+    });
+
+    const rpcs: MachineRpcRequest[] = [];
+    machineWs.addEventListener("message", ({ data }) => {
+      const parsed = JSON.parse(String(data)) as { type?: string };
+      if (parsed.type !== "rpc_request") return;
+      const rpc = machineRpcRequestSchema.parse(parsed);
+      rpcs.push(rpc);
+      machineWs.send(
+        JSON.stringify({
+          type: "rpc_response",
+          id: rpc.id,
+          method: rpc.method,
+          ok: true,
+          result: {},
+        }),
+      );
+    });
+
+    machineWs.send(
+      JSON.stringify({
+        type: "hello",
+        protocolVersion: 2,
+        hostname: "recovery-drill-host",
+        platform: "linux",
+        nodeVersion: "22.0.0",
+        workspace: "/tmp/drill",
+        capabilities: ["browser.view", "desktop.open", "view.release"],
+      }),
+    );
+
+    const viewPath = `/api/settings/capabilities/machines/${node_id}/view?kind=browser&mode=control&space=1`;
+    const desktopViewPath = `/api/settings/capabilities/machines/${node_id}/view?kind=desktop&mode=observe&space=1`;
+
+    // Wait briefly until hello is processed and socket is online, then open an active view.
+    let viewWs: WebSocket | undefined;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const res = await worker.fetch(
+        new Request(origin + viewPath, { headers: { cookie, origin, Upgrade: "websocket" } }),
+        bindings,
+        createExecutionContext(),
+      );
+      if (res.status === 101 && res.webSocket) {
+        viewWs = res.webSocket;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(viewWs).toBeDefined();
+    viewWs!.accept();
+    const viewClosed = new Promise<void>((resolve) => {
+      viewWs!.addEventListener("close", () => resolve());
+    });
+    for (let attempt = 0; attempt < 20 && rpcs.length === 0; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(rpcs.map((rpc) => rpc.method)).toEqual(["browser.view"]);
+    rpcs.length = 0;
+
+    // Freezing disconnects existing machine control and view sockets.
+    const freezeRes = await api("/api/settings/security/recovery/freeze", "POST", {
+      reason: "block_machine_views",
+    });
+    expect(freezeRes.status).toBe(200);
+    await Promise.all([machineClosed, viewClosed]);
+
+    // Gateway rejects both browser and desktop view upgrades under sticky freeze and RECOVERY_MODE=true.
+    for (const targetEnv of [bindings, { ...bindings, RECOVERY_MODE: "true" }]) {
+      for (const path of [viewPath, desktopViewPath]) {
+        const res = await worker.fetch(
+          new Request(origin + path, { headers: { cookie, origin, Upgrade: "websocket" } }),
+          targetEnv,
+          createExecutionContext(),
+        );
+        expect(res.status).toBe(503);
+      }
+    }
+
+    // Direct DO fetch on viewPath also fails closed with 503 and emits zero RPCs.
+    const hub = bindings.USER_HUB.get(bindings.USER_HUB.idFromName("owner"));
+    const ownerSession = JSON.stringify({
+      sub: "owner",
+      ver: 1,
+      iat: Date.now(),
+      exp: Date.now() + 60_000,
+    });
+    await runInDurableObject(hub, async (instance, state) => {
+      for (const path of [viewPath, desktopViewPath]) {
+        const res = await instance.fetch(
+          new Request(origin + path, {
+            headers: { Upgrade: "websocket", "X-Hub-Session": ownerSession },
+          }),
+        );
+        expect(res.status).toBe(503);
+      }
+      expect(
+        state.getWebSockets("machine").filter((ws) => ws.readyState === WebSocket.OPEN),
+      ).toEqual([]);
+      expect(
+        state.getWebSockets("desktop").filter((ws) => ws.readyState === WebSocket.OPEN),
+      ).toEqual([]);
+    });
+
+    expect(rpcs).toEqual([]);
   });
 });

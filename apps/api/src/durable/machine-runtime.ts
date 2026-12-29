@@ -156,6 +156,15 @@ export class MachineRuntime {
     }
   }
 
+  disconnectAll() {
+    this.visualRelay.closeAllViews();
+    for (const socket of this.ctx.getWebSockets("machine")) {
+      const attachment = link(socket);
+      this.rejectEpoch(attachment.epoch);
+      close(socket, 4003);
+    }
+  }
+
   connect(nodeId: string, viewId: string | null): Response {
     if (viewId !== null) return this.visualRelay.attachDesktop(nodeId, viewId);
     this.disconnect(nodeId);

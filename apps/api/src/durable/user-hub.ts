@@ -798,6 +798,7 @@ export class UserHub extends DurableObject<Env> {
       const wasFrozen = this.operatingFrozen;
       this.operatingFrozen = true;
       const status = await freezeRecoveryMode(this.env, this.db, reason, this.now());
+      this.machineRuntime.disconnectAll();
       if (!wasFrozen) {
         await this.harness.close(BACKGROUND_CONTEXT);
         await this.openHarness();
@@ -4491,6 +4492,7 @@ export class UserHub extends DurableObject<Env> {
     if (viewPath) {
       if (session.exp <= Date.now() || session.ver !== (await getSessionVersion(this.db)))
         return new Response(null, { status: 401 });
+      if (this.operatingFrozen) return new Response(null, { status: 503 });
       const params = machineViewSchema.safeParse(Object.fromEntries(url.searchParams));
       if (!params.success) return new Response(null, { status: 400 });
       return this.machineRuntime.openView(viewPath[1]!, params.data, session);
