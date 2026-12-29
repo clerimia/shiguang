@@ -245,7 +245,7 @@ describe("Health probing: liveness vs dependency health & public vs owner-only d
     expect(details.checks.r2.status).toBe("ok");
     expect(details.checks.model.status).toBe("ok");
     expect(details.checks.scheduler.status).toBe("ok");
-    expect(details.checks.backup).toMatchObject({ status: "unknown", wired: false });
+    expect(details.checks.backup).toMatchObject({ status: "unknown", wired: true });
 
     // Unconfigured / unverified model -> dependency health is "unknown", process is still "ok"
     const setUnconfigured = await app.request(
