@@ -24,14 +24,31 @@ export interface McpServerRow {
   updated_at: number;
 }
 
-const parseStringArray = (raw: string): string[] => {
+export const parseMcpAllowedTools = (raw: string): string[] | null => {
   try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) &&
+      parsed.every((value) => typeof value === "string" && value.trim())
+      ? parsed
+      : null;
   } catch {
-    return [];
+    return null;
   }
 };
+
+export const mcpPolicy = (row: McpServerRow) => ({
+  enabled: row.enabled === 1,
+  allowedTools: parseMcpAllowedTools(row.allowed_tools_json),
+});
+
+export const isMcpToolAllowed = (
+  policy: { enabled: boolean; allowedTools: readonly string[] | null },
+  toolName: string,
+): boolean =>
+  policy.enabled &&
+  Boolean(toolName) &&
+  policy.allowedTools !== null &&
+  (policy.allowedTools.length === 0 || policy.allowedTools.includes(toolName));
 
 export const mapMcpServer = (row: McpServerRow): McpServer => ({
   id: row.id,
@@ -40,7 +57,7 @@ export const mapMcpServer = (row: McpServerRow): McpServer => ({
   transport: row.transport,
   enabled: row.enabled === 1,
   require_approval: row.require_approval === 1,
-  allowed_tools: parseStringArray(row.allowed_tools_json),
+  allowed_tools: parseMcpAllowedTools(row.allowed_tools_json) ?? [],
   has_auth_header: Boolean(row.auth_header_enc),
   masked_auth_header: row.auth_header_enc ? "****" : null,
   last_checked_at: toIso(row.last_checked_at),
@@ -119,7 +136,9 @@ export const updateMcpServerRow = async (
     patch.transport ?? existing.transport,
     (patch.enabled ?? existing.enabled === 1) ? 1 : 0,
     (patch.require_approval ?? existing.require_approval === 1) ? 1 : 0,
-    JSON.stringify(patch.allowed_tools ?? parseStringArray(existing.allowed_tools_json)),
+    patch.allowed_tools === undefined
+      ? existing.allowed_tools_json
+      : JSON.stringify(patch.allowed_tools),
     patch.auth_header_enc !== undefined ? patch.auth_header_enc : existing.auth_header_enc,
     now,
     id,
@@ -179,6 +198,29 @@ const BUILTIN_SKILLS: ReadonlyArray<Omit<SkillItem, "enabled" | "updated_at">> =
   },
 ];
 
+const BUILTIN_SKILL_CONTENT: Record<string, string> = {
+  "research-brief": `# 深度调研与简报
+
+1. 明确问题、时效和交付范围，复杂调研交给后台任务。
+2. 搜索多个独立来源，优先读取原始文档，核验时间、事实和冲突信息。
+3. 用 Markdown 写明结论、依据、来源和未解问题。用户要求保留文档时显式发布交付。`,
+  "vps-ops": `# 个人 VPS 安全运维
+
+1. 在后台任务中确认绑定设备和授权范围；设备不可用时报告，禁止换机。
+2. 先读取环境与日志，限定文件操作在任务工作区。高危操作走既有审批。
+3. 操作后用只读检查核对结果。连接中断导致结果未知时，先核实再决定下一步。`,
+  "artifact-delivery": `# 原子产出物交付
+
+1. 在工作区完成并检查草稿，准备标题、类型和摘要。
+2. 用 publish_artifact 发布；修订前读取创作基线和当前版本。遇到版本冲突先核对内容。
+3. 返回交付 ID 和版本。若要公开分享，由主人确认指定版本。`,
+};
+
+export type SkillLoadResult =
+  | { status: "missing" }
+  | { status: "disabled"; skill: SkillItem }
+  | { status: "loaded"; skill: SkillItem; content_md: string };
+
 const SKILLS_STATE_KEY = "skills_enabled_map";
 
 const readSkillsState = async (db: SqliteExecutor): Promise<Record<string, boolean>> => {
@@ -214,6 +256,27 @@ export const listSkills = async (db: SqliteExecutor, now: number): Promise<Skill
     };
   });
   return [...builtins, ...custom];
+};
+
+export const loadSkill = async (
+  db: SqliteExecutor,
+  skillId: string,
+  now: number,
+): Promise<SkillLoadResult> => {
+  const skill = (await listSkills(db, now)).find((item) => item.id === skillId);
+  if (!skill) return { status: "missing" };
+  if (!skill.enabled) return { status: "disabled", skill };
+  const content =
+    skill.source === "builtin"
+      ? BUILTIN_SKILL_CONTENT[skill.id]
+      : (
+          await db.get<{ content_md: string }>(
+            "SELECT content_md FROM memory_files WHERE folder = 'skills' AND path = ?",
+            skill.path,
+          )
+        )?.content_md;
+  if (content === undefined) return { status: "missing" };
+  return { status: "loaded", skill, content_md: content };
 };
 
 export const setSkillEnabled = async (

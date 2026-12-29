@@ -48,6 +48,14 @@ export const MACHINE_TOOL_NAMES = [
   "machine_browser",
 ] as const;
 
+export const CAPABILITIES_TOOL_NAMES = [
+  "web_search",
+  "web_fetch",
+  "mcp_list_tools",
+  "mcp_call",
+  "skill_load",
+] as const;
+
 export const TOOL_SETS: Record<ToolSet, string[]> = {
   channel_root: [
     "moment_search",
@@ -64,13 +72,10 @@ export const TOOL_SETS: Record<ToolSet, string[]> = {
     "schedule_create",
     "schedule_update",
     "schedule_remove",
-    "web_search",
-    "web_fetch",
+    ...CAPABILITIES_TOOL_NAMES,
     "publish_artifact",
     "list_artifacts",
     "read_artifact",
-    "mcp_list_tools",
-    "mcp_call",
     "send_message",
     "report_result",
   ],
@@ -84,14 +89,11 @@ export const TOOL_SETS: Record<ToolSet, string[]> = {
     "schedule_create",
     "schedule_update",
     "schedule_remove",
-    "web_search",
-    "web_fetch",
+    ...CAPABILITIES_TOOL_NAMES,
     "publish_artifact",
     "list_artifacts",
     "read_artifact",
     ...MACHINE_TOOL_NAMES,
-    "mcp_list_tools",
-    "mcp_call",
     "send_message",
     "report_result",
   ],
