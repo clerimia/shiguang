@@ -121,7 +121,6 @@ import {
   type TaskListQuery,
   type TaskReplyRequest,
   type TaskRun,
-  type TaskRunStatus,
   type TaskStatus,
   type TaskStep,
   type TaskUpdateStrategy,
@@ -139,14 +138,18 @@ import {
   BrowserHandoffSignal,
   createShiguangExtension,
   ShiguangSessionMetaDoc,
-  TaskCallbackEntry,
   toolsForSet,
   UserInputEntry,
   type ShiguangHost,
-  type ShiguangTaskCallbackData,
   type ShiguangUserInputData,
 } from "../agent/pi-extension";
-import { completeMessage, createRuntimeModels, runtimeRef } from "../agent/pi-providers";
+import {
+  completeMessage,
+  createRuntimeModels,
+  createShiguangModels,
+  resolveModelRef,
+  runtimeRef,
+} from "../agent/pi-providers";
 import {
   assertMaintenanceConfirm,
   assertOwnerBrowserInput,
@@ -240,7 +243,6 @@ import {
   getApprovalRow,
   listApprovals as listApprovalRows,
   listPendingApprovals,
-  listPendingApprovalsForSession,
   mapApproval,
   nextPendingApprovalExpiryAt,
   recordApprovalExecution,
@@ -255,7 +257,6 @@ import {
   pendingBrowserResumes,
   getBrowserHandoff,
   listWaitingBrowserHandoffsForNode,
-  listWaitingBrowserHandoffsForSession,
   nextBrowserHandoffExpiryAt,
   settleBrowserHandoff,
 } from "./repos/browser-handoffs";
@@ -383,7 +384,6 @@ import {
 import * as threads from "./repos/threads";
 import * as tags from "./repos/tags";
 import {
-  cancelActiveTaskRuns,
   countActiveTasks,
   createTaskRow,
   createTaskRunRow,
@@ -401,7 +401,6 @@ import {
   listTasks,
   listUnacknowledgedCompletedTasks,
   mapTaskRun,
-  markTaskRunCallbackDelivered,
   markTaskSeen,
   recordRunConclusion,
   reopenTaskRun,
@@ -437,6 +436,7 @@ import { FirstMeetingService, onboardingStatus } from "./first-meeting";
 import { publishBriefing } from "./briefing-publication";
 import { cleanupAvatarUpload, isAvatarOwnedBy } from "../services/avatar";
 import { limitContext, formatProfileContext, parseProfileMarkdown } from "../services/profile";
+import { TaskCoordinator } from "./task-coordinator";
 import { TaskScheduler } from "./task-scheduler";
 
 const DREAMING_TASK_ID = "sys_dreaming";
@@ -519,6 +519,7 @@ export class UserHub extends DurableObject<Env> {
   private momentLifecycleQueue = Promise.resolve();
   private artifactLifecycleQueue = Promise.resolve();
   private scheduler!: TaskScheduler;
+  private taskCoordinator!: TaskCoordinator;
   private models!: ReturnType<typeof createRuntimeModels>;
   private extension!: Extension;
   private momentFtsVirtual = false;
@@ -594,8 +595,7 @@ export class UserHub extends DurableObject<Env> {
         this.db,
         this.now,
         (frame) => this.broadcast(frame),
-        (level, event, opts) =>
-          this.logHubEvent(level, event, { ...opts, recordDiagnostic: true }),
+        (level, event, opts) => this.logHubEvent(level, event, { ...opts, recordDiagnostic: true }),
       );
       const now = this.now();
       await initializeSchema(this.db);
@@ -606,14 +606,28 @@ export class UserHub extends DurableObject<Env> {
 
       const piStorage = await SqliteStorage.open(this.db, { prefix: "pi_" });
       this.models = createRuntimeModels(
-        async () => (await resolveRuntimeModel(this.db, this.env)).modelEnv,
+        async () => (await resolveRuntimeModel(this.db, this.env, {}, false, this.now())).modelEnv,
       );
       this.guard = new ModelGuard(this.db, {
         now: this.now,
         timezone: this.timezone,
         complete: (system, input, maxTokens) =>
           completeMessage(this.models, runtimeRef("balanced"), system, input, maxTokens),
-        resolveModel: () => resolveRuntimeModel(this.db, this.env, {}, false, this.now()),
+        resolveModel: async () => {
+          const snapshot = await resolveRuntimeModel(this.db, this.env, {}, false, this.now());
+          return {
+            ...snapshot,
+            // Use the verified configuration that the guard claimed for this probe.
+            probe: () =>
+              completeMessage(
+                createShiguangModels(snapshot.modelEnv),
+                resolveModelRef(snapshot.modelEnv, "balanced"),
+                "Reply 1",
+                "1",
+                1,
+              ),
+          };
+        },
         notify: async (id, text) => {
           this.logHubEvent("warn", "model.outage_entered", {
             correlationId: id,
@@ -675,8 +689,15 @@ export class UserHub extends DurableObject<Env> {
           }
         },
         executeTaskRun: (run, task) => this.executeScheduledRun(run, task),
+        onLaunchFailed: (runId, reason) =>
+          this.logHubEvent("error", "task.launch_failed", {
+            correlationId: runId,
+            errorCategory: reason === "launch_failed" ? "internal" : "upstream_model",
+            errorCode: reason,
+            detail: reason,
+          }),
         cancelActiveRunsForTask: async (taskId) => {
-          await this.cancelTaskInternal(taskId);
+          await this.taskCoordinator.cancel(taskId);
         },
       });
 
@@ -719,6 +740,20 @@ export class UserHub extends DurableObject<Env> {
         BACKGROUND_CONTEXT,
       );
 
+      this.taskCoordinator = new TaskCoordinator({
+        db: this.db,
+        harness: this.harness,
+        now: () => this.now(),
+        timezone: this.timezone,
+        ensureChannelRoot: (channel) => this.ensureChannelRoot(channel),
+        resolveRootConfig: () => this.resolveAgentConfig("channel_root", "user_request"),
+        syncAlarm: (force) => this.syncAlarm(force),
+        syncAlarmAfterRun: () =>
+          this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm())),
+        drainTasks: () => this.drainTasks(),
+        rejectApproval: (id, now) => this.finalizeApproval(id, "rejected", now),
+        syncTaskParts: (id) => this.syncTaskParts(id),
+      });
       this.harness.observeCommits({
         advance: (publication) => {
           queueMicrotask(() => {
@@ -1174,11 +1209,7 @@ export class UserHub extends DurableObject<Env> {
   async runMomentMediaGc(): Promise<MomentGcResult> {
     await this.ready;
     const result = await this.withMomentLifecycleLock(() =>
-      executeMomentMediaGc(
-        this.db,
-        { delete: (key) => this.env.MEDIA.delete(key) },
-        this.now(),
-      ),
+      executeMomentMediaGc(this.db, { delete: (key) => this.env.MEDIA.delete(key) }, this.now()),
     );
     await this.syncAlarm();
     return result;
@@ -1372,11 +1403,7 @@ export class UserHub extends DurableObject<Env> {
   async runArtifactMediaGc(): Promise<ArtifactGcResult> {
     await this.ready;
     const result = await this.withArtifactLifecycleLock(() =>
-      executeArtifactMediaGc(
-        this.db,
-        { delete: (key) => this.env.MEDIA.delete(key) },
-        this.now(),
-      ),
+      executeArtifactMediaGc(this.db, { delete: (key) => this.env.MEDIA.delete(key) }, this.now()),
     );
     await this.syncAlarm();
     return result;
@@ -1841,17 +1868,13 @@ export class UserHub extends DurableObject<Env> {
         record.delivery_status === "retryable_failed" ||
         record.delivery_status === "unknown_outcome"
       ) {
-        this.logHubEvent(
-          safeError?.includes("缺少") ? "warn" : "error",
-          "feishu.outbound_failed",
-          {
-            correlationId: message.id,
-            durationMs,
-            errorCategory: safeError?.includes("缺少") ? "config" : "upstream_feishu",
-            detail: safeError ?? record.delivery_status,
-            recordDiagnostic: true,
-          },
-        );
+        this.logHubEvent(safeError?.includes("缺少") ? "warn" : "error", "feishu.outbound_failed", {
+          correlationId: message.id,
+          durationMs,
+          errorCategory: safeError?.includes("缺少") ? "config" : "upstream_feishu",
+          detail: safeError ?? record.delivery_status,
+          recordDiagnostic: true,
+        });
       }
     }
     return record;
@@ -1882,112 +1905,6 @@ export class UserHub extends DurableObject<Env> {
     const record = await reconcileOutboundDeliveryCoord(this.outboundDeps(), input);
     await this.syncAlarm();
     return record;
-  }
-
-  /* ---------------------------------------------------------------- */
-  /* 3-State Callback Delivery (TaskCallbackEntry -> InboxDoc)         */
-  /* ---------------------------------------------------------------- */
-
-  private async deliverTaskCallbackToChannelRoot(payload: {
-    taskId: string;
-    runId: string;
-    title: string;
-    status: TaskRunStatus;
-    summary: string;
-    userFacingMessage: string | null;
-    publishedArtifactRefs: ArtifactRef[];
-    originChannel: Channel;
-    targetChannel: Channel;
-    isScheduled: boolean;
-    now: number;
-  }): Promise<"steer" | "followUp"> {
-    const { conv, taskId, runId, outboxChannel } = await this.ensureChannelRoot(
-      payload.targetChannel,
-    );
-    const live = await this.harness.snapshot(LiveDoc, conv.id, BACKGROUND_CONTEXT);
-    const pausedOnApproval = Boolean(live?.tools?.some((t) => t.status === "sleeping"));
-    const isBusy = Boolean(live?.run) && !pausedOnApproval;
-    // Paused on approval -> queue silently via followUp (never interrupt approval).
-    // Busy -> steer into the next model turn boundary.
-    // Idle -> wake root session via followUp (natural batching if multiple finish together).
-    const whenBusy: "steer" | "followUp" = pausedOnApproval
-      ? "followUp"
-      : isBusy
-        ? "steer"
-        : "followUp";
-
-    const cbData: ShiguangTaskCallbackData = {
-      task_id: payload.taskId,
-      run_id: payload.runId,
-      title: payload.title,
-      status: payload.status,
-      summary: payload.summary,
-      user_facing_message: payload.userFacingMessage,
-      published_artifact_refs: payload.publishedArtifactRefs,
-      origin_channel: payload.originChannel,
-      target_channel: payload.targetChannel,
-      is_scheduled: payload.isScheduled,
-      created_at: payload.now,
-    };
-    const modelLines = [
-      `[后台任务回执] ${payload.title} (task_id=${payload.taskId}, run_id=${payload.runId}) · 状态：${payload.status}`,
-      `摘要：${payload.summary}`,
-      payload.userFacingMessage ? `结论：${payload.userFacingMessage}` : "",
-      payload.publishedArtifactRefs.length > 0
-        ? `已发布产出物：${payload.publishedArtifactRefs.map((r) => `${r.artifact_id} v${r.version}`).join(", ")}`
-        : "",
-      "请结合上下文简洁告知用户或继续后续安排。",
-    ].filter(Boolean);
-
-    const { profile, agentChange } = await this.resolveAgentConfig("channel_root", "user_request");
-    const requestId = `task-cb:${payload.runId}:${payload.status}`;
-
-    await this.syncAlarm(true);
-    const inserted = await this.harness.commit(async (tx) => {
-      const existing = await tx.submissionByRequest(conv.id, requestId);
-      if (existing) return false;
-      await conv.admit(tx, {
-        type: "input",
-        requestId,
-        content: modelLines.join("\n"),
-        whenBusy,
-        entry: {
-          kind: TaskCallbackEntry.kind,
-          data: copyJson(cbData, { omitUndefinedProperties: true }),
-        },
-      });
-      if (!pausedOnApproval && !isBusy) {
-        await configure(tx, conv.id, agentChange);
-        const meta = await tx.doc(ShiguangSessionMetaDoc, conv.id);
-        meta.sessionId = taskId;
-        meta.taskId = taskId;
-        meta.runId = runId;
-        meta.kind = "channel_root";
-        meta.title = channelRootMeta(payload.targetChannel).title;
-        meta.channel = outboxChannel;
-        meta.sourceChannel = payload.targetChannel;
-        meta.targetChannel = payload.targetChannel;
-        meta.inTimeline = true;
-        meta.notifyToTimeline = true;
-        meta.turnId = newId("turn");
-        meta.triggerType = "background_task";
-        meta.triggerSource = `task_callback:${payload.taskId}`;
-        meta.originMessageId = null;
-        meta.profileModelTier = profile.model_tier;
-        meta.profileCostTier = profile.cost_tier;
-        meta.toolSet = profile.tool_set;
-        meta.timezone = this.timezone;
-      }
-      return true;
-    }, BACKGROUND_CONTEXT);
-
-    if (inserted) {
-      await markTaskRunCallbackDelivered(this.db, payload.runId, payload.now);
-      if (!pausedOnApproval) {
-        this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm()));
-      }
-    }
-    return whenBusy;
   }
 
   /* ---------------------------------------------------------------- */
@@ -2927,38 +2844,9 @@ export class UserHub extends DurableObject<Env> {
     };
   }
 
-  private async cancelTaskInternal(
-    id: string,
-  ): Promise<{ cancelledRuns: number; status: TaskStatus | null }> {
-    const now = this.now();
-    const runRows = await cancelActiveTaskRuns(this.db, id, now);
-    if (!runRows.length) {
-      const existing = await getTaskRow(this.db, id);
-      return { cancelledRuns: 0, status: existing?.status ?? null };
-    }
-    for (const run of runRows) {
-      if (run.conversation_id !== null) {
-        const conv = await this.harness.conversation(
-          run.conversation_id as ConversationId,
-          BACKGROUND_CONTEXT,
-        );
-        await conv?.abort(BACKGROUND_CONTEXT);
-      }
-    }
-    for (const approval of await listPendingApprovalsForSession(this.db, id)) {
-      await this.finalizeApproval(approval.id, "rejected", now);
-    }
-    for (const handoff of await listWaitingBrowserHandoffsForSession(this.db, id)) {
-      await settleBrowserHandoff(this.db, handoff.id, "cancelled", now);
-    }
-    await this.syncTaskParts(id);
-    const updated = await getTaskRow(this.db, id);
-    return { cancelledRuns: runRows.length, status: updated?.status ?? "cancelled" };
-  }
-
   async cancelTask(id: string): Promise<boolean> {
     await this.ready;
-    const { cancelledRuns } = await this.cancelTaskInternal(id);
+    const { cancelledRuns } = await this.taskCoordinator.cancel(id);
     await this.drainTasks();
     await this.syncAlarm();
     return cancelledRuns > 0;
@@ -3944,10 +3832,12 @@ export class UserHub extends DurableObject<Env> {
     );
   }
 
-  async runBackup(options: {
-    kind?: BackupKind;
-    idempotencyKey?: string;
-  } = {}): Promise<BackupPointSummary> {
+  async runBackup(
+    options: {
+      kind?: BackupKind;
+      idempotencyKey?: string;
+    } = {},
+  ): Promise<BackupPointSummary> {
     await this.ready;
     return runBackup(this.db, this.env, { ...options, now: this.now });
   }
@@ -4104,9 +3994,19 @@ export class UserHub extends DurableObject<Env> {
         },
         model: { status: "unknown" as HealthState, latency_ms: 0 },
         scheduler: { status: "unknown" as HealthState, latency_ms: 0 },
-        backup: { status: "unknown" as HealthState, latency_ms: 0, wired: false, detail: "not_wired" },
+        backup: {
+          status: "unknown" as HealthState,
+          latency_ms: 0,
+          wired: false,
+          detail: "not_wired",
+        },
         feishu: { status: "unknown" as HealthState, latency_ms: 0, enabled: false },
-        machine: { status: "unknown" as HealthState, latency_ms: 0, online_count: 0, total_count: 0 },
+        machine: {
+          status: "unknown" as HealthState,
+          latency_ms: 0,
+          online_count: 0,
+          total_count: 0,
+        },
         recent_events: [...this.diagnosticEvents],
       };
     }
@@ -4645,7 +4545,7 @@ export class UserHub extends DurableObject<Env> {
           runAnswerId: `task-term:${run.id}:failed`,
         });
       }
-      await this.deliverTaskCallbackToChannelRoot({
+      await this.taskCoordinator.deliverCallback({
         taskId: taskRow.id,
         runId: run.id,
         title: taskRow.title,
@@ -5106,7 +5006,7 @@ export class UserHub extends DurableObject<Env> {
         };
       },
       cancelTask: async (taskId, reason) => {
-        const { cancelledRuns, status } = await this.cancelTaskInternal(taskId);
+        const { cancelledRuns, status } = await this.taskCoordinator.cancel(taskId);
         await this.drainTasks();
         await this.syncAlarm();
         return {
@@ -5340,36 +5240,7 @@ export class UserHub extends DurableObject<Env> {
       },
 
       /* Mixed-tier 3-state callback + scheduler queue drain */
-      onTaskRunFinished: async (payload) => {
-        const shouldDeliver =
-          !payload.hasQuestion &&
-          (payload.isScheduled
-            ? Boolean(payload.conclusion.user_facing_message?.trim()) ||
-              payload.publishedArtifactRefs.length > 0 ||
-              payload.status === "failed"
-            : payload.status === "done" ||
-              payload.status === "failed" ||
-              payload.status === "cancelled");
-
-        if (shouldDeliver) {
-          await this.deliverTaskCallbackToChannelRoot({
-            taskId: payload.taskId,
-            runId: payload.runId,
-            title: payload.title,
-            status: payload.status,
-            summary: payload.conclusion.summary,
-            userFacingMessage: payload.conclusion.user_facing_message ?? null,
-            publishedArtifactRefs: payload.publishedArtifactRefs,
-            originChannel: payload.originChannel,
-            targetChannel: payload.targetChannel,
-            isScheduled: payload.isScheduled,
-            now: payload.now,
-          });
-        }
-
-        await this.drainTasks();
-        await this.syncAlarm();
-      },
+      onTaskRunFinished: (payload) => this.taskCoordinator.finish(payload),
 
       searchWeb: (query) => searchWeb(this.db, this.env, query),
       fetchPage: (url) => fetchPageText(url),

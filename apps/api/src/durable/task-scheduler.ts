@@ -1,4 +1,6 @@
 import { Cron } from "croner";
+import { ModelError } from "../agent/pi-providers";
+import { modelFailureMessages, type ModelFailureReason } from "../services/model-availability";
 import type { SqliteDatabase } from "./sqlite";
 import {
   claimQueuedTaskRun,
@@ -98,6 +100,7 @@ export interface TaskSchedulerDeps {
   isModelBlocked?: () => Promise<boolean>;
   disableSystemRhythms?: boolean;
   executeTaskRun: (run: TaskRunRow, task: TaskRow) => Promise<void>;
+  onLaunchFailed?: (runId: string, reason: ModelFailureReason | "launch_failed") => void;
   cancelActiveRunsForTask: (taskId: string) => Promise<void>;
 }
 
@@ -360,14 +363,19 @@ export class TaskScheduler {
             late ? { ...task, prompt: `${task.prompt}\n\n${late}` } : task,
           );
         } catch (error) {
-          const message = error instanceof Error ? error.message : "启动失败";
+          const reason = error instanceof ModelError ? error.reason : "launch_failed";
+          const now = this.deps.now();
           await recordRunConclusion(
             db,
             run.id,
-            { kind: "failed", summary: message },
-            this.deps.now(),
+            {
+              kind: "failed",
+              summary: reason === "launch_failed" ? "启动失败" : modelFailureMessages[reason],
+            },
+            now,
           );
-          await updateTaskRunStatus(db, run.id, "failed", this.deps.now());
+          await updateTaskRunStatus(db, run.id, "failed", now);
+          this.deps.onLaunchFailed?.(run.id, reason);
           if (countsAgainstCap) slots++;
         }
       }
