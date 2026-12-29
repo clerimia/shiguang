@@ -98,7 +98,7 @@ jobs:
             echo "- Commit: \`$TARGET_SHA\`"
             echo "- Environment: \`staging\` (safe defaults: outbound/paid-models/auto-rhythm disabled)"
             echo '```text'
-            sha256sum apps/api/dist-staging/*.js apps/web/dist/index.html
+            node scripts/candidate-digest.mjs apps/api/dist-staging
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 

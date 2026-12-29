@@ -78,9 +78,9 @@ export function verifyReleaseEvidence({ evidence, wranglerConfig, nowIso }) {
     return ["Release evidence JSON must be an object."];
   }
 
-  const nowMs = parseIsoMs(nowIso ?? evidence.evaluatedAt) ?? Date.now();
-  const maxEvidenceAgeMs = (Number(evidence.maxEvidenceAgeHours) || 24) * 3600_000;
-  const maxBackupAgeMs = (Number(evidence.maxBackupAgeHours) || 24) * 3600_000;
+  const nowMs = parseIsoMs(nowIso) ?? Date.now();
+  const maxEvidenceAgeMs = 24 * 3600_000;
+  const maxBackupAgeMs = maxEvidenceAgeMs;
 
   if (typeof evidence.version !== "string" || !CANONICAL_RELEASE_TAG_RE.test(evidence.version)) {
     errors.push(
@@ -118,7 +118,7 @@ export function verifyReleaseEvidence({ evidence, wranglerConfig, nowIso }) {
     const completedMs = parseIsoMs(entry.completedAt);
     if (completedMs === null) {
       errors.push(`Check ${name} is missing a valid completedAt timestamp.`);
-    } else if (nowMs - completedMs > maxEvidenceAgeMs) {
+    } else if (completedMs > nowMs || nowMs - completedMs > maxEvidenceAgeMs) {
       errors.push(`Check ${name} evidence is stale (older than ${maxEvidenceAgeMs / 3600_000}h).`);
     }
   }
@@ -156,8 +156,8 @@ export function verifyReleaseEvidence({ evidence, wranglerConfig, nowIso }) {
     ) {
       errors.push("Staging resource leaked into production envDiff.");
     }
-    if (Array.isArray(envDiff.unexpectedKeys) && envDiff.unexpectedKeys.length > 0) {
-      errors.push(`Unapproved envDiff unexpectedKeys: ${envDiff.unexpectedKeys.join(", ")}.`);
+    if (!Array.isArray(envDiff.unexpectedKeys) || envDiff.unexpectedKeys.length > 0) {
+      errors.push("Missing or unapproved envDiff unexpectedKeys.");
     }
   }
 
@@ -181,7 +181,7 @@ export function verifyReleaseEvidence({ evidence, wranglerConfig, nowIso }) {
     const createdMs = parseIsoMs(backup.createdAt);
     if (createdMs === null) {
       errors.push("backupManifest is missing a valid createdAt timestamp.");
-    } else if (nowMs - createdMs > maxBackupAgeMs) {
+    } else if (createdMs > nowMs || nowMs - createdMs > maxBackupAgeMs) {
       errors.push(
         `backupManifest recovery point is expired (older than ${maxBackupAgeMs / 3600_000}h).`,
       );
@@ -208,6 +208,23 @@ export function evaluateRollbackPlan(plan) {
     };
   }
 
+  const versions = [
+    plan.dbBusinessVersion,
+    plan.targetBusinessVersion,
+    plan.dbRuntimeVersion,
+    plan.targetRuntimeVersion,
+    plan.targetProtocolMin,
+    plan.targetProtocolMax,
+  ];
+  if (
+    typeof plan.doClassChanged !== "boolean" ||
+    typeof plan.smokePassed !== "boolean" ||
+    !Array.isArray(plan.activeClientProtocolVersions) ||
+    !versions.every((n) => Number.isSafeInteger(n) && n > 0) ||
+    plan.targetProtocolMin > plan.targetProtocolMax
+  ) {
+    reasons.push("Required schema, protocol or compatibility evidence missing or invalid.");
+  }
   if (plan.doClassChanged === true) {
     reasons.push(
       "DO class binding changed (requires_do_migration_or_maintenance); code rollback refused.",
@@ -302,9 +319,37 @@ export function runCli(argv = process.argv.slice(2)) {
 
   if (args.command === "verify-release") {
     if (!args.evidencePath) throw new Error("--evidence <path> is required for verify-release");
-    const evidence = JSON.parse(fs.readFileSync(args.evidencePath, "utf8"));
+    const evidence = JSON.parse(
+      fs.readFileSync(args.evidencePath === "-" ? 0 : args.evidencePath, "utf8"),
+    );
     const wranglerConfig = parseJsonc(fs.readFileSync(args.wranglerPath, "utf8"));
-    const errors = verifyReleaseEvidence({ evidence, wranglerConfig, nowIso: args.nowIso });
+    const { RELEASE_VERSION, RELEASE_COMMIT, RELEASE_DIGEST } = process.env;
+    const drill =
+      evidence?.drill === true &&
+      args.nowIso &&
+      !RELEASE_VERSION &&
+      !RELEASE_COMMIT &&
+      !RELEASE_DIGEST;
+    const errors = verifyReleaseEvidence({
+      evidence,
+      wranglerConfig,
+      nowIso: drill ? args.nowIso : null,
+    });
+    if (
+      !drill &&
+      (args.nowIso ||
+        evidence?.drill ||
+        !RELEASE_VERSION ||
+        !RELEASE_COMMIT ||
+        !RELEASE_DIGEST ||
+        evidence?.version !== RELEASE_VERSION ||
+        evidence?.commitSha !== RELEASE_COMMIT ||
+        evidence?.artifactSha256 !== RELEASE_DIGEST)
+    ) {
+      errors.push(
+        "Release version, commitSha and artifactSha256 must match the current non-drill candidate.",
+      );
+    }
     if (errors.length === 0) {
       console.log(
         `[release-guard] PASS ${evidence.version} (${evidence.commitSha.slice(0, 7)}): all release gates satisfied.`,
@@ -312,20 +357,20 @@ export function runCli(argv = process.argv.slice(2)) {
       return 0;
     }
     console.error(`[release-guard] FAIL (${errors.length} error(s)):`);
-    for (const err of errors) console.error(`  - ${err}`);
+    if (args.evidencePath !== "-") for (const err of errors) console.error(`  - ${err}`);
     return 1;
   }
 
   if (args.command === "evaluate-rollback") {
     if (!args.planPath) throw new Error("--plan <path> is required for evaluate-rollback");
-    const plan = JSON.parse(fs.readFileSync(args.planPath, "utf8"));
+    const plan = JSON.parse(fs.readFileSync(args.planPath === "-" ? 0 : args.planPath, "utf8"));
     const report = evaluateRollbackPlan(plan);
     if (report.ok) {
-      console.log(JSON.stringify(report, null, 2));
+      console.log(args.planPath === "-" ? report.action : JSON.stringify(report, null, 2));
       return 0;
     }
     console.error(`[release-guard] ROLLBACK REJECTED (${report.reasons.length} blocker(s)):`);
-    for (const reason of report.reasons) console.error(`  - ${reason}`);
+    if (args.planPath !== "-") for (const reason of report.reasons) console.error(`  - ${reason}`);
     return 1;
   }
 
@@ -342,7 +387,9 @@ if (isEntrypoint) {
     process.exitCode = runCli();
   } catch (error) {
     console.error(
-      `[release-guard] ERROR: ${error instanceof Error ? error.message : String(error)}`,
+      process.argv.includes("-")
+        ? "[release-guard] Invalid private evidence."
+        : `[release-guard] ERROR: ${error instanceof Error ? error.message : String(error)}`,
     );
     process.exitCode = 1;
   }

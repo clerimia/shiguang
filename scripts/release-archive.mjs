@@ -18,31 +18,36 @@ export function buildPublicReleaseArchive(input) {
     throw new Error("Release archive input must be an object.");
   }
   if (typeof input.version !== "string" || !CANONICAL_VERSION_RE.test(input.version)) {
-    throw new Error(`Invalid release version "${String(input.version)}" (expected vX.Y.Z).`);
+    throw new Error("Invalid release version (expected vX.Y.Z).");
   }
   if (typeof input.commitSha !== "string" || !/^[0-9a-f]{40}$/i.test(input.commitSha)) {
     throw new Error("Release archive requires a 40-char hex commitSha.");
   }
 
-  const publicFieldsToScan = [
-    input.version,
-    input.commitSha,
-    input.minimumGoClient ?? "",
-    input.note ?? "",
-  ];
-  for (const field of publicFieldsToScan) {
-    if (typeof field === "string" && SECRET_OR_PRIVATE_RE.test(field)) {
-      throw new Error(
-        "Refusing to emit public release archive containing private URL/token/secret.",
-      );
-    }
+  if (
+    input.note != null ||
+    typeof input.minimumGoClient !== "string" ||
+    !CANONICAL_VERSION_RE.test(input.minimumGoClient)
+  ) {
+    throw new Error("Private notes and arbitrary client labels are prohibited in public archives.");
+  }
+  if (
+    ![
+      input.protocolMin,
+      input.protocolMax,
+      input.businessSchemaVersion,
+      input.runtimeSchemaVersion,
+    ].every((value) => Number.isSafeInteger(value) && value > 0) ||
+    input.protocolMin > input.protocolMax
+  ) {
+    throw new Error("Missing or invalid protocol or schema compatibility range.");
   }
 
   const shortSha = input.commitSha.slice(0, 7);
   const protocolRange = `${Number(input.protocolMin)}..${Number(input.protocolMax)}`;
-  const minClient = String(input.minimumGoClient || "v0.1.0");
-  const businessSchema = Number(input.businessSchemaVersion ?? 1);
-  const runtimeSchema = Number(input.runtimeSchemaVersion ?? 1);
+  const minClient = input.minimumGoClient;
+  const businessSchema = input.businessSchemaVersion;
+  const runtimeSchema = input.runtimeSchemaVersion;
   const rollbackSafe =
     input.rollbackSafe === true ? "yes (code only, no data rewind)" : "no (forward-fix required)";
 
@@ -72,10 +77,6 @@ export function buildPublicReleaseArchive(input) {
     "> Operational evidence (instance identifiers, R2 bucket names, recovery manifests, and raw logs) is retained privately outside this public archive.",
     "",
   ];
-
-  if (typeof input.note === "string" && input.note.trim()) {
-    lines.push("## Notes", "", input.note.trim(), "");
-  }
 
   const markdown = lines.join("\n");
   if (SECRET_OR_PRIVATE_RE.test(markdown)) {

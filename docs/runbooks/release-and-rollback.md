@@ -18,7 +18,11 @@
 
 ## 2. 发布前强校验（Fail-Closed）
 
-`node scripts/release-guard.mjs verify-release --evidence <private-evidence.json>` 强制核对以下全部条件，任一缺失、失败或过期即拒绝放行：
+Staging 和正式构建分别运行 `node scripts/candidate-digest.mjs apps/api/dist-staging` 和 `node scripts/candidate-digest.mjs apps/api/dist`，比较 Worker 模块及全部 Web 文件的相对路径和内容摘要。排除 Worker 的说明文件和源映射。若摘要不同，停止并调查构建差异。
+
+将核验过的候选 JSON 私下存入 GitHub `production` 环境的 `RELEASE_EVIDENCE_JSON`，回滚计划使用 `ROLLBACK_PLAN_JSON`。正式流程只接受受保护 Tag，手动触发时也必须选中该 Tag 并填写相同版本。审批后通过标准输入校验，公开日志只报告结果。缺少环境保护、证据或必要检查时停止。当前工作流只执行放行检查，不执行生产部署。
+
+本地核对可从可信构建分别设置 `RELEASE_VERSION`、`RELEASE_COMMIT`、`RELEASE_DIGEST` 后运行 `node scripts/release-guard.mjs verify-release --evidence <private-evidence.json>`。仅隔离演练可在不设置这些变量时用 `drill: true` 和 `--now <ISO时间>`。正式流程采用运行器时间，拒绝未来或超过 24 小时的记录。
 
 1. **同一提交与产物摘要**：Tag、`ciGate`、`e2e`、`migration`、`stagingSmoke` 的 `commitSha` 完全一致，且 `stagingSmoke.artifactSha256` 与构建产物摘要一致。
 2. **必需检查新鲜且通过**：`ciGate`、`e2e`、`migration`、`stagingSmoke` 均为 `success` 且在有效期（默认 24h）内。
@@ -43,7 +47,7 @@
 
 ## 4. 公开版本档案与私密运维证据分离
 
-- **公开版本档案**（通过 `node scripts/release-archive.mjs --input <summary.json>` 生成）：仅允许包含 `version`、`commitSha`、协议范围（如 `1..2`）、最低 Go 客户端版本、Schema 兼容范围及脱敏门禁结论（`pass`/`fail`）。脚本自动拦截 URL、令牌、Cookie 及私钥模式。
+- **公开版本档案**（通过 `node scripts/release-archive.mjs --input <summary.json>` 生成）：仅允许包含 `version`、`commitSha`、协议范围（如 `1..2`）、最低 Go 客户端版本、Schema 兼容范围及脱敏门禁结论（`pass`/`fail`）。只接受规范的最低客户端版本和完整的兼容范围，禁止自由文本备注。
 - **私密保管内容**：实例标识、Cloudflare Account ID、R2 桶名、备份恢复清单、原始日志与验证凭据均保存在仓库之外的受保护介质中，绝不写入公开 Release Notes 或 CI 产物。
 
 ---

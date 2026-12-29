@@ -64,6 +64,30 @@ test("generates public redacted release archive omitting private instance IDs, b
   });
 });
 
+test("free text cannot be published via notes or client version", () => {
+  for (const extra of [{ note: "internal host name" }, { minimumGoClient: "v0.1.0\nprivate-id" }]) {
+    withTempJson(
+      {
+        version: "v1.0.0",
+        commitSha: "a".repeat(40),
+        protocolMin: 1,
+        protocolMax: 2,
+        minimumGoClient: "v0.1.0",
+        businessSchemaVersion: 1,
+        runtimeSchemaVersion: 1,
+        ...extra,
+      },
+      (file) => {
+        const result = spawnSync(process.execPath, [archivePath, "--input", file], {
+          encoding: "utf8",
+        });
+        assert.equal(result.status, 1);
+        assert.doesNotMatch(result.stdout + result.stderr, /internal host|private-id/);
+      },
+    );
+  }
+});
+
 test("rejects archive input when secret/credential patterns appear in public summary fields", () => {
   const input = {
     version: "v1.0.0",

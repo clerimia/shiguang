@@ -6,6 +6,7 @@ import path from "node:path";
 import process from "node:process";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { candidateDigest } from "./candidate-digest.mjs";
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptsDir, "..");
@@ -76,11 +77,37 @@ function withTempJson(obj, fn) {
   }
 }
 
+test("digest covers lazy Web assets and Worker code independently of output directory", () => {
+  withTempJson({}, (_, dir) => {
+    const worker = path.join(dir, "dist-staging");
+    const release = path.join(dir, "dist");
+    const web = path.join(dir, "web");
+    fs.mkdirSync(worker);
+    fs.mkdirSync(path.join(web, "assets"), { recursive: true });
+    fs.writeFileSync(path.join(worker, "index.js"), "bundle");
+    fs.writeFileSync(path.join(web, "index.html"), "index");
+    const initial = candidateDigest(worker, web);
+    fs.renameSync(worker, release);
+    assert.equal(candidateDigest(release, web), initial);
+    fs.writeFileSync(path.join(web, "assets", "lazy.js"), "chunk");
+    const lazy = candidateDigest(release, web);
+    assert.notEqual(lazy, initial);
+    fs.writeFileSync(path.join(release, "index.js"), "changed");
+    assert.notEqual(candidateDigest(release, web), lazy);
+  });
+});
+
 test("workflow contract: release.yml separates secretless pre-release check from protected production approval", () => {
   const res = runGuardCli(["check-workflow", "--workflow", releaseWorkflowPath]);
   assert.equal(res.status, 0, res.stderr);
   assert.match(res.stdout, /\[release-guard\] WORKFLOW PASS/);
 
+  const workflow = fs.readFileSync(releaseWorkflowPath, "utf8");
+  assert.match(workflow, /RELEASE_DIGEST: \$\{\{ needs\.pre-release-verify\.outputs\.digest \}\}/);
+  assert.match(workflow, /RELEASE_COMMIT: \$\{\{ github\.sha \}\}/);
+  assert.match(workflow, /RELEASE_VERSION: \$\{\{ github\.ref_name \}\}/);
+  assert.match(workflow, /secrets\.RELEASE_EVIDENCE_JSON/);
+  assert.match(workflow, /verify-release --evidence -/);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "release-wf-bad-"));
   try {
     const original = fs.readFileSync(releaseWorkflowPath, "utf8");
@@ -108,6 +135,45 @@ test("passing release gate drill succeeds with matching commit, digest, checks, 
     ]);
     assert.equal(res.status, 0, res.stderr);
     assert.match(res.stdout, /\[release-guard\] PASS v1\.0\.0/);
+  });
+});
+
+test("production rejects a valid-looking receipt for a different build or a drill", () => {
+  const recent = makeDrillEvidence({ drill: false });
+  const now = new Date(Date.now() - 60000).toISOString();
+  recent.backupManifest.createdAt = now;
+  for (const check of Object.values(recent.checks)) check.completedAt = now;
+  const expected = {
+    RELEASE_VERSION: recent.version,
+    RELEASE_COMMIT: BASE_SHA,
+    RELEASE_DIGEST: BASE_DIGEST,
+  };
+  function verify(receipt, patch = {}, expectedExit = 1) {
+    withTempJson(receipt, (file) => {
+      const result = spawnSync(
+        process.execPath,
+        [guardPath, "verify-release", "--evidence", file],
+        {
+          encoding: "utf8",
+          env: { ...process.env, ...expected, ...patch },
+        },
+      );
+      assert.equal(result.status, expectedExit, result.stdout + result.stderr);
+    });
+  }
+  verify(recent, {}, 0);
+  verify(recent, { RELEASE_COMMIT: "b".repeat(40) });
+  verify(recent, { RELEASE_VERSION: "v1.0.1" });
+  verify(recent, { RELEASE_DIGEST: "c".repeat(64) });
+  verify(recent, { RELEASE_DIGEST: "" });
+  verify({ ...recent, drill: true });
+  const stale = globalThis.structuredClone(recent);
+  stale.maxEvidenceAgeHours = 999999;
+  stale.checks.e2e.completedAt = "2000-01-01T00:00:00Z";
+  verify(stale);
+  verify({
+    ...recent,
+    backupManifest: { ...recent.backupManifest, createdAt: "2099-01-01T00:00:00Z" },
   });
 });
 
@@ -215,6 +281,12 @@ test("rejects staging resource leakage or unexpected env drift in production rel
     const res = runGuardCli(["verify-release", "--evidence", file, "--wrangler", wranglerPath]);
     assert.equal(res.status, 1);
     assert.match(res.stderr, /staging|unexpectedKeys/i);
+  });
+});
+
+test("missing compatibility data cannot authorize a rollback", () => {
+  withTempJson({}, (file) => {
+    assert.equal(runGuardCli(["evaluate-rollback", "--plan", file]).status, 1);
   });
 });
 
