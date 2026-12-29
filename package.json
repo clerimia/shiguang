@@ -19,6 +19,8 @@
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
+    "check:size": "node scripts/check-size.mjs",
+    "test:size": "node --test scripts/check-size.test.mjs",
     "test": "pnpm -r test",
     "test:api": "pnpm --filter @shiguang/api test",
     "test:web": "pnpm --filter @shiguang/web test",
