@@ -24,6 +24,7 @@ const OUTAGE_NOTICE = "我暂时连不上模型，稍后会自动尝试恢复。
 interface GuardModel {
   view: ModelStatus;
   verificationId?: string;
+  probe?(): Promise<AssistantMessage>;
   isCurrent?(tx: SqliteExecutor): Promise<boolean>;
   recordModelResult?(): Promise<boolean>;
 }
@@ -240,6 +241,7 @@ export class ModelGuard {
     input: string,
     maxTokens: number,
     snapshot?: GuardModel,
+    probe?: () => Promise<AssistantMessage>,
   ) {
     if (snapshot?.isCurrent && !(await snapshot.isCurrent(this.db))) {
       if (source === "outage_probe") return;
@@ -248,7 +250,7 @@ export class ModelGuard {
     if (snapshot && source !== "outage_probe") requireModelReady(snapshot.view);
     let reply: AssistantMessage;
     try {
-      reply = await this.host.complete(system, input, maxTokens);
+      reply = probe ? await probe() : await this.host.complete(system, input, maxTokens);
     } catch (error) {
       await this.observe(
         {
@@ -313,7 +315,7 @@ export class ModelGuard {
       return exhausted ? "daily_limit" : state.since;
     });
     if (typeof claim !== "number") return claim;
-    const reply = await this.complete("outage_probe", "Reply 1", "1", 1, model);
+    const reply = await this.complete("outage_probe", "Reply 1", "1", 1, model, model?.probe);
     if (!reply || (reply.stopReason !== "stop" && reply.stopReason !== "length")) return "failed";
     await this.db.transaction(async (tx) => {
       const state = await readState(tx, model?.verificationId);
