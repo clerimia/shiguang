@@ -29,13 +29,13 @@ pnpm test:size
 
 ## 2. 退出状态与错误语义
 
-| 退出码 | 含义                                                                                  |
-| -----: | ------------------------------------------------------------------------------------- |
-|    `0` | `check` 模式下无超限文件（正常或仅 `601–800` 行提醒），或 `report` 模式下无执行错误。 |
-|    `1` | `check` 模式下检出 `>800` 物理行的文件（`801–1000` 或 `>1000` 档）。                  |
-|    `2` | 参数错误、根目录/workspace/`src` 缺失、目录或文件读取失败、TypeScript 语法解析错误。  |
+| 退出码 | 含义                                                                                                                                                |
+| -----: | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+|    `0` | `check` 模式下无超限文件（正常或仅 `601–800` 行提醒），或 `report` 模式下无执行错误。                                                               |
+|    `1` | `check` 模式下检出 `>800` 物理行的文件（`801–1000` 或 `>1000` 档）。                                                                                |
+|    `2` | 参数错误、根目录无效（缺失/非目录/不可读）、workspace/`src` 缺失或非目录、目录或文件读取失败（含排除项参考行数读取失败）、TypeScript 语法解析错误。 |
 
-任何扫描、读取或解析错误在 `check` 与 `report` 模式下**均返回退出码 `2` 且 `status: "error"`**，不会伪报通过。
+任何扫描、读取（包括排除的 `.ts` / `.tsx` 文件参考行数读取）或解析错误在 `check` 与 `report` 模式下**均返回退出码 `2` 且 `status: "error"`**，不会伪报通过或静默忽略。
 
 ---
 
@@ -43,7 +43,7 @@ pnpm test:size
 
 ### 3.1 物理行数
 
-- 范围：`apps/web/src`、`apps/api/src`、`apps/machine/src`、`packages/shared/src` 内的 `.ts` / `.tsx` 生产文件。
+- 范围：`apps/web/src`、`apps/api/src`、`apps/machine/src`、`packages/shared/src` 内的 `.ts` / `.tsx` 生产文件（含手写 `.d.ts` / `.d.tsx`；特殊声明无自动豁免，确需超限保留须按 [通用工程规范 §5.2](./STANDARDS.md#52-例外登记与回收流程) 登记例外）。
 - 计行：包含注释与空行；将 `CRLF` / `CR` 统一规范化为 `LF`；文件末尾单个换行符不额外计行；空文件计为 `0` 行。
 
 | 物理行数   | `tier`                 | `level`      | `ruleId`                  |
@@ -55,16 +55,17 @@ pnpm test:size
 
 ### 3.2 排除分类（`exclusions[].category`）
 
-| 分类                  | 命中范围                                                                                       |
-| --------------------- | ---------------------------------------------------------------------------------------------- |
-| `test`                | `test/`、`tests/`、`__tests__/`、`e2e/` 目录，以及 `*.test.*` / `*.spec.*` 文件。              |
-| `generated`           | `<workspace>/src/**/generated/**`（如 `apps/api/src/generated/machine-bundle.ts`）。           |
-| `config`              | 仓库根目录或 workspace 根目录的 `*.config.{ts,tsx}`。                                          |
-| `go`                  | `apps/machine/go/**/*.go` 等 Go 源码。                                                         |
-| `build_or_deps`       | `node_modules/`、`dist/`、`.wrangler/`、`coverage/`、`.git/`、`.claude/`（记录目录，不深入）。 |
-| `declaration`         | `*.d.ts` / `*.d.tsx` / `*.d.mts` / `*.d.cts`。                                                 |
-| `non_target_language` | 非 `.ts` / `.tsx` 文件（如 `.css`、`.json`、`.svg`、`.mjs`）。                                 |
-| `outside_src`         | workspace 内但位于 `src/` 之外的非测试、非配置 `.ts` / `.tsx` 文件（如 `apps/api/poc/`）。     |
+| 分类                  | 命中范围                                                                                                                                                                                |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `test`                | `test/`、`tests/`、`__tests__/`、`e2e/` 目录，以及 `*.test.*` / `*.spec.*` 文件。                                                                                                       |
+| `generated`           | `<workspace>/src/**/generated/**`（如 `apps/api/src/generated/machine-bundle.ts`）、已知生成声明文件名（`worker-configuration.d.*`），或文件头部注释含显式生成标记的 `.d.ts`/`.d.tsx`。 |
+| `config`              | 仓库根目录或 workspace 根目录的 `*.config.{ts,tsx}`。                                                                                                                                   |
+| `go`                  | `apps/machine/go/**/*.go` 等 Go 源码。                                                                                                                                                  |
+| `build_or_deps`       | `node_modules/`、`dist/`、`.wrangler/`、`coverage/`、`.git/`、`.claude/`（记录目录，不深入）。                                                                                          |
+| `non_target_language` | 非 `.ts` / `.tsx` 文件（如 `.css`、`.json`、`.svg`、`.mjs`、`.d.mts`、`.d.cts`）。                                                                                                      |
+| `outside_src`         | workspace 内但位于 `src/` 之外的非测试、非配置、非已知生成声明 `.ts` / `.tsx` 文件（如 `apps/api/poc/`）。                                                                              |
+
+> **声明文件说明**：`.d.ts` / `.d.tsx` 不再整类排除。手写生产声明文件按 §3.1 正常分级；仅上述 `generated` 条件命中的生成声明文件单列排除。头部生成标记仅扫描前 15 行中的连续前导注释块（遇到首行代码即停止），匹配 `@generated`、`auto-generated`、`automatically generated`、`generated by/from`、`this file is (auto-)generated`、`code generated by`。
 
 ---
 
@@ -92,7 +93,7 @@ pnpm test:size
 - `thresholds`、`rules`、`workspaces`
 - `summary`：`totalFiles`、`totalLines`、`byTier`、`byLevel`、`byWorkspace`、`exclusionsTotal`、`exclusionsByCategory`、`errorCount`
 - `files[]`：`path`、`workspace`、`lines`、`tier`、`level`、`ruleId`、`suggestedAction`、`complexity`
-- `exclusions[]`：`path`、`workspace`、`category`、`reason`（排除目录含 `kind: "directory"`，排除 TS/TSX 文件含参考 `lines`）
+- `exclusions[]`：`path`、`workspace`、`category`、`reason`（排除目录含 `kind: "directory"`；排除 TS/TSX 文件含参考 `lines`，读取失败时为 `lines: null` 并附 `readError`，同时向 `errors[]` 写入 `READ_ERROR`）
 - `complexity`：`mode`、`hardBlocking`、`definitions`、各维度分布与 `hotspots`
 - `errors[]`：`code`（`CLI_ERROR` / `SCAN_ERROR` / `MISSING_WORKSPACE` / `MISSING_SRC` / `READ_ERROR` / `PARSE_ERROR`）、`path`、可选 `line`/`column`/`tsCode`、`message`
 
