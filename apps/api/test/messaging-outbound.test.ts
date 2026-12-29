@@ -12,6 +12,7 @@ import {
   getOutboundDelivery,
   listDueOutboundOutbox,
   nextOutboundRetryAt,
+  upsertOutboundDeliveryState,
 } from "../src/durable/repos/outbox";
 import { createApprovalIfAbsent, settleApproval } from "../src/durable/repos/approvals";
 import {
@@ -143,6 +144,48 @@ beforeEach(async () => {
 });
 
 describe("Reliable outbound delivery state machine", () => {
+  it("schedules and dispatches a due retry behind more than 100 quarantined messages", async () => {
+    await login();
+    await runInDurableObject(getHub(bindings), async (_instance, state) => {
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      const now = 1_700_000_000_000;
+      let lastId = "";
+      for (let i = 0; i <= 101; i++) {
+        const msg = await appendOutboxMessage(
+          db,
+          {
+            targetChannel: "chat:feishu",
+            channel: "feishu",
+            parts: makeFeishuMessage().parts,
+            lineage: makeFeishuMessage().lineage,
+            notified: true,
+            runAnswerId: `blocked:${i}`,
+          },
+          now + i,
+        );
+        lastId = msg.id;
+        await upsertOutboundDeliveryState(
+          db,
+          {
+            channel: "feishu",
+            outboxId: msg.id,
+            targetId: "ou_owner",
+            attemptCount: 1,
+            deliveryStatus: i === 101 ? "retryable_failed" : "unknown_outcome",
+            nextRetryAt: i === 101 ? now + 500 : null,
+            supportsDedupe: false,
+            dedupeKey: null,
+          },
+          now + i,
+        );
+      }
+      expect(await nextOutboundRetryAt(db)).toBe(now + 500);
+      expect(await listDueOutboundOutbox(db, "feishu", now + 499, 1)).toEqual([]);
+      expect(
+        (await listDueOutboundOutbox(db, "feishu", now + 500, 1)).map((item) => item.id),
+      ).toEqual([lastId]);
+    });
+  });
   it("backs off on 429 Retry-After, retries when due, and confirms delivered with exact receiver count", async () => {
     const cookie = await login();
     await api(cookie, "/api/settings/capabilities/feishu", {

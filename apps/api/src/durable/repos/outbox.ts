@@ -576,65 +576,48 @@ export const listOutboundDeliveries = async (
   return options.status ? mapped.filter((item) => item.delivery_status === options.status) : mapped;
 };
 
-/**
- * Returns outbox messages eligible for outbound dispatch right now:
- * - `queued` rows
- * - `retryable_failed` rows whose `next_retry_at <= now`
- * - `outbox.dispatch_status = 'pending'` rows with no outbound tracking row yet (crash recovery)
- * NEVER returns `delivered` or `unknown_outcome` rows.
- */
+// Apply the limit only after excluding quarantined and deferred deliveries.
+// The alarm and dispatcher must agree, including the insertion-before-tracking crash window.
+const outboundSchedule = `WITH pending AS (
+  SELECT o.id, o.created_at, e.id AS event_id, e.updated_at, e.status,
+         CASE WHEN json_valid(e.payload_json) THEN e.payload_json ELSE '{}' END AS payload
+    FROM outbox o LEFT JOIN channel_events e
+      ON e.channel = ? AND e.external_event_id = o.id AND e.direction = 'outbound'
+   WHERE o.target_channel = ? AND o.dispatch_status = 'pending'
+), scheduled AS (
+  SELECT id, created_at, CASE
+    WHEN event_id IS NULL THEN created_at
+    WHEN COALESCE(json_extract(payload, '$.delivery_status'), status) IN ('queued', 'received')
+      THEN COALESCE(json_extract(payload, '$.next_retry_at'), updated_at)
+    WHEN json_extract(payload, '$.delivery_status') = 'retryable_failed'
+      AND json_type(payload, '$.next_retry_at') IN ('integer', 'real')
+      THEN json_extract(payload, '$.next_retry_at')
+  END AS due_at FROM pending
+)`;
+
 export const listDueOutboundOutbox = async (
   db: SqliteExecutor,
   channel: Channel,
   now: number,
   limit = 20,
 ): Promise<OutboxMessage[]> => {
-  const targetChannel = `chat:${channel}`;
-  const outboxRows = await db.all<OutboxRow>(
-    `SELECT * FROM outbox
-      WHERE target_channel = ? AND dispatch_status = 'pending'
-      ORDER BY created_at ASC LIMIT ?`,
-    targetChannel,
-    Math.max(limit * 2, 50),
+  const rows = await db.all<OutboxRow>(
+    `${outboundSchedule}
+     SELECT o.* FROM scheduled s JOIN outbox o ON o.id = s.id
+     WHERE s.due_at <= ? ORDER BY s.created_at, s.id LIMIT ?`,
+    channel,
+    `chat:${channel}`,
+    now,
+    Math.max(0, limit),
   );
-  const due: OutboxMessage[] = [];
-  for (const row of outboxRows) {
-    if (due.length >= limit) break;
-    const delivery = await getOutboundDelivery(db, channel, row.id);
-    if (!delivery) {
-      due.push(mapMessage(row));
-      continue;
-    }
-    if (delivery.delivery_status === "queued") {
-      due.push(mapMessage(row));
-      continue;
-    }
-    if (
-      delivery.delivery_status === "retryable_failed" &&
-      delivery.next_retry_at !== null &&
-      delivery.next_retry_at <= now
-    ) {
-      due.push(mapMessage(row));
-    }
-  }
-  return due;
+  return rows.map(mapMessage);
 };
 
 export const nextOutboundRetryAt = async (db: SqliteExecutor): Promise<number | null> => {
-  const rows = await db.all<OutboundEventRow>(
-    `SELECT * FROM channel_events
-      WHERE direction = 'outbound' AND status IN ('received', 'failed')
-      ORDER BY updated_at ASC LIMIT 100`,
+  const row = await db.get<{ due_at: number | null }>(
+    `${outboundSchedule} SELECT MIN(due_at) AS due_at FROM scheduled`,
+    "feishu",
+    "chat:feishu",
   );
-  let earliest: number | null = null;
-  for (const row of rows) {
-    const rec = mapOutboundDelivery(row);
-    if (rec.delivery_status === "queued") {
-      const candidate = rec.next_retry_at ?? rec.updated_at;
-      if (earliest === null || candidate < earliest) earliest = candidate;
-    } else if (rec.delivery_status === "retryable_failed" && rec.next_retry_at !== null) {
-      if (earliest === null || rec.next_retry_at < earliest) earliest = rec.next_retry_at;
-    }
-  }
-  return earliest;
+  return row?.due_at ?? null;
 };
