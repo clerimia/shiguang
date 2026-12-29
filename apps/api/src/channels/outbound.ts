@@ -10,8 +10,9 @@ import {
   type OutboundDeliveryStatus,
   type OutboundReconcileAction,
 } from "../durable/repos/outbox";
+import { operatingModeError } from "../durable/recovery-mode";
 import type { SqliteExecutor } from "../durable/sqlite";
-import { notFound } from "../lib/errors";
+import { ApiError, notFound } from "../lib/errors";
 import type { ResolvedFeishuSecrets } from "../services/runtime-config";
 import { getChannelAdapter } from "./registry";
 import type { ChannelOutboundResult } from "./types";
@@ -31,6 +32,9 @@ export interface OutboundCoordinatorDeps {
   broadcast: (frame: WsFrame) => Promise<boolean>;
   pushOffline: (message: OutboxMessage) => Promise<void>;
   shouldStop?: () => boolean | Promise<boolean>;
+  runGuarded?: <T>(
+    fn: (tx: SqliteExecutor) => Promise<T>,
+  ) => Promise<{ ok: true; value: T } | { ok: false }>;
   defaultSupportsDedupe?: boolean;
   maxAttempts?: number;
   baseBackoffMs?: number;
@@ -168,20 +172,40 @@ const resolveSecretsForChannel = async (
  * - Without receiver deduplication, persists `unknown_outcome (IN_FLIGHT)` before HTTP send
  *   so even a hard DO crash mid-request never triggers a blind duplicate send.
  */
+const isStopped = async (deps: OutboundCoordinatorDeps): Promise<boolean> =>
+  Boolean(deps.shouldStop && (await deps.shouldStop()));
+
+const runOutboundDb = async <T>(
+  deps: OutboundCoordinatorDeps,
+  fn: (tx: SqliteExecutor) => Promise<T>,
+): Promise<T> => {
+  if (deps.runGuarded) {
+    const res = await deps.runGuarded(fn);
+    if (!res.ok) throw operatingModeError();
+    return res.value;
+  }
+  if (await isStopped(deps)) throw operatingModeError();
+  return fn(deps.db);
+};
+
 export const dispatchOutboundMessage = async (
   deps: OutboundCoordinatorDeps,
   channel: Channel,
   message: OutboxMessage,
   options?: DispatchOutboundOptions,
 ): Promise<OutboundDeliveryRecord> => {
+  if (await isStopped(deps)) throw operatingModeError();
   const now = deps.now();
   const adapter = getChannelAdapter(channel);
 
   if (channel === "web") {
     const res = await adapter.deliverOutbound(message, {
       broadcast: deps.broadcast,
-      markOutboxSent: (ids) => markOutboxSent(deps.db, ids),
+      markOutboxSent: async (ids) => {
+        await runOutboundDb(deps, (tx) => markOutboxSent(tx, ids));
+      },
       pushOffline: deps.pushOffline,
+      ...(deps.shouldStop ? { shouldStop: deps.shouldStop } : {}),
       getLastInboundTarget: (ch) => getLastInboundChannelTarget(deps.db, ch),
       recordOutboundEvent: async () => undefined,
     });
@@ -221,39 +245,46 @@ export const dispatchOutboundMessage = async (
     : null;
   const attemptCount = (existing?.attempt_count ?? 0) + 1;
   const secrets = await resolveSecretsForChannel(deps, channel);
+  if (await isStopped(deps)) throw operatingModeError();
   const lastTarget = await getLastInboundChannelTarget(deps.db, channel);
   const targetId = lastTarget?.chat_id ?? secrets?.allowedOpenId ?? existing?.target_id ?? null;
 
-  // Crash-safe pre-send checkpoint.
-  await upsertOutboundDeliveryState(
-    deps.db,
-    {
-      channel,
-      outboxId: message.id,
-      targetId,
-      deliveryStatus: supportsDedupe ? "queued" : "unknown_outcome",
-      attemptCount,
-      nextRetryAt: null,
-      supportsDedupe,
-      dedupeKey,
-      lastHttpStatus: null,
-      lastErrorCode: supportsDedupe ? null : "IN_FLIGHT",
-      lastError: null,
-      externalMessageId: existing?.external_message_id ?? null,
-      reconciledAt: existing?.reconciled_at ?? null,
-      reconcileNote: existing?.reconcile_note ?? null,
-    },
-    now,
+  // Crash-safe pre-send checkpoint, fenced against freeze/recovery switches.
+  await runOutboundDb(deps, (tx) =>
+    upsertOutboundDeliveryState(
+      tx,
+      {
+        channel,
+        outboxId: message.id,
+        targetId,
+        deliveryStatus: supportsDedupe ? "queued" : "unknown_outcome",
+        attemptCount,
+        nextRetryAt: null,
+        supportsDedupe,
+        dedupeKey,
+        lastHttpStatus: null,
+        lastErrorCode: supportsDedupe ? null : "IN_FLIGHT",
+        lastError: null,
+        externalMessageId: existing?.external_message_id ?? null,
+        reconciledAt: existing?.reconciled_at ?? null,
+        reconcileNote: existing?.reconcile_note ?? null,
+      },
+      now,
+    ),
   );
 
+  if (await isStopped(deps)) throw operatingModeError();
   const result = await adapter.deliverOutbound(message, {
     secrets,
     dryRun: deps.dryRun,
     publicBaseUrl: deps.publicBaseUrl,
     dedupeKey,
     broadcast: deps.broadcast,
-    markOutboxSent: (ids) => markOutboxSent(deps.db, ids),
+    markOutboxSent: async (ids) => {
+      await runOutboundDb(deps, (tx) => markOutboxSent(tx, ids));
+    },
     pushOffline: deps.pushOffline,
+    ...(deps.shouldStop ? { shouldStop: deps.shouldStop } : {}),
     getLastInboundTarget: (ch) => getLastInboundChannelTarget(deps.db, ch),
     // Authoritative state is persisted exclusively by this coordinator.
     recordOutboundEvent: async () => undefined,
@@ -261,49 +292,53 @@ export const dispatchOutboundMessage = async (
 
   const finishedAt = deps.now();
   if (result.status === "sent") {
-    await markOutboxSent(deps.db, [message.id]);
-    return upsertOutboundDeliveryState(
-      deps.db,
-      {
-        channel,
-        outboxId: message.id,
-        targetId: result.targetId ?? targetId,
-        deliveryStatus: "delivered",
-        attemptCount,
-        nextRetryAt: null,
-        supportsDedupe,
-        dedupeKey,
-        lastHttpStatus: result.httpStatus ?? 200,
-        lastErrorCode: null,
-        lastError: null,
-        externalMessageId: result.externalMessageId ?? null,
-        reconciledAt: existing?.reconciled_at ?? null,
-        reconcileNote: existing?.reconcile_note ?? null,
-      },
-      finishedAt,
-    );
-  }
-
-  if (result.status === "skipped") {
-    return (
-      (await getOutboundDelivery(deps.db, channel, message.id)) ??
-      (await upsertOutboundDeliveryState(
-        deps.db,
+    return runOutboundDb(deps, async (tx) => {
+      await markOutboxSent(tx, [message.id]);
+      return upsertOutboundDeliveryState(
+        tx,
         {
           channel,
           outboxId: message.id,
-          targetId,
+          targetId: result.targetId ?? targetId,
           deliveryStatus: "delivered",
           attemptCount,
           nextRetryAt: null,
           supportsDedupe,
           dedupeKey,
-          lastHttpStatus: null,
-          lastErrorCode: "EMPTY_SKIPPED",
+          lastHttpStatus: result.httpStatus ?? 200,
+          lastErrorCode: null,
           lastError: null,
-          externalMessageId: null,
+          externalMessageId: result.externalMessageId ?? null,
+          reconciledAt: existing?.reconciled_at ?? null,
+          reconcileNote: existing?.reconcile_note ?? null,
         },
         finishedAt,
+      );
+    });
+  }
+
+  if (result.status === "skipped") {
+    return (
+      (await getOutboundDelivery(deps.db, channel, message.id)) ??
+      (await runOutboundDb(deps, (tx) =>
+        upsertOutboundDeliveryState(
+          tx,
+          {
+            channel,
+            outboxId: message.id,
+            targetId,
+            deliveryStatus: "delivered",
+            attemptCount,
+            nextRetryAt: null,
+            supportsDedupe,
+            dedupeKey,
+            lastHttpStatus: null,
+            lastErrorCode: "EMPTY_SKIPPED",
+            lastError: null,
+            externalMessageId: null,
+          },
+          finishedAt,
+        ),
       ))
     );
   }
@@ -319,48 +354,52 @@ export const dispatchOutboundMessage = async (
         deps.baseBackoffMs ?? DEFAULT_OUTBOUND_BASE_BACKOFF_MS,
         deps.maxBackoffMs ?? DEFAULT_OUTBOUND_MAX_BACKOFF_MS,
       );
-    return upsertOutboundDeliveryState(
-      deps.db,
+    return runOutboundDb(deps, (tx) =>
+      upsertOutboundDeliveryState(
+        tx,
+        {
+          channel,
+          outboxId: message.id,
+          targetId: result.targetId ?? targetId,
+          deliveryStatus: "retryable_failed",
+          attemptCount,
+          nextRetryAt: finishedAt + delayMs,
+          supportsDedupe,
+          dedupeKey,
+          lastHttpStatus: result.httpStatus ?? null,
+          lastErrorCode: classified.errorCode,
+          lastError: result.error ?? "发送失败，等待重试",
+          externalMessageId: null,
+          reconciledAt: existing?.reconciled_at ?? null,
+          reconcileNote: existing?.reconcile_note ?? null,
+        },
+        finishedAt,
+      ),
+    );
+  }
+
+  return runOutboundDb(deps, (tx) =>
+    upsertOutboundDeliveryState(
+      tx,
       {
         channel,
         outboxId: message.id,
         targetId: result.targetId ?? targetId,
-        deliveryStatus: "retryable_failed",
+        deliveryStatus: "unknown_outcome",
         attemptCount,
-        nextRetryAt: finishedAt + delayMs,
+        nextRetryAt: null,
         supportsDedupe,
         dedupeKey,
         lastHttpStatus: result.httpStatus ?? null,
-        lastErrorCode: classified.errorCode,
-        lastError: result.error ?? "发送失败，等待重试",
+        lastErrorCode:
+          classified.status === "retryable_failed" ? "MAX_RETRIES_EXCEEDED" : classified.errorCode,
+        lastError: result.error ?? "发送结果不明，等待核对",
         externalMessageId: null,
         reconciledAt: existing?.reconciled_at ?? null,
         reconcileNote: existing?.reconcile_note ?? null,
       },
       finishedAt,
-    );
-  }
-
-  return upsertOutboundDeliveryState(
-    deps.db,
-    {
-      channel,
-      outboxId: message.id,
-      targetId: result.targetId ?? targetId,
-      deliveryStatus: "unknown_outcome",
-      attemptCount,
-      nextRetryAt: null,
-      supportsDedupe,
-      dedupeKey,
-      lastHttpStatus: result.httpStatus ?? null,
-      lastErrorCode:
-        classified.status === "retryable_failed" ? "MAX_RETRIES_EXCEEDED" : classified.errorCode,
-      lastError: result.error ?? "发送结果不明，等待核对",
-      externalMessageId: null,
-      reconciledAt: existing?.reconciled_at ?? null,
-      reconcileNote: existing?.reconcile_note ?? null,
-    },
-    finishedAt,
+    ),
   );
 };
 
@@ -378,9 +417,14 @@ export const dispatchDueOutbound = async (
   const dueMessages = await listDueOutboundOutbox(deps.db, channel, now, limit);
   const results: OutboundDeliveryRecord[] = [];
   for (const message of dueMessages) {
-    if (deps.shouldStop && (await deps.shouldStop())) break;
-    const rec = await dispatchOutboundMessage(deps, channel, message);
-    results.push(rec);
+    if (await isStopped(deps)) break;
+    try {
+      const rec = await dispatchOutboundMessage(deps, channel, message);
+      results.push(rec);
+    } catch (error) {
+      if (error instanceof ApiError && error.code === "RECOVERY_MODE") break;
+      throw error;
+    }
   }
   return results;
 };
@@ -451,27 +495,30 @@ export const reconcileOutboundDelivery = async (
   }
 
   // action === "retry"
+  if (await isStopped(deps)) throw operatingModeError();
   const supportsDedupe = input.supportsDedupe ?? existing?.supports_dedupe ?? false;
   const dedupeKey = supportsDedupe ? (existing?.dedupe_key ?? input.outboxId).slice(0, 50) : null;
-  await upsertOutboundDeliveryState(
-    deps.db,
-    {
-      channel: input.channel,
-      outboxId: input.outboxId,
-      targetId: existing?.target_id ?? null,
-      deliveryStatus: "queued",
-      attemptCount: existing?.attempt_count ?? 0,
-      nextRetryAt: now,
-      supportsDedupe,
-      dedupeKey,
-      lastHttpStatus: existing?.last_http_status ?? null,
-      lastErrorCode: null,
-      lastError: null,
-      externalMessageId: null,
-      reconciledAt: now,
-      reconcileNote: input.note ?? null,
-    },
-    now,
+  await runOutboundDb(deps, (tx) =>
+    upsertOutboundDeliveryState(
+      tx,
+      {
+        channel: input.channel,
+        outboxId: input.outboxId,
+        targetId: existing?.target_id ?? null,
+        deliveryStatus: "queued",
+        attemptCount: existing?.attempt_count ?? 0,
+        nextRetryAt: now,
+        supportsDedupe,
+        dedupeKey,
+        lastHttpStatus: existing?.last_http_status ?? null,
+        lastErrorCode: null,
+        lastError: null,
+        externalMessageId: null,
+        reconciledAt: now,
+        reconcileNote: input.note ?? null,
+      },
+      now,
+    ),
   );
   return dispatchOutboundMessage(deps, input.channel, message, {
     forceRetry: true,

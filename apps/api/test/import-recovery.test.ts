@@ -5,8 +5,13 @@ import { env, reset, runInDurableObject, createExecutionContext } from "cloudfla
 import { afterEach, beforeEach, describe, expect, it as rawIt, vi } from "vitest";
 import { ShiguangSessionMetaDoc } from "../src/agent/pi-extension";
 import { MEMORY_IMPORT_TOOL_NAMES } from "../src/agent/profile";
-import { getOutboundDelivery } from "../src/durable/repos/outbox";
-import { writeMemoryFile } from "../src/durable/repos/memory";
+import { getOutboundDelivery, appendOutboxMessage } from "../src/durable/repos/outbox";
+import { getDiary } from "../src/durable/repos/daily";
+import { upsertPushSubscription } from "../src/durable/repos/push";
+import { setSetting } from "../src/durable/repos/settings";
+import { getMemoryFile, writeMemoryFile } from "../src/durable/repos/memory";
+import { dispatchOutboundMessage } from "../src/channels/outbound";
+import { base64UrlEncode } from "../src/lib/crypto";
 import {
   createTaskRow,
   enqueueTaskRunIdempotent,
@@ -1908,5 +1913,689 @@ describe("memory import organize freeze consistency (#68 / STR-14)", () => {
         expect((await getTaskRow(db, fresh.id))?.source).toBe("memory_import");
       });
     },
+  );
+});
+
+describe("memory import HTTP full lifecycle across recovery cycle (#68)", () => {
+  rawIt(
+    "rejects an HTTP import when freeze -> reconcile -> unfreeze completes during async file parsing, while a fresh request after unfreeze succeeds",
+    async () => {
+      const { importUpload } = await makeOwner();
+      const hub = USER_HUB.get(USER_HUB.idFromName("owner"));
+      await runInDurableObject(hub, async (instance) => {
+        await instance.bootstrap();
+      });
+
+      const origArrayBuffer = File.prototype.arrayBuffer;
+      const parseEntered = createDeferred<void>();
+      const releaseParse = createDeferred<void>();
+      const abSpy = vi.spyOn(File.prototype, "arrayBuffer").mockImplementationOnce(async function (
+        this: File,
+      ) {
+        parseEntered.resolve();
+        await releaseParse.promise;
+        return origArrayBuffer.call(this);
+      });
+
+      const observers = attachLifecycleObservers();
+      await runInDurableObject(hub, async (instance) => {
+        observers.attachExisting(instance);
+      });
+      const r2Before = (await MEDIA.list({ prefix: "media/owner/imports/" })).objects.length;
+
+      const staleRequest = importUpload(
+        "stale-during-parse.md",
+        "# 跨周期解析竞态\n不应上传或创建整理任务。",
+      );
+      await parseEntered.promise;
+
+      await runInDurableObject(hub, async (instance) => {
+        await instance.freezeRecovery("str14_parse_full_cycle");
+        const rec = await instance.reconcileRecovery({
+          audit_reference: "str14-parse-cycle-audit",
+        });
+        const unfrozen = await instance.unfreezeRecovery({
+          confirm_verified: true,
+          reconciliation_id: rec.reconciliation_id,
+        });
+        expect(unfrozen.frozen).toBe(false);
+      });
+
+      const beforeReleaseEffects = observers.snapshot();
+      let beforeReleaseCounts!: Awaited<ReturnType<typeof snapshotCounts>>;
+      await runInDurableObject(hub, async (_instance, state) => {
+        beforeReleaseCounts = await snapshotCounts(new DurableObjectSqliteDatabase(state.storage));
+      });
+
+      releaseParse.resolve();
+      const staleRes = await staleRequest;
+      expect(staleRes.status).toBe(503);
+      expect(await staleRes.json()).toMatchObject({ error: { code: "RECOVERY_MODE" } });
+      expect(abSpy).toHaveBeenCalledTimes(1);
+
+      expect((await MEDIA.list({ prefix: "media/owner/imports/" })).objects.length).toBe(r2Before);
+      await runInDurableObject(hub, async (instance, state) => {
+        await instance["waitUntilQuiescent"]();
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        expect(await snapshotCounts(db)).toEqual(beforeReleaseCounts);
+        expect(await snapshotImportTaskCounts(db)).toEqual({ importTasks: 0, importRuns: 0 });
+        expect(observers.snapshot()).toEqual(beforeReleaseEffects);
+      });
+
+      // Positive control: a fresh owner HTTP request after unfreeze executes normally.
+      const freshRes = await importUpload("fresh-after-parse-cycle.md", "# 新请求\n应该正常整理。");
+      expect(freshRes.status).toBe(201);
+      const freshBody = (await freshRes.json()) as {
+        file: { path: string };
+        r2_key: string;
+        task_id?: string;
+      };
+      expect(freshBody.task_id).toBeTruthy();
+      expect(await MEDIA.head(freshBody.r2_key)).not.toBeNull();
+      await runInDurableObject(hub, async (instance, state) => {
+        await instance["waitUntilQuiescent"]();
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        expect(await getTaskRow(db, freshBody.task_id!)).toMatchObject({
+          source: "memory_import",
+          memory_import_path: freshBody.file.path,
+        });
+        expect(observers.snapshot().model).toBeGreaterThan(beforeReleaseEffects.model);
+      });
+    },
+  );
+
+  rawIt(
+    "rejects an HTTP import when freeze -> reconcile -> unfreeze completes after R2 upload and before importMemory commit, with zero tasks and a fresh request succeeding",
+    async () => {
+      const { importUpload } = await makeOwner();
+      const hub = USER_HUB.get(USER_HUB.idFromName("owner"));
+      await runInDurableObject(hub, async (instance) => {
+        await instance.bootstrap();
+      });
+
+      const origPut = MEDIA.put.bind(MEDIA);
+      let uploadedKey = "";
+      vi.spyOn(MEDIA, "put").mockImplementationOnce(async (key, value, options) => {
+        uploadedKey = key;
+        const putRes = await origPut(key, value, options);
+        await runInDurableObject(hub, async (instance) => {
+          await instance.freezeRecovery("str14_after_r2_put");
+          const rec = await instance.reconcileRecovery({
+            audit_reference: "str14-r2-put-cycle-audit",
+          });
+          const unfrozen = await instance.unfreezeRecovery({
+            confirm_verified: true,
+            reconciliation_id: rec.reconciliation_id,
+          });
+          expect(unfrozen.frozen).toBe(false);
+        });
+        return putRes;
+      });
+
+      const observers = attachLifecycleObservers();
+      await runInDurableObject(hub, async (instance) => {
+        observers.attachExisting(instance);
+      });
+
+      const staleRes = await importUpload("stale-after-put.md", "# 上传后跨周期\n不应提交。");
+      expect(staleRes.status).toBe(503);
+      expect(await staleRes.json()).toMatchObject({ error: { code: "RECOVERY_MODE" } });
+      expect(uploadedKey).toBeTruthy();
+      expect(await MEDIA.head(uploadedKey)).toBeNull();
+
+      await runInDurableObject(hub, async (instance, state) => {
+        await instance["waitUntilQuiescent"]();
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        expect(await snapshotImportTaskCounts(db)).toEqual({ importTasks: 0, importRuns: 0 });
+        expect(observers.snapshot().model).toBe(0);
+      });
+
+      const freshRes = await importUpload("fresh-after-put-cycle.md", "# 恢复后新上传\n正常执行。");
+      expect(freshRes.status).toBe(201);
+      const freshBody = (await freshRes.json()) as { task_id?: string; r2_key: string };
+      expect(freshBody.task_id).toBeTruthy();
+      expect(await MEDIA.head(freshBody.r2_key)).not.toBeNull();
+      await runInDurableObject(hub, async (instance) => {
+        await instance["waitUntilQuiescent"]();
+      });
+    },
+  );
+
+  rawIt(
+    "preserves already-saved files and blocks organize task creation when freeze -> reconcile -> unfreeze spans HTTP organizeImport, while a fresh request succeeds",
+    async () => {
+      const { importUpload } = await makeOwner();
+      const hub = USER_HUB.get(USER_HUB.idFromName("owner"));
+      await runInDurableObject(hub, async (instance) => {
+        await instance.bootstrap();
+      });
+
+      const origOrganize = UserHub.prototype.organizeImport;
+      vi.spyOn(UserHub.prototype, "organizeImport").mockImplementationOnce(async function (
+        this: UserHub,
+        input,
+      ) {
+        await this.freezeRecovery("str14_http_in_organize");
+        const rec = await this.reconcileRecovery({
+          audit_reference: "str14-http-in-organize-audit",
+        });
+        const unfrozen = await this.unfreezeRecovery({
+          confirm_verified: true,
+          reconciliation_id: rec.reconciliation_id,
+        });
+        expect(unfrozen.frozen).toBe(false);
+        return origOrganize.call(this, input);
+      });
+
+      const observers = attachLifecycleObservers();
+      await runInDurableObject(hub, async (instance) => {
+        observers.attachExisting(instance);
+      });
+
+      const staleRes = await importUpload("stale-in-organize.md", "# 整理中跨周期\n保留原件。");
+      expect(staleRes.status).toBe(201);
+      const staleBody = (await staleRes.json()) as {
+        file: { path: string };
+        r2_key: string;
+        task_id?: string;
+        warning?: string;
+      };
+      expect(staleBody.task_id).toBeUndefined();
+      expect(staleBody.warning).toBeTruthy();
+      expect(await MEDIA.head(staleBody.r2_key)).not.toBeNull();
+
+      await runInDurableObject(hub, async (instance, state) => {
+        await instance["waitUntilQuiescent"]();
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        expect(await instance.memoryFile(staleBody.file.path)).not.toBeNull();
+        expect(await snapshotImportTaskCounts(db)).toEqual({ importTasks: 0, importRuns: 0 });
+        expect(observers.snapshot().model).toBe(0);
+      });
+
+      // Fresh owner request after unfreeze creates and runs its organize task normally.
+      const freshRes = await importUpload("fresh-after-org-cycle.md", "# 恢复后新请求\n正常整理。");
+      expect(freshRes.status).toBe(201);
+      const freshBody = (await freshRes.json()) as { task_id?: string; r2_key: string };
+      expect(freshBody.task_id).toBeTruthy();
+      await runInDurableObject(hub, async (instance) => {
+        await instance["waitUntilQuiescent"]();
+      });
+      expect(observers.snapshot().model).toBeGreaterThan(0);
+    },
+  );
+});
+
+describe("shared-path freeze regressions: scheduled diary & manual dreaming (#68)", () => {
+  rawIt(
+    "writes diary in normal mode, and skips persistence with zero new writes when freeze activates during scheduled diary generation",
+    async () => {
+      const stub = USER_HUB.get(USER_HUB.idFromName("str14-scheduled-diary"));
+      await runInDurableObject(stub, async (hub, state) => {
+        await hub.bootstrap();
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        const now = Date.now();
+        const normalDate = "2026-12-20";
+
+        // Positive control: normal mode generates and persists a diary.
+        const normalDiary = await hub.generateDiary(normalDate);
+        expect(normalDiary.diary.date).toBe(normalDate);
+        expect(await getDiary(db, normalDate)).not.toBeNull();
+
+        // Seed a queued companion diary scheduled run.
+        const diaryTask = await getTaskRow(db, "sys_companion_diary");
+        expect(diaryTask).not.toBeNull();
+        const { run } = await enqueueTaskRunIdempotent(
+          db,
+          {
+            taskId: "sys_companion_diary",
+            sessionKind: "task",
+            status: "queued",
+            triggerType: "routine_schedule",
+            triggerSource: "routine_schedule",
+          },
+          now,
+        );
+        const fence = await hub["captureOperatingFence"]();
+        const genEntered = createDeferred<void>();
+        const releaseGen = createDeferred<void>();
+
+        vi.spyOn(hub["guard"], "text").mockImplementationOnce(async () => {
+          genEntered.resolve();
+          await releaseGen.promise;
+          return JSON.stringify({
+            title: "冻结期间不应写入",
+            content_md: "这段正文绝不应落库。",
+          });
+        });
+        // Force non-mock generation path so the delayed guard.text call runs.
+        const origRequireModel = hub["requireModel"].bind(hub);
+        vi.spyOn(
+          hub as unknown as { requireModel: typeof origRequireModel },
+          "requireModel",
+        ).mockResolvedValueOnce({
+          ...(await origRequireModel()),
+          isMock: false,
+        });
+
+        const diaryBeforeCount = Number(
+          (await db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM companion_diaries`))?.n ?? 0,
+        );
+        const runPromise = hub["runScheduledDiary"](run, diaryTask!, now + 86_400_000, fence);
+        await genEntered.promise;
+        await hub.freezeRecovery("str14_freeze_during_diary");
+        const countsAfterFreeze = await snapshotCounts(db);
+        releaseGen.resolve();
+        await runPromise;
+
+        const diaryAfterCount = Number(
+          (await db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM companion_diaries`))?.n ?? 0,
+        );
+        expect(diaryAfterCount).toBe(diaryBeforeCount);
+        expect(await snapshotCounts(db)).toEqual(countsAfterFreeze);
+        expect((await getTaskRunRow(db, run.id))?.status).toBe("queued");
+      });
+    },
+  );
+
+  rawIt(
+    "persists a run record when manual dreaming is accepted in normal mode, and rejects without accepted/phantom run when frozen mid-flight",
+    async () => {
+      const stub = USER_HUB.get(USER_HUB.idFromName("str14-manual-dreaming"));
+      await runInDurableObject(stub, async (hub, state) => {
+        await hub.bootstrap();
+        const db = new DurableObjectSqliteDatabase(state.storage);
+
+        // Positive control: normal manual dreaming returns accepted AND persists its task_run.
+        const accepted = await hub.triggerDreaming({ prompt: "合成正向 Dreaming" });
+        expect(accepted.accepted).toBe(true);
+        expect(accepted.run_id).toBeTruthy();
+        expect(await getTaskRunRow(db, accepted.run_id)).not.toBeNull();
+        await hub["waitUntilQuiescent"]();
+
+        // Race: freeze activates while manual dreaming is resolving its config before persisting the run.
+        const runsBeforeRace = Number(
+          (await db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM task_runs`))?.n ?? 0,
+        );
+        const origResolve = hub["resolveAgentConfig"].bind(hub);
+        const resolveEntered = createDeferred<void>();
+        const releaseResolve = createDeferred<void>();
+        vi.spyOn(
+          hub as unknown as { resolveAgentConfig: typeof origResolve },
+          "resolveAgentConfig",
+        ).mockImplementationOnce(async (...args) => {
+          resolveEntered.resolve();
+          await releaseResolve.promise;
+          return origResolve(...args);
+        });
+
+        const dreamingPromise = hub.triggerDreaming({ prompt: "冻结中 Dreaming" });
+        await resolveEntered.promise;
+        await hub.freezeRecovery("str14_freeze_during_manual_dreaming");
+        releaseResolve.resolve();
+
+        await expect(dreamingPromise).rejects.toMatchObject({
+          status: 503,
+          code: "RECOVERY_MODE",
+        });
+        const runsAfterRace = Number(
+          (await db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM task_runs`))?.n ?? 0,
+        );
+        expect(runsAfterRace).toBe(runsBeforeRace);
+
+        // Also reject cleanly when already frozen (never returning accepted with empty run_id).
+        await expect(hub.triggerDreaming({ prompt: "已冻结 Dreaming" })).rejects.toMatchObject({
+          status: 503,
+          code: "RECOVERY_MODE",
+        });
+        expect(
+          Number((await db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM task_runs`))?.n ?? 0),
+        ).toBe(runsBeforeRace);
+      });
+    },
+  );
+});
+
+describe("final-write & actual-send freeze boundaries (#68)", () => {
+  const createVapidPair = async () => {
+    const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
+      "sign",
+      "verify",
+    ])) as CryptoKeyPair;
+    const rawPub = new Uint8Array(
+      (await crypto.subtle.exportKey("raw", pair.publicKey)) as ArrayBuffer,
+    );
+    const jwk = (await crypto.subtle.exportKey("jwk", pair.privateKey)) as JsonWebKey;
+    return {
+      publicKey: base64UrlEncode(rawPub),
+      privateKey: jwk.d!,
+      subject: "mailto:owner@example.test",
+    };
+  };
+
+  const createPushSubKeys = async () => {
+    const pair = (await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, [
+      "deriveBits",
+    ])) as CryptoKeyPair;
+    const rawPub = new Uint8Array(
+      (await crypto.subtle.exportKey("raw", pair.publicKey)) as ArrayBuffer,
+    );
+    return {
+      p256dh: base64UrlEncode(rawPub),
+      auth: base64UrlEncode(crypto.getRandomValues(new Uint8Array(16))),
+    };
+  };
+
+  rawIt(
+    "blocks memory tool final writes (content, version, references) after freeze while allowing them in normal mode",
+    async () => {
+      const stub = USER_HUB.get(USER_HUB.idFromName("str14-memory-tool-fence"));
+      await runInDurableObject(stub, async (hub, state) => {
+        await hub.bootstrap();
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        const host = hub["createHost"]();
+
+        // Positive control: normal mode writes content/version and records references.
+        const normalWrite = await host.writeMemoryFile({
+          path: "notes/fence-check.md",
+          contentMd: "# 正常写入\n原始内容",
+          actor: "agent",
+          sourceRunId: "run_normal",
+        });
+        expect(normalWrite).toMatchObject({ status: "written", version: 1 });
+        expect(await host.readMemoryFile("notes/fence-check.md", "run_normal")).not.toBeNull();
+        expect(
+          Number(
+            (
+              await db.get<{ n: number }>(
+                `SELECT COUNT(*) AS n FROM memory_references WHERE file_path = 'notes/fence-check.md'`,
+              )
+            )?.n ?? 0,
+          ),
+        ).toBe(1);
+
+        // Freeze and verify content/version/references/delete have zero mutations.
+        await hub.freezeRecovery("str14_memory_tool_frozen");
+        const beforeFile = await getMemoryFile(db, "notes/fence-check.md");
+        const refsBefore = Number(
+          (await db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM memory_references`))?.n ?? 0,
+        );
+        const revsBefore = Number(
+          (await db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM memory_revisions`))?.n ?? 0,
+        );
+
+        await expect(
+          host.writeMemoryFile({
+            path: "notes/fence-check.md",
+            contentMd: "# 冻结后写入\n应被拦截",
+            expectedVersion: 1,
+            actor: "agent",
+            sourceRunId: "run_frozen",
+          }),
+        ).rejects.toMatchObject({ status: 503, code: "RECOVERY_MODE" });
+        await expect(
+          host.deleteMemoryFile({
+            path: "notes/fence-check.md",
+            expectedVersion: 1,
+            actor: "agent",
+            sourceRunId: "run_frozen",
+          }),
+        ).rejects.toMatchObject({ status: 503, code: "RECOVERY_MODE" });
+        await host.readMemoryFile("notes/fence-check.md", "run_frozen_read");
+        await host.getSystemMemory("run_frozen_sys");
+
+        const afterFile = await getMemoryFile(db, "notes/fence-check.md");
+        expect(afterFile?.content_md).toBe(beforeFile?.content_md);
+        expect(afterFile?.version).toBe(beforeFile?.version);
+        expect(
+          Number(
+            (await db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM memory_references`))?.n ?? 0,
+          ),
+        ).toBe(refsBefore);
+        expect(
+          Number(
+            (await db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM memory_revisions`))?.n ?? 0,
+          ),
+        ).toBe(revsBefore);
+      });
+    },
+  );
+
+  rawIt(
+    "blocks single outbound HTTP send on freeze (including delayed token return) while normal mode sends cleanly",
+    async () => {
+      const stub = USER_HUB.get(USER_HUB.idFromName("str14-single-outbound-fence"));
+      await runInDurableObject(stub, async (hub, state) => {
+        await hub.bootstrap();
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        const now = Date.now();
+
+        let tokenCalls = 0;
+        let sendCalls = 0;
+        const tokenEntered = createDeferred<void>();
+        const releaseToken = createDeferred<void>();
+        let holdNextToken = false;
+
+        vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+          const url =
+            typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          if (url.includes("open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal")) {
+            tokenCalls++;
+            if (holdNextToken) {
+              tokenEntered.resolve();
+              await releaseToken.promise;
+            }
+            return new Response(
+              JSON.stringify({ code: 0, tenant_access_token: `tok_${tokenCalls}`, expire: 7200 }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (url.includes("open.feishu.cn/open-apis/im/v1/messages")) {
+            sendCalls++;
+            return new Response(JSON.stringify({ code: 0, data: { message_id: "om_fence_1" } }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          throw new Error(`Unexpected fetch URL: ${url}`);
+        });
+
+        const normalFence = await hub["captureOperatingFence"]();
+        const normalMsg = await appendOutboxMessage(
+          db,
+          {
+            targetChannel: "chat:feishu",
+            channel: "feishu",
+            parts: [{ type: "text", text: "正常单条出站" }],
+            lineage: {
+              turn_id: "turn_out_norm",
+              trigger_type: "user_message",
+              trigger_source: "feishu_dm",
+              origin_message_id: null,
+              source_channel: "feishu",
+              is_final: true,
+            },
+            notified: true,
+            runAnswerId: "fence:out:normal",
+          },
+          now,
+        );
+        const normalRec = await dispatchOutboundMessage(
+          {
+            ...hub["outboundDeps"](normalFence),
+            feishuSecrets: {
+              enabled: true,
+              appId: "cli_fence",
+              appSecret: "sec_fence_123",
+              verificationToken: undefined,
+              encryptKey: undefined,
+              allowedOpenId: "ou_fence_owner",
+            },
+            dryRun: false,
+          },
+          "feishu",
+          normalMsg,
+        );
+        expect(normalRec.delivery_status).toBe("delivered");
+        expect(sendCalls).toBe(1);
+
+        // Delayed auth token return spans freeze activation -> actual /im/v1/messages send must be blocked.
+        const frozenMsg = await appendOutboxMessage(
+          db,
+          {
+            targetChannel: "chat:feishu",
+            channel: "feishu",
+            parts: [{ type: "text", text: "冻结单条出站" }],
+            lineage: {
+              turn_id: "turn_out_frozen",
+              trigger_type: "user_message",
+              trigger_source: "feishu_dm",
+              origin_message_id: null,
+              source_channel: "feishu",
+              is_final: true,
+            },
+            notified: true,
+            runAnswerId: "fence:out:frozen",
+          },
+          now + 10,
+        );
+
+        const fence = await hub["captureOperatingFence"]();
+        holdNextToken = true;
+        const dispatchPromise = dispatchOutboundMessage(
+          {
+            ...hub["outboundDeps"](fence),
+            feishuSecrets: {
+              enabled: true,
+              appId: "cli_fence_2",
+              appSecret: "sec_fence_456",
+              verificationToken: undefined,
+              encryptKey: undefined,
+              allowedOpenId: "ou_fence_owner",
+            },
+            dryRun: false,
+          },
+          "feishu",
+          frozenMsg,
+        );
+        await tokenEntered.promise;
+        await hub.freezeRecovery("str14_freeze_before_feishu_send");
+        releaseToken.resolve();
+
+        await expect(dispatchPromise).rejects.toMatchObject({
+          status: 503,
+          code: "RECOVERY_MODE",
+        });
+        expect(sendCalls).toBe(1);
+        expect(await getOutboundDelivery(db, "feishu", frozenMsg.id)).toMatchObject({
+          delivery_status: "unknown_outcome",
+          last_error_code: "IN_FLIGHT",
+        });
+      });
+    },
+  );
+
+  rawIt(
+    "blocks offline Web Push final send on freeze (including delayed payload encryption) while normal mode sends cleanly",
+    async () => {
+      const vapid = await createVapidPair();
+      const pushEnv: Env = {
+        ...bindings,
+        VAPID_PUBLIC_KEY: vapid.publicKey,
+        VAPID_PRIVATE_KEY: vapid.privateKey,
+        VAPID_SUBJECT: vapid.subject,
+        DISABLE_OUTBOUND_DELIVERY: undefined,
+      };
+      const stub = USER_HUB.get(USER_HUB.idFromName("str14-web-push-fence"));
+      await runInDurableObject(stub, async (_baseHub, state) => {
+        const hub = new UserHub(state, pushEnv);
+        await hub.bootstrap();
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        await setSetting(
+          db,
+          "notification_prefs",
+          JSON.stringify({
+            enabled: true,
+            categories: { approval: true, briefing: true, proactive: true },
+          }),
+          Date.now(),
+        );
+        await upsertPushSubscription(
+          db,
+          {
+            endpoint: "https://push.example.test/sub/1",
+            keys: await createPushSubKeys(),
+            user_agent: "vitest",
+          },
+          Date.now(),
+        );
+
+        let pushCalls = 0;
+        const holdPush = createDeferred<void>();
+        const encryptEntered = createDeferred<void>();
+        let holdNextEncrypt = false;
+        const origEncrypt = crypto.subtle.encrypt.bind(crypto.subtle);
+        const encSpy = vi.spyOn(crypto.subtle, "encrypt").mockImplementation(async (...args) => {
+          if (holdNextEncrypt) {
+            holdNextEncrypt = false;
+            encryptEntered.resolve();
+            await holdPush.promise;
+          }
+          return origEncrypt(...args);
+        });
+        vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+          const url =
+            typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          if (url === "https://push.example.test/sub/1") {
+            pushCalls++;
+            return new Response(null, { status: 201 });
+          }
+          throw new Error(`Unexpected fetch URL: ${url}`);
+        });
+
+        const msg = await appendOutboxMessage(
+          db,
+          {
+            targetChannel: "chat:web",
+            channel: "web",
+            parts: [{ type: "text", text: "测试离线推送" }],
+            lineage: {
+              turn_id: "turn_push",
+              trigger_type: "background_task",
+              trigger_source: "task:t_push",
+              origin_message_id: null,
+              source_channel: "web",
+              is_final: true,
+            },
+            notified: true,
+            runAnswerId: "fence:push:1",
+          },
+          Date.now(),
+        );
+
+        const withStepTimeout = <T>(label: string, promise: Promise<T>) =>
+          Promise.race([
+            promise,
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error(`Timeout at step: ${label}`)), 3000),
+            ),
+          ]);
+
+        // Positive control: normal mode sends Web Push.
+        await withStepTimeout("normal pushOffline", hub["pushOffline"](msg));
+        expect(pushCalls).toBe(1);
+
+        // Delayed encryption return spans freeze -> final fetchPush must NOT execute.
+        holdNextEncrypt = true;
+        const frozenPushPromise = hub["pushOffline"](msg);
+        await withStepTimeout("encryptEntered", encryptEntered.promise);
+        expect(encSpy).toHaveBeenCalled();
+        await withStepTimeout("freezeRecovery", hub.freezeRecovery("str14_freeze_mid_web_push"));
+        holdPush.resolve();
+        await withStepTimeout("frozenPushPromise", frozenPushPromise);
+
+        expect(pushCalls).toBe(1);
+      });
+    },
+    15_000,
   );
 });

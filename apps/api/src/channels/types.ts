@@ -52,6 +52,7 @@ export interface ChannelOutboundDeps<TSecrets = unknown> {
   broadcast: (frame: WsFrame) => Promise<boolean>;
   markOutboxSent: (ids: string[]) => Promise<void>;
   pushOffline: (message: OutboxMessage) => Promise<void>;
+  shouldStop?: () => boolean | Promise<boolean>;
   getLastInboundTarget: (
     channel: Channel,
   ) => Promise<{ chat_id: string | null; sender_id: string | null } | null>;

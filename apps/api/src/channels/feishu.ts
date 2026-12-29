@@ -1,4 +1,5 @@
 import type { OutboxMessage } from "@shiguang/shared";
+import { operatingModeError } from "../durable/recovery-mode";
 import { constantTimeEqual } from "../lib/crypto";
 import { connectorFetch } from "../services/connector-fetch";
 import type { ResolvedFeishuSecrets } from "../services/runtime-config";
@@ -211,7 +212,11 @@ export const fetchFeishuTenantToken = async (
 export const sendFeishuTextMessage = async (
   secrets: ResolvedFeishuSecrets,
   target: { receiveId: string; receiveIdType: "chat_id" | "open_id"; text: string },
-  options?: { dryRun?: boolean; dedupeKey?: string | null },
+  options?: {
+    dryRun?: boolean;
+    dedupeKey?: string | null;
+    shouldStop?: () => boolean | Promise<boolean>;
+  },
 ): Promise<FeishuSendResult> => {
   if (!secrets.enabled) {
     return {
@@ -220,6 +225,9 @@ export const sendFeishuTextMessage = async (
       stage: "auth",
       errorKind: "client_error",
     };
+  }
+  if (options?.shouldStop && (await options.shouldStop())) {
+    throw operatingModeError();
   }
   if (options?.dryRun || !secrets.appId || !secrets.appSecret) {
     return { ok: true, dryRun: true, messageId: `mock_feishu_${crypto.randomUUID()}` };
@@ -247,6 +255,9 @@ export const sendFeishuTextMessage = async (
     body.uuid = trimmedDedupe.slice(0, 50);
   }
 
+  if (options?.shouldStop && (await options.shouldStop())) {
+    throw operatingModeError();
+  }
   try {
     const response = await connectorFetch(
       `https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=${target.receiveIdType}`,
@@ -596,6 +607,9 @@ export const feishuChannelAdapter: ChannelAdapter<ResolvedFeishuSecrets> = {
       };
     }
     const target = await deps.getLastInboundTarget("feishu");
+    if (deps.shouldStop && (await deps.shouldStop())) {
+      throw operatingModeError();
+    }
     const receiveId = target?.chat_id || secrets.allowedOpenId;
     const receiveIdType = target?.chat_id ? "chat_id" : "open_id";
     if (!receiveId) {
@@ -622,8 +636,12 @@ export const feishuChannelAdapter: ChannelAdapter<ResolvedFeishuSecrets> = {
       {
         ...(deps.dryRun ? { dryRun: true } : {}),
         dedupeKey: deps.dedupeKey,
+        ...(deps.shouldStop ? { shouldStop: deps.shouldStop } : {}),
       },
     );
+    if (deps.shouldStop && (await deps.shouldStop())) {
+      throw operatingModeError();
+    }
     await deps.recordOutboundEvent({
       channel: "feishu",
       externalEventId: message.id,

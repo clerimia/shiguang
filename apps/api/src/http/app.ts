@@ -1,7 +1,7 @@
 import { isEnvMaintenanceMode, isEnvRecoveryMode } from "../durable/recovery-mode";
 import { Hono, type MiddlewareHandler } from "hono";
 import { getHub } from "../durable/user-hub";
-import { errorResponse } from "../lib/errors";
+import { ApiError, errorResponse } from "../lib/errors";
 import {
   createLogger,
   redactPath,
@@ -84,11 +84,27 @@ app.use("/api/*", async (c, next) => {
   ) {
     return next();
   }
-  if (
-    isEnvRecoveryMode(c.env) ||
-    isEnvMaintenanceMode(c.env) ||
-    (await getHub(c.env).getRecoveryStatus()).frozen
-  ) {
+  if (isEnvRecoveryMode(c.env) || isEnvMaintenanceMode(c.env)) {
+    return c.json({ error: { code: "RECOVERY_MODE", message: "系统处于维护或恢复冻结状态" } }, 503);
+  }
+  const hub = getHub(c.env);
+  if (method === "POST" && path === "/api/memories/import") {
+    try {
+      // Capture the operating epoch before parsing the multipart body or uploading to R2
+      // so a request spanning a full freeze -> restore -> unfreeze cycle cannot resume later.
+      c.set("operatingEpoch", await hub.captureOperatingEpoch());
+    } catch (error) {
+      if (error instanceof ApiError && error.code === "RECOVERY_MODE") {
+        return c.json(
+          { error: { code: "RECOVERY_MODE", message: "系统处于维护或恢复冻结状态" } },
+          503,
+        );
+      }
+      throw error;
+    }
+    return next();
+  }
+  if ((await hub.getRecoveryStatus()).frozen) {
     return c.json({ error: { code: "RECOVERY_MODE", message: "系统处于维护或恢复冻结状态" } }, 503);
   }
   return next();

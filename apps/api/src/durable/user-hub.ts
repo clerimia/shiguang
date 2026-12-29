@@ -935,6 +935,11 @@ export class UserHub extends DurableObject<Env> {
     return (await this.captureOperatingFence()).epoch;
   }
 
+  async assertOperatingEpoch(expectedEpoch: number): Promise<void> {
+    await this.ready;
+    await this.captureOperatingFence(expectedEpoch);
+  }
+
   private queueRecovery<T>(operation: () => Promise<T>): Promise<T> {
     const result = this.recoveryQueue.then(operation);
     this.recoveryQueue = result.then(
@@ -996,6 +1001,7 @@ export class UserHub extends DurableObject<Env> {
         await bootstrapMachines(this.db, this.env.MACHINE_TOKEN, this.now());
         this.operatingFrozen = false;
         this.harnessFrozen = false;
+        this.runtimeFence++;
         await this.resumeOperatingRuntime();
       } catch (error) {
         this.operatingFrozen = true;
@@ -2073,22 +2079,30 @@ export class UserHub extends DurableObject<Env> {
     }
   }
 
-  private outboundDeps(): OutboundCoordinatorDeps {
+  private outboundDeps(fence?: OperatingFence): OutboundCoordinatorDeps {
+    const isStopped = async () =>
+      fence ? !(await this.isFenceActive(fence)) : !(await this.captureOperatingFenceOrNull());
     return {
       db: this.db,
       now: this.now,
-      shouldStop: () => this.operatingFrozen,
+      shouldStop: isStopped,
+      ...(fence
+        ? {
+            runGuarded: <T>(fn: (tx: SqliteExecutor) => Promise<T>) =>
+              this.runIfFenceActive(fence, fn),
+          }
+        : {}),
       getFeishuSecrets: async () => {
-        this.assertOperating();
+        if (await isStopped()) throw operatingModeError();
         return (await resolveFeishuConfig(this.db, this.env)).secrets;
       },
       dryRun: isOutboundDeliveryDisabled(this.env),
       publicBaseUrl: this.env.PUBLIC_BASE_URL ?? null,
       broadcast: (frame) => this.broadcast(frame),
       pushOffline: async (msg) => {
-        if (this.operatingFrozen) return;
+        if (await isStopped()) return;
         this.ctx.waitUntil(
-          this.pushOffline(msg).catch(() =>
+          this.pushOffline(msg, fence).catch(() =>
             this.logHubEvent("warn", "push.settings_unavailable", {
               correlationId: msg.id,
               errorCategory: "config",
@@ -2107,7 +2121,7 @@ export class UserHub extends DurableObject<Env> {
     const fence = await this.captureOperatingFence();
     if (!(await this.isFenceActive(fence))) throw operatingModeError();
     const start = Date.now();
-    const record = await dispatchOutboundMessage(this.outboundDeps(), channel, message);
+    const record = await dispatchOutboundMessage(this.outboundDeps(fence), channel, message);
     if (channel === "feishu") {
       const durationMs = Math.max(0, Date.now() - start);
       const safeError = record.last_error ? redactString(record.last_error) : null;
@@ -2144,9 +2158,9 @@ export class UserHub extends DurableObject<Env> {
 
   async dispatchPendingOutbound(channel: Channel = "feishu"): Promise<OutboundDeliveryRecord[]> {
     await this.ready;
-    this.assertOperating();
-    const results = await dispatchDueOutbound(this.outboundDeps(), channel, this.now());
-    await this.syncAlarm();
+    const fence = await this.captureOperatingFence();
+    const results = await dispatchDueOutbound(this.outboundDeps(fence), channel, this.now());
+    if (await this.isFenceActive(fence)) await this.syncAlarm();
     return results;
   }
 
@@ -2158,9 +2172,9 @@ export class UserHub extends DurableObject<Env> {
     supportsDedupe?: boolean;
   }): Promise<OutboundDeliveryRecord> {
     await this.ready;
-    this.assertOperating();
-    const record = await reconcileOutboundDeliveryCoord(this.outboundDeps(), input);
-    await this.syncAlarm();
+    const fence = await this.captureOperatingFence();
+    const record = await reconcileOutboundDeliveryCoord(this.outboundDeps(fence), input);
+    if (await this.isFenceActive(fence)) await this.syncAlarm();
     return record;
   }
 
@@ -3474,10 +3488,11 @@ export class UserHub extends DurableObject<Env> {
     prompt?: string;
   }): Promise<{ accepted: true; run_id: string }> {
     await this.ready;
-    this.assertOperating();
+    const fence = await this.captureOperatingFence();
     await this.requireModel();
-    const runId = await this.startDreaming("manual", options?.prompt);
-    return { accepted: true, run_id: runId };
+    const result = await this.startDreaming("manual", options?.prompt, undefined, fence);
+    if (!result.persisted) throw operatingModeError();
+    return { accepted: true, run_id: result.runId };
   }
 
   private async startDreaming(
@@ -3485,9 +3500,11 @@ export class UserHub extends DurableObject<Env> {
     customPrompt?: string,
     existingRunId?: string,
     passedFence?: OperatingFence,
-  ): Promise<string> {
+  ): Promise<{ runId: string; persisted: boolean }> {
     const fence = passedFence ?? (await this.captureOperatingFenceOrNull());
-    if (!fence || !(await this.isFenceActive(fence))) return existingRunId ?? "";
+    if (!fence || !(await this.isFenceActive(fence))) {
+      return { runId: existingRunId ?? "", persisted: Boolean(existingRunId) };
+    }
     const now = this.now();
     const runId = existingRunId ?? newId("dreaming");
     const turnId = newId("turn");
@@ -3504,47 +3521,11 @@ export class UserHub extends DurableObject<Env> {
         })
       : customPrompt!;
 
-    if (!(await this.isFenceActive(fence))) return runId;
+    if (!(await this.isFenceActive(fence))) return { runId, persisted: Boolean(existingRunId) };
     const { conv: root } = await this.ensureChannelRoot("web");
-    if (!(await this.isFenceActive(fence))) return runId;
-    const latest = await root.entries({ order: "descending" }, 1, undefined, BACKGROUND_CONTEXT);
-    let forkAt = latest.items[0]?.id;
-    if (forkAt === undefined) {
-      if (!(await this.isFenceActive(fence))) return runId;
-      const anchor = await root.submit(
-        { type: "write", entry: { kind: AnchorEntry.kind, data: { created_at: now } } },
-        BACKGROUND_CONTEXT,
-      );
-      const settled = await anchor.wait(BACKGROUND_CONTEXT);
-      if (settled.status !== "done" || settled.entry === undefined) {
-        throw new Error("无法在主对话建立 Dreaming 分叉锚点");
-      }
-      forkAt = settled.entry;
-    }
-
-    if (!existingRunId) {
-      const createdRun = await this.runIfFenceActive(fence, (tx) =>
-        createTaskRunRow(
-          tx,
-          {
-            id: runId,
-            taskId: DREAMING_TASK_ID,
-            sessionKind: "dreaming",
-            status: "running",
-            triggerType: "dreaming",
-            triggerSource,
-            turnId,
-          },
-          now,
-        ),
-      );
-      if (!createdRun.ok) return runId;
-    }
-
+    if (!(await this.isFenceActive(fence))) return { runId, persisted: Boolean(existingRunId) };
     const { profile, agentChange } = await this.resolveAgentConfig("dreaming", "dreaming_schedule");
-    if (!(await this.isFenceActive(fence))) return runId;
-    await this.syncAlarm(true);
-    if (!(await this.isFenceActive(fence))) return runId;
+    if (!(await this.isFenceActive(fence))) return { runId, persisted: Boolean(existingRunId) };
 
     const inputData: ShiguangUserInputData = {
       message_id: newId("msg"),
@@ -3559,8 +3540,29 @@ export class UserHub extends DurableObject<Env> {
       created_at: now,
     };
 
-    const started = await this.queueRecovery(async () => {
-      if (!(await this.isFenceActiveInTx(this.db, fence))) return false;
+    const outcome = await this.queueRecovery(async () => {
+      if (!(await this.isFenceActiveInTx(this.db, fence))) {
+        return { started: false, persisted: Boolean(existingRunId) };
+      }
+      const latest = await root.entries({ order: "descending" }, 1, undefined, BACKGROUND_CONTEXT);
+      let forkAt = latest.items[0]?.id;
+      if (forkAt === undefined) {
+        if (!(await this.isFenceActiveInTx(this.db, fence))) {
+          return { started: false, persisted: Boolean(existingRunId) };
+        }
+        const anchor = await root.submit(
+          { type: "write", entry: { kind: AnchorEntry.kind, data: { created_at: now } } },
+          BACKGROUND_CONTEXT,
+        );
+        const settled = await anchor.wait(BACKGROUND_CONTEXT);
+        if (settled.status !== "done" || settled.entry === undefined) {
+          throw new Error("无法在主对话建立 Dreaming 分叉锚点");
+        }
+        forkAt = settled.entry;
+      }
+      if (!(await this.isFenceActiveInTx(this.db, fence))) {
+        return { started: false, persisted: Boolean(existingRunId) };
+      }
       const dreamConv = await root.fork(
         forkAt,
         {
@@ -3595,10 +3597,27 @@ export class UserHub extends DurableObject<Env> {
       );
       const linked = await this.db.transaction(async (tx) => {
         if (!(await this.isFenceActiveInTx(tx, fence))) return false;
+        if (!existingRunId) {
+          await createTaskRunRow(
+            tx,
+            {
+              id: runId,
+              taskId: DREAMING_TASK_ID,
+              sessionKind: "dreaming",
+              status: "running",
+              triggerType: "dreaming",
+              triggerSource,
+              turnId,
+            },
+            now,
+          );
+        }
         await setTaskRunConversationId(tx, runId, Number(dreamConv.id), now);
         return true;
       });
-      if (!linked || !(await this.isFenceActiveInTx(this.db, fence))) return false;
+      if (!linked || !(await this.isFenceActiveInTx(this.db, fence))) {
+        return { started: false, persisted: Boolean(existingRunId) };
+      }
       await dreamConv.submit(
         {
           type: "input",
@@ -3611,16 +3630,17 @@ export class UserHub extends DurableObject<Env> {
         },
         BACKGROUND_CONTEXT,
       );
-      return true;
+      return { started: true, persisted: true };
     });
-    if (started && (await this.isFenceActive(fence))) {
+    if (outcome.started && (await this.isFenceActive(fence))) {
+      await this.syncAlarm(true);
       this.ctx.waitUntil(
         this.waitUntilQuiescent().then(async () => {
           if (await this.isFenceActive(fence)) await this.syncAlarm();
         }),
       );
     }
-    return runId;
+    return { runId, persisted: outcome.persisted };
   }
 
   /* ---------------------------------------------------------------- */
@@ -3710,7 +3730,12 @@ export class UserHub extends DurableObject<Env> {
         },
         sendNotify: async (event) => {
           if (!online && (await this.isFenceActive(fence)))
-            await sendBriefingPush({ db: this.db, env: this.env, event });
+            await sendBriefingPush({
+              db: this.db,
+              env: this.env,
+              event,
+              shouldStop: async () => !(await this.isFenceActive(fence)),
+            });
         },
       });
     });
@@ -3768,7 +3793,13 @@ export class UserHub extends DurableObject<Env> {
   ): Promise<void> {
     if (!(await this.isFenceActive(fence))) return;
     const targetDate = localDateKey(this.timezone, now);
-    const { diary } = await this.generateDiary(targetDate);
+    let diary: CompanionDiary;
+    try {
+      ({ diary } = await this.generateDiaryFor(targetDate, now, fence));
+    } catch (error) {
+      if (error instanceof ApiError && error.code === "RECOVERY_MODE") return;
+      throw error;
+    }
     await this.runIfFenceActive(fence, async (tx) => {
       await recordRunConclusion(tx, run.id, { kind: "success", summary: diary.title }, now);
       await updateTaskRunStatus(tx, run.id, "done", now);
@@ -3785,11 +3816,12 @@ export class UserHub extends DurableObject<Env> {
     return getDiary(this.db, date);
   }
 
-  async generateDiary(date?: string): Promise<{ diary: CompanionDiary }> {
-    await this.ready;
-    this.assertOperating();
-    const now = this.now();
-    const targetDate = date ?? localDateKey(this.timezone, now);
+  private async generateDiaryFor(
+    targetDate: string,
+    now: number,
+    passedFence?: OperatingFence,
+  ): Promise<{ diary: CompanionDiary }> {
+    const fence = passedFence ?? (await this.captureOperatingFence());
     const bot = await getBotProfile(this.db);
     const recentMoments = (
       await listMoments(this.db, { limit: 30, ftsVirtual: this.momentFtsVirtual })
@@ -3807,6 +3839,7 @@ export class UserHub extends DurableObject<Env> {
     const chatOutboxMessages = await listTimeline(this.db, "chat:web", null, 30);
     const tasks = await listTasks(this.db, { kind: "one_off" });
     const memoryIndex = (await getMemoryFile(this.db, MEMORY_INDEX_PATH))?.content_md ?? "";
+    if (!(await this.isFenceActive(fence))) throw operatingModeError();
     const generated = await generateCompanionDiary(
       {
         guard: this.guard,
@@ -3824,8 +3857,17 @@ export class UserHub extends DurableObject<Env> {
         memoryIndex,
       },
     );
-    const diary = await upsertDiary(this.db, generated, now);
-    return { diary };
+    const committed = await this.runIfFenceActive(fence, (tx) => upsertDiary(tx, generated, now));
+    if (!committed.ok) throw operatingModeError();
+    return { diary: committed.value };
+  }
+
+  async generateDiary(date?: string): Promise<{ diary: CompanionDiary }> {
+    await this.ready;
+    const fence = await this.captureOperatingFence();
+    const now = this.now();
+    const targetDate = date ?? localDateKey(this.timezone, now);
+    return this.generateDiaryFor(targetDate, now, fence);
   }
 
   async saveDiary(date: string, patch: DiaryUpdateRequest): Promise<CompanionDiary | null> {
@@ -4913,7 +4955,10 @@ export class UserHub extends DurableObject<Env> {
       subscriptions.map(async (subscription) => {
         if (!(await this.isFenceActive(fence))) return;
         try {
-          const status = await sendWebPush(config, subscription, payload);
+          const status = await sendWebPush(config, subscription, payload, {
+            shouldStop: async () => !(await this.isFenceActive(fence)),
+          });
+          if (status === null) return;
           if ((status === 404 || status === 410) && (await this.isFenceActive(fence))) {
             await this.queueRecovery(async () => {
               if (!(await this.isFenceActiveInTx(this.db, fence))) return;
@@ -5127,7 +5172,7 @@ export class UserHub extends DurableObject<Env> {
       console.warn("[shiguang] artifact media GC failed", error);
     });
     if (!(await this.isFenceActive(fence))) return;
-    await dispatchDueOutbound(this.outboundDeps(), "feishu", now);
+    await dispatchDueOutbound(this.outboundDeps(fence), "feishu", now);
     if (!(await this.isFenceActive(fence))) return;
     await this.evaluateSystemAlerts().catch((error) => {
       this.logHubEvent("warn", "system_alerts.failed", {
@@ -5443,12 +5488,18 @@ export class UserHub extends DurableObject<Env> {
       getBot: () => getBotProfile(this.db),
       getSystemMemory: async (sessionId) => {
         const now = this.now();
+        const fence = await this.captureOperatingFenceOrNull();
         const [memory, owner] = await Promise.all([
           readMemoryContext(this.db, "chat"),
           getOwnerProfile(this.db),
         ]);
-        for (const path of [SOUL_PATH, MEMORY_INDEX_PATH, PROFILE_PATH])
-          await recordMemoryReference(this.db, path, sessionId, now);
+        if (fence) {
+          await this.runIfFenceActive(fence, async (tx) => {
+            for (const path of [SOUL_PATH, MEMORY_INDEX_PATH, PROFILE_PATH]) {
+              await recordMemoryReference(tx, path, sessionId, now);
+            }
+          });
+        }
         return {
           userDisplayName: owner.display_name,
           instructions: memory.soul ?? "",
@@ -5494,9 +5545,14 @@ export class UserHub extends DurableObject<Env> {
         (await listMoments(this.db, { q: query, limit, ftsVirtual: this.momentFtsVirtual })).items,
       listMemoryFiles: () => listMemoryFiles(this.db),
       readMemoryFile: async (path, sessionId) => {
+        const fence = await this.captureOperatingFenceOrNull();
         const file = await getMemoryFile(this.db, safeMemoryPath(path));
         if (!file) return null;
-        await recordMemoryReference(this.db, file.path, sessionId, this.now());
+        if (fence) {
+          await this.runIfFenceActive(fence, (tx) =>
+            recordMemoryReference(tx, file.path, sessionId, this.now()),
+          );
+        }
         return {
           path: file.path,
           title: file.title,
@@ -5514,7 +5570,7 @@ export class UserHub extends DurableObject<Env> {
           version: file.version,
         };
       },
-      writeMemoryFile: ({
+      writeMemoryFile: async ({
         path,
         contentMd,
         append,
@@ -5523,8 +5579,9 @@ export class UserHub extends DurableObject<Env> {
         actor,
         sourceRunId,
         requireBaselineForExisting,
-      }) =>
-        this.db.transaction(async (tx) =>
+      }) => {
+        const fence = await this.captureOperatingFence();
+        const committed = await this.runIfFenceActive(fence, async (tx) =>
           writeMemoryFile(
             tx,
             append && expectedVersion !== undefined
@@ -5543,9 +5600,13 @@ export class UserHub extends DurableObject<Env> {
               firstMeetingPending: (await onboardingStatus(tx)) === "pending",
             },
           ),
-        ),
-      deleteMemoryFile: ({ path, expectedVersion, actor, sourceRunId }) =>
-        this.db.transaction((tx) =>
+        );
+        if (!committed.ok) throw operatingModeError();
+        return committed.value;
+      },
+      deleteMemoryFile: async ({ path, expectedVersion, actor, sourceRunId }) => {
+        const fence = await this.captureOperatingFence();
+        const committed = await this.runIfFenceActive(fence, (tx) =>
           deleteMemoryFile(
             tx,
             safeMemoryPath(path),
@@ -5554,7 +5615,10 @@ export class UserHub extends DurableObject<Env> {
             this.now(),
             expectedVersion,
           ),
-        ),
+        );
+        if (!committed.ok) throw operatingModeError();
+        return committed.value;
+      },
 
       publishArtifact: async (input) => {
         const res = await this.publishArtifact({

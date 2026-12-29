@@ -19,11 +19,14 @@ export const webChannelAdapter: ChannelAdapter<undefined> = {
     message: OutboxMessage,
     deps: ChannelOutboundDeps<undefined>,
   ): Promise<ChannelOutboundResult> {
+    if (deps.shouldStop && (await deps.shouldStop())) return { status: "skipped" };
     if (await deps.broadcast({ type: "outbox.message", message })) {
+      if (deps.shouldStop && (await deps.shouldStop())) return { status: "skipped" };
       await deps.markOutboxSent([message.id]);
       return { status: "sent" };
     }
     if (message.notified) {
+      if (deps.shouldStop && (await deps.shouldStop())) return { status: "skipped" };
       await deps.pushOffline(message);
     }
     return { status: "skipped" };

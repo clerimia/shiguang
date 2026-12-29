@@ -11,5 +11,6 @@ export interface AppEnv {
     correlationId: string;
     requestStartMs: number;
     logger: Logger;
+    operatingEpoch?: number;
   };
 }
