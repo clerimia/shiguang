@@ -1,6 +1,8 @@
 import type { UserHub } from "./durable/user-hub";
 
 export interface Env {
+  RECOVERY_MODE?: string;
+  MAINTENANCE_MODE?: string;
   USER_HUB: DurableObjectNamespace<UserHub>;
   MEDIA: R2Bucket;
   BACKUP_BUCKET?: R2Bucket;

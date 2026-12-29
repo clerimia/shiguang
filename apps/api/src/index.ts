@@ -1,4 +1,5 @@
 import { getHub, UserHub } from "./durable/user-hub";
+import { isEnvMaintenanceMode, isEnvRecoveryMode } from "./durable/recovery-mode";
 import type { Env } from "./env";
 import { app } from "./http/app";
 
@@ -25,7 +26,7 @@ export default {
     env: Env,
     ctx: ExecutionContext,
   ): Promise<void> {
-    if (!env.BACKUP_BUCKET) return;
+    if (!env.BACKUP_BUCKET || isEnvRecoveryMode(env) || isEnvMaintenanceMode(env)) return;
     ctx.waitUntil(
       getHub(env)
         .runBackup({ kind: "daily" })

@@ -24,7 +24,10 @@ const updateShareSchema = z
   })
   .strict();
 
-const shareEnabled = (env: Env): boolean => env.PUBLIC_SHARE_ENABLED === "true";
+const shareEnabled = (env: Env): boolean =>
+  env.PUBLIC_SHARE_ENABLED === "true" &&
+  env.RECOVERY_MODE !== "true" &&
+  env.MAINTENANCE_MODE !== "true";
 
 const shareTokenPattern = /^[A-Za-z0-9_-]{43}$/;
 const bindingPattern = /^[A-Za-z0-9_-]{1,200}$/;

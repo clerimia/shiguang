@@ -194,6 +194,14 @@ import {
 } from "../channels";
 import { buildTaskTerminalParts } from "../agent/extensions/messaging";
 import { callMcpTool, listMcpTools, testMcpServer } from "../services/mcp";
+import {
+  freezeRecoveryMode,
+  getRecoveryStatus,
+  isEnvRecoveryMode,
+  operatingModeError,
+  reconcileRecoverySnapshot,
+  unfreezeRecoveryMode,
+} from "./recovery-mode";
 import { IMPORT_KEY_PATTERN, isValidMomentMediaKey } from "../services/media";
 import { sendBriefingPush, sendWebPush, vapidConfig } from "../services/push";
 import {
@@ -534,6 +542,8 @@ export class UserHub extends DurableObject<Env> {
   private quiescentWaiters: Array<() => void> = [];
   private readonly diagnosticEvents: HealthDiagnosticEvent[] = [];
   private readonly ready: Promise<void>;
+  private recoveryQueue = Promise.resolve();
+  private operatingFrozen = false;
 
   private get appVersion(): string {
     return resolveAppVersion(this.env as unknown as Parameters<typeof resolveAppVersion>[0]);
@@ -585,12 +595,6 @@ export class UserHub extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     const ready = this.ctx.blockConcurrencyWhile(async () => {
-      const fallback = Date.now() + 60_000;
-      const currentAlarm = await this.ctx.storage.getAlarm();
-      if (currentAlarm === null || currentAlarm > fallback) {
-        await this.ctx.storage.setAlarm(fallback);
-      }
-
       this.db = new DurableObjectSqliteDatabase(this.ctx.storage);
       this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
       this.machineRuntime = new MachineRuntime(
@@ -602,12 +606,17 @@ export class UserHub extends DurableObject<Env> {
       );
       const now = this.now();
       await initializeSchema(this.db);
-      await seedDatabase(this.db, now);
-      await bootstrapMachines(this.db, this.env.MACHINE_TOKEN, now);
+      if (isEnvRecoveryMode(this.env)) {
+        await freezeRecoveryMode(this.env, this.db, "external_recovery", now);
+      }
+      this.operatingFrozen = (await getRecoveryStatus(this.env, this.db)).frozen;
+      if (!this.operatingFrozen) {
+        await seedDatabase(this.db, now);
+        await bootstrapMachines(this.db, this.env.MACHINE_TOKEN, now);
+      }
       this.momentFtsVirtual = await isMomentFtsVirtual(this.db);
       this.memoryFtsVirtual = await isMemoryFtsVirtual(this.db);
 
-      const piStorage = await SqliteStorage.open(this.db, { prefix: "pi_" });
       this.models = createRuntimeModels(
         async () => (await resolveRuntimeModel(this.db, this.env, {}, false, this.now())).modelEnv,
       );
@@ -704,102 +713,181 @@ export class UserHub extends DurableObject<Env> {
         },
       });
 
-      this.extension = createShiguangExtension(this.createHost());
-      const registry = createRegistry();
-      registry.install(this.extension);
-
-      this.harness = await Harness.open(
-        piStorage,
-        {
-          models: this.models,
-          registry,
-          settings: () => ({
-            toolExecution: "sequential",
-            afterFailedRun: "continue",
-            retry: { enabled: true, maxRetries: 2, baseDelayMs: 1000 },
-          }),
-          now: this.now,
-          onWake: (wake) => {
-            if (!wake.active) this.notifyQuiescent();
-            if (!this.harness) return;
-            void this.syncAlarm(undefined, wake).catch((error) => {
-              this.logHubEvent("error", "scheduler.alarm_failed", {
-                errorCategory: "storage_sqlite",
-                detail: "syncAlarm failed",
-                meta: { error },
-              });
-              this.ctx.abort("Alarm write failed");
-            });
-          },
-          onReport: (report) => {
-            this.logHubEvent("error", "harness.report", {
-              errorCategory: report.kind === "storage_failed" ? "storage_sqlite" : "internal",
-              detail: report.kind,
-              meta: { report },
-            });
-            if (report.kind === "storage_failed") this.notifyQuiescent();
-          },
-        },
-        BACKGROUND_CONTEXT,
-      );
-
-      this.taskCoordinator = new TaskCoordinator({
-        db: this.db,
-        harness: this.harness,
-        now: () => this.now(),
-        timezone: this.timezone,
-        ensureChannelRoot: (channel) => this.ensureChannelRoot(channel),
-        resolveRootConfig: () => this.resolveAgentConfig("channel_root", "user_request"),
-        syncAlarm: (force) => this.syncAlarm(force),
-        syncAlarmAfterRun: () =>
-          this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm())),
-        drainTasks: () => this.drainTasks(),
-        rejectApproval: (id, now) => this.finalizeApproval(id, "rejected", now),
-        syncTaskParts: (id) => this.syncTaskParts(id),
-      });
-      this.harness.observeCommits({
-        advance: (publication) => {
-          queueMicrotask(() => {
-            if (this.harness && !this.harness.wake().active) this.notifyQuiescent();
-          });
-          for (const change of publication.changes) {
-            if (
-              change.type === "document" &&
-              change.kind === "change" &&
-              change.record.kind === "pi.live" &&
-              change.conversationId !== undefined
-            ) {
-              const docChange = change as Extract<DocumentCommitChange, { kind: "change" }>;
-              const live = docChange.value as unknown as LiveState;
-              const failure = live.runFailure;
-              if (
-                failure &&
-                failure.reason !== "aborted" &&
-                failure.reason !== "reset" &&
-                failure.reason !== "nothing_to_answer" &&
-                !this.handledFailures.has(Number(failure.taskId))
-              ) {
-                this.handledFailures.add(Number(failure.taskId));
-                this.ctx.waitUntil(
-                  this.handleRunFailure(Number(docChange.conversationId!), failure),
-                );
-              }
-            }
-          }
-        },
-        end: () => {},
-      });
-
-      await this.ensureChannelRoot("web");
-      await this.resumeReleasedHandoffs();
-      await this.syncAlarm();
-      this.harness.resume();
+      await this.openHarness();
+      if (this.operatingFrozen) await this.syncAlarm();
+      else await this.resumeOperatingRuntime();
     });
     ready.catch(() => undefined);
     this.ready = ready;
   }
 
+  private async openHarness() {
+    const piStorage = await SqliteStorage.open(this.db, { prefix: "pi_" });
+    this.extension = createShiguangExtension(this.createHost());
+    const registry = createRegistry();
+    registry.install(this.extension);
+
+    this.harness = await Harness.open(
+      piStorage,
+      {
+        models: this.models,
+        registry,
+        settings: () => ({
+          toolExecution: "sequential",
+          afterFailedRun: "continue",
+          retry: { enabled: true, maxRetries: 2, baseDelayMs: 1000 },
+        }),
+        now: this.now,
+        onWake: (wake) => {
+          if (!wake.active) this.notifyQuiescent();
+          if (!this.harness) return;
+          void this.syncAlarm(undefined, wake).catch((error) => {
+            this.logHubEvent("error", "scheduler.alarm_failed", {
+              errorCategory: "storage_sqlite",
+              detail: "syncAlarm failed",
+              meta: { error },
+            });
+            this.ctx.abort("Alarm write failed");
+          });
+        },
+        onReport: (report) => {
+          this.logHubEvent("error", "harness.report", {
+            errorCategory: report.kind === "storage_failed" ? "storage_sqlite" : "internal",
+            detail: report.kind,
+            meta: { report },
+          });
+          if (report.kind === "storage_failed") this.notifyQuiescent();
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+
+    this.taskCoordinator = new TaskCoordinator({
+      db: this.db,
+      harness: this.harness,
+      now: () => this.now(),
+      timezone: this.timezone,
+      ensureChannelRoot: (channel) => this.ensureChannelRoot(channel),
+      resolveRootConfig: () => this.resolveAgentConfig("channel_root", "user_request"),
+      syncAlarm: (force) => this.syncAlarm(force),
+      syncAlarmAfterRun: () =>
+        this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm())),
+      drainTasks: () => this.drainTasks(),
+      rejectApproval: (id, now) => this.finalizeApproval(id, "rejected", now),
+      syncTaskParts: (id) => this.syncTaskParts(id),
+    });
+
+    this.harness.observeCommits({
+      advance: (publication) => {
+        if (this.operatingFrozen) return;
+        queueMicrotask(() => {
+          if (this.harness && !this.harness.wake().active) this.notifyQuiescent();
+        });
+        for (const change of publication.changes) {
+          if (
+            change.type === "document" &&
+            change.kind === "change" &&
+            change.record.kind === "pi.live" &&
+            change.conversationId !== undefined
+          ) {
+            const docChange = change as Extract<DocumentCommitChange, { kind: "change" }>;
+            const live = docChange.value as unknown as LiveState;
+            const failure = live.runFailure;
+            if (
+              failure &&
+              failure.reason !== "aborted" &&
+              failure.reason !== "reset" &&
+              failure.reason !== "nothing_to_answer" &&
+              !this.handledFailures.has(Number(failure.taskId))
+            ) {
+              this.handledFailures.add(Number(failure.taskId));
+              this.ctx.waitUntil(this.handleRunFailure(Number(docChange.conversationId!), failure));
+            }
+          }
+        }
+      },
+      end: () => {},
+    });
+  }
+
+  private async resumeOperatingRuntime() {
+    await this.ensureChannelRoot("web");
+    await this.resumeReleasedHandoffs();
+    await this.syncAlarm();
+    this.harness.resume();
+  }
+
+  private assertOperating() {
+    if (this.operatingFrozen) throw operatingModeError();
+  }
+
+  private queueRecovery<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.recoveryQueue.then(operation);
+    this.recoveryQueue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  async getRecoveryStatus() {
+    await this.ready;
+    const status = await getRecoveryStatus(this.env, this.db);
+    if (this.operatingFrozen && !status.frozen)
+      return { ...status, mode: "recovery" as const, frozen: true };
+    return status;
+  }
+
+  async freezeRecovery(reason: string) {
+    await this.ready;
+    return this.queueRecovery(async () => {
+      const wasFrozen = this.operatingFrozen;
+      this.operatingFrozen = true;
+      const status = await freezeRecoveryMode(this.env, this.db, reason, this.now());
+      this.machineRuntime.disconnectAll();
+      if (!wasFrozen) {
+        await this.harness.close(BACKGROUND_CONTEXT);
+        await this.openHarness();
+      }
+      await this.syncAlarm();
+      return status;
+    });
+  }
+
+  async reconcileRecovery(evidence: Parameters<typeof reconcileRecoverySnapshot>[2]) {
+    await this.ready;
+    return this.queueRecovery(async () => {
+      const state = await getRecoveryStatus(this.env, this.db);
+      if (state.mode !== "recovery") throw operatingModeError();
+      const { tasks, submissions } = await this.harness.inspect(BACKGROUND_CONTEXT);
+      for (const submission of submissions) {
+        await this.harness.abortSubmission(submission.id, BACKGROUND_CONTEXT);
+      }
+      for (const task of tasks) await this.harness.abortTask(task.record.id, BACKGROUND_CONTEXT);
+      return reconcileRecoverySnapshot(this.db, this.env, evidence, this.now());
+    });
+  }
+
+  async unfreezeRecovery(input: Parameters<typeof unfreezeRecoveryMode>[2]) {
+    await this.ready;
+    return this.queueRecovery(async () => {
+      const status = await unfreezeRecoveryMode(this.env, this.db, input, this.now());
+      try {
+        await seedDatabase(this.db, this.now());
+        await bootstrapMachines(this.db, this.env.MACHINE_TOKEN, this.now());
+        this.operatingFrozen = false;
+        await this.resumeOperatingRuntime();
+      } catch (error) {
+        this.operatingFrozen = true;
+        await freezeRecoveryMode(this.env, this.db, "runtime_resume_failed", this.now());
+        throw error;
+      }
+      return status;
+    });
+  }
+
   private async drainTasks() {
+    this.assertOperating();
     const drain = await this.scheduler.drainQueue();
     this.modelRetryAt = drain.retryAt;
     return drain;
@@ -827,6 +915,10 @@ export class UserHub extends DurableObject<Env> {
     const next = this.alarmQueue
       .catch(() => undefined)
       .then(async () => {
+        if (this.operatingFrozen) {
+          await this.ctx.storage.deleteAlarm();
+          return;
+        }
         const now = this.now();
         const wake = wakeSnapshot ?? this.harness?.wake() ?? { active: false };
         const isActive = overrideActive ?? wake.active;
@@ -1042,6 +1134,7 @@ export class UserHub extends DurableObject<Env> {
 
   async completeOnboarding(input: OnboardingCompleteRequest): Promise<Bootstrap> {
     await this.ready;
+    this.assertOperating();
     return this.withAvatarLock(async () => {
       const service = new FirstMeetingService({
         db: this.db,
@@ -1091,6 +1184,7 @@ export class UserHub extends DurableObject<Env> {
 
   async saveBot(update: BotUpdate): Promise<Bot> {
     await this.ready;
+    this.assertOperating();
     const now = this.now();
     const bot = await this.withAvatarLock(async () => {
       if (update.avatar_url) await this.validatedAvatar(update.avatar_url);
@@ -1109,6 +1203,7 @@ export class UserHub extends DurableObject<Env> {
 
   async saveOwnerPreferences(update: OwnerPreferencesUpdate): Promise<OwnerProfile> {
     await this.ready;
+    this.assertOperating();
     return updateOwnerPreferences(this.db, update, this.now());
   }
 
@@ -1144,6 +1239,7 @@ export class UserHub extends DurableObject<Env> {
 
   async registerPendingMomentUpload(key: string): Promise<void> {
     await this.ready;
+    this.assertOperating();
     if (!isValidMomentMediaKey(key)) throw badRequest("附件引用不合法");
     await recordPendingMomentUpload(this.db, key, this.now());
     await this.syncAlarm();
@@ -1162,6 +1258,7 @@ export class UserHub extends DurableObject<Env> {
 
   async createMoment(input: CreateMomentRequest) {
     await this.ready;
+    this.assertOperating();
     this.validateMomentAttachments(input.attachments);
     if (!input.content?.trim() && !input.attachments?.length)
       throw badRequest("内容或附件不能为空");
@@ -1176,6 +1273,7 @@ export class UserHub extends DurableObject<Env> {
 
   async updateMoment(id: string, input: UpdateMomentRequest) {
     await this.ready;
+    this.assertOperating();
     this.validateMomentAttachments(input.attachments);
     const result = await this.withMomentLifecycleLock(() =>
       this.db.transaction((tx) => momentWrites.updateMoment(tx, id, input, this.now())),
@@ -1187,6 +1285,7 @@ export class UserHub extends DurableObject<Env> {
 
   async deleteMoment(id: string): Promise<boolean> {
     await this.ready;
+    this.assertOperating();
     const ok = await this.withMomentLifecycleLock(() =>
       this.db.transaction((tx) => momentWrites.deleteMoment(tx, id, this.now())),
     );
@@ -1199,6 +1298,7 @@ export class UserHub extends DurableObject<Env> {
 
   async restoreMoment(id: string): Promise<RestoreMomentResult> {
     await this.ready;
+    this.assertOperating();
     const result = await this.withMomentLifecycleLock(() =>
       this.db.transaction((tx) => restoreMomentWithLifecycle(tx, id, this.now())),
     );
@@ -1211,6 +1311,7 @@ export class UserHub extends DurableObject<Env> {
 
   async runMomentMediaGc(): Promise<MomentGcResult> {
     await this.ready;
+    this.assertOperating();
     const result = await this.withMomentLifecycleLock(() =>
       executeMomentMediaGc(this.db, { delete: (key) => this.env.MEDIA.delete(key) }, this.now()),
     );
@@ -1223,6 +1324,7 @@ export class UserHub extends DurableObject<Env> {
     preview: { title: string | null; domain: string | null },
   ): Promise<boolean> {
     await this.ready;
+    this.assertOperating();
     const res = await this.db.transaction((tx) =>
       momentWrites.updateMomentAttachmentPreview(tx, attachmentId, preview),
     );
@@ -1240,6 +1342,7 @@ export class UserHub extends DurableObject<Env> {
 
   async createThread(title: string): Promise<ThreadSummary> {
     await this.ready;
+    this.assertOperating();
     const thread = await this.db.transaction((tx) => threads.createThread(tx, title, this.now()));
     await this.broadcast({ type: "moments.updated" });
     return thread;
@@ -1252,6 +1355,7 @@ export class UserHub extends DurableObject<Env> {
 
   async renameThread(threadId: string, title: string): Promise<ThreadSummary | null> {
     await this.ready;
+    this.assertOperating();
     const thread = await this.db.transaction((tx) =>
       threads.renameThread(tx, threadId, title, this.now()),
     );
@@ -1261,6 +1365,7 @@ export class UserHub extends DurableObject<Env> {
 
   async deleteThread(threadId: string): Promise<boolean> {
     await this.ready;
+    this.assertOperating();
     const ok = await this.db.transaction((tx) => threads.deleteThread(tx, threadId, this.now()));
     if (ok) await this.broadcast({ type: "moments.updated" });
     return ok;
@@ -1274,6 +1379,7 @@ export class UserHub extends DurableObject<Env> {
 
   async createTag(input: { name: string; color_token?: string | null }): Promise<Tag> {
     await this.ready;
+    this.assertOperating();
     const tag = await this.db.transaction((tx) => tags.createTag(tx, input, this.now()));
     await this.broadcast({ type: "moments.updated" });
     return tag;
@@ -1284,6 +1390,7 @@ export class UserHub extends DurableObject<Env> {
     input: { name?: string; color_token?: string | null },
   ): Promise<Tag | null> {
     await this.ready;
+    this.assertOperating();
     const tag = await this.db.transaction((tx) => tags.updateTag(tx, tagId, input));
     if (tag) await this.broadcast({ type: "moments.updated" });
     return tag;
@@ -1291,6 +1398,7 @@ export class UserHub extends DurableObject<Env> {
 
   async deleteTag(tagId: string): Promise<boolean> {
     await this.ready;
+    this.assertOperating();
     const ok = await this.db.transaction((tx) => tags.deleteTag(tx, tagId));
     if (ok) await this.broadcast({ type: "moments.updated" });
     return ok;
@@ -1304,11 +1412,13 @@ export class UserHub extends DurableObject<Env> {
 
   async rotateMomentCaptureToken(): Promise<MomentCaptureRotateResponse> {
     await this.ready;
+    this.assertOperating();
     return rotateMomentCaptureToken(this.db, this.env, this.now());
   }
 
   async disableMomentCaptureToken(): Promise<MomentCaptureSettings> {
     await this.ready;
+    this.assertOperating();
     return disableMomentCaptureToken(this.db, this.now());
   }
 
@@ -1344,22 +1454,27 @@ export class UserHub extends DurableObject<Env> {
     tokenHash: string;
   }) {
     await this.ready;
+    this.assertOperating();
     return shares.createArtifactShare(this.db, input, this.now());
   }
   async updateArtifactShare(input: { artifactId: string; version: number; bindingId: string }) {
     await this.ready;
+    this.assertOperating();
     return shares.updateArtifactShare(this.db, input, this.now());
   }
   async revokeArtifactShare(input: { artifactId: string; bindingId: string }) {
     await this.ready;
+    this.assertOperating();
     return shares.revokeArtifactShare(this.db, input, this.now());
   }
   async resolveArtifactShare(tokenHash: string) {
     await this.ready;
+    if (this.operatingFrozen) return null;
     return shares.resolveArtifactShare(this.db, tokenHash);
   }
   async resolveArtifactShareDownload(tokenHash: string, bindingId: string) {
     await this.ready;
+    if (this.operatingFrozen) return null;
     return shares.resolveArtifactShareDownload(this.db, tokenHash, bindingId);
   }
 
@@ -1387,6 +1502,7 @@ export class UserHub extends DurableObject<Env> {
 
   async deleteArtifact(id: string): Promise<boolean> {
     await this.ready;
+    this.assertOperating();
     const ok = await this.withArtifactLifecycleLock(() =>
       this.db.transaction((tx) => deleteArtifactWithLifecycle(tx, id, this.now())),
     );
@@ -1396,6 +1512,7 @@ export class UserHub extends DurableObject<Env> {
 
   async restoreArtifact(id: string): Promise<RestoreArtifactResult> {
     await this.ready;
+    this.assertOperating();
     const result = await this.withArtifactLifecycleLock(() =>
       this.db.transaction((tx) => restoreArtifactWithLifecycle(tx, id, this.now())),
     );
@@ -1405,6 +1522,7 @@ export class UserHub extends DurableObject<Env> {
 
   async runArtifactMediaGc(): Promise<ArtifactGcResult> {
     await this.ready;
+    this.assertOperating();
     const result = await this.withArtifactLifecycleLock(() =>
       executeArtifactMediaGc(this.db, { delete: (key) => this.env.MEDIA.delete(key) }, this.now()),
     );
@@ -1437,6 +1555,7 @@ export class UserHub extends DurableObject<Env> {
     },
   ): Promise<{ artifact: ArtifactSummary; revision: ArtifactRevision; isNew: boolean }> {
     await this.ready;
+    this.assertOperating();
     const run = input.runId ? await getTaskRunRow(this.db, input.runId) : null;
     const boundMachineId = input.runId
       ? (run?.authorized_machine_id ?? null)
@@ -1607,6 +1726,7 @@ export class UserHub extends DurableObject<Env> {
 
   async sendChat(input: ChatSendRequest): Promise<AcceptedResponse> {
     await this.ready;
+    this.assertOperating();
     const text = input.text?.trim() ?? "";
     const selectedIds = [...new Set(input.handoff_moment_ids)];
     const threadIds = [...new Set(input.handoff_thread_ids)];
@@ -1760,6 +1880,7 @@ export class UserHub extends DurableObject<Env> {
     bodyJson: string;
   }> {
     await this.ready;
+    this.assertOperating();
     const req: ChannelWebhookRequest =
       "rawBody" in input && typeof input.rawBody === "string"
         ? input
@@ -1832,7 +1953,10 @@ export class UserHub extends DurableObject<Env> {
     return {
       db: this.db,
       now: this.now,
-      getFeishuSecrets: async () => (await resolveFeishuConfig(this.db, this.env)).secrets,
+      getFeishuSecrets: async () => {
+        this.assertOperating();
+        return (await resolveFeishuConfig(this.db, this.env)).secrets;
+      },
       dryRun: isOutboundDeliveryDisabled(this.env),
       publicBaseUrl: this.env.PUBLIC_BASE_URL ?? null,
       broadcast: (frame) => this.broadcast(frame),
@@ -1854,6 +1978,7 @@ export class UserHub extends DurableObject<Env> {
     channel: Channel,
     message: OutboxMessage,
   ): Promise<OutboundDeliveryRecord> {
+    this.assertOperating();
     const start = Date.now();
     const record = await dispatchOutboundMessage(this.outboundDeps(), channel, message);
     if (channel === "feishu") {
@@ -1892,6 +2017,7 @@ export class UserHub extends DurableObject<Env> {
 
   async dispatchPendingOutbound(channel: Channel = "feishu"): Promise<OutboundDeliveryRecord[]> {
     await this.ready;
+    this.assertOperating();
     const results = await dispatchDueOutbound(this.outboundDeps(), channel, this.now());
     await this.syncAlarm();
     return results;
@@ -1905,6 +2031,7 @@ export class UserHub extends DurableObject<Env> {
     supportsDedupe?: boolean;
   }): Promise<OutboundDeliveryRecord> {
     await this.ready;
+    this.assertOperating();
     const record = await reconcileOutboundDeliveryCoord(this.outboundDeps(), input);
     await this.syncAlarm();
     return record;
@@ -1948,6 +2075,7 @@ export class UserHub extends DurableObject<Env> {
     input: ApprovalResolveRequest,
   ): Promise<AcceptedResponse & { status: "approved" | "rejected" }> {
     await this.ready;
+    this.assertOperating();
     const approval = await getApprovalRow(this.db, approvalId);
     if (!approval) throw notFound("审批不存在");
     if (approval.status !== "pending") throw conflict("该审批已经处理或已过期");
@@ -1993,6 +2121,7 @@ export class UserHub extends DurableObject<Env> {
     }
 
     await this.syncAlarm(true);
+    this.assertOperating();
     const signalResult = await this.harness.signal(
       approval.tool_task_id as TaskId,
       ApprovalSignal,
@@ -2270,6 +2399,7 @@ export class UserHub extends DurableObject<Env> {
 
   async createTask(input: CreateTaskRequest): Promise<Task> {
     await this.ready;
+    this.assertOperating();
     const now = this.now();
     const targetChannel: Channel = input.target_channel ?? "web";
     const effort: TaskEffort = input.effort ?? "medium";
@@ -2369,6 +2499,7 @@ export class UserHub extends DurableObject<Env> {
 
   async updateTask(id: string, input: UpdateTaskRequest): Promise<Task | null> {
     await this.ready;
+    this.assertOperating();
     const now = this.now();
     const updated = await this.db.transaction(async (tx) => {
       const existing = await getTaskRow(tx, id);
@@ -2485,6 +2616,7 @@ export class UserHub extends DurableObject<Env> {
 
   async deleteTask(id: string): Promise<boolean> {
     await this.ready;
+    this.assertOperating();
     const existing = await getTaskRow(this.db, id);
     if (existing?.is_system === 1) {
       throw new ApiError(403, "SYSTEM_TASK_PROTECTED", "系统内置定时任务不能删除");
@@ -2496,6 +2628,7 @@ export class UserHub extends DurableObject<Env> {
 
   async runTaskNow(id: string): Promise<TaskRun> {
     await this.ready;
+    this.assertOperating();
     const row = await getTaskRow(this.db, id);
     if (!row) throw notFound("任务不存在");
     const { run } = await this.enqueueAndMaybeStartTask({
@@ -2830,6 +2963,7 @@ export class UserHub extends DurableObject<Env> {
 
   async replyToTask(id: string, input: TaskReplyRequest): Promise<AcceptedResponse> {
     await this.ready;
+    this.assertOperating();
     const result = await this.steerOrUpdateTask(id, {
       message: input.text,
       strategy: input.strategy ?? "steer",
@@ -2849,6 +2983,7 @@ export class UserHub extends DurableObject<Env> {
 
   async cancelTask(id: string): Promise<boolean> {
     await this.ready;
+    this.assertOperating();
     const { cancelledRuns } = await this.taskCoordinator.cancel(id);
     await this.drainTasks();
     await this.syncAlarm();
@@ -2881,6 +3016,7 @@ export class UserHub extends DurableObject<Env> {
     warning: string | undefined;
   }): Promise<MemoryFile> {
     await this.ready;
+    this.assertOperating();
     const stem =
       input.name
         .replace(/\.[^.]+$/, "")
@@ -2973,11 +3109,13 @@ export class UserHub extends DurableObject<Env> {
 
   async createFolder(name: string) {
     await this.ready;
+    this.assertOperating();
     return this.db.transaction((tx) => createMemoryFolder(tx, name, this.now()));
   }
 
   async deleteFolder(name: string) {
     await this.ready;
+    this.assertOperating();
     return this.db.transaction((tx) => deleteMemoryFolder(tx, name));
   }
 
@@ -2988,6 +3126,7 @@ export class UserHub extends DurableObject<Env> {
 
   async saveSoul(input: { content_md: string; expected_version: number }) {
     await this.ready;
+    this.assertOperating();
     const result = await this.db.transaction((tx) =>
       saveSoulByUser(
         tx,
@@ -3004,6 +3143,7 @@ export class UserHub extends DurableObject<Env> {
     input: MemorySaveRequest,
   ): Promise<{ ok: true; file: MemoryFile } | { ok: false; conflict: MemoryFile }> {
     await this.ready;
+    this.assertOperating();
     const path = safeMemoryPath(input.path);
     const result = await this.db.transaction((tx) =>
       saveMemoryFileByUser(
@@ -3019,6 +3159,7 @@ export class UserHub extends DurableObject<Env> {
 
   async removeMemory(input: MemoryDeleteQuery) {
     await this.ready;
+    this.assertOperating();
     const path = safeMemoryPath(input.path);
     return this.db.transaction((tx) =>
       deleteMemoryFile(tx, path, "user", null, this.now(), input.expected_version),
@@ -3029,6 +3170,7 @@ export class UserHub extends DurableObject<Env> {
     prompt?: string;
   }): Promise<{ accepted: true; run_id: string }> {
     await this.ready;
+    this.assertOperating();
     await this.requireModel();
     const runId = await this.startDreaming("manual", options?.prompt);
     return { accepted: true, run_id: runId };
@@ -3177,6 +3319,7 @@ export class UserHub extends DurableObject<Env> {
     period: BriefingPeriod = "morning",
   ): Promise<{ preference: string; period: BriefingPeriod }> {
     await this.ready;
+    this.assertOperating();
     const key = period === "evening" ? "evening_briefing_preference" : "briefing_preference";
     await setSetting(this.db, key, preference, this.now());
     return { preference, period };
@@ -3230,7 +3373,8 @@ export class UserHub extends DurableObject<Env> {
         online = await this.broadcast(frame);
       },
       sendNotify: async (event) => {
-        if (!online) await sendBriefingPush({ db: this.db, env: this.env, event });
+        if (!online && !this.operatingFrozen)
+          await sendBriefingPush({ db: this.db, env: this.env, event });
       },
     });
     return { briefing };
@@ -3241,6 +3385,7 @@ export class UserHub extends DurableObject<Env> {
     period: BriefingPeriod = "morning",
   ): Promise<{ briefing: DailyBriefing }> {
     await this.ready;
+    this.assertOperating();
     const now = this.now();
     const targetDate = date ?? localDateKey(this.timezone, now);
     const { briefing } = await this.generateBriefingFor(targetDate, period, now);
@@ -3286,6 +3431,7 @@ export class UserHub extends DurableObject<Env> {
 
   async generateDiary(date?: string): Promise<{ diary: CompanionDiary }> {
     await this.ready;
+    this.assertOperating();
     const now = this.now();
     const targetDate = date ?? localDateKey(this.timezone, now);
     const bot = await getBotProfile(this.db);
@@ -3328,6 +3474,7 @@ export class UserHub extends DurableObject<Env> {
 
   async saveDiary(date: string, patch: DiaryUpdateRequest): Promise<CompanionDiary | null> {
     await this.ready;
+    this.assertOperating();
     return updateDiary(this.db, date, patch, this.now());
   }
 
@@ -3351,6 +3498,7 @@ export class UserHub extends DurableObject<Env> {
 
   async saveProfileSettings(update: ProfileSettings): Promise<ProfileSettingsResponse> {
     await this.ready;
+    this.assertOperating();
     const now = this.now();
     if (update.model_tier !== undefined) {
       if (update.model_tier === null) await deleteSetting(this.db, "profile_model_tier");
@@ -3376,6 +3524,7 @@ export class UserHub extends DurableObject<Env> {
 
   async saveModelConfig(input: ModelConfigUpdate): Promise<ModelConfig> {
     await this.ready;
+    this.assertOperating();
     const { view } = await resolveRuntimeModel(this.db, this.env, input, true, this.now());
     await this.drainTasks();
     await this.syncAlarm();
@@ -3384,16 +3533,19 @@ export class UserHub extends DurableObject<Env> {
 
   async testModel(input: ModelConfigUpdate = {}): Promise<ModelTestResponse> {
     await this.ready;
+    this.assertOperating();
     return testModelConfig(this.db, this.env, input);
   }
 
   async discoverModels(input: ModelDiscoverRequest = {}): Promise<ModelDiscoverResponse> {
     await this.ready;
+    this.assertOperating();
     return discoverModels(this.db, this.env, input);
   }
 
   async probeModel() {
     await this.ready;
+    this.assertOperating();
     const start = Date.now();
     const status = await this.guard.probe("manual");
     this.logHubEvent(
@@ -3422,6 +3574,7 @@ export class UserHub extends DurableObject<Env> {
 
   async saveSearchCapability(input: SearchCapabilityUpdate): Promise<SearchCapability> {
     await this.ready;
+    this.assertOperating();
     return (await resolveSearchConfig(this.db, this.env, input, true, this.now())).view;
   }
 
@@ -3432,6 +3585,7 @@ export class UserHub extends DurableObject<Env> {
 
   async saveFeishuConfig(input: FeishuConfigUpdate): Promise<FeishuConfig> {
     await this.ready;
+    this.assertOperating();
     return (await resolveFeishuConfig(this.db, this.env, input, true, this.now())).view;
   }
 
@@ -3442,6 +3596,7 @@ export class UserHub extends DurableObject<Env> {
 
   async createMcpServer(input: McpServerCreateRequest): Promise<McpServer> {
     await this.ready;
+    this.assertOperating();
     const authEnc = await encryptMcpAuthHeader(this.env, input.auth_header);
     const row = await createMcpServerRow(
       this.db,
@@ -3461,6 +3616,7 @@ export class UserHub extends DurableObject<Env> {
 
   async updateMcpServer(id: string, input: McpServerUpdateRequest): Promise<McpServer | null> {
     await this.ready;
+    this.assertOperating();
     const authEnc =
       input.auth_header === undefined
         ? undefined
@@ -3486,6 +3642,7 @@ export class UserHub extends DurableObject<Env> {
 
   async deleteMcpServer(id: string): Promise<boolean> {
     await this.ready;
+    this.assertOperating();
     return deleteMcpServerRow(this.db, id);
   }
 
@@ -3496,6 +3653,7 @@ export class UserHub extends DurableObject<Env> {
 
   async updateSkillEnabled(id: string, enabled: boolean): Promise<SkillItem | null> {
     await this.ready;
+    this.assertOperating();
     return setSkillEnabled(this.db, id, enabled, this.now());
   }
 
@@ -3515,6 +3673,7 @@ export class UserHub extends DurableObject<Env> {
 
   async createMachineInstallation(input: MachineInstallationCreate): Promise<MachineInstallation> {
     await this.ready;
+    this.assertOperating();
     return createInstallation(this.db, input, this.now(), this.machineInstallPath);
   }
 
@@ -3527,11 +3686,13 @@ export class UserHub extends DurableObject<Env> {
 
   async reportMachineProgress(input: MachineInstallationProgress) {
     await this.ready;
+    this.assertOperating();
     return reportProgress(this.db, input, this.now());
   }
 
   async pairExistingMachine(id: string): Promise<MachinePairing> {
     await this.ready;
+    this.assertOperating();
     const pairing = await issuePairing(this.db, id, this.now(), {
       bundleSha256: MACHINE_BUNDLE_SHA256,
       installShPath: this.machineInstallPath,
@@ -3541,6 +3702,7 @@ export class UserHub extends DurableObject<Env> {
 
   async redeemMachinePairing(code: string, hostname?: string) {
     await this.ready;
+    this.assertOperating();
     const result = await redeemPairing(this.db, code, this.now(), hostname);
     if (result) this.machineRuntime.disconnect(result.node_id);
     return result;
@@ -3548,6 +3710,7 @@ export class UserHub extends DurableObject<Env> {
 
   async patchMachineNode(id: string, input: MachinePatch): Promise<MachineNode> {
     await this.ready;
+    this.assertOperating();
     await patchMachine(this.db, id, input, this.now());
     if (input.enabled === false) this.machineRuntime.disconnect(id);
     return (await this.listMachineNodes()).find((node) => node.id === id)!;
@@ -3555,6 +3718,7 @@ export class UserHub extends DurableObject<Env> {
 
   async removeMachineNode(id: string): Promise<{ ok: true }> {
     await this.ready;
+    this.assertOperating();
     await removeMachine(this.db, id);
     this.machineRuntime.disconnect(id);
     return { ok: true };
@@ -3562,6 +3726,7 @@ export class UserHub extends DurableObject<Env> {
 
   async maintainMachine(id: string, input: MachineMaintenance) {
     await this.ready;
+    this.assertOperating();
     assertMaintenanceConfirm(id, input);
     const node = (await this.listMachineNodes()).find((n) => n.id === id);
     if (!node || node.role === "companion") throw badRequest("仅支持管理已接入的 Linux 主机");
@@ -3574,6 +3739,7 @@ export class UserHub extends DurableObject<Env> {
   }
 
   private async signalBrowserResume(candidate: BrowserHandoffRecord) {
+    if (this.operatingFrozen) return false;
     if (!candidate.resume_pending || candidate.tool_task_id === null) return false;
     if (candidate.run_id) {
       const run = await getTaskRunRow(this.db, candidate.run_id);
@@ -3605,6 +3771,7 @@ export class UserHub extends DurableObject<Env> {
     handoffId?: string,
   ): Promise<{ released: true; resumed_handoff_ids: string[] }> {
     await this.ready;
+    this.assertOperating();
     const explicit = handoffId ? await getBrowserHandoff(this.db, handoffId) : null;
     if (handoffId && (!explicit || explicit.node_id !== id)) {
       throw notFound("浏览器接管记录不存在");
@@ -3633,8 +3800,9 @@ export class UserHub extends DurableObject<Env> {
         }
       }
       const settled = await settleBrowserHandoff(this.db, candidate.id, "released", now);
-      if (settled.changed && settled.record && (await this.signalBrowserResume(settled.record))) {
-        resumed.push(candidate.id);
+      if (settled.changed && settled.record) {
+        this.assertOperating();
+        if (await this.signalBrowserResume(settled.record)) resumed.push(candidate.id);
       }
     }
     if (resumed.length > 0) {
@@ -3647,6 +3815,7 @@ export class UserHub extends DurableObject<Env> {
 
   async rotateMachineTokenForNode(id: string): Promise<MachineTokenRotateResponse> {
     await this.ready;
+    this.assertOperating();
     const result = await rotateMachineTokenForNode(this.db, id, this.now());
     this.machineRuntime.disconnect(id);
     const node = (await this.listMachineNodes()).find((item) => item.id === id);
@@ -3700,6 +3869,7 @@ export class UserHub extends DurableObject<Env> {
 
   async testCapability(input: CapabilityTestRequest): Promise<ConnectionTestResponse> {
     await this.ready;
+    this.assertOperating();
     if (input.capability === "search") {
       const cfg = await resolveSearchConfig(this.db, this.env, input);
       return timed(async () => {
@@ -3763,6 +3933,7 @@ export class UserHub extends DurableObject<Env> {
 
   async rotateDataEncryptionKeys(): Promise<RotationStateView> {
     await this.ready;
+    this.assertOperating();
     return rotateDataEncryptionKeys(this.db, this.env, { now: this.now });
   }
 
@@ -3773,6 +3944,7 @@ export class UserHub extends DurableObject<Env> {
 
   async evaluateSystemAlerts(): Promise<SystemAlertNotice[]> {
     await this.ready;
+    if (this.operatingFrozen) return [];
     const now = this.now();
     const [backup, model, machines, blockedRows] = await Promise.all([
       getBackupStatus(this.db, this.env),
@@ -3842,6 +4014,7 @@ export class UserHub extends DurableObject<Env> {
     } = {},
   ): Promise<BackupPointSummary> {
     await this.ready;
+    this.assertOperating();
     return runBackup(this.db, this.env, { ...options, now: this.now });
   }
 
@@ -4213,22 +4386,25 @@ export class UserHub extends DurableObject<Env> {
 
   async updateNotificationPreferences(preferences: NotificationPreferences) {
     await this.ready;
+    this.assertOperating();
     await setNotificationPreferences(this.db, preferences, this.now());
     return { preferences };
   }
 
   async subscribePush(input: PushSubscribeRequest, userAgent: string) {
     await this.ready;
+    this.assertOperating();
     return upsertPushSubscription(this.db, { ...input, user_agent: userAgent }, this.now());
   }
 
   async unsubscribePush(endpoint: string) {
     await this.ready;
+    this.assertOperating();
     return deletePushSubscription(this.db, endpoint);
   }
 
   private async pushOffline(message: OutboxMessage) {
-    if (isOutboundDeliveryDisabled(this.env)) return;
+    if (this.operatingFrozen || isOutboundDeliveryDisabled(this.env)) return;
     if (message.target_channel === "chat:feishu") return;
     const config = vapidConfig(this.env);
     if (!config) return;
@@ -4270,10 +4446,12 @@ export class UserHub extends DurableObject<Env> {
     role?: MachineNode["role"] | null,
   ): Promise<MachineRpcResultMap[M]> {
     await this.ready;
+    this.assertOperating();
     if (method === "browser" && authorizedMachineId === undefined) {
       assertOwnerBrowserInput(params as MachineRpcParamsMap["browser"]);
     }
     const target = await this.machineRuntime.select(method, nodeId, authorizedMachineId, role);
+    this.assertOperating();
     return this.machineRuntime.call(target, method, params, timeoutMs);
   }
 
@@ -4284,6 +4462,7 @@ export class UserHub extends DurableObject<Env> {
     }
     const url = new URL(request.url);
     if (url.pathname === "/api/machine/ws") {
+      if (this.operatingFrozen) return new Response(null, { status: 503 });
       const token = request.headers.get("Authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
       const nodeId = token && (await this.verifyMachineToken(token));
       if (!nodeId) return new Response(null, { status: 401 });
@@ -4302,6 +4481,7 @@ export class UserHub extends DurableObject<Env> {
     if (viewPath) {
       if (session.exp <= Date.now() || session.ver !== (await getSessionVersion(this.db)))
         return new Response(null, { status: 401 });
+      if (this.operatingFrozen) return new Response(null, { status: 503 });
       const params = machineViewSchema.safeParse(Object.fromEntries(url.searchParams));
       if (!params.success) return new Response(null, { status: 400 });
       return this.machineRuntime.openView(viewPath[1]!, params.data, session);
@@ -4317,6 +4497,7 @@ export class UserHub extends DurableObject<Env> {
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     await this.ready;
+    if (this.operatingFrozen) return;
     const attachment = ws.deserializeAttachment() as SocketAttachment | null;
     if (!attachment) return;
     if (attachment.kind !== "web") return this.machineRuntime.receive(ws, attachment, message);
@@ -4331,8 +4512,11 @@ export class UserHub extends DurableObject<Env> {
   }
 
   override async webSocketClose(ws: WebSocket): Promise<void> {
+    await this.ready;
     const attachment = ws.deserializeAttachment() as SocketAttachment | null;
-    if (attachment && attachment.kind !== "web") return this.machineRuntime.closed(ws, attachment);
+    if (!this.operatingFrozen && attachment && attachment.kind !== "web") {
+      return this.machineRuntime.closed(ws, attachment);
+    }
     try {
       ws.close();
     } catch {
@@ -4389,6 +4573,7 @@ export class UserHub extends DurableObject<Env> {
     blocked: boolean;
   }> {
     await this.ready;
+    this.assertOperating();
     const tick = await this.scheduler.tickTriggers();
     const drain = await this.drainTasks();
     await this.syncAlarm();
@@ -4397,6 +4582,7 @@ export class UserHub extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     await this.ready;
+    if (this.operatingFrozen) return;
     await this.syncAlarm(true);
     const now = this.now();
 
@@ -4408,7 +4594,9 @@ export class UserHub extends DurableObject<Env> {
       await settleBrowserHandoff(this.db, handoff.id, "expired", now);
     }
 
+    if (this.operatingFrozen) return;
     await this.guard.probe();
+    if (this.operatingFrozen) return;
     await this.scheduler.tickTriggers();
     await this.drainTasks();
     await this.runMomentMediaGc().catch((error) => {
@@ -4417,7 +4605,9 @@ export class UserHub extends DurableObject<Env> {
     await this.runArtifactMediaGc().catch((error) => {
       console.warn("[shiguang] artifact media GC failed", error);
     });
+    if (this.operatingFrozen) return;
     await dispatchDueOutbound(this.outboundDeps(), "feishu", now);
+    if (this.operatingFrozen) return;
     await this.evaluateSystemAlerts().catch((error) => {
       this.logHubEvent("warn", "system_alerts.failed", {
         errorCategory: "internal",
@@ -4425,7 +4615,6 @@ export class UserHub extends DurableObject<Env> {
         recordDiagnostic: true,
       });
     });
-
     this.harness.resume();
     await this.syncAlarm();
     this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm()));
@@ -4578,6 +4767,7 @@ export class UserHub extends DurableObject<Env> {
     lineage: MessageLineage;
     runAnswerId?: string;
   }): Promise<OutboxMessage> {
+    this.assertOperating();
     const sourceChannel: Channel = input.sourceChannel ?? input.lineage.source_channel ?? "web";
     const targetChannel = normalizeOutboxChannel(input.channel, sourceChannel);
     const { message, inserted } = await appendOutboxMessageIdempotent(
@@ -4915,9 +5105,11 @@ export class UserHub extends DurableObject<Env> {
           requireApproval: r.require_approval === 1,
         })),
       listMcpToolsForServer: async (serverId) => {
+        this.assertOperating();
         const row = await getMcpServerRow(this.db, serverId);
         if (!row || row.enabled !== 1 || !mcpPolicy(row).allowedTools) return [];
         const authHeader = await decryptMcpAuthHeader(this.env, row.auth_header_enc);
+        this.assertOperating();
         const tools = await listMcpTools({
           id: row.id,
           name: row.name,
@@ -4931,6 +5123,7 @@ export class UserHub extends DurableObject<Env> {
         return tools.filter((tool) => isMcpToolAllowed(policy, tool.name));
       },
       callMcpTool: async (serverId, toolName, args, approvalId, signal) => {
+        this.assertOperating();
         const row = await getMcpServerRow(this.db, serverId);
         if (!row || !isMcpToolAllowed(mcpPolicy(row), toolName)) {
           return { text: "MCP 工具未授权。", isError: true };
@@ -4957,6 +5150,7 @@ export class UserHub extends DurableObject<Env> {
         ) {
           return { text: "MCP 服务连接已变更，请重新确认。", isError: true };
         }
+        this.assertOperating();
         return callMcpTool(
           { id: row.id, name: row.name, url: row.url, transport: row.transport, authHeader },
           toolName,
@@ -5274,7 +5468,10 @@ export class UserHub extends DurableObject<Env> {
       },
 
       /* Mixed-tier 3-state callback + scheduler queue drain */
-      onTaskRunFinished: (payload) => this.taskCoordinator.finish(payload),
+      onTaskRunFinished: (payload) => {
+        if (this.operatingFrozen) return Promise.resolve();
+        return this.taskCoordinator.finish(payload);
+      },
 
       searchWeb: (query) => searchWeb(this.db, this.env, query),
       fetchPage: (url) => fetchPageText(url),

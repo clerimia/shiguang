@@ -57,6 +57,10 @@ export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
 
   const shareManagement = routePath(c, -1) === shareManagementPath;
   const shareWrite = shareManagement && method !== "GET" && method !== "HEAD";
+  const recoveryControl =
+    path === "/api/settings/security/recovery" ||
+    path.startsWith("/api/settings/security/recovery/");
+  const recoveryWrite = recoveryControl && method !== "GET" && method !== "HEAD";
   if (
     shareWrite ||
     path.startsWith("/api/settings/capabilities/machine") ||
@@ -73,7 +77,8 @@ export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
       ["127.0.0.1", "localhost", "[::1]"].includes(target.hostname) &&
       /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(origin ?? "");
     if (
-      (shareWrite && (!origin || (site !== undefined && site !== "same-origin"))) ||
+      ((shareWrite || recoveryWrite) &&
+        (!origin || (site !== undefined && site !== "same-origin"))) ||
       site === "cross-site" ||
       site === "same-site" ||
       (origin && origin !== target.origin && !devProxy)
@@ -88,11 +93,15 @@ export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
   const currentVer = await getHub(c.env).currentSessionVersion();
 
   // A bearer must never rescue a missing, expired or revoked owner cookie.
-  for (const token of shareManagement ? [cookie] : [cookie, bearer]) {
+  for (const token of shareManagement || recoveryControl ? [cookie] : [cookie, bearer]) {
     const session = await verifySessionToken(token, secret);
     if (!session) continue;
     if (session.ver !== currentVer) continue;
-    const renew = token === cookie && Date.now()-session.iat>=RENEW_AFTER_MS && path!=="/ws" && path!=="/api/auth/logout";
+    const renew =
+      token === cookie &&
+      Date.now() - session.iat >= RENEW_AFTER_MS &&
+      path !== "/ws" &&
+      path !== "/api/auth/logout";
     c.set("session", session);
     c.set("sessionAuth", token === cookie ? "cookie" : "bearer");
     c.set("renewSession", renew ? "yes" : "no");
