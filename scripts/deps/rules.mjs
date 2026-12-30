@@ -36,14 +36,15 @@ export function finding(ruleId, chain, members) {
 
 const domainOf = (file) => file.match(/^(?:features|domains)\/[^/]+\//)?.[0];
 const hub = "durable/user-hub.ts";
-const publicOperations = new Set(["features/chat/handoff.ts"]);
+const webPublicOperations = new Set(["features/chat/handoff.ts"]);
 
 function isPrivateDomain(source, target, workspace) {
   const domain = domainOf(target);
   const sameDomain =
     workspace === "apps/api" ? owner(source) === owner(target) : domain === domainOf(source);
   if (!domain || sameDomain) return false;
-  return !publicOperations.has(target) && !/^index\.tsx?$/.test(target.slice(domain.length));
+  if (workspace === "apps/web" && webPublicOperations.has(target)) return false;
+  return !/^index\.tsx?$/.test(target.slice(domain.length));
 }
 
 function webRules(source, target, edge) {
@@ -52,7 +53,7 @@ function webRules(source, target, edge) {
     source === "components/Layout.tsx" && /^pages\/(Chat|MomentStream)Page\.tsx$/.test(target);
   if (
     !shell &&
-    (/^(lib|components|primitives|infra)\//.test(source) || publicOperations.has(source)) &&
+    (/^(lib|components|primitives|infra)\//.test(source) || webPublicOperations.has(source)) &&
     (target.startsWith("pages/") || /^features\/[^/]+\/.*Page\.tsx$/.test(target))
   ) {
     rules.push("WEB_TO_PAGE");

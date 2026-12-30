@@ -335,6 +335,75 @@ test("NodeNext 选 node，Bundler 选 default，类型声明不遮住 import 的
   );
 });
 
+test("NodeNext 的 CommonJS 文件按实际加载方式区分静态与动态自引用", (t) => {
+  const source = `${machine}/caller.ts`;
+  const cjs = `${machine}/require.ts`;
+  const esm = `${machine}/import.ts`;
+  const root = fixture(t, {
+    "apps/machine/package.json": JSON.stringify({
+      name: "@shiguang/machine",
+      type: "commonjs",
+      exports: { ".": { import: "./src/import.js", require: "./src/require.js" } },
+    }),
+    "apps/machine/tsconfig.json": JSON.stringify({ compilerOptions: { module: "NodeNext" } }),
+    [source]: 'import "@shiguang/machine"; import("@shiguang/machine");',
+    [cjs]: 'import "./caller.js";',
+    [esm]: "export {};",
+  });
+  const program = ts.createProgram([path.join(root, source)], {
+    module: ts.ModuleKind.NodeNext,
+    types: [],
+    skipLibCheck: true,
+  });
+  let output;
+  program.emit(undefined, (file, text) => {
+    if (path.basename(file) === "caller.js") output = text;
+  });
+  assert.match(output, /require\("@shiguang\/machine"\)/);
+  assert.match(output, /import\("@shiguang\/machine"\)/);
+  const check = run(root);
+  assert.deepEqual(
+    check.edges.filter((e) => e.source === source).map((e) => [e.syntax, e.target]),
+    [
+      ["side-effect", cjs],
+      ["dynamic", esm],
+    ],
+  );
+  assert.equal(check.exitCode, 1);
+  assert.deepEqual(details(check.runtimeCycles), [["CYCLE_RUNTIME", source, cjs, "runtime"]]);
+  assert.deepEqual(run(root, "--mode", "report"), { ...check, mode: "report", exitCode: 0 });
+});
+
+test("只声明 module NodeNext 时也按最近的包范围选择 node 下的条件导出", (t) => {
+  const source = `${machine}/nested/use.ts`;
+  const root = fixture(t, {
+    "apps/machine/tsconfig.json": JSON.stringify({ compilerOptions: { module: "NodeNext" } }),
+    [`${machine}/nested/package.json`]: JSON.stringify({ type: "commonjs" }),
+    "packages/shared/package.json": JSON.stringify({
+      name: "@shiguang/shared",
+      exports: {
+        node: { import: "./src/import.ts", require: "./src/require.ts" },
+        default: "./src/index.ts",
+      },
+    }),
+    [`${shared}/import.ts`]: "export {};",
+    [`${shared}/require.ts`]: "export {};",
+    [source]: `import "@shiguang/shared";
+      import type { T } from "@shiguang/shared" with { "resolution-mode": "import" };`,
+  });
+  const report = scan(root);
+  assert.deepEqual(
+    report.edges.map((e) => [e.kind, e.target]),
+    [
+      ["runtime", `${shared}/require.ts`],
+      ["type", `${shared}/import.ts`],
+    ],
+  );
+  assert.deepEqual(details(report.violations), [
+    ["MACHINE_SHARED_RUNTIME", source, `${shared}/require.ts`, "runtime"],
+  ]);
+});
+
 test("已选中的运行时公开分支损坏时不能借用 default 或 types", (t) => {
   const root = fixture(t, {
     "packages/shared/package.json": JSON.stringify({
@@ -428,6 +497,26 @@ test("页面可调用 Chat 公开操作，引用草稿不反向引用页面，�
     ["WEB_UI_BUSINESS", primitive, handoff, "runtime"],
     ["WEB_UI_BUSINESS", primitive, "react-router", "runtime"],
   ]);
+});
+
+test("Web 登记的 Chat 公开操作不放行其他 workspace 的同名私有模块", (t) => {
+  const caller = "features/moment/use.ts";
+  const target = "features/chat/handoff.ts";
+  const root = fixture(t);
+  for (const src of [web, api, machine, shared]) {
+    put(root, `${src}/${caller}`, 'import "../chat/handoff.js";');
+    put(root, `${src}/${target}`, "export {};");
+  }
+  const report = scan(root);
+  assert.deepEqual(
+    details(report.violations),
+    [api, machine, shared].map((src) => [
+      "DOMAIN_PRIVATE",
+      `${src}/${caller}`,
+      `${src}/${target}`,
+      "runtime",
+    ]),
+  );
 });
 
 test("装配许可不传播到相邻文件，跨域私有、纯规则、服务与仓储反向引用", (t) => {
@@ -527,6 +616,35 @@ test("语法覆盖与动态盲区，纯类型重导出不产生运行时环", (t
   assert.equal(report.status, "incomplete");
   assert.equal(report.typeCycles.length, 1);
   assert.equal(report.runtimeCycles.length, 0);
+});
+
+test("动态导入穿透可擦除的类型标注，保留运行时环与真正未知的目标", (t) => {
+  const a = `${machine}/a.ts`;
+  const b = `${machine}/b.ts`;
+  const root = fixture(t, {
+    [a]: `import("./b.js" satisfies string);
+      import(<string>"@shiguang/shared");
+      declare const name: string | undefined;
+      import(name!);`,
+    [b]: `import(("./" + "a.js")!);`,
+  });
+  const check = run(root);
+  assert.equal(check.exitCode, 1);
+  assert.deepEqual(details(check.violations), [
+    ["MACHINE_SHARED_RUNTIME", a, `${shared}/index.ts`, "runtime"],
+  ]);
+  assert.deepEqual(
+    check.runtimeCycles[0].chain.map((e) => [e.source, e.target]),
+    [
+      [a, b],
+      [b, a],
+    ],
+  );
+  assert.deepEqual(
+    check.limitations.map((e) => [e.ruleId, e.source, e.line]),
+    [["DYNAMIC_UNKNOWN", a, 4]],
+  );
+  assert.deepEqual(run(root, "--mode", "report"), { ...check, mode: "report", exitCode: 0 });
 });
 
 test("运行时环与类型环重叠、非字典序间接环、自环及测试越界互不抵消", (t) => {
@@ -690,15 +808,17 @@ test("大小写不一致的路径必须报错，避免静默漏掉环和越层",
 test("生成目录优先于测试分类，跨包入边仍保留", (t) => {
   const target = `${api}/generated/example.test.ts`;
   const nested = `${api}/generated/test/helper.ts`;
+  const generatedDeclaration = "apps/api/test/worker-configuration.d.ts";
   const source = "apps/machine/test/check.ts";
   const report = scan(
     fixture(t, {
       [target]: 'import "@shiguang/web";',
       [nested]: 'import "@shiguang/machine";',
+      [generatedDeclaration]: 'import "@shiguang/web";',
       [source]: 'import "../../api/src/generated/example.test.js";',
     }),
   );
-  assert.deepEqual(report.generated, [target, nested]);
+  assert.deepEqual(report.generated, [target, nested, generatedDeclaration]);
   assert.deepEqual(
     report.edges.map((e) => [e.source, e.target]),
     [[source, target]],

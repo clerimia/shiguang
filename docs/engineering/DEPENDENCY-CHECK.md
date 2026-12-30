@@ -36,14 +36,14 @@ JSON 的 `schemaVersion` 为 `1`。先检查 `mode`、`exitCode` 和 `status`。
 ## 范围与判定方法
 
 - 扫描 `apps/{web,api,machine}/src`、`packages/shared/src` 下的 `.ts` 和 `.tsx`，含手写声明。复用[规模工具的分类与生成头识别](SIZE-CHECK.md)。工作区内 `test/`、`tests/`、`__tests__/`、`e2e/`、`*.test.*`、`*.spec.*` 及根 `e2e/` 的 TS/TSX 算测试。生产指向测试触发 `PRODUCTION_TO_TEST`。测试可直接验证本包旧实现，跨包边界仍适用。
-- 跳过依赖、构建、缓存目录，以及范围外的配置、脚本、Go 和其他语言。`generated/` 目录优先于测试目录和测试文件名。生成目录、生成声明和头注释标记的生成文件不作图节点，仍检查指向它们的跨包边。内置模块、外部包、样式和 JSON 等资源只保留引用，不递归分析。外部 React 包名参与纯规则检查。
-- 解析静态与副作用导入、带模块名的具名和星号重导出、`import = require()`、类型表达式和动态 `import()`。动态目标支持字符串、无变量模板和可递归折叠的字符串拼接或模板插值。变量、函数返回值等不做数据流推断。普通 `require()`、运行时拼装的加载器及隐式全局调用不在覆盖范围。
+- 跳过依赖、构建、缓存目录，以及范围外的配置、脚本、Go 和其他语言。`generated/` 目录、已知生成声明（如 `worker-configuration.d.ts`）和头注释标记的生成文件优先于测试分类，不作图节点，仍检查指向它们的跨包边。内置模块、外部包、样式和 JSON 等资源只保留引用，不递归分析。外部 React 包名参与纯规则检查。
+- 解析静态与副作用导入、带模块名的具名和星号重导出、`import = require()`、类型表达式和动态 `import()`。动态目标支持字符串、无变量模板和可递归折叠的字符串拼接或模板插值。解析时忽略括号、类型断言、`satisfies` 和非空断言。变量、函数返回值等不做数据流推断。普通 `require()`、运行时拼装的加载器及隐式全局调用不在覆盖范围。
 - 相对路径与 `paths` 别名（含 Web `@/*`）按 workspace 配置解析。别名和仓库包名或子路径重名时，优先采用实际命中的本地映射；未命中再查包出口。跨包直指源码的别名仍触发 `PACKAGE_PRIVATE`。目标路径大小写与扫描记录不一致时报错。
-- 仓库包按 `exports` 的精确键或最具体的通配键匹配子路径。按声明顺序选择适用的 `import`、`require`、`default` 和自定义条件。`import = require()` 使用 `require`。类型导入、类型重导出和 `import()` 类型表达式可通过 `resolution-mode` 显式选择 `import` 或 `require`，报告在对应边的 `resolutionMode` 中记录选择。NodeNext 额外匹配 `node`，Bundler 默认不匹配 `node`。仅纯类型边匹配 `types`，运行时和混合边定位实现文件。
+- 仓库包按 `exports` 的精确键或最具体的通配键匹配子路径。按声明顺序选择适用的 `import`、`require`、`default` 和自定义条件。`import = require()` 使用 `require`。类型导入、类型重导出和 `import()` 类型表达式可通过 `resolution-mode` 显式选择 `import` 或 `require`，报告在对应边的 `resolutionMode` 中记录选择。NodeNext（含由 `module` 推断的解析模式）额外匹配 `node`，Bundler 默认不匹配 `node`。NodeNext 下，TS/TSX 静态引用按最近的 `package.json` 判断模块格式，CommonJS 选 `require`，ES 模块选 `import`。动态 `import()` 在两者中均选 `import`。仅纯类型边匹配 `types`，运行时和混合边定位实现文件。
 - 选中的包出口必须解析到文件。显式 `.ts` / `.tsx` 路径精确匹配，`.js` 等路径保留 TypeScript 的扩展名映射。不得用同名目录的 `index` 或其他条件分支替代缺失文件。公开出口损坏或本包自引用无法解析时返回 `error / 2`。跨包相对路径及未公开包路径触发 `PACKAGE_PRIVATE`。未公开路径无法定位文件时保留包名与子路径。应用间互引触发 `APP_TO_APP`，Shared 反向引用应用触发 `SHARED_TO_APP`。
 - 手写声明文件的出边、整句 `import type` / `export type` 与类型表达式均记为 `type`。类型与值并存记为 `mixed`。全部绑定为行内 `type` 时，开启 `verbatimModuleSyntax` 会留下 `import {}` 或 `export {}` 的模块加载，记为 `mixed`，关闭时记为 `type`。其余记为 `runtime`。不推断打包器消除的代码。
 - 生产运行时图含 `runtime` 与 `mixed`，完整图再加入 `type`。分别计算 SCC，每个有环分量给一条实际闭合路径，含自环。完整图寻找缺少同向运行时边的纯类型边作首边，保留与运行时环重叠的类型环。测试不参与生产判环。
-- [规则配置](../../scripts/deps/rules.mjs) 按 `features/<域>/`、`domains/<域>/` 识别领域。跨域只认领域根 `index.ts(x)` 和显式登记的公开操作，穿透内部文件触发 `DOMAIN_PRIVATE`。旧 API 目录按 `legacyDomains` 标明同域文件。私有仓储调用方无法证明同域或合法装配时也会列出，需核对归属。新增公开操作时同步更新规则与相邻反例，勿按整个目录放行。
+- [规则配置](../../scripts/deps/rules.mjs) 按 `features/<域>/`、`domains/<域>/` 识别领域。跨域只认领域根 `index.ts(x)` 和本工作区显式登记的公开操作，穿透内部文件触发 `DOMAIN_PRIVATE`。Web 的 `features/chat/handoff.ts` 许可仅限 Web。旧 API 目录按 `legacyDomains` 标明同域文件。私有仓储调用方无法证明同域或合法装配时也会列出，需核对归属。新增公开操作时同步更新规则与相邻反例，勿按整个目录放行。
 
 ## 专项规范逐项对照
 

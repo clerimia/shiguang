@@ -41,9 +41,10 @@ export function loadWorkspaces(root) {
       if (!/\.tsx?$/i.test(source) || ![undefined, "test", "generated"].includes(category))
         continue;
       const text = read(path.join(root, source));
-      // 规模工具先识别测试。依赖检查必须先排除生成源，即使其文件名以 .test.ts 结尾。
+      // 规模工具先识别测试。单查文件名，避免测试目录掩盖已知的生成声明。
       if (
         category === "generated" ||
+        (category === "test" && classifyExclusion(entry.name, null)?.category === "generated") ||
         source.includes("/generated/") ||
         hasGeneratedHeaderMarker(text)
       ) {
@@ -172,8 +173,12 @@ export function createResolver(root, workspaces, paths) {
       return { target: specifier, resolution: "asset" };
     const importer = path.join(root, source);
     const options = { ...workspace.options, noDtsResolution: edge.kind !== "type" };
-    const condition =
-      edge.resolutionMode ?? (edge.syntax === "import-equals" ? "require" : "import");
+    // NodeNext 由引用文件所在的包决定静态加载方式，动态 import() 在 CommonJS 中仍走 import。
+    const nodeFormat = pkg && ts.getImpliedNodeFormatForFile(importer, undefined, ts.sys, options);
+    const usesRequire =
+      edge.syntax === "import-equals" ||
+      (nodeFormat === ts.ModuleKind.CommonJS && edge.syntax !== "dynamic");
+    const condition = edge.resolutionMode ?? (usesRequire ? "require" : "import");
     const mode = condition === "require" ? ts.ModuleKind.CommonJS : ts.ModuleKind.ESNext;
     const resolve = (name) =>
       ts.resolveModuleName(
@@ -201,12 +206,8 @@ export function createResolver(root, workspaces, paths) {
       const subpath = `.${specifier.slice(pkg.name.length)}`;
       const conditions = new Set(["default", condition, ...(options.customConditions ?? [])]);
       if (edge.kind === "type") conditions.add("types");
-      if (
-        [ts.ModuleResolutionKind.NodeNext, ts.ModuleResolutionKind.Node16].includes(
-          options.moduleResolution,
-        )
-      )
-        conditions.add("node");
+      // 对扫描范围内的 TS/TSX，TypeScript 也会从 module 推断未显式填写的 Node 解析模式。
+      if (nodeFormat !== undefined) conditions.add("node");
       const entry = exportedPath(pkg.exports, subpath, conditions);
       if (entry) {
         file = resolveExportFile(path.join(root, pkg.dir, entry), importer, options);
