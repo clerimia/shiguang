@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { RULES } from "../check-size.mjs";
 import { phasePattern } from "./registry.mjs";
 
 function compareEdges(a, b) {
@@ -41,6 +42,7 @@ export function compare(trusted, candidate, findings, phase) {
   const added = [];
   const worsened = [];
   const exceptions = [];
+  const available = [...candidate.exceptions];
   const errors = [];
   const expected = [];
   for (const current of findings) {
@@ -63,19 +65,27 @@ export function compare(trusted, candidate, findings, phase) {
       }
     }
     const old = take(removed, typeof current.object === "string" ? sameObject : exact);
-    if (old && (exact(old) || current.ruleId === "SIZE_BLOCK_NEW_801_1000")) {
+    if (old && (exact(old) || RULES[current.ruleId]?.tier === "block_new")) {
       retained.push({ ...current, previous: old.ruleId });
       expected.push({ ...old, ruleId: current.ruleId });
       continue;
     }
     // 跨档特批不改变原有档位，回收后仍需恢复到原档或更低。
     if (old) expected.push(old);
-    const approval = take(unused, exact);
-    if (approval && phase <= approval.retire) {
+    // 重复声明可分别批准。只消耗仍有效、且候选原样保留的可信记录。
+    const approval = take(
+      unused,
+      (row) =>
+        exact(row) &&
+        phase <= row.retire &&
+        take(available, (kept) => isDeepStrictEqual(row, kept)),
+    );
+    if (approval) {
       exceptions.push(approval);
       continue;
     }
-    if (approval) errors.push(`例外已过期 ${JSON.stringify(approval)}`);
+    const expired = unused.find((row) => exact(row) && phase > row.retire);
+    if (expired) errors.push(`例外已过期 ${JSON.stringify(expired)}`);
     if (old) worsened.push({ ...current, previous: old.ruleId });
     else added.push(current);
   }

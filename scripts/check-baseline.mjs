@@ -10,7 +10,7 @@ function check({ base, phase }) {
   const { trusted, candidate } = readRegistries(base);
   const size = scanSize({ rootDir: process.cwd(), mode: "report" });
   const deps = scanDeps({ root: process.cwd(), mode: "report" });
-  const { findings, ...report } = collect(size, deps);
+  const { findings, ...report } = collect(size, deps, process.cwd());
   return {
     base,
     source: trusted.source,

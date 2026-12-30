@@ -20,7 +20,7 @@ pnpm exec node scripts/check-baseline.mjs --base <可信提交完整SHA> --phase
 
 ## 读取差异与收缩登记
 
-检查直接调用[规模](SIZE-CHECK.md)和[依赖](DEPENDENCY-CHECK.md)的全量 report 接口。复采原始证据可运行 `pnpm --silent check:size -- --mode report --format json` 与 `pnpm --silent report:deps -- --format json`。范围、排除和解析限制沿用各自说明。检查核对报告版本、状态、四个工作区生产计数、规模档位和边表对应的违规与环。
+检查直接调用[规模](SIZE-CHECK.md)和[依赖](DEPENDENCY-CHECK.md)的全量 report 接口。复采原始证据可运行 `pnpm --silent check:size -- --mode report --format json` 与 `pnpm --silent report:deps -- --format json`。范围、排除和解析限制沿用各自说明。检查核对报告版本、状态、规模档位和边表对应的违规与环，并从源码重新核对依赖扫描范围、测试计数和声明清单。普通 TS 的生成头可能只被依赖工具排除，仍按规模报告计行。
 
 - `retained` 保留。规模按生产文件相对路径匹配，基线使用 `SIZE_BLOCK_NEW_801_1000` 和 `SIZE_PRIORITY_GT_1000` 两档。档内行号浮动不影响匹配。降档须同步改为较低的 `ruleId`。
 - 依赖逐条匹配 `ruleId` 与 `object` 中的 `scope`、`source`、`target`、`kind`、`syntax`。生产和测试越界按各自范围保留 P2-03 的确定性判定。相同声明重复几次就匹配几次。行列、顺序、修改建议仅供定位。

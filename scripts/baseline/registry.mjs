@@ -2,14 +2,15 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { TextDecoder } from "node:util";
 import { analyzeCycles } from "../deps/cycles.mjs";
-import { DEFAULT_WORKSPACES } from "../check-size.mjs";
+import { DEFAULT_WORKSPACES, RULES } from "../check-size.mjs";
 
 const ledger = "scripts/baseline/registry.json";
 const sha = /^[a-f0-9]{40}$/;
 export const phasePattern = /^P[1-8]-(?!00)\d{2}$/;
-const record =
+const approvalUrlPattern =
   /^https:\/\/github\.com\/clerimia\/shiguang\/(?:issues\/[1-9]\d*#issuecomment-|pull\/[1-9]\d*#(?:issuecomment-|discussion_r|pullrequestreview-))[1-9]\d*$/;
-const sizeRules = ["SIZE_BLOCK_NEW_801_1000", "SIZE_PRIORITY_GT_1000"];
+export const edgeFields = ["source", "target", "scope", "kind", "syntax"];
+// 登记格式只接受当前可拦截的边界规则。新规则需连同登记格式和相邻反例一起审查。
 const boundaryRules = new Set([
   "PACKAGE_PRIVATE",
   "APP_TO_APP",
@@ -43,7 +44,7 @@ function text(value) {
 function concrete(value) {
   return (
     text(value) &&
-    !/[\\*?[\]{}]/.test(value) &&
+    !/[\\*?]/.test(value) &&
     !value.split("/").some((part) => ["", ".", ".."].includes(part))
   );
 }
@@ -58,7 +59,7 @@ function file(value, production) {
 
 function edge(row) {
   return (
-    fields(row, ["scope", "source", "target", "kind", "syntax"]) &&
+    fields(row, edgeFields) &&
     ["test", "production"].includes(row.scope) &&
     file(row.source, row.scope === "production") &&
     concrete(row.target) &&
@@ -69,8 +70,9 @@ function edge(row) {
   );
 }
 
-function target({ ruleId, object }) {
-  if (sizeRules.includes(ruleId)) return file(object, true);
+function isValidTarget({ ruleId, object }) {
+  if (RULES[ruleId]?.level === "over_limit" && typeof ruleId === "string")
+    return file(object, true);
   if (boundaryRules.has(ruleId)) return edge(object);
   if (ruleId !== "CYCLE_RUNTIME" || !fields(object, ["edges"]) || !Array.isArray(object.edges))
     return false;
@@ -112,8 +114,9 @@ function validate(registry) {
         !text(row.domain) ||
         !text(row.retire) ||
         !phasePattern.test(row.retire) ||
-        !target(row) ||
-        (exception && (!text(row.owner) || !text(row.approval) || !record.test(row.approval)))
+        !isValidTarget(row) ||
+        (exception &&
+          (!text(row.owner) || !text(row.approval) || !approvalUrlPattern.test(row.approval)))
       ) {
         throw new Error(`${label}第 ${index + 1} 项的对象、规则或登记字段无效`);
       }

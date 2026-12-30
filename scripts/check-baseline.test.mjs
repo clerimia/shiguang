@@ -19,14 +19,30 @@ test("检查器失败或结构化报告缺项，拒绝当作空集", (t) => {
   repo.put("apps/api/src/broken.ts", 'import "./broken";');
   const size = scanSize({ rootDir: repo.root, mode: "report" });
   const deps = scanDeps({ root: repo.root, mode: "report" });
-  assert.equal(collect(size, deps).findings.length, 1);
+  const read = (s, d) => collect(s, d, repo.root);
+  assert.equal(read(size, deps).findings.length, 1);
+  assert.throws(() =>
+    read(size, { ...deps, status: "clean", edges: [], runtimeCycles: [], allGroups: [] }),
+  );
+  assert.throws(() =>
+    read(size, {
+      ...deps,
+      workspaces: deps.workspaces.map(({ dir, production }) => ({ dir, production })),
+    }),
+  );
+  for (const delta of [
+    { rules: undefined },
+    { summary: { ...size.summary, byTier: undefined } },
+    { complexity: { ...size.complexity, definitions: undefined } },
+  ])
+    assert.throws(() => read({ ...size, ...delta }, deps));
   for (const delta of [
     { files: [] },
     { status: "error" },
     { schemaVersion: "2" },
     { complexity: undefined },
   ]) {
-    assert.throws(() => collect({ ...size, ...delta }, deps));
+    assert.throws(() => read({ ...size, ...delta }, deps));
   }
   for (const delta of [
     { workspaces: [] },
@@ -36,8 +52,21 @@ test("检查器失败或结构化报告缺项，拒绝当作空集", (t) => {
     { exitCode: 2 },
     { mode: "check" },
   ]) {
-    assert.throws(() => collect(size, { ...deps, ...delta }));
+    assert.throws(() => read(size, { ...deps, ...delta }));
   }
+  repo.put("e2e/smoke.ts", 'import "../apps/web/src/index";');
+  assert.throws(() => read(scanSize({ rootDir: repo.root, mode: "report" }), deps));
+});
+
+test("双报告保留各自对普通生成头、JS 测试目标的分类", (t) => {
+  const repo = project(t);
+  repo.put("apps/api/src/auto.ts", "// @generated\nexport {};\n" + "//\n".repeat(599));
+  repo.put("apps/api/src/view.ts", 'import "../test/fixture.js";');
+  repo.put("apps/api/test/fixture.js", "export {};");
+  const result = repo.check();
+  assert.equal(result.exitCode, 0, result.errors.join());
+  assert.equal(result.warnings[0].lines, 601);
+  assert.equal(result.added.length, 0);
 });
 
 const cli = fileURLToPath(new URL("./check-baseline.mjs", import.meta.url));
@@ -196,9 +225,31 @@ test("连续版本强制降档和删除，重犯、回填或同数迁移都不�
   assert.equal(repeated.added.length, 2);
 });
 
-function edge(source, target, kind = "runtime", syntax = "side-effect", scope = "production") {
-  return { source, target, kind, syntax, scope };
+function edge(source, target) {
+  return { source, target, kind: "runtime", syntax: "side-effect", scope: "production" };
 }
+
+test("同一依赖有多份批准，收缩时保留哪份有效记录不受原登记顺序影响", (t) => {
+  const source = "apps/web/src/lib/handoff.ts";
+  const valid = { ...approval, ...item("WEB_TO_PAGE", edge(source, page)) };
+  const other = {
+    ...valid,
+    retire: "P3-02",
+    approval: "https://github.com/clerimia/shiguang/issues/1#issuecomment-456",
+  };
+  const repo = project(t, [], [other, valid]);
+  repo.put(page, "export {};");
+  repo.put(source, 'import "../pages/MomentPage";');
+  repo.register([], [valid]);
+  for (const phase of ["P3-03", "P3-01"]) {
+    const result = repo.check("--phase", phase);
+    assert.equal(result.exitCode, 0);
+    assert.deepEqual(result.exceptions, [valid]);
+    assert.deepEqual(result.retiredExceptions, [other]);
+  }
+  repo.put(source, 'import "../pages/MomentPage"; import "../pages/MomentPage";');
+  assert.equal(repo.check("--phase", "P3-03").exitCode, 1);
+});
 
 test("行号和顺序漂移保留原依赖，重复声明、目标、类型和语法变化逐项比较", (t) => {
   const source = "apps/web/src/lib/handoff.ts";
@@ -267,6 +318,15 @@ const approval = {
   owner: "maintainer",
   approval: "https://github.com/clerimia/shiguang/issues/1#issuecomment-123",
 };
+
+test("方括号属于精确文件名，批准不能匹配同目录其他页面", (t) => {
+  const object = "apps/web/src/pages/[id].tsx";
+  const repo = project(t, [], [{ ...approval, object }]);
+  repo.put(object, "//\n".repeat(801));
+  assert.equal(repo.check("--phase", "P3-02").exitCode, 0);
+  repo.put("apps/web/src/pages/i.tsx", "//\n".repeat(801));
+  assert.equal(repo.check("--phase", "P3-02").exitCode, 1);
+});
 
 test("例外只接受可信提交的原对象、档位和期限，消除后同步回收", (t) => {
   const repo = project(t, [], [approval]);

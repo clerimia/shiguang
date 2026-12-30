@@ -1,13 +1,22 @@
 import { isDeepStrictEqual } from "node:util";
-import { classifyLineCount, DEFAULT_WORKSPACES, SIZE_THRESHOLDS } from "../check-size.mjs";
+import {
+  classifyLineCount,
+  COMPLEXITY_DEFINITIONS,
+  DEFAULT_WORKSPACES,
+  RULES,
+  SIZE_THRESHOLDS,
+} from "../check-size.mjs";
+import { readImports } from "../deps/imports.mjs";
+import { loadWorkspaces } from "../deps/workspaces.mjs";
 import { analyzeCycles } from "../deps/cycles.mjs";
 import { boundaryRules, finding } from "../deps/rules.mjs";
+import { edgeFields } from "./registry.mjs";
 
 function requireResult(valid, message) {
   if (!valid) throw new Error(`检查结果不完整或不一致：${message}`);
 }
 
-function verifyReports(size, deps) {
+function verifyReports(size, deps, root) {
   for (const [name, report] of [
     ["check-size", size],
     ["check-deps", deps],
@@ -27,7 +36,8 @@ function verifyReports(size, deps) {
   );
   requireResult(
     isDeepStrictEqual(size.workspaces, DEFAULT_WORKSPACES) &&
-      isDeepStrictEqual(size.thresholds, SIZE_THRESHOLDS),
+      isDeepStrictEqual(size.thresholds, SIZE_THRESHOLDS) &&
+      isDeepStrictEqual(size.rules, RULES),
     "范围或档位",
   );
   const production = new Set(size.files.map((f) => f.path));
@@ -36,12 +46,14 @@ function verifyReports(size, deps) {
     production.size === summary.totalFiles &&
       size.files.length === production.size &&
       summary.errorCount === 0 &&
+      summary.totalLines === size.files.reduce((sum, f) => sum + f.lines, 0) &&
       size.exclusions.length === summary.exclusionsTotal,
     "生产文件数",
   );
   requireResult(
     complexity?.mode === "report_only" &&
       complexity.hardBlocking === false &&
+      isDeepStrictEqual(complexity.definitions, COMPLEXITY_DEFINITIONS) &&
       ["functions", "components", "hooks", "parameters", "nesting", "hotspots"].every(
         (key) => complexity[key],
       ),
@@ -57,6 +69,12 @@ function verifyReports(size, deps) {
       file.path,
     );
   }
+  for (const { tier } of Object.values(RULES)) {
+    requireResult(
+      summary.byTier[tier] === size.files.filter((file) => file.tier === tier).length,
+      tier,
+    );
+  }
   for (const level of ["normal", "warn", "over_limit"]) {
     requireResult(
       summary.byLevel[level] === size.files.filter((file) => file.level === level).length,
@@ -70,12 +88,7 @@ function verifyReports(size, deps) {
   );
   for (const dir of DEFAULT_WORKSPACES) {
     const count = size.files.filter((file) => file.workspace === dir).length;
-    requireResult(
-      count > 0 &&
-        count === summary.byWorkspace[dir].files &&
-        count === deps.workspaces.find((ws) => ws.dir === dir)?.production,
-      dir,
-    );
+    requireResult(count > 0 && count === summary.byWorkspace[dir].files, dir);
   }
   for (const key of [
     "edges",
@@ -89,28 +102,53 @@ function verifyReports(size, deps) {
   ]) {
     requireResult(Array.isArray(deps[key]), key);
   }
-  // 报告模式有违规仍会退出 0。用完整边表和上游规则交叉核对，避免局部缺失被认作治理完成。
-  const tests = new Set(
-    size.exclusions
-      .filter((f) => f.category === "test" && !deps.generated.includes(f.path))
-      .map((f) => f.path),
+  verifyDependencies(deps, root, production);
+}
+
+// 从源码独立核对声明清单。只按报告自身重算，会把同时丢失的边和违规当成已经消除。
+function verifyDependencies(deps, root, production) {
+  const { files, workspaces, generated } = loadWorkspaces(root);
+  requireResult(
+    isDeepStrictEqual(
+      deps.workspaces,
+      workspaces.map(({ dir, production, test }) => ({ dir, production, test })),
+    ) && isDeepStrictEqual(deps.generated, generated),
+    "依赖扫描范围",
+  );
+  let edgeIndex = 0;
+  const limitations = [];
+  for (const source of [...files.keys()].sort()) {
+    const { workspace, scope, text } = files.get(source);
+    // P2-03 对普通 TS 也识别生成头，P2-02 只对声明文件应用这一排除条件。
+    requireResult(scope !== "production" || production.has(source), source);
+    const parsed = readImports(source, text, workspace.options);
+    requireResult(!parsed.errors.length, source);
+    for (const declaration of parsed.imports) {
+      if (declaration.specifier === undefined) {
+        limitations.push(finding("DYNAMIC_UNKNOWN", [{ ...declaration, scope, target: null }]));
+        continue;
+      }
+      const edge = deps.edges[edgeIndex++];
+      requireResult(
+        edge &&
+          typeof edge.target === "string" &&
+          edge.resolution &&
+          Object.keys(declaration).every((key) => edge[key] === declaration[key]),
+        source,
+      );
+    }
+  }
+  requireResult(
+    edgeIndex === deps.edges.length && isDeepStrictEqual(deps.limitations, limitations),
+    "依赖声明",
   );
   const graph = [];
   const violations = [];
   const testViolations = [];
   for (const edge of deps.edges) {
-    const workspace = deps.workspaces.find(({ dir }) => edge.source.startsWith(`${dir}/`));
-    const scope = production.has(edge.source)
-      ? "production"
-      : tests.has(edge.source)
-        ? "test"
-        : undefined;
-    requireResult(workspace && scope && edge.scope === scope, edge.source);
-    const target = production.has(edge.target)
-      ? "production"
-      : tests.has(edge.target)
-        ? "test"
-        : undefined;
+    const { workspace, scope } = files.get(edge.source);
+    requireResult(edge.scope === scope, edge.source);
+    const target = files.get(edge.target)?.scope;
     if (scope === "production" && target === "production") graph.push(edge);
     const results = scope === "production" ? violations : testViolations;
     for (const rule of boundaryRules(edge, workspace.dir, target))
@@ -127,12 +165,12 @@ function verifyReports(size, deps) {
   );
 }
 
-function identity({ source, target, scope, kind, syntax }) {
-  return { source, target, scope, kind, syntax };
+function identity(edge) {
+  return Object.fromEntries(edgeFields.map((key) => [key, edge[key]]));
 }
 
-export function collect(size, deps) {
-  verifyReports(size, deps);
+export function collect(size, deps, root) {
+  verifyReports(size, deps, root);
   const findings = [];
   const warnings = [];
   for (const file of size.files) {
