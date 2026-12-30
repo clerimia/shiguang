@@ -88,6 +88,9 @@ pnpm dev
 | `pnpm format` / `pnpm format:check` | Prettier 格式化 / 格式检查（已接入 CI `format` 作业）                                                           |
 | `pnpm check:size`                   | 检查生产 TS/TSX 文件规模与复杂度分布（[用法与口径](docs/engineering/SIZE-CHECK.md)）                            |
 | `pnpm test:size`                    | 运行规模检查工具自测                                                                                            |
+| `pnpm check:deps`                   | 检查依赖边界与循环依赖（[规则、输出与退出码](docs/engineering/DEPENDENCY-CHECK.md)）                            |
+| `pnpm report:deps`                  | 读取依赖现状，保留所有违规明细                                                                                  |
+| `pnpm test:deps`                    | 运行依赖检查工具自测                                                                                            |
 | `pnpm test`                         | 运行 shared / machine / api / web 全部单元测试与集成测试                                                        |
 | `pnpm test:api` / `pnpm test:web`   | 仅运行后端（`@cloudflare/vitest-plugin`）/ 前端测试                                                             |
 | `pnpm test:e2e`                     | 构建 Web 后运行隔离环境 Playwright 浏览器 E2E 套件（尚未接入常规 CI，待 P2-06）                                 |
