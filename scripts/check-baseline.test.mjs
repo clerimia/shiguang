@@ -1,0 +1,317 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import process from "node:process";
+import test from "node:test";
+import { fileURLToPath, URL } from "node:url";
+import { scanRepository as scanDeps } from "./check-deps.mjs";
+import { scanRepository as scanSize } from "./check-size.mjs";
+import { collect } from "./baseline/reports.mjs";
+
+test("检查器失败或结构化报告缺项，拒绝当作空集", (t) => {
+  const repo = project(t);
+  repo.put("apps/api/src/broken.ts", 'import "./missing";');
+  const failed = repo.check();
+  assert.equal(failed.exitCode, 2);
+  assert.match(failed.errors.join(), /missing/);
+  repo.put("apps/api/src/broken.ts", 'import "./broken";');
+  const size = scanSize({ rootDir: repo.root, mode: "report" });
+  const deps = scanDeps({ root: repo.root, mode: "report" });
+  assert.equal(collect(size, deps).findings.length, 1);
+  for (const delta of [
+    { files: [] },
+    { status: "error" },
+    { schemaVersion: "2" },
+    { complexity: undefined },
+  ]) {
+    assert.throws(() => collect({ ...size, ...delta }, deps));
+  }
+  for (const delta of [
+    { workspaces: [] },
+    { runtimeCycles: [] },
+    { edges: [] },
+    { testViolations: null },
+    { exitCode: 2 },
+    { mode: "check" },
+  ]) {
+    assert.throws(() => collect(size, { ...deps, ...delta }));
+  }
+});
+
+const cli = fileURLToPath(new URL("./check-baseline.mjs", import.meta.url));
+const ledger = "scripts/baseline/registry.json";
+const page = "apps/web/src/pages/MomentPage.tsx";
+const block = "SIZE_BLOCK_NEW_801_1000";
+const priority = "SIZE_PRIORITY_GT_1000";
+const item = (ruleId, object) => ({
+  ruleId,
+  object,
+  domain: "Moment",
+  reason: "页面仍编排离线队列",
+  retire: "P3-04",
+});
+
+function project(t, entries = [], exceptions = []) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "governance-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  function put(file, text) {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  }
+  function git(...args) {
+    return execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+  }
+  function commit() {
+    git("add", ".");
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=test@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "-qm",
+      "fixture",
+    );
+    return git("rev-parse", "HEAD");
+  }
+  git("init", "-q");
+  git("config", "core.autocrlf", "false");
+  for (const dir of ["apps/api", "apps/web", "apps/machine", "packages/shared"]) {
+    put(`${dir}/package.json`, JSON.stringify({ name: `@shiguang/${path.basename(dir)}` }));
+    put(`${dir}/tsconfig.json`, "{}");
+    put(`${dir}/src/index.ts`, "export {};");
+  }
+  const source = commit();
+  function register(stock, approvals = []) {
+    put(
+      ledger,
+      JSON.stringify({ schemaVersion: 1, source, entries: stock, exceptions: approvals }),
+    );
+  }
+  register(entries, exceptions);
+  const base = commit();
+  function run(...args) {
+    const child = spawnSync(process.execPath, [cli, "--format", "json", ...args], {
+      cwd: root,
+      encoding: "utf8",
+    });
+    assert.equal(child.stderr, "");
+    const report = JSON.parse(child.stdout);
+    assert.equal(child.status, report.exitCode);
+    return report;
+  }
+  return {
+    root,
+    put,
+    register,
+    commit,
+    base,
+    run,
+    check: (...args) => run("--base", base, ...args),
+  };
+}
+
+test("默认文本列明各类结果，拒绝重复指定可信参数，检查不改写登记", (t) => {
+  const repo = project(t);
+  const registry = path.join(repo.root, ledger);
+  const before = fs.readFileSync(registry);
+  repo.put(page, "//\n".repeat(601));
+  const output = execFileSync(process.execPath, [cli, "--base", repo.base], {
+    cwd: repo.root,
+    encoding: "utf8",
+  });
+  for (const key of ["保留", "消除", "新增", "恶化", "例外", "异常", "提醒", "AST", page])
+    assert.ok(output.includes(key), key);
+  assert.deepEqual(fs.readFileSync(registry), before);
+  assert.equal(repo.check("--base", repo.base).exitCode, 2);
+});
+
+test("旧环删除部分边后可同步缩小，不能重新加回已消除的边", (t) => {
+  const a = "apps/api/src/a.ts";
+  const b = "apps/api/src/b.ts";
+  const c = "apps/api/src/c.ts";
+  const small = item("CYCLE_RUNTIME", { edges: [edge(a, b), edge(b, a)] });
+  const large = item("CYCLE_RUNTIME", { edges: [...small.object.edges, edge(a, c), edge(c, a)] });
+  const repo = project(t, [large]);
+  repo.put(a, 'import "./b";');
+  repo.put(b, 'import "./a";');
+  repo.put(c, 'import "./a";');
+  assert.equal(repo.check().exitCode, 1);
+  repo.register([small]);
+  assert.equal(repo.check().exitCode, 0);
+  const reduced = repo.commit();
+  repo.put(a, 'import "./b"; import "./c";');
+  repo.register([large]);
+  assert.equal(repo.run("--base", reduced).exitCode, 1);
+});
+
+test("可信版本允许存量，拒绝同批提档和自行增加登记", (t) => {
+  const repo = project(t, [item(block, page)]);
+  repo.put(page, "//\n".repeat(1000));
+  const before = repo.check();
+  assert.equal(before.exitCode, 0);
+  assert.equal(before.retained[0].lines, 1000);
+  repo.put(page, "//\n".repeat(1001));
+  repo.put("apps/api/src/new.ts", "//\n".repeat(801));
+  repo.register([item(priority, page), item(block, "apps/api/src/new.ts")]);
+  const after = repo.check();
+  assert.equal(after.exitCode, 1);
+  assert.equal(after.worsened[0].object, page);
+  assert.equal(after.added[0].object, "apps/api/src/new.ts");
+  assert.match(after.errors.join(), /基线/);
+});
+
+test("连续版本强制降档和删除，重犯、回填或同数迁移都不能沿用旧登记", (t) => {
+  const repo = project(t, [item(priority, page)]);
+  repo.put(page, "//\n".repeat(801));
+  assert.equal(repo.check().exitCode, 1);
+  repo.register([item(block, page)]);
+  assert.equal(repo.check().exitCode, 0);
+  const lower = repo.commit();
+  repo.put(page, "//\n".repeat(1001));
+  assert.equal(repo.run("--base", lower).worsened.length, 1);
+  repo.put(page, "//\n".repeat(800));
+  assert.equal(repo.run("--base", lower).exitCode, 1);
+  repo.register([]);
+  const shrunk = repo.run("--base", lower);
+  assert.equal(shrunk.exitCode, 0);
+  assert.equal(shrunk.removed[0].object, page);
+  assert.equal(shrunk.warnings[0].lines, 800);
+  assert.equal(shrunk.complexity.hardBlocking, false);
+  const clean = repo.commit();
+  const moved = "apps/web/src/features/moment/MomentPage.tsx";
+  repo.put(moved, "//\n".repeat(801));
+  const migration = repo.run("--base", lower);
+  assert.equal(migration.removed.length, 1);
+  assert.equal(migration.added[0].object, moved);
+  assert.equal(migration.exitCode, 1);
+  repo.register([item(block, page)]);
+  repo.put(page, "//\n".repeat(801));
+  const repeated = repo.run("--base", clean);
+  assert.equal(repeated.exitCode, 1);
+  assert.equal(repeated.added.length, 2);
+});
+
+function edge(source, target, kind = "runtime", syntax = "side-effect", scope = "production") {
+  return { source, target, kind, syntax, scope };
+}
+
+test("行号和顺序漂移保留原依赖，重复声明、目标、类型和语法变化逐项比较", (t) => {
+  const source = "apps/web/src/lib/handoff.ts";
+  const other = "apps/web/src/pages/ChatPage.tsx";
+  const one = item("WEB_TO_PAGE", edge(source, page));
+  const two = item("WEB_TO_PAGE", edge(source, other));
+  const repo = project(t, [one, two]);
+  repo.register([two, one]);
+  repo.put(page, "export type Moment = string;");
+  repo.put(other, "export {};");
+  repo.put(source, '\nimport "../pages/ChatPage";\n\nimport "../pages/MomentPage";');
+  const stable = repo.check();
+  assert.equal(stable.exitCode, 0);
+  assert.equal(stable.retained.length, 2);
+  assert.equal(stable.retained[1].line, 4);
+  repo.put(source, 'import "../pages/ChatPage"; import "../pages/ChatPage";');
+  repo.register([two]);
+  const replaced = repo.check();
+  assert.equal(replaced.exitCode, 1);
+  assert.equal(replaced.added[0].object.target, other);
+  assert.deepEqual(replaced.removed, [one]);
+  repo.put(
+    source,
+    'import type { Moment } from "../pages/MomentPage"; export * from "../pages/ChatPage";',
+  );
+  repo.register([]);
+  const changed = repo.check();
+  assert.equal(changed.added.length, 2);
+  assert.equal(changed.added[0].object.kind, "type");
+  assert.equal(changed.added[1].object.syntax, "export");
+});
+
+test("环的代表路径可漂移，同成员新增内部边仍拦截，纯类型环和动态未知只报告", (t) => {
+  const a = "apps/api/src/a.ts";
+  const b = "apps/api/src/b.ts";
+  const c = "apps/api/src/c.ts";
+  const cycle = item("CYCLE_RUNTIME", { edges: [edge(c, a), edge(a, b), edge(a, c), edge(b, a)] });
+  const repo = project(t, [cycle]);
+  repo.put(a, 'import "./c"; import "./b";');
+  repo.put(b, 'import "./a";');
+  repo.put(c, 'import "./a";');
+  const original = repo.check();
+  assert.equal(original.exitCode, 0);
+  assert.equal(original.retained[0].object.edges.length, 4);
+  repo.put(a, 'import "./b"; import "./c";');
+  assert.equal(repo.check().exitCode, 0);
+  repo.put(b, 'import "./a"; import "./c";');
+  const expanded = repo.check();
+  assert.equal(expanded.exitCode, 1);
+  assert.equal(expanded.added[0].object.edges.length, 5);
+  repo.put(a, 'import type { B } from "./b"; import(name);');
+  repo.register([]);
+  const review = repo.check();
+  assert.equal(review.exitCode, 0);
+  assert.equal(review.typeCycles.length, 1);
+  assert.equal(review.limitations[0].ruleId, "DYNAMIC_UNKNOWN");
+  repo.put("apps/machine/test/p.test.ts", 'import "../../../packages/shared/src/index";');
+  const tests = repo.check();
+  assert.equal(tests.exitCode, 1);
+  assert.equal(tests.added[0].object.scope, "test");
+  assert.equal(tests.added[0].ruleId, "PACKAGE_PRIVATE");
+});
+
+const approval = {
+  ...item(block, page),
+  owner: "maintainer",
+  approval: "https://github.com/clerimia/shiguang/issues/1#issuecomment-123",
+};
+
+test("例外只接受可信提交的原对象、档位和期限，消除后同步回收", (t) => {
+  const repo = project(t, [], [approval]);
+  repo.put(page, "//\n".repeat(801));
+  const valid = repo.check("--phase", "P3-03");
+  assert.equal(valid.exitCode, 0);
+  assert.equal(valid.exceptions[0].approval, approval.approval);
+  assert.equal(repo.check().exitCode, 2);
+  assert.equal(repo.check("--phase", "P3-05").exitCode, 1);
+  repo.register([], [{ ...approval, retire: "P4-01" }]);
+  assert.equal(repo.check("--phase", "P3-05").exitCode, 1);
+  repo.register([], [approval]);
+  repo.put(page, "//\n".repeat(1001));
+  assert.equal(repo.check("--phase", "P3-02").exitCode, 1);
+  repo.put(page, "export {};");
+  assert.equal(repo.check("--phase", "P3-02").exitCode, 1);
+  repo.register([]);
+  assert.equal(repo.check("--phase", "P3-05").exitCode, 0);
+  const clean = repo.commit();
+  repo.put(page, "//\n".repeat(801));
+  repo.register([], [approval]);
+  assert.equal(repo.run("--base", clean, "--phase", "P3-02").exitCode, 1);
+});
+
+test("缺少可信提交、登记损坏、范围不精确或批准信息不全时停止比较", (t) => {
+  const repo = project(t);
+  assert.equal(repo.run().exitCode, 2);
+  assert.equal(repo.run("--base", "0".repeat(40)).exitCode, 2);
+  repo.put(ledger, "{");
+  assert.equal(repo.check().exitCode, 2);
+  repo.put(page, "//\n".repeat(801));
+  for (const invalid of [
+    { owner: " " },
+    { domain: undefined },
+    { reason: "" },
+    { retire: "P3" },
+    { approval: "https://github.com/clerimia/shiguang/issues/1" },
+    { object: "apps/web/src/*.tsx" },
+    { ruleId: "SIZE_OK" },
+    { wildcard: true },
+  ]) {
+    repo.register([], [{ ...approval, ...invalid }]);
+    const bad = repo.commit();
+    const report = repo.run("--base", bad, "--phase", "P3-01");
+    assert.equal(report.exitCode, 2, JSON.stringify(invalid));
+    assert.match(report.errors[0], /例外/);
+  }
+});

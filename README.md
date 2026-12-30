@@ -91,6 +91,8 @@ pnpm dev
 | `pnpm check:deps`                   | 检查依赖边界与循环依赖（[动态导入、别名与条件导出解析、规则及退出码](docs/engineering/DEPENDENCY-CHECK.md)）    |
 | `pnpm report:deps`                  | 读取依赖现状，保留所有违规明细                                                                                  |
 | `pnpm test:deps`                    | 运行依赖检查工具自测                                                                                            |
+| `pnpm check:baseline`               | 用 `-- --base <SHA>` 逐项检查规模、依赖及例外（[可信来源与收缩流程](docs/engineering/BASELINE.md)）             |
+| `pnpm test:baseline`                | 在临时 Git 仓库中验证逐项基线与例外                                                                             |
 | `pnpm test`                         | 运行 shared / machine / api / web 全部单元测试与集成测试                                                        |
 | `pnpm test:api` / `pnpm test:web`   | 仅运行后端（`@cloudflare/vitest-plugin`）/ 前端测试                                                             |
 | `pnpm test:e2e`                     | 构建 Web 后运行隔离环境 Playwright 浏览器 E2E 套件（尚未接入常规 CI，待 P2-06）                                 |

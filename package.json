@@ -24,6 +24,8 @@
     "check:deps": "node scripts/check-deps.mjs",
     "report:deps": "node scripts/check-deps.mjs --mode report",
     "test:deps": "node --test scripts/check-deps.test.mjs",
+    "check:baseline": "node scripts/check-baseline.mjs",
+    "test:baseline": "node --test scripts/check-baseline.test.mjs",
     "test": "pnpm -r test",
     "test:api": "pnpm --filter @shiguang/api test",
     "test:web": "pnpm --filter @shiguang/web test",

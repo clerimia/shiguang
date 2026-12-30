@@ -1,0 +1,873 @@
+{
+  "schemaVersion": 1,
+  "source": "7b98d10d287a69533c9528ef3b93e4ecbf0576e1",
+  "entries": [
+    {
+      "ruleId": "SIZE_PRIORITY_GT_1000",
+      "object": "apps/api/src/durable/user-hub.ts",
+      "domain": "UserHub",
+      "reason": "DO 入口仍集中 RPC、调度、恢复和跨域业务编排",
+      "retire": "P6-07"
+    },
+    {
+      "ruleId": "SIZE_PRIORITY_GT_1000",
+      "object": "packages/shared/src/contracts.ts",
+      "domain": "Shared",
+      "reason": "多个领域的 Zod 契约共用一个入口，需随消费者逐域迁移",
+      "retire": "P4-01"
+    },
+    {
+      "ruleId": "SIZE_PRIORITY_GT_1000",
+      "object": "apps/api/src/agent/pi-providers.ts",
+      "domain": "Agent",
+      "reason": "多种模型提供方适配及故障处理集中在同一模块",
+      "retire": "P6-04"
+    },
+    {
+      "ruleId": "SIZE_PRIORITY_GT_1000",
+      "object": "apps/api/src/durable/repos/tasks.ts",
+      "domain": "Task",
+      "reason": "任务持久化与触发器协作尚未分离",
+      "retire": "P6-02"
+    },
+    {
+      "ruleId": "SIZE_BLOCK_NEW_801_1000",
+      "object": "apps/api/src/agent/extensions/tasks.ts",
+      "domain": "Agent",
+      "reason": "任务工具注册与多种任务操作仍在同一扩展",
+      "retire": "P6-04"
+    },
+    {
+      "ruleId": "SIZE_BLOCK_NEW_801_1000",
+      "object": "apps/web/src/pages/MomentStreamPage.tsx",
+      "domain": "Moment",
+      "reason": "页面仍编排筛选、分页和离线补传",
+      "retire": "P3-04"
+    },
+    {
+      "ruleId": "SIZE_BLOCK_NEW_801_1000",
+      "object": "apps/api/src/durable/migrations.ts",
+      "domain": "Storage",
+      "reason": "冻结迁移声明与执行逻辑共存，拆分需保持版本和校验和",
+      "retire": "P7-01"
+    },
+    {
+      "ruleId": "SIZE_BLOCK_NEW_801_1000",
+      "object": "apps/machine/src/installer.ts",
+      "domain": "Machine",
+      "reason": "安装脚本与平台校验集中生成，需保留安装行为",
+      "retire": "P7-01"
+    },
+    {
+      "ruleId": "SIZE_BLOCK_NEW_801_1000",
+      "object": "apps/web/src/pages/WelcomePage.tsx",
+      "domain": "Bot",
+      "reason": "初见页面仍编排分步配置、头像与保存流程",
+      "retire": "P5-02"
+    },
+    {
+      "ruleId": "SIZE_BLOCK_NEW_801_1000",
+      "object": "apps/web/src/lib/moment-stream-store.ts",
+      "domain": "Moment",
+      "reason": "离线队列、草稿和存储升级共用入口",
+      "retire": "P3-04"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/agent/extensions/capabilities.ts",
+        "target": "apps/api/src/durable/repos/capabilities.ts",
+        "scope": "production",
+        "kind": "mixed",
+        "syntax": "import"
+      },
+      "domain": "Agent",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-04"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/agent/extensions/memory-moment.ts",
+        "target": "apps/api/src/durable/repos/memory.ts",
+        "scope": "production",
+        "kind": "type",
+        "syntax": "import"
+      },
+      "domain": "Agent",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-04"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/agent/extensions/memory-moment.ts",
+        "target": "apps/api/src/durable/repos/memory.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Agent",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-04"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/agent/extensions/shared.ts",
+        "target": "apps/api/src/durable/repos/dreaming.ts",
+        "scope": "production",
+        "kind": "type",
+        "syntax": "import"
+      },
+      "domain": "Agent",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-04"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/agent/extensions/tasks.ts",
+        "target": "apps/api/src/durable/repos/dreaming.ts",
+        "scope": "production",
+        "kind": "type",
+        "syntax": "import"
+      },
+      "domain": "Agent",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-04"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/agent/pi-extension.ts",
+        "target": "apps/api/src/durable/repos/memory.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Agent",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-04"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/channels/outbound.ts",
+        "target": "apps/api/src/durable/repos/channels.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Channel",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-01"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/channels/outbound.ts",
+        "target": "apps/api/src/durable/repos/outbox.ts",
+        "scope": "production",
+        "kind": "mixed",
+        "syntax": "import"
+      },
+      "domain": "Channel",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-01"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/backup-coordinator.ts",
+        "target": "apps/api/src/durable/repos/settings.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "恢复",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-07"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/briefing-publication.ts",
+        "target": "apps/api/src/durable/repos/daily.ts",
+        "scope": "production",
+        "kind": "mixed",
+        "syntax": "import"
+      },
+      "domain": "简报与日记",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P5-04"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/first-meeting.ts",
+        "target": "apps/api/src/durable/repos/memory.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Bot",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P5-02"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/first-meeting.ts",
+        "target": "apps/api/src/durable/repos/settings.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Bot",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P5-02"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/first-meeting.ts",
+        "target": "apps/api/src/durable/repos/outbox.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Bot",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P5-02"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/first-meeting.ts",
+        "target": "apps/api/src/durable/repos/triggers.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Bot",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P5-02"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/first-meeting.ts",
+        "target": "apps/api/src/durable/repos/tasks.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Bot",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P5-02"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/machine-runtime.ts",
+        "target": "apps/api/src/durable/repos/settings.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Machine",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P7-01"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/model-guard.ts",
+        "target": "apps/api/src/durable/repos/usage.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "模型",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-04"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/model-guard.ts",
+        "target": "apps/api/src/durable/repos/settings.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "模型",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-04"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/recovery-mode.ts",
+        "target": "apps/api/src/durable/repos/outbox.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "恢复",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-07"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/recovery-mode.ts",
+        "target": "apps/api/src/durable/repos/settings.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "恢复",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-07"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/repos/approvals.ts",
+        "target": "apps/api/src/durable/repos/outbox.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "审批",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-05"
+    },
+    {
+      "ruleId": "API_REPO_UPWARD",
+      "object": {
+        "source": "apps/api/src/durable/repos/artifacts.ts",
+        "target": "apps/api/src/durable/artifact-shares.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Artifact",
+      "reason": "仓储依赖上层实现，存储与业务决策尚未分离",
+      "retire": "P5-01"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/repos/browser-handoffs.ts",
+        "target": "apps/api/src/durable/repos/outbox.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "审批",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-05"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/repos/browser-handoffs.ts",
+        "target": "apps/api/src/durable/repos/settings.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "审批",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-05"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/repos/capabilities.ts",
+        "target": "apps/api/src/durable/repos/settings.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Capabilities",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-05"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/repos/dreaming.ts",
+        "target": "apps/api/src/durable/repos/settings.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "简报与日记",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P5-04"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/repos/machines.ts",
+        "target": "apps/api/src/durable/repos/settings.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Machine",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P7-01"
+    },
+    {
+      "ruleId": "API_REPO_UPWARD",
+      "object": {
+        "source": "apps/api/src/durable/repos/memory.ts",
+        "target": "apps/api/src/services/profile.ts",
+        "scope": "production",
+        "kind": "mixed",
+        "syntax": "import"
+      },
+      "domain": "Memory",
+      "reason": "仓储依赖上层实现，存储与业务决策尚未分离",
+      "retire": "P5-03"
+    },
+    {
+      "ruleId": "API_REPO_UPWARD",
+      "object": {
+        "source": "apps/api/src/durable/repos/moments.ts",
+        "target": "apps/api/src/services/link-preview.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Moment",
+      "reason": "仓储依赖上层实现，存储与业务决策尚未分离",
+      "retire": "P3-03"
+    },
+    {
+      "ruleId": "API_REPO_UPWARD",
+      "object": {
+        "source": "apps/api/src/durable/repos/moments.ts",
+        "target": "apps/api/src/durable/moment-lifecycle.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Moment",
+      "reason": "仓储依赖上层实现，存储与业务决策尚未分离",
+      "retire": "P3-03"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/repos/push.ts",
+        "target": "apps/api/src/durable/repos/settings.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "简报与日记",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P5-04"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/repos/tasks.ts",
+        "target": "apps/api/src/durable/repos/usage.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "export"
+      },
+      "domain": "Task",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-02"
+    },
+    {
+      "ruleId": "API_REPO_UPWARD",
+      "object": {
+        "source": "apps/api/src/durable/repos/triggers.ts",
+        "target": "apps/api/src/durable/schema.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Task",
+      "reason": "仓储依赖上层实现，存储与业务决策尚未分离",
+      "retire": "P6-02"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/system-alerts.ts",
+        "target": "apps/api/src/durable/repos/settings.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "运行诊断",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-06"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/task-coordinator.ts",
+        "target": "apps/api/src/durable/repos/approvals.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Task",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-02"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/durable/task-coordinator.ts",
+        "target": "apps/api/src/durable/repos/browser-handoffs.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Task",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-02"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/http/routes/memories.ts",
+        "target": "apps/api/src/durable/repos/memory.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Memory",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P5-03"
+    },
+    {
+      "ruleId": "API_HTTP_AGENT",
+      "object": {
+        "source": "apps/api/src/http/routes/settings.ts",
+        "target": "apps/api/src/agent/machine-policy.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Bot",
+      "reason": "设置路由直接引用 Agent 设备策略",
+      "retire": "P5-02"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/services/config-store.ts",
+        "target": "apps/api/src/durable/repos/settings.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Bot",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P5-02"
+    },
+    {
+      "ruleId": "API_SERVICE_AGENT",
+      "object": {
+        "source": "apps/api/src/services/connection-test.ts",
+        "target": "apps/api/src/agent/pi-providers.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "模型",
+      "reason": "模型服务与 Agent 共用内部模型适配逻辑",
+      "retire": "P6-04"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/services/key-rotation.ts",
+        "target": "apps/api/src/durable/repos/capabilities.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "恢复",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-07"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/services/key-rotation.ts",
+        "target": "apps/api/src/durable/repos/settings.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "恢复",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-07"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/services/model-availability.ts",
+        "target": "apps/api/src/durable/repos/settings.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "模型",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-04"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/services/model-availability.ts",
+        "target": "apps/api/src/durable/repos/usage.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "模型",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-04"
+    },
+    {
+      "ruleId": "API_SERVICE_AGENT",
+      "object": {
+        "source": "apps/api/src/services/model-discovery.ts",
+        "target": "apps/api/src/agent/model-catalog.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "模型",
+      "reason": "模型服务与 Agent 共用内部模型适配逻辑",
+      "retire": "P6-04"
+    },
+    {
+      "ruleId": "API_SERVICE_AGENT",
+      "object": {
+        "source": "apps/api/src/services/model-runtime.ts",
+        "target": "apps/api/src/agent/model-catalog.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "模型",
+      "reason": "模型服务与 Agent 共用内部模型适配逻辑",
+      "retire": "P6-04"
+    },
+    {
+      "ruleId": "API_SERVICE_AGENT",
+      "object": {
+        "source": "apps/api/src/services/model-runtime.ts",
+        "target": "apps/api/src/agent/pi-providers.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "模型",
+      "reason": "模型服务与 Agent 共用内部模型适配逻辑",
+      "retire": "P6-04"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/services/model-runtime.ts",
+        "target": "apps/api/src/durable/repos/settings.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "模型",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-04"
+    },
+    {
+      "ruleId": "API_SERVICE_DURABLE",
+      "object": {
+        "source": "apps/api/src/services/recovery.ts",
+        "target": "apps/api/src/durable/backup-coordinator.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "恢复",
+      "reason": "恢复服务直接装配持久化层内部模块",
+      "retire": "P6-07"
+    },
+    {
+      "ruleId": "API_SERVICE_DURABLE",
+      "object": {
+        "source": "apps/api/src/services/recovery.ts",
+        "target": "apps/api/src/durable/migrations.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "恢复",
+      "reason": "恢复服务直接装配持久化层内部模块",
+      "retire": "P6-07"
+    },
+    {
+      "ruleId": "API_PRIVATE_REPO",
+      "object": {
+        "source": "apps/api/src/services/recovery.ts",
+        "target": "apps/api/src/durable/repos/moment-index.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "恢复",
+      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
+      "retire": "P6-07"
+    },
+    {
+      "ruleId": "API_SERVICE_DURABLE",
+      "object": {
+        "source": "apps/api/src/services/recovery.ts",
+        "target": "apps/api/src/durable/schema.ts",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "恢复",
+      "reason": "恢复服务直接装配持久化层内部模块",
+      "retire": "P6-07"
+    },
+    {
+      "ruleId": "WEB_TO_PAGE",
+      "object": {
+        "source": "apps/web/src/components/BrowserHandoffView.tsx",
+        "target": "apps/web/src/pages/settings/MachineViewDialog.tsx",
+        "scope": "production",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Machine",
+      "reason": "设备接入或接管依赖设置页内部实现",
+      "retire": "P4-03"
+    },
+    {
+      "ruleId": "WEB_TO_PAGE",
+      "object": {
+        "source": "apps/web/src/lib/machine-onboarding-session.ts",
+        "target": "apps/web/src/pages/settings/machineCommands.ts",
+        "scope": "production",
+        "kind": "mixed",
+        "syntax": "import"
+      },
+      "domain": "Machine",
+      "reason": "设备接入或接管依赖设置页内部实现",
+      "retire": "P4-03"
+    },
+    {
+      "ruleId": "PACKAGE_PRIVATE",
+      "object": {
+        "source": "apps/machine/test/bundle-and-installer.test.ts",
+        "target": "apps/api/src/generated/machine-bundle.ts",
+        "scope": "test",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Machine",
+      "reason": "Machine 测试仍依赖其他包的内部文件路径",
+      "retire": "P7-01"
+    },
+    {
+      "ruleId": "APP_TO_APP",
+      "object": {
+        "source": "apps/machine/test/bundle-and-installer.test.ts",
+        "target": "apps/api/src/generated/machine-bundle.ts",
+        "scope": "test",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Machine",
+      "reason": "安装测试跨应用读取 API 生成的安装包",
+      "retire": "P7-01"
+    },
+    {
+      "ruleId": "PACKAGE_PRIVATE",
+      "object": {
+        "source": "apps/machine/test/protocol-p1.test.ts",
+        "target": "packages/shared/src/machine.ts",
+        "scope": "test",
+        "kind": "runtime",
+        "syntax": "import"
+      },
+      "domain": "Machine",
+      "reason": "Machine 测试仍依赖其他包的内部文件路径",
+      "retire": "P7-01"
+    },
+    {
+      "ruleId": "CYCLE_RUNTIME",
+      "object": {
+        "edges": [
+          {
+            "source": "apps/api/src/lib/errors.ts",
+            "target": "apps/api/src/lib/logger.ts",
+            "scope": "production",
+            "kind": "mixed",
+            "syntax": "import"
+          },
+          {
+            "source": "apps/api/src/lib/logger.ts",
+            "target": "apps/api/src/lib/text.ts",
+            "scope": "production",
+            "kind": "runtime",
+            "syntax": "import"
+          },
+          {
+            "source": "apps/api/src/lib/text.ts",
+            "target": "apps/api/src/lib/errors.ts",
+            "scope": "production",
+            "kind": "runtime",
+            "syntax": "import"
+          }
+        ]
+      },
+      "domain": "基础工具",
+      "reason": "分量内模块在运行时相互引用，需拆出单向依赖",
+      "retire": "P4-02"
+    },
+    {
+      "ruleId": "CYCLE_RUNTIME",
+      "object": {
+        "edges": [
+          {
+            "source": "apps/api/src/durable/repos/tasks.ts",
+            "target": "apps/api/src/durable/repos/triggers.ts",
+            "scope": "production",
+            "kind": "runtime",
+            "syntax": "import"
+          },
+          {
+            "source": "apps/api/src/durable/repos/triggers.ts",
+            "target": "apps/api/src/durable/repos/tasks.ts",
+            "scope": "production",
+            "kind": "runtime",
+            "syntax": "import"
+          }
+        ]
+      },
+      "domain": "Task",
+      "reason": "分量内模块在运行时相互引用，需拆出单向依赖",
+      "retire": "P6-02"
+    }
+  ],
+  "exceptions": []
+}
