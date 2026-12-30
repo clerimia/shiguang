@@ -64,6 +64,10 @@ function run(root, ...args) {
   return report;
 }
 
+function assertReportMatchesCheck(root, check) {
+  assert.deepEqual(run(root, "--mode", "report"), { ...check, mode: "report", exitCode: 0 });
+}
+
 function hits(items, ruleId) {
   return items.filter((item) => item.ruleId === ruleId).map((item) => item.chain[0].specifier);
 }
@@ -337,8 +341,8 @@ test("NodeNext 选 node，Bundler 选 default，类型声明不遮住 import 的
 
 test("NodeNext 的 CommonJS 文件按实际加载方式区分静态与动态自引用", (t) => {
   const source = `${machine}/caller.ts`;
-  const cjs = `${machine}/require.ts`;
-  const esm = `${machine}/import.ts`;
+  const requireTarget = `${machine}/require.ts`;
+  const importTarget = `${machine}/import.ts`;
   const root = fixture(t, {
     "apps/machine/package.json": JSON.stringify({
       name: "@shiguang/machine",
@@ -347,8 +351,8 @@ test("NodeNext 的 CommonJS 文件按实际加载方式区分静态与动态自�
     }),
     "apps/machine/tsconfig.json": JSON.stringify({ compilerOptions: { module: "NodeNext" } }),
     [source]: 'import "@shiguang/machine"; import("@shiguang/machine");',
-    [cjs]: 'import "./caller.js";',
-    [esm]: "export {};",
+    [requireTarget]: 'import "./caller.js";',
+    [importTarget]: "export {};",
   });
   const program = ts.createProgram([path.join(root, source)], {
     module: ts.ModuleKind.NodeNext,
@@ -365,13 +369,15 @@ test("NodeNext 的 CommonJS 文件按实际加载方式区分静态与动态自�
   assert.deepEqual(
     check.edges.filter((e) => e.source === source).map((e) => [e.syntax, e.target]),
     [
-      ["side-effect", cjs],
-      ["dynamic", esm],
+      ["side-effect", requireTarget],
+      ["dynamic", importTarget],
     ],
   );
   assert.equal(check.exitCode, 1);
-  assert.deepEqual(details(check.runtimeCycles), [["CYCLE_RUNTIME", source, cjs, "runtime"]]);
-  assert.deepEqual(run(root, "--mode", "report"), { ...check, mode: "report", exitCode: 0 });
+  assert.deepEqual(details(check.runtimeCycles), [
+    ["CYCLE_RUNTIME", source, requireTarget, "runtime"],
+  ]);
+  assertReportMatchesCheck(root, check);
 });
 
 test("只声明 module NodeNext 时也按最近的包范围选择 node 下的条件导出", (t) => {
@@ -402,6 +408,44 @@ test("只声明 module NodeNext 时也按最近的包范围选择 node 下的条
   assert.deepEqual(details(report.violations), [
     ["MACHINE_SHARED_RUNTIME", source, `${shared}/require.ts`, "runtime"],
   ]);
+});
+
+test("Bundler 不因工程根目录位于 node_modules 内而改选 node 条件", (t) => {
+  const root = fixture(t, {
+    "packages/shared/package.json": JSON.stringify({
+      name: "@shiguang/shared",
+      exports: { node: "./src/node.ts", default: "./src/index.ts" },
+    }),
+    [`${shared}/node.ts`]: "export {};",
+    [`${web}/index.ts`]: 'import "@shiguang/shared";',
+  });
+  const expected = scan(root);
+  assert.deepEqual(
+    expected.edges.map((edge) => edge.target),
+    [`${shared}/index.ts`],
+  );
+  const nested = path.join(root, "node_modules", "repo");
+  for (const dir of ["apps", "packages"]) {
+    fs.cpSync(path.join(root, dir), path.join(nested, dir), { recursive: true });
+  }
+  assert.deepEqual(scan(nested), expected);
+});
+
+test("NodeNext 不把损坏的嵌套包配置当成 CommonJS 放行", (t) => {
+  const source = `${machine}/nested/use.ts`;
+  const manifest = `${machine}/nested/package.json`;
+  const root = fixture(t, {
+    [manifest]: "{",
+    [source]: 'import "@shiguang/machine";',
+  });
+  for (const mode of ["check", "report"]) {
+    const result = run(root, "--mode", mode);
+    assert.equal(result.status, "error");
+    assert.equal(result.exitCode, 2);
+    assert.equal(result.errors[0].source, source);
+    assert.ok(result.errors[0].message.includes(manifest));
+    assert.deepEqual(result.edges, []);
+  }
 });
 
 test("已选中的运行时公开分支损坏时不能借用 default 或 types", (t) => {
@@ -644,7 +688,7 @@ test("动态导入穿透可擦除的类型标注，保留运行时环与真正�
     check.limitations.map((e) => [e.ruleId, e.source, e.line]),
     [["DYNAMIC_UNKNOWN", a, 4]],
   );
-  assert.deepEqual(run(root, "--mode", "report"), { ...check, mode: "report", exitCode: 0 });
+  assertReportMatchesCheck(root, check);
 });
 
 test("运行时环与类型环重叠、非字典序间接环、自环及测试越界互不抵消", (t) => {
@@ -724,7 +768,7 @@ test("NodeNext 产物保留行内类型加载，孤立运行时环在检查与�
       [b, a, "mixed"],
     ],
   );
-  assert.deepEqual(run(root, "--mode", "report"), { ...check, mode: "report", exitCode: 0 });
+  assertReportMatchesCheck(root, check);
 });
 
 test("Machine 独立限制与编译加载一致，整句 type 不加载 Shared", (t) => {

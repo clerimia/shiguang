@@ -158,6 +158,19 @@ function resolveExportFile(candidate, importer, options) {
 
 export function createResolver(root, workspaces, paths) {
   const packages = workspaces.filter((w) => w.name);
+  // TypeScript 会把损坏的 package.json 当成空对象，不能据此静默切换到 require。
+  const packageHost = {
+    fileExists: ts.sys.fileExists,
+    readFile(file) {
+      const text = read(file);
+      try {
+        JSON.parse(text);
+      } catch {
+        throw new Error(`包配置无法解析 ${posix(path.relative(root, file))}`);
+      }
+      return text;
+    },
+  };
   // Windows 接受错误大小写，但图节点使用遍历时的真实拼写。
   const canonical = new Map(paths.map((file) => [file.toLowerCase(), file]));
   const exact = new Set(paths);
@@ -174,10 +187,17 @@ export function createResolver(root, workspaces, paths) {
     const importer = path.join(root, source);
     const options = { ...workspace.options, noDtsResolution: edge.kind !== "type" };
     // NodeNext 由引用文件所在的包决定静态加载方式，动态 import() 在 CommonJS 中仍走 import。
-    const nodeFormat = pkg && ts.getImpliedNodeFormatForFile(importer, undefined, ts.sys, options);
+    const nodeResolution = [
+      ts.ModuleResolutionKind.NodeNext,
+      ts.ModuleResolutionKind.Node16,
+    ].includes(ts.getEmitModuleResolutionKind(options));
     const usesRequire =
       edge.syntax === "import-equals" ||
-      (nodeFormat === ts.ModuleKind.CommonJS && edge.syntax !== "dynamic");
+      (pkg &&
+        nodeResolution &&
+        edge.syntax !== "dynamic" &&
+        ts.getImpliedNodeFormatForFile(posix(importer), undefined, packageHost, options) ===
+          ts.ModuleKind.CommonJS);
     const condition = edge.resolutionMode ?? (usesRequire ? "require" : "import");
     const mode = condition === "require" ? ts.ModuleKind.CommonJS : ts.ModuleKind.ESNext;
     const resolve = (name) =>
@@ -206,8 +226,7 @@ export function createResolver(root, workspaces, paths) {
       const subpath = `.${specifier.slice(pkg.name.length)}`;
       const conditions = new Set(["default", condition, ...(options.customConditions ?? [])]);
       if (edge.kind === "type") conditions.add("types");
-      // 对扫描范围内的 TS/TSX，TypeScript 也会从 module 推断未显式填写的 Node 解析模式。
-      if (nodeFormat !== undefined) conditions.add("node");
+      if (nodeResolution) conditions.add("node");
       const entry = exportedPath(pkg.exports, subpath, conditions);
       if (entry) {
         file = resolveExportFile(path.join(root, pkg.dir, entry), importer, options);
