@@ -115,6 +115,46 @@ function exportedPath(exports, subpath, conditions) {
   return target;
 }
 
+// paths 与包名可以重合。只接受实际命中的本地映射，避免把包自引用或安装链接当成别名。
+function resolvePackageAlias(specifier, importer, options, mode, manifest) {
+  const host = {
+    ...ts.sys,
+    fileExists: (file) => path.resolve(file) !== manifest && ts.sys.fileExists(file),
+  };
+  const result = ts.resolveModuleName(
+    specifier,
+    importer,
+    options,
+    host,
+    undefined,
+    undefined,
+    mode,
+  ).resolvedModule;
+  return result?.isExternalLibraryImport ? undefined : result?.resolvedFileName;
+}
+
+// exports 已选定文件。显式 TS 路径必须精确存在，JS 路径允许 TS 扩展名替换，禁止目录回退。
+function resolveExportFile(candidate, importer, options) {
+  if (/\.[cm]?tsx?$/.test(candidate)) {
+    if (options.noDtsResolution && /\.d\.[cm]?ts$/.test(candidate)) return undefined;
+    return ts.sys.fileExists(candidate) ? candidate : undefined;
+  }
+  return ts.resolveModuleName(
+    candidate,
+    importer,
+    {
+      ...options,
+      paths: undefined,
+      rootDirs: undefined,
+      moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    },
+    ts.sys,
+    undefined,
+    undefined,
+    ts.ModuleKind.ESNext,
+  ).resolvedModule?.resolvedFileName;
+}
+
 export function createResolver(root, workspaces, paths) {
   const packages = workspaces.filter((w) => w.name);
   // Windows 接受错误大小写，但图节点使用遍历时的真实拼写。
@@ -132,17 +172,34 @@ export function createResolver(root, workspaces, paths) {
       return { target: specifier, resolution: "asset" };
     const importer = path.join(root, source);
     const options = { ...workspace.options, noDtsResolution: edge.kind !== "type" };
+    const condition =
+      edge.resolutionMode ?? (edge.syntax === "import-equals" ? "require" : "import");
+    const mode = condition === "require" ? ts.ModuleKind.CommonJS : ts.ModuleKind.ESNext;
     const resolve = (name) =>
-      ts.resolveModuleName(name, importer, options, ts.sys).resolvedModule?.resolvedFileName;
+      ts.resolveModuleName(
+        name,
+        importer,
+        options,
+        ts.sys,
+        undefined,
+        undefined,
+        edge.resolutionMode ? mode : undefined,
+      ).resolvedModule?.resolvedFileName;
     let file;
     let resolution = alias ? "alias" : "path";
-    if (pkg) {
+    if (!pkg) file = resolve(specifier);
+    else if (alias) {
+      file = resolvePackageAlias(
+        specifier,
+        importer,
+        options,
+        mode,
+        path.join(root, workspace.dir, "package.json"),
+      );
+    }
+    if (pkg && !file) {
       const subpath = `.${specifier.slice(pkg.name.length)}`;
-      const conditions = new Set([
-        "default",
-        edge.syntax === "import-equals" ? "require" : "import",
-        ...(options.customConditions ?? []),
-      ]);
+      const conditions = new Set(["default", condition, ...(options.customConditions ?? [])]);
       if (edge.kind === "type") conditions.add("types");
       if (
         [ts.ModuleResolutionKind.NodeNext, ts.ModuleResolutionKind.Node16].includes(
@@ -152,7 +209,7 @@ export function createResolver(root, workspaces, paths) {
         conditions.add("node");
       const entry = exportedPath(pkg.exports, subpath, conditions);
       if (entry) {
-        file = resolve(path.join(root, pkg.dir, entry));
+        file = resolveExportFile(path.join(root, pkg.dir, entry), importer, options);
         if (!file) throw new Error(`公开入口无法解析 ${specifier} → ${entry}`);
         resolution = "public";
       } else {
@@ -162,7 +219,7 @@ export function createResolver(root, workspaces, paths) {
           file = resolve(path.join(root, pkg.dir, subpath));
         if (!file) return { target: specifier, resolution, targetWorkspace: pkg.dir };
       }
-    } else file = resolve(specifier);
+    }
     if (!file) throw new Error(`无法解析本地目标 ${specifier}`);
     const target = posix(path.relative(root, file));
     const actual = canonical.get(target.toLowerCase());

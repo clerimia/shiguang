@@ -176,6 +176,124 @@ test("私有子路径即使没有可解析实现也不当成外部依赖", (t) =
   ]);
 });
 
+test("与包名或公开子路径重名的 paths 优先，未命中别名时才走公开出口", (t) => {
+  const source = `${web}/use.ts`;
+  const root = fixture(t, {
+    "apps/web/tsconfig.json": JSON.stringify({
+      compilerOptions: {
+        moduleResolution: "Bundler",
+        paths: {
+          "@shiguang/shared": ["./missing.ts", "../../packages/shared/src/private.ts"],
+          "@shiguang/shared/*": ["../../packages/shared/src/internal/*"],
+        },
+      },
+    }),
+    [source]:
+      'export { value } from "@shiguang/shared"; export type { Item } from "@shiguang/shared/chat";',
+    [`${shared}/private.ts`]: "export const value = 1;",
+    [`${shared}/internal/chat.ts`]: "export type Item = string;",
+  });
+  const report = scan(root);
+  assert.equal(report.exitCode, 1);
+  assert.deepEqual(details(report.violations), [
+    ["PACKAGE_PRIVATE", source, `${shared}/private.ts`, "runtime"],
+    ["PACKAGE_PRIVATE", source, `${shared}/internal/chat.ts`, "type"],
+  ]);
+  assert.deepEqual(
+    report.edges.map((edge) => edge.resolution),
+    ["alias", "alias"],
+  );
+  put(
+    root,
+    "apps/web/tsconfig.json",
+    JSON.stringify({
+      compilerOptions: { moduleResolution: "Bundler", paths: { "@shiguang/*": ["./missing/*"] } },
+    }),
+  );
+  const fallback = scan(root);
+  assert.equal(fallback.exitCode, 0);
+  assert.deepEqual(
+    fallback.edges.map((edge) => [edge.target, edge.resolution]),
+    [
+      [`${shared}/index.ts`, "public"],
+      [`${shared}/contracts.ts`, "public"],
+    ],
+  );
+});
+
+test("公开出口不借用同名 TSX 或目录入口，保留合法 JS 扩展名映射", (t) => {
+  const source = `${machine}/use.ts`;
+  const root = fixture(t, {
+    "apps/machine/package.json": JSON.stringify({
+      name: "@shiguang/machine",
+      type: "module",
+      exports: { ".": "./src/target.ts", "./sub": "./src/missing.js", "./ok": "./src/ok.js" },
+    }),
+    [source]:
+      'import "@shiguang/machine"; import "@shiguang/machine/sub"; import "@shiguang/machine/ok";',
+    [`${machine}/target.tsx`]: "export {};",
+    [`${machine}/missing.js/index.ts`]: "export {};",
+    [`${machine}/ok.ts`]: "export {};",
+  });
+  for (const mode of ["check", "report"]) {
+    const result = run(root, "--mode", mode);
+    assert.equal(result.exitCode, 2);
+    assert.equal(result.status, "error");
+    assert.deepEqual(
+      result.errors.map((e) => e.specifier),
+      ["@shiguang/machine", "@shiguang/machine/sub"],
+    );
+    assert.deepEqual(
+      result.edges.map((e) => e.target),
+      [`${machine}/ok.ts`],
+    );
+  }
+});
+
+test("类型导入、重导出和 import 类型表达式遵守显式 resolution-mode 并报告类型环", (t) => {
+  const source = `${machine}/use.ts`;
+  const esm = `${machine}/esm.ts`;
+  const cjs = `${machine}/cjs.ts`;
+  const root = fixture(t, {
+    "apps/machine/package.json": JSON.stringify({
+      name: "@shiguang/machine",
+      type: "module",
+      exports: { ".": { import: "./src/esm.ts", require: "./src/cjs.ts" } },
+    }),
+    [esm]: "export type T = string;",
+    [cjs]: 'import type { Key } from "./use.js"; export type T = Key;',
+  });
+  for (const mode of ["import", "require"]) {
+    const attributes = `{ "resolution-mode": "${mode}" }`;
+    put(
+      root,
+      source,
+      `import type { T } from "@shiguang/machine" with ${attributes};
+      export type { T as Reexport } from "@shiguang/machine" with ${attributes};
+      export type Alias = import("@shiguang/machine", { with: ${attributes} }).T;
+      export type Key = number; export type Used = T;`,
+    );
+    const report = scan(root);
+    const target = mode === "require" ? cjs : esm;
+    assert.deepEqual(
+      report.edges
+        .filter((e) => e.source === source)
+        .map((e) => [e.syntax, e.kind, e.resolutionMode, e.target]),
+      [
+        ["import", "type", mode, target],
+        ["export", "type", mode, target],
+        ["import-type", "type", mode, target],
+      ],
+    );
+    assert.deepEqual(
+      report.typeCycles.map((c) => c.members),
+      mode === "require" ? [[cjs, source]] : [],
+    );
+    assert.deepEqual(report.runtimeCycles, []);
+    assert.equal(report.exitCode, 0);
+  }
+});
+
 test("NodeNext 选 node，Bundler 选 default，类型声明不遮住 import 的运行时环", (t) => {
   const entry = `${shared}/index.ts`;
   const impl = `${shared}/runtime.ts`;

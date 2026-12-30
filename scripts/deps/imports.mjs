@@ -31,7 +31,8 @@ function literal(node) {
 }
 
 export function readImports(source, text, options) {
-  const file = ts.createSourceFile(source, text, ts.ScriptTarget.Latest);
+  // TypeScript 通过模块名的父节点读取类型导入、重导出与 import 类型表达式的属性。
+  const file = ts.createSourceFile(source, text, ts.ScriptTarget.Latest, true);
   const imports = [];
   const errors = [];
   const location = (pos) => {
@@ -45,12 +46,18 @@ export function readImports(source, text, options) {
     });
   }
   function add(node, target, kind, syntax) {
-    imports.push({
+    const item = {
       ...location(node.getStart(file)),
       specifier: literal(target),
       kind: file.isDeclarationFile ? "type" : kind,
       syntax,
-    });
+    };
+    if (item.kind === "type" && node.attributes && target && ts.isStringLiteralLike(target)) {
+      const mode = ts.getModeForUsageLocation(file, target, options);
+      if (mode !== undefined)
+        item.resolutionMode = mode === ts.ModuleKind.CommonJS ? "require" : "import";
+    }
+    imports.push(item);
   }
   function visit(node) {
     if (ts.isImportDeclaration(node)) {
