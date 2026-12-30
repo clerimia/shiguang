@@ -1,12 +1,12 @@
 import ts from "typescript";
 
-// 遵循源码显式的 type 标记，不根据符号的使用方式推断编译器是否消除导入。
-function bindingKind(clause, bindings, hasDefault = false) {
+function bindingKind(clause, verbatim) {
   if (clause?.isTypeOnly) return "type";
-  const names = bindings?.elements ?? [];
+  const names = (clause?.namedBindings ?? clause?.exportClause)?.elements ?? [];
   const types = names.filter((item) => item.isTypeOnly).length;
   if (!types) return "runtime";
-  return hasDefault || types < names.length ? "mixed" : "type";
+  // verbatim 下即使全是行内 type，仍会留下 import {} 或 export {} 的加载副作用。
+  return verbatim || clause.name || types < names.length ? "mixed" : "type";
 }
 
 function literal(node) {
@@ -30,7 +30,7 @@ function literal(node) {
   }
 }
 
-export function readImports(source, text) {
+export function readImports(source, text, options) {
   const file = ts.createSourceFile(source, text, ts.ScriptTarget.Latest);
   const imports = [];
   const errors = [];
@@ -45,7 +45,12 @@ export function readImports(source, text) {
     });
   }
   function add(node, target, kind, syntax) {
-    imports.push({ ...location(node.getStart(file)), specifier: literal(target), kind, syntax });
+    imports.push({
+      ...location(node.getStart(file)),
+      specifier: literal(target),
+      kind: file.isDeclarationFile ? "type" : kind,
+      syntax,
+    });
   }
   function visit(node) {
     if (ts.isImportDeclaration(node)) {
@@ -53,11 +58,11 @@ export function readImports(source, text) {
       add(
         node,
         node.moduleSpecifier,
-        bindingKind(clause, clause?.namedBindings, !!clause?.name),
+        bindingKind(clause, options.verbatimModuleSyntax),
         clause ? "import" : "side-effect",
       );
     } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
-      add(node, node.moduleSpecifier, bindingKind(node, node.exportClause), "export");
+      add(node, node.moduleSpecifier, bindingKind(node, options.verbatimModuleSyntax), "export");
     } else if (
       ts.isImportEqualsDeclaration(node) &&
       ts.isExternalModuleReference(node.moduleReference)

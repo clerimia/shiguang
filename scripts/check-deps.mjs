@@ -11,7 +11,7 @@ const defaultRoot = fileURLToPath(new URL("../", import.meta.url));
 
 function scan(root) {
   const { files, workspaces, generated } = loadWorkspaces(root);
-  const resolve = createResolver(root, workspaces);
+  const resolve = createResolver(root, workspaces, [...files.keys(), ...generated]);
   const errors = [];
   const edges = [];
   const violations = [];
@@ -20,7 +20,7 @@ function scan(root) {
   const graph = [];
   for (const source of [...files.keys()].sort()) {
     const { workspace, scope, text } = files.get(source);
-    const parsed = readImports(source, text);
+    const parsed = readImports(source, text, workspace.options);
     errors.push(...parsed.errors);
     for (const item of parsed.imports) {
       if (item.specifier === undefined) {

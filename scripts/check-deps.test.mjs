@@ -7,6 +7,7 @@ import process from "node:process";
 import test from "node:test";
 import { fileURLToPath, URL } from "node:url";
 import { Buffer } from "node:buffer";
+import ts from "typescript";
 import { scanRepository } from "./check-deps.mjs";
 
 const cli = fileURLToPath(new URL("./check-deps.mjs", import.meta.url));
@@ -132,19 +133,38 @@ test("跨包路径和包名分别判定，测试越界单列，重跑输出稳�
   const report = run(root);
   assert.equal(report.exitCode, 1);
   const { violations, testViolations } = report;
-  assert.deepEqual(hits(violations, "APP_TO_APP"), ["@shiguang/api", "../../api/src/index"]);
-  assert.deepEqual(hits(violations, "SHARED_TO_APP"), [
-    "@shiguang/web",
+  const consumer = `${machine}/consumer.ts`;
+  const caller = `${web}/caller.ts`;
+  const other = `${shared}/other.ts`;
+  const entry = `${shared}/index.ts`;
+  assert.deepEqual(details(violations), [
+    ["MACHINE_SHARED_RUNTIME", consumer, entry, "mixed"],
+    ["PACKAGE_PRIVATE", consumer, entry, "runtime"],
+    ["MACHINE_SHARED_RUNTIME", consumer, entry, "runtime"],
+    ["PACKAGE_PRIVATE", caller, `${shared}/contracts.ts`, "type"],
+    ["PACKAGE_PRIVATE", caller, entry, "runtime"],
+    ["APP_TO_APP", caller, `${api}/index.ts`, "runtime"],
+    ["PACKAGE_PRIVATE", caller, `${api}/index.ts`, "runtime"],
+    ["APP_TO_APP", caller, `${api}/index.ts`, "runtime"],
+    ["SHARED_TO_APP", other, `${web}/index.ts`, "runtime"],
+    ["PACKAGE_PRIVATE", other, `${web}/index.ts`, "runtime"],
+    ["SHARED_TO_APP", other, `${web}/index.ts`, "runtime"],
+  ]);
+  assert.deepEqual(hits(violations, "PACKAGE_PRIVATE"), [
+    "../../../packages/shared/src/index.js",
+    "@shiguang/shared/src/contracts",
+    "../../../packages/shared/src/index",
+    "../../api/src/index",
     "../../../apps/web/src/index",
   ]);
-  assert.deepEqual(hits(violations, "MACHINE_SHARED_RUNTIME"), [
-    "@shiguang/shared",
-    "../../../packages/shared/src/index.js",
+  assert.deepEqual(details(testViolations), [
+    [
+      "PACKAGE_PRIVATE",
+      "apps/machine/test/protocol-p1.test.ts",
+      `${shared}/contracts.ts`,
+      "runtime",
+    ],
   ]);
-  assert.equal(hits(violations, "PACKAGE_PRIVATE").length, 5);
-  assert.equal(testViolations.length, 1);
-  assert.equal(testViolations[0].target, `${shared}/contracts.ts`);
-  assert.equal(testViolations[0].ruleId, "PACKAGE_PRIVATE");
   assert.deepEqual(run(root, "--mode=report"), { ...report, mode: "report", exitCode: 0 });
   assert.deepEqual(run(root), report);
 });
@@ -153,6 +173,142 @@ test("私有子路径即使没有可解析实现也不当成外部依赖", (t) =
   const root = fixture(t, { [`${web}/caller.ts`]: 'import "@shiguang/shared/not-exported";' });
   assert.deepEqual(hits(scan(root).violations, "PACKAGE_PRIVATE"), [
     "@shiguang/shared/not-exported",
+  ]);
+});
+
+test("NodeNext 选 node，Bundler 选 default，类型声明不遮住 import 的运行时环", (t) => {
+  const entry = `${shared}/index.ts`;
+  const impl = `${shared}/runtime.ts`;
+  const declaration = `${shared}/api.d.ts`;
+  const root = fixture(t, {
+    "packages/shared/package.json": JSON.stringify({
+      name: "@shiguang/shared",
+      type: "module",
+      exports: {
+        ".": { types: "./src/api.d.ts", import: "./src/runtime.js", default: "./src/fallback.ts" },
+        "./env": { node: "./src/node.ts", default: "./src/fallback.ts" },
+      },
+    }),
+    [entry]:
+      'import type { T } from "@shiguang/shared"; export { type T, value } from "@shiguang/shared";',
+    [impl]: 'import "./index"; export const value = 1;',
+    [declaration]: "export type T = string;",
+    [`${shared}/node.ts`]: "export {};",
+    [`${shared}/fallback.ts`]: "export {};",
+    [`${machine}/index.ts`]: 'import "@shiguang/shared/env";',
+    [`${web}/index.ts`]: 'import "@shiguang/shared/env"; import { value } from "@shiguang/shared";',
+  });
+  const report = scan(root);
+  assert.deepEqual(
+    report.edges.map((e) => [e.source, e.target, e.kind]),
+    [
+      [`${machine}/index.ts`, `${shared}/node.ts`, "runtime"],
+      [`${web}/index.ts`, `${shared}/fallback.ts`, "runtime"],
+      [`${web}/index.ts`, impl, "runtime"],
+      [entry, declaration, "type"],
+      [entry, impl, "mixed"],
+      [impl, entry, "runtime"],
+    ],
+  );
+  assert.deepEqual(details(report.runtimeCycles), [["CYCLE_RUNTIME", entry, impl, "mixed"]]);
+  assert.deepEqual(
+    report.runtimeCycles[0].chain.map((e) => e.target),
+    [impl, entry],
+  );
+});
+
+test("已选中的运行时公开分支损坏时不能借用 default 或 types", (t) => {
+  const root = fixture(t, {
+    "packages/shared/package.json": JSON.stringify({
+      name: "@shiguang/shared",
+      exports: {
+        ".": { types: "./src/contracts.ts", import: "./src/broken.ts", default: "./src/index.ts" },
+      },
+    }),
+    [`${web}/index.ts`]: 'import "@shiguang/shared";',
+  });
+  for (const mode of ["check", "report"]) assert.equal(scanRepository({ root, mode }).exitCode, 2);
+});
+
+test("本包未公开自引用和损坏的公开入口独立报错，不回退同名源码", (t) => {
+  const source = `${web}/caller.ts`;
+  const root = fixture(t, {
+    "packages/shared/package.json": JSON.stringify({
+      name: "@shiguang/shared",
+      exports: { ".": "./src/gone.ts", "./chat": "./src/missing.ts" },
+    }),
+    [`${shared}/chat.ts`]: "export {};",
+  });
+  for (const specifier of [
+    "@shiguang/web/not-found",
+    "@shiguang/shared",
+    "@shiguang/shared/chat",
+  ]) {
+    put(root, source, `import "${specifier}";`);
+    for (const mode of ["check", "report"]) {
+      const result = run(root, "--mode", mode);
+      assert.equal(result.exitCode, 2, specifier);
+      assert.equal(result.status, "error");
+      assert.deepEqual(
+        result.errors.map((e) => [e.source, e.specifier]),
+        [[source, specifier]],
+      );
+      assert.deepEqual(result.edges, []);
+    }
+  }
+});
+
+test("Task 迁移期间新旧同域互访，其他领域和 Controller 仍不能直连仓储", (t) => {
+  const repo = `${api}/domains/task/task.repo.ts`;
+  const old = `${api}/durable/task-scheduler.ts`;
+  const other = `${api}/domains/moment/moment.service.ts`;
+  const controller = `${api}/domains/task/task.controller.ts`;
+  const hub = `${api}/durable/user-hub.ts`;
+  const root = fixture(t, {
+    [repo]: "export {};",
+    [old]: 'import "../domains/task/task.repo";',
+    [hub]: 'import "../domains/task/task.repo";',
+    [other]: 'import "../task/task.repo";',
+    [controller]: 'import "./task.repo";',
+    [`${api}/domains/task/task.service.ts`]: 'import "../../durable/repos/tasks";',
+    [`${api}/durable/repos/tasks.ts`]: "export {};",
+  });
+  const report = scan(root);
+  assert.deepEqual(
+    report.edges.filter((e) => e.target === repo).map((e) => e.source),
+    [other, controller, old, hub],
+  );
+  assert.deepEqual(details(report.violations), [
+    ["DOMAIN_PRIVATE", other, repo, "runtime"],
+    ["API_PRIVATE_REPO", other, repo, "runtime"],
+    ["API_PRIVATE_REPO", controller, repo, "runtime"],
+  ]);
+});
+
+test("页面可调用 Chat 公开操作，引用草稿不反向引用页面，通用 UI 与原语不绑定业务和路由", (t) => {
+  const handoff = `${web}/features/chat/handoff.ts`;
+  const page = `${web}/pages/ChatPage.tsx`;
+  const caller = `${web}/features/moment/MomentPage.tsx`;
+  const primitive = `${web}/primitives/select.ts`;
+  const ui = `${web}/components/ui/button.tsx`;
+  const root = fixture(t, {
+    [handoff]: 'import "@/pages/ChatPage";',
+    [page]: "export {};",
+    [caller]: 'import "@/features/chat/handoff";',
+    [primitive]: 'import "@/features/chat/handoff"; import "react-router";',
+    [ui]: 'import "react-router-dom";',
+  });
+  const report = scan(root);
+  assert.deepEqual(
+    report.edges.filter((e) => e.source === caller).map((e) => e.target),
+    [handoff],
+  );
+  assert.deepEqual(report.runtimeCycles, []);
+  assert.deepEqual(details(report.violations), [
+    ["WEB_UI_BUSINESS", ui, "react-router-dom", "runtime"],
+    ["WEB_TO_PAGE", handoff, page, "runtime"],
+    ["WEB_UI_BUSINESS", primitive, handoff, "runtime"],
+    ["WEB_UI_BUSINESS", primitive, "react-router", "runtime"],
   ]);
 });
 
@@ -181,19 +337,40 @@ test("装配许可不传播到相邻文件，跨域私有、纯规则、服务�
     [`${api}/domains/moment/moment.repo.ts`]: "export {};",
   });
   const { violations } = scan(root);
-  const expected = {
-    DOMAIN_PRIVATE: 2,
-    WEB_TO_PAGE: 3,
-    WEB_UI_BUSINESS: 1,
-    WEB_RULE_REACT: 2,
-    API_PRIVATE_REPO: 4,
-    API_HTTP_AGENT: 1,
-    API_REPO_UPWARD: 2,
-    API_SERVICE_AGENT: 1,
-    API_SERVICE_DURABLE: 1,
-  };
-  for (const [rule, count] of Object.entries(expected))
-    assert.equal(hits(violations, rule).length, count, rule);
+  const memory = `${api}/durable/repos/memory.ts`;
+  const chat = `${api}/domains/chat/chat.service.ts`;
+  const moment = `${api}/domains/moment/moment.repo.ts`;
+  const route = `${api}/http/routes/memory.ts`;
+  const recovery = `${api}/services/recovery.ts`;
+  const policy = `${api}/agent/policy.ts`;
+  const page = `${web}/pages/ChatPage.tsx`;
+  const button = `${web}/components/ui/button.tsx`;
+  const handoff = `${web}/lib/handoff.ts`;
+  const helpers = `${web}/lib/stream-helpers.ts`;
+  assert.deepEqual(details(violations), [
+    ["API_PRIVATE_REPO", `${api}/agent/extensions/tool.ts`, memory, "mixed"],
+    ["DOMAIN_PRIVATE", chat, moment, "runtime"],
+    ["API_PRIVATE_REPO", chat, moment, "runtime"],
+    ["API_PRIVATE_REPO", `${api}/durable/neighbor.ts`, memory, "runtime"],
+    ["API_REPO_UPWARD", memory, `${api}/services/profile.ts`, "runtime"],
+    ["API_REPO_UPWARD", memory, `${api}/durable/moment-lifecycle.ts`, "runtime"],
+    ["API_HTTP_AGENT", route, policy, "runtime"],
+    ["API_PRIVATE_REPO", route, memory, "runtime"],
+    ["API_SERVICE_DURABLE", recovery, `${api}/durable/schema.ts`, "runtime"],
+    ["API_SERVICE_AGENT", recovery, policy, "runtime"],
+    ["WEB_TO_PAGE", `${web}/components/Neighbor.tsx`, page, "runtime"],
+    ["WEB_UI_BUSINESS", button, handoff, "runtime"],
+    ["WEB_TO_PAGE", button, page, "runtime"],
+    [
+      "DOMAIN_PRIVATE",
+      `${web}/features/moment/model.ts`,
+      `${web}/features/chat/internal.ts`,
+      "type",
+    ],
+    ["WEB_TO_PAGE", handoff, page, "runtime"],
+    ["WEB_RULE_REACT", helpers, "react", "runtime"],
+    ["WEB_RULE_REACT", helpers, "react-router-dom", "runtime"],
+  ]);
   for (const item of violations) {
     assert.ok(
       item.source && item.target && item.line && item.column && item.suggestion && item.kind,
@@ -263,6 +440,101 @@ test("运行时环与类型环重叠、非字典序间接环、自环及测试�
   }
 });
 
+function verbatimMachine(root) {
+  put(
+    root,
+    "apps/machine/tsconfig.json",
+    JSON.stringify({
+      compilerOptions: {
+        module: "NodeNext",
+        moduleResolution: "NodeNext",
+        verbatimModuleSyntax: true,
+      },
+    }),
+  );
+}
+
+function details(items) {
+  return items.map(({ ruleId, source, target, kind }) => [ruleId, source, target, kind]);
+}
+
+test("NodeNext 产物保留行内类型加载，孤立运行时环在检查与报告中有相同证据", (t) => {
+  const a = `${machine}/a.ts`;
+  const b = `${machine}/b.ts`;
+  const root = fixture(t, {
+    [a]: `export type A = string; import { type B } from './b.js';`,
+    [b]: `export type B = string; export { type A } from './a.js';`,
+  });
+  verbatimMachine(root);
+  const program = ts.createProgram([path.join(root, a), path.join(root, b)], {
+    module: ts.ModuleKind.NodeNext,
+    verbatimModuleSyntax: true,
+    types: [],
+    skipLibCheck: true,
+  });
+  const output = new Map();
+  program.emit(undefined, (name, text) => output.set(path.basename(name), text));
+  assert.match(output.get("a.js"), /import \{\} from ['"]\.\/b\.js['"]/);
+  assert.match(output.get("b.js"), /export \{\} from ['"]\.\/a\.js['"]/);
+  const check = run(root);
+  assert.equal(check.exitCode, 1);
+  assert.deepEqual(check.violations, []);
+  assert.deepEqual(check.typeCycles, []);
+  assert.deepEqual(details(check.runtimeCycles), [["CYCLE_RUNTIME", a, b, "mixed"]]);
+  assert.deepEqual(
+    check.runtimeCycles[0].chain.map((e) => [e.source, e.target, e.kind]),
+    [
+      [a, b, "mixed"],
+      [b, a, "mixed"],
+    ],
+  );
+  assert.deepEqual(run(root, "--mode", "report"), { ...check, mode: "report", exitCode: 0 });
+});
+
+test("Machine 独立限制与编译加载一致，整句 type 不加载 Shared", (t) => {
+  const source = `${machine}/consumer.ts`;
+  const root = fixture(t);
+  verbatimMachine(root);
+  for (const [statement, kind] of [
+    ["import type { T }", "type"],
+    ["export type { T }", "type"],
+    ["import { type T }", "mixed"],
+    ["export { type T }", "mixed"],
+    ["import { type T, value }", "mixed"],
+    ["export { type T, value }", "mixed"],
+  ]) {
+    const code = `${statement} from "@shiguang/shared";`;
+    const js = ts.transpileModule(code, {
+      fileName: "consumer.mts",
+      compilerOptions: { module: ts.ModuleKind.NodeNext, verbatimModuleSyntax: true },
+    }).outputText;
+    assert.equal(js.includes("@shiguang/shared"), kind !== "type", statement);
+    put(root, source, code);
+    const result = scan(root);
+    assert.equal(result.exitCode, kind === "type" ? 0 : 1, statement);
+    assert.deepEqual(
+      details(result.violations),
+      kind === "type" ? [] : [["MACHINE_SHARED_RUNTIME", source, `${shared}/index.ts`, kind]],
+    );
+  }
+});
+
+test("手写声明互引只在完整图闭合", (t) => {
+  const a = `${web}/a.d.ts`;
+  const b = `${web}/b.d.ts`;
+  const report = scan(fixture(t, { [a]: 'export * from "./b";', [b]: 'import "./a";' }));
+  assert.equal(report.exitCode, 0);
+  assert.deepEqual(report.runtimeCycles, []);
+  assert.deepEqual(details(report.typeCycles), [["CYCLE_TYPE", a, b, "type"]]);
+  assert.deepEqual(
+    report.typeCycles[0].chain.map((e) => [e.source, e.target, e.kind]),
+    [
+      [a, b, "type"],
+      [b, a, "type"],
+    ],
+  );
+});
+
 test("只有测试越界也拦截，只有类型环则单列复核", (t) => {
   const root = fixture(t, {
     [`${api}/a.ts`]: 'import type { B } from "./b";',
@@ -276,6 +548,48 @@ test("只有测试越界也拦截，只有类型环则单列复核", (t) => {
   assert.equal(report.exitCode, 1);
   assert.equal(report.violations.length, 0);
   assert.equal(report.testViolations.length, 1);
+});
+
+test("大小写不一致的路径必须报错，避免静默漏掉环和越层", (t) => {
+  const source = `${web}/lib/logic.ts`;
+  const page = `${web}/pages/ChatPage.tsx`;
+  const root = fixture(t, {
+    [source]: 'import "@/Pages/chatPage";',
+    [page]: 'import "@/lib/logic";',
+  });
+  const result = scanRepository({ root, mode: "report" });
+  assert.equal(result.exitCode, 2);
+  assert.deepEqual(
+    result.errors.map((e) => [e.source, e.specifier]),
+    [[source, "@/Pages/chatPage"]],
+  );
+  put(root, source, 'import "@/pages/ChatPage";');
+  const corrected = scan(root);
+  assert.deepEqual(details(corrected.violations), [["WEB_TO_PAGE", source, page, "runtime"]]);
+  assert.deepEqual(details(corrected.runtimeCycles), [["CYCLE_RUNTIME", source, page, "runtime"]]);
+});
+
+test("生成目录优先于测试分类，跨包入边仍保留", (t) => {
+  const target = `${api}/generated/example.test.ts`;
+  const nested = `${api}/generated/test/helper.ts`;
+  const source = "apps/machine/test/check.ts";
+  const report = scan(
+    fixture(t, {
+      [target]: 'import "@shiguang/web";',
+      [nested]: 'import "@shiguang/machine";',
+      [source]: 'import "../../api/src/generated/example.test.js";',
+    }),
+  );
+  assert.deepEqual(report.generated, [target, nested]);
+  assert.deepEqual(
+    report.edges.map((e) => [e.source, e.target]),
+    [[source, target]],
+  );
+  assert.equal(report.workspaces.find((w) => w.dir === "apps/api").test, 0);
+  assert.deepEqual(details(report.testViolations), [
+    ["PACKAGE_PRIVATE", source, target, "runtime"],
+    ["APP_TO_APP", source, target, "runtime"],
+  ]);
 });
 
 test("读取测试文件失败时两种模式都不返回干净结果", (t) => {

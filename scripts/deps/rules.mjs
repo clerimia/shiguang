@@ -38,9 +38,11 @@ const domainOf = (file) => file.match(/^(?:features|domains)\/[^/]+\//)?.[0];
 const hub = "durable/user-hub.ts";
 const publicOperations = new Set(["features/chat/handoff.ts"]);
 
-function isPrivateDomain(source, target) {
+function isPrivateDomain(source, target, workspace) {
   const domain = domainOf(target);
-  if (!domain || domain === domainOf(source)) return false;
+  const sameDomain =
+    workspace === "apps/api" ? owner(source) === owner(target) : domain === domainOf(source);
+  if (!domain || sameDomain) return false;
   return !publicOperations.has(target) && !/^index\.tsx?$/.test(target.slice(domain.length));
 }
 
@@ -50,14 +52,15 @@ function webRules(source, target, edge) {
     source === "components/Layout.tsx" && /^pages\/(Chat|MomentStream)Page\.tsx$/.test(target);
   if (
     !shell &&
-    /^(lib|components|primitives|infra)\//.test(source) &&
-    target.startsWith("pages/")
+    (/^(lib|components|primitives|infra)\//.test(source) || publicOperations.has(source)) &&
+    (target.startsWith("pages/") || /^features\/[^/]+\/.*Page\.tsx$/.test(target))
   ) {
     rules.push("WEB_TO_PAGE");
   }
   if (
-    source.startsWith("components/ui/") &&
-    /^(lib\/(?!utils\.ts$)|features\/|domains\/)/.test(target)
+    /^(components\/ui|primitives)\//.test(source) &&
+    (/^(lib\/(?!utils\.ts$)|features\/|domains\/)/.test(target) ||
+      /^react-router(-dom)?(\/|$)/.test(edge.specifier))
   ) {
     rules.push("WEB_UI_BUSINESS");
   }
@@ -154,7 +157,7 @@ export function boundaryRules(edge, workspace, targetScope) {
   const source = edge.source.slice(prefix.length);
   const target = edge.target.startsWith(prefix) ? edge.target.slice(prefix.length) : "";
   if (
-    isPrivateDomain(source, target) &&
+    isPrivateDomain(source, target, workspace) &&
     !(workspace === "apps/api" && source === hub && (repository(target) || service(target)))
   ) {
     rules.push("DOMAIN_PRIVATE");

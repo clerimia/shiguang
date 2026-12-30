@@ -41,7 +41,12 @@ export function loadWorkspaces(root) {
       if (!/\.tsx?$/i.test(source) || ![undefined, "test", "generated"].includes(category))
         continue;
       const text = read(path.join(root, source));
-      if (category === "generated" || hasGeneratedHeaderMarker(text)) {
+      // 规模工具先识别测试。依赖检查必须先排除生成源，即使其文件名以 .test.ts 结尾。
+      if (
+        category === "generated" ||
+        source.includes("/generated/") ||
+        hasGeneratedHeaderMarker(text)
+      ) {
         generated.push(source);
         continue;
       }
@@ -75,21 +80,46 @@ function matchesAlias(paths, name) {
   });
 }
 
-export function createResolver(root, workspaces) {
-  const packages = workspaces.filter((w) => w.name);
-  // 在合成工程、未安装链接的 Machine 里也按同一份 package.json exports 解析。
-  // 只虚拟本仓库的 workspace 链接，条件导出、通配符和扩展名替换交由 TS 处理。
-  function redirect(file) {
-    const name = file.replaceAll("\\", "/").split("/node_modules/").at(1);
-    if (!name) return file;
-    const pkg = packages.find((w) => name === w.name || name.startsWith(`${w.name}/`));
-    return pkg ? path.join(root, pkg.dir, name.slice(pkg.name.length)) : file;
+// 子路径是否声明与磁盘文件是否存在分开判断。先匹配精确键，再匹配最具体的通配符。
+function exportedPath(exports, subpath, conditions) {
+  if (!exports) return undefined;
+  const keys = Object.keys(exports);
+  let entry = exports;
+  let capture;
+  if (keys.some((key) => key.startsWith("."))) {
+    const pattern = keys
+      .filter((key) => key.includes("*") && matchesAlias({ [key]: true }, subpath))
+      .sort((a, b) => b.indexOf("*") - a.indexOf("*") || b.length - a.length)[0];
+    if (Object.hasOwn(exports, subpath)) entry = exports[subpath];
+    else if (pattern) {
+      const [prefix, suffix] = pattern.split("*");
+      capture = subpath.slice(prefix.length, subpath.length - suffix.length);
+      entry = exports[pattern];
+    } else return undefined;
+  } else if (subpath !== ".") return undefined;
+
+  // 条件对象按声明顺序选分支。不能因选中的文件缺失而改走 default。
+  function select(value) {
+    if (value === null || typeof value === "string") return value;
+    for (const [key, branch] of Object.entries(value)) {
+      if (!Array.isArray(value) && !conditions.has(key)) continue;
+      const match = select(branch);
+      if (match !== undefined) return match;
+    }
   }
-  const host = {
-    fileExists: (file) => ts.sys.fileExists(redirect(file)),
-    readFile: (file) => ts.sys.readFile(redirect(file)),
-    directoryExists: (dir) => /\/node_modules$/.test(dir) || ts.sys.directoryExists(redirect(dir)),
-  };
+  const selected = select(entry);
+  if (selected === null) return undefined;
+  if (!selected?.startsWith("./")) throw new Error(`没有有效的导出目标 ${subpath}`);
+  const target = capture === undefined ? selected : selected.replaceAll("*", () => capture);
+  if (target.split("/").includes("..")) throw new Error(`导出目标越出包目录 ${subpath}`);
+  return target;
+}
+
+export function createResolver(root, workspaces, paths) {
+  const packages = workspaces.filter((w) => w.name);
+  // Windows 接受错误大小写，但图节点使用遍历时的真实拼写。
+  const canonical = new Map(paths.map((file) => [file.toLowerCase(), file]));
+  const exact = new Set(paths);
   return (edge, workspace) => {
     const { source, specifier } = edge;
     if (isBuiltin(specifier) || specifier.startsWith("cloudflare:"))
@@ -101,43 +131,42 @@ export function createResolver(root, workspaces) {
     if (/\.(css|svg|png|jpg|webp|woff2?|json)(\?.*)?$/i.test(specifier) && !pkg)
       return { target: specifier, resolution: "asset" };
     const importer = path.join(root, source);
-    const resolve = (name, options, mode) =>
-      ts.resolveModuleName(name, importer, options, host, undefined, undefined, mode).resolvedModule
-        ?.resolvedFileName;
-    // Machine 使用 NodeNext，普通 ESM 引用应走 import 条件，不能误选 require。
-    const importMode =
-      edge.syntax === "import-equals" ? ts.ModuleKind.CommonJS : ts.ModuleKind.ESNext;
-    const options = pkg
-      ? {
-          ...workspace.options,
-          moduleResolution: ts.ModuleResolutionKind.Bundler,
-          resolvePackageJsonExports: true,
-          preserveSymlinks: true,
-        }
-      : workspace.options;
-    let file = resolve(specifier, options, pkg ? importMode : undefined);
+    const options = { ...workspace.options, noDtsResolution: edge.kind !== "type" };
+    const resolve = (name) =>
+      ts.resolveModuleName(name, importer, options, ts.sys).resolvedModule?.resolvedFileName;
+    let file;
     let resolution = alias ? "alias" : "path";
     if (pkg) {
-      // 包名存在但子路径未公开时仍须保留违规边，不能当成第三方依赖丢弃。
+      const subpath = `.${specifier.slice(pkg.name.length)}`;
+      const conditions = new Set([
+        "default",
+        edge.syntax === "import-equals" ? "require" : "import",
+        ...(options.customConditions ?? []),
+      ]);
+      if (edge.kind === "type") conditions.add("types");
       if (
-        file &&
-        pkg.exports &&
-        (file.replaceAll("\\", "/").includes(`/node_modules/${pkg.name}/`) ||
-          (workspace === pkg && !alias))
-      ) {
+        [ts.ModuleResolutionKind.NodeNext, ts.ModuleResolutionKind.Node16].includes(
+          options.moduleResolution,
+        )
+      )
+        conditions.add("node");
+      const entry = exportedPath(pkg.exports, subpath, conditions);
+      if (entry) {
+        file = resolve(path.join(root, pkg.dir, entry));
+        if (!file) throw new Error(`公开入口无法解析 ${specifier} → ${entry}`);
         resolution = "public";
       } else {
+        if (workspace === pkg) throw new Error(`无法解析本包自引用 ${specifier}`);
         resolution = "private";
-        const subpath = specifier.slice(pkg.name.length + 1);
-        const base = path.join(root, pkg.dir);
-        file ??=
-          resolve(path.join(base, subpath || "src/index"), workspace.options) ??
-          resolve(path.join(base, "src", subpath), workspace.options);
+        if (subpath !== "." && !subpath.split("/").includes(".."))
+          file = resolve(path.join(root, pkg.dir, subpath));
         if (!file) return { target: specifier, resolution, targetWorkspace: pkg.dir };
       }
-    }
+    } else file = resolve(specifier);
     if (!file) throw new Error(`无法解析本地目标 ${specifier}`);
-    const target = posix(path.relative(root, redirect(file)));
+    const target = posix(path.relative(root, file));
+    const actual = canonical.get(target.toLowerCase());
+    if (actual && !exact.has(target)) throw new Error(`路径大小写不一致 ${target} → ${actual}`);
     const targetWorkspace = packages.find((w) => target.startsWith(`${w.dir}/`))?.dir;
     return { target, resolution, targetWorkspace };
   };

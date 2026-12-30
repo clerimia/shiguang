@@ -36,10 +36,11 @@ JSON 的 `schemaVersion` 为 `1`。先检查 `mode`、`exitCode` 和 `status`。
 ## 范围与判定方法
 
 - 扫描 `apps/{web,api,machine}/src`、`packages/shared/src` 下的 `.ts` 和 `.tsx`，含手写声明。复用[规模工具的分类与生成头识别](SIZE-CHECK.md)。工作区内 `test/`、`tests/`、`__tests__/`、`e2e/`、`*.test.*`、`*.spec.*` 及根 `e2e/` 的 TS/TSX 算测试。生产指向测试触发 `PRODUCTION_TO_TEST`。测试可直接验证本包旧实现，跨包边界仍适用。
-- 跳过依赖、构建、缓存目录，以及范围外的配置、脚本、Go 和其他语言。生成目录、生成声明和头注释标记的生成文件不作图节点，仍检查指向它们的跨包边。内置模块、外部包、样式和 JSON 等资源只保留引用，不递归分析。外部 React 包名参与纯规则检查。
+- 跳过依赖、构建、缓存目录，以及范围外的配置、脚本、Go 和其他语言。`generated/` 目录优先于测试目录和测试文件名。生成目录、生成声明和头注释标记的生成文件不作图节点，仍检查指向它们的跨包边。内置模块、外部包、样式和 JSON 等资源只保留引用，不递归分析。外部 React 包名参与纯规则检查。
 - 解析静态与副作用导入、带模块名的具名和星号重导出、`import = require()`、类型表达式和动态 `import()`。动态目标支持字符串、无变量模板和可递归折叠的字符串拼接或模板插值。变量、函数返回值等不做数据流推断。普通 `require()`、运行时拼装的加载器及隐式全局调用不在覆盖范围。
-- 相对路径与 `paths` 别名（含 Web `@/*`）按 workspace 配置解析，TypeScript 处理目录入口与 `.js` → `.ts` 等映射。检查器为仓库包模拟本地链接，按声明的 `exports` 解析根入口和子路径。跨包相对路径、源码别名及未公开包路径触发 `PACKAGE_PRIVATE`。未公开路径无法定位文件时保留包名与子路径。应用间互引触发 `APP_TO_APP`，Shared 反向引用应用触发 `SHARED_TO_APP`。
-- `type` 为显式整句或全部具名绑定标注 `type`，`mixed` 同时含类型和值，其他为 `runtime`。按源码标记建图，不推断打包器消除的代码。生产运行时图含 `runtime` 与 `mixed`，完整图再加入 `type`。分别计算 SCC，每个有环分量给一条实际闭合路径，含自环。完整图寻找缺少同向运行时边的纯类型边作首边，保留与运行时环重叠的类型环。测试不参与生产判环。
+- 相对路径与 `paths` 别名（含 Web `@/*`）按 workspace 配置解析，TypeScript 处理目录入口与 `.js` → `.ts` 等映射。目标路径大小写与扫描记录不一致时报错。仓库包按 `exports` 的精确键或最具体的通配键匹配子路径。按声明顺序选择适用的 `import`（`import = require()` 用 `require`）、`default` 和自定义条件。NodeNext 额外匹配 `node`，Bundler 默认不匹配 `node`。仅纯类型边匹配 `types`，运行时和混合边定位实现文件。选中分支缺失或本包自引用无法解析时返回 `error / 2`，不猜测备用入口。跨包相对路径、源码别名及未公开包路径触发 `PACKAGE_PRIVATE`。未公开路径无法定位文件时保留包名与子路径。应用间互引触发 `APP_TO_APP`，Shared 反向引用应用触发 `SHARED_TO_APP`。
+- 手写声明文件的出边、整句 `import type` / `export type` 与类型表达式均记为 `type`。类型与值并存记为 `mixed`。全部绑定为行内 `type` 时，开启 `verbatimModuleSyntax` 会留下 `import {}` 或 `export {}` 的模块加载，记为 `mixed`，关闭时记为 `type`。其余记为 `runtime`。不推断打包器消除的代码。
+- 生产运行时图含 `runtime` 与 `mixed`，完整图再加入 `type`。分别计算 SCC，每个有环分量给一条实际闭合路径，含自环。完整图寻找缺少同向运行时边的纯类型边作首边，保留与运行时环重叠的类型环。测试不参与生产判环。
 - [规则配置](../../scripts/deps/rules.mjs) 按 `features/<域>/`、`domains/<域>/` 识别领域。跨域只认领域根 `index.ts(x)` 和显式登记的公开操作，穿透内部文件触发 `DOMAIN_PRIVATE`。旧 API 目录按 `legacyDomains` 标明同域文件。私有仓储调用方无法证明同域或合法装配时也会列出，需核对归属。新增公开操作时同步更新规则与相邻反例，勿按整个目录放行。
 
 ## 专项规范逐项对照
@@ -48,23 +49,23 @@ JSON 的 `schemaVersion` 为 `1`。先检查 `mode`、`exitCode` 和 `status`。
 
 ### [Web 与 Shared §8](WEB-AND-SHARED.md#8-合法与非法依赖样例供-p2-03-检查规则使用)
 
-| 编号 | 自动判定与人工复核                                                                                                                 |
-| ---- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| 1    | 允许页面调用 `lib/handoff.ts` 或登记的 Chat 公开操作。人工核对草稿权属。                                                           |
-| 2    | 允许页面依赖 `lib/stream-helpers.ts`，纯规则对 React 的反向依赖见 9。                                                              |
-| 3    | 允许帧路由依赖 `query-keys.ts`，失效范围由测试复核。                                                                               |
-| 4    | 仅 `components/Layout.tsx` 可从通用组件层组装 `pages/ChatPage.tsx` 和 `pages/MomentStreamPage.tsx`，相邻组件仍触发 `WEB_TO_PAGE`。 |
-| 5    | 允许经 Shared 的现有公开入口导入值与类型。                                                                                         |
-| 6    | 通用 `lib` 反向依赖页面触发 `WEB_TO_PAGE`。                                                                                        |
-| 7    | 通用 UI 引用页面触发 `WEB_TO_PAGE`，绑定业务 `lib` 或领域模块触发 `WEB_UI_BUSINESS`，通用 `lib/utils.ts` 可用。                    |
-| 8    | 引用草稿模块依赖页面触发 `WEB_TO_PAGE`，闭环另报。                                                                                 |
-| 9    | `stream-helpers.ts` 和领域 `model/` 引入 React 或路由包触发 `WEB_RULE_REACT`。                                                     |
-| 10   | 穿透 Shared 源码触发 `PACKAGE_PRIVATE`，类型边同样检查。                                                                           |
-| 11   | Machine 生产运行时引用 Shared 触发 `MACHINE_SHARED_RUNTIME`，混合导入亦计入。                                                      |
-| 12   | 测试直引 Shared 源码在 `testViolations` 报 `PACKAGE_PRIVATE`。                                                                     |
-| 13   | 直接、间接运行时环报 `CYCLE_RUNTIME`，依赖纯类型边的环报 `CYCLE_TYPE`。                                                            |
-| 14   | 允许设备会话调用 `lib/api.ts`，人工复核独立媒体连接的创建和销毁。                                                                  |
-| 15   | 人工复核页面和组件的 `new WebSocket` 调用与实际 URL，全局构造器没有模块导入边。                                                    |
+| 编号 | 自动判定与人工复核                                                                                                                   |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| 1    | 允许页面调用 `lib/handoff.ts` 或登记的 Chat 公开操作。人工核对草稿权属。                                                             |
+| 2    | 允许页面依赖 `lib/stream-helpers.ts`，纯规则对 React 的反向依赖见 9。                                                                |
+| 3    | 允许帧路由依赖 `query-keys.ts`，失效范围由测试复核。                                                                                 |
+| 4    | 仅 `components/Layout.tsx` 可从通用组件层组装 `pages/ChatPage.tsx` 和 `pages/MomentStreamPage.tsx`，相邻组件仍触发 `WEB_TO_PAGE`。   |
+| 5    | 允许经 Shared 的现有公开入口导入值与类型。                                                                                           |
+| 6    | 通用 `lib` 反向依赖页面触发 `WEB_TO_PAGE`。                                                                                          |
+| 7    | 通用 UI 与原语引用页面触发 `WEB_TO_PAGE`，绑定业务 `lib`、领域模块或 React Router 触发 `WEB_UI_BUSINESS`，通用 `lib/utils.ts` 可用。 |
+| 8    | 引用草稿模块依赖页面触发 `WEB_TO_PAGE`，闭环另报。                                                                                   |
+| 9    | `stream-helpers.ts` 和领域 `model/` 引入 React 或路由包触发 `WEB_RULE_REACT`。                                                       |
+| 10   | 穿透 Shared 源码触发 `PACKAGE_PRIVATE`，类型边同样检查。                                                                             |
+| 11   | Machine 生产运行时引用 Shared 触发 `MACHINE_SHARED_RUNTIME`，混合导入亦计入。                                                        |
+| 12   | 测试直引 Shared 源码在 `testViolations` 报 `PACKAGE_PRIVATE`。                                                                       |
+| 13   | 直接、间接运行时环报 `CYCLE_RUNTIME`，依赖纯类型边的环报 `CYCLE_TYPE`。                                                              |
+| 14   | 允许设备会话调用 `lib/api.ts`，人工复核独立媒体连接的创建和销毁。                                                                    |
+| 15   | 人工复核页面和组件的 `new WebSocket` 调用与实际 URL，全局构造器没有模块导入边。                                                      |
 
 ### [后端 §10](BACKEND.md#10-供-p2-03-判定的合法与非法依赖样例)
 
