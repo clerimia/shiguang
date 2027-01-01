@@ -6,6 +6,16 @@ export type PendingHandoffItem =
   | { id: string; kind: "moment" | "thread"; preview: string }
   | { id: string; kind: "artifact"; preview: string; version: number };
 
+export type PendingHandoffRejectionReason = "capacity_full";
+
+export interface PendingHandoffEnqueueResult {
+  next: PendingHandoffItem[];
+  added: PendingHandoffItem[];
+  duplicates: PendingHandoffItem[];
+  rejected: PendingHandoffItem[];
+  reason: PendingHandoffRejectionReason | null;
+}
+
 const STORAGE_KEY = "shiguang:pending-handoff";
 const DRAFT_KEY = "shiguang:chat-draft";
 const MAX_ITEMS = 20;
@@ -95,13 +105,60 @@ export const clearPendingHandoff = (): void => {
   notifyHandoff();
 };
 
+// 单一事实源：仅保留总容量 MAX_ITEMS(20)；暂不在前端拦截第 11 条线索
+//（待 HD-01 决定是否对齐服务端 chatSendSchema.handoff_thread_ids.max(10)）。
+export const planPendingHandoff = (
+  current: readonly PendingHandoffItem[],
+  incoming: readonly PendingHandoffItem[],
+): PendingHandoffEnqueueResult => {
+  const next = dedupeItems(current.filter(isHandoffItem)).slice(0, MAX_ITEMS);
+  const seen = new Set(next.map(handoffItemKey));
+  const added: PendingHandoffItem[] = [];
+  const duplicates: PendingHandoffItem[] = [];
+  const rejected: PendingHandoffItem[] = [];
+
+  for (const raw of incoming) {
+    if (!isHandoffItem(raw)) continue;
+    const item = normalizeItem(raw);
+    const key = handoffItemKey(item);
+    if (seen.has(key)) {
+      duplicates.push(item);
+      continue;
+    }
+    // 同步记入 seen，确保同批重复且已满额的项仍归入 duplicates 而非重复计入 rejected。
+    seen.add(key);
+    if (next.length >= MAX_ITEMS) {
+      rejected.push(item);
+      continue;
+    }
+    next.push(item);
+    added.push(item);
+  }
+
+  return {
+    next,
+    added,
+    duplicates,
+    rejected,
+    reason: rejected.length > 0 ? "capacity_full" : null,
+  };
+};
+
+// 仅在有新增项时写入 sessionStorage 并广播订阅，避免无变化时触发多余写入或聚焦。
+export const enqueuePendingHandoff = (
+  incoming: readonly PendingHandoffItem[],
+): PendingHandoffEnqueueResult => {
+  const result = planPendingHandoff(readPendingHandoff(), incoming);
+  if (result.added.length > 0) {
+    writePendingHandoff(result.next);
+  }
+  return result;
+};
+
 export const mergePendingHandoff = (
   current: PendingHandoffItem[],
   next: PendingHandoffItem[],
-): PendingHandoffItem[] => {
-  const merged = dedupeItems([...current, ...next]);
-  return merged.slice(0, MAX_ITEMS);
-};
+): PendingHandoffItem[] => planPendingHandoff(current, next).next;
 
 export const subscribePendingHandoff = (listener: () => void): (() => void) => {
   handoffListeners.add(listener);

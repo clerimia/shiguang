@@ -29,7 +29,7 @@ import { useToast } from "../components/toast";
 import { ConfirmDialog, Spinner } from "../components/ui";
 import { api, ApiRequestError } from "../lib/api";
 import { artifactPath, artifactVersionQuery, readArtifactVersion } from "../lib/artifact-api";
-import { mergePendingHandoff, readPendingHandoff, writePendingHandoff } from "../lib/handoff";
+import { planPendingHandoff, readPendingHandoff, writePendingHandoff } from "../lib/handoff";
 import { queryKeys } from "../lib/query-keys";
 import { DESKTOP_MEDIA_QUERY } from "../lib/shell-actions";
 import { artifactTypeDotClass, artifactTypeLabel, cn, timeAgo } from "../lib/utils";
@@ -131,16 +131,13 @@ export const ArtifactDetailPage = () => {
       preview: revision.title,
       version: revision.version,
     } as const;
-    const merged = mergePendingHandoff(readPendingHandoff(), [item]);
-    if (
-      !merged.some(
-        (entry) => entry.kind === "artifact" && entry.id === id && entry.version === item.version,
-      )
-    ) {
+    const result = planPendingHandoff(readPendingHandoff(), [item]);
+    if (result.reason === "capacity_full") {
       toast("引用已满，请先移除部分引用", "error");
       return;
     }
-    writePendingHandoff(merged);
+    // 即使为重复项也保持写回通知，确保桌面端对话输入框沿用既有聚焦行为。
+    writePendingHandoff(result.next);
     if (!window.matchMedia(DESKTOP_MEDIA_QUERY).matches) navigate("/chat");
   };
 
