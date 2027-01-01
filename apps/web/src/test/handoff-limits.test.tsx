@@ -18,6 +18,30 @@ import { MomentStreamPage } from "../pages/MomentStreamPage";
 
 const now = "2026-12-25T10:30:00.000Z";
 
+const currentRevision = {
+  id: "rev_2",
+  artifact_id: "web_1",
+  version: 2,
+  title: "版本报告 v2",
+  type: "document" as const,
+  language: null,
+  summary: "",
+  base_version: 1,
+  mime_type: "text/plain",
+  content_text: "v2 body",
+  r2_key: null,
+  download_url: null,
+  size_bytes: 12,
+  sha256: null,
+  change_note: "v2",
+  task_id: null,
+  run_id: null,
+  source_machine_id: null,
+  source_machine_path: null,
+  created_at: now,
+};
+const { content_text: _unusedContentText, ...latestRevisionSummary } = currentRevision;
+
 const makeArtifactDetail = (): ArtifactDetail => ({
   artifact: {
     id: "web_1",
@@ -34,50 +58,9 @@ const makeArtifactDetail = (): ArtifactDetail => ({
     created_at: now,
     updated_at: now,
   },
-  current_revision: {
-    id: "rev_2",
-    artifact_id: "web_1",
-    version: 2,
-    title: "版本报告 v2",
-    type: "document",
-    language: null,
-    summary: "",
-    base_version: 1,
-    mime_type: "text/plain",
-    content_text: "v2 body",
-    r2_key: null,
-    download_url: null,
-    size_bytes: 12,
-    sha256: null,
-    change_note: "v2",
-    task_id: null,
-    run_id: null,
-    source_machine_id: null,
-    source_machine_path: null,
-    created_at: now,
-  },
+  current_revision: currentRevision,
   revisions: [
-    {
-      id: "rev_2",
-      artifact_id: "web_1",
-      version: 2,
-      title: "版本报告 v2",
-      type: "document",
-      language: null,
-      summary: "",
-      base_version: 1,
-      mime_type: "text/plain",
-      r2_key: null,
-      download_url: null,
-      size_bytes: 12,
-      sha256: null,
-      change_note: "v2",
-      task_id: null,
-      run_id: null,
-      source_machine_id: null,
-      source_machine_path: null,
-      created_at: now,
-    },
+    latestRevisionSummary,
     {
       id: "rev_1",
       artifact_id: "web_1",
@@ -196,11 +179,7 @@ describe("handoff capacity status quo (DIFF-HANDOFF-20 / HD-01 pending)", () => 
     clearPendingHandoff();
     notifyManager.setNotifyFunction((fn) => fn());
     await act(async () => {
-      for (const closeBtn of document.querySelectorAll<HTMLButtonElement>(
-        '[aria-label="关闭通知"]',
-      )) {
-        closeBtn.click();
-      }
+      sdkToast.dismiss();
       root.unmount();
     });
     container.remove();
@@ -287,6 +266,40 @@ describe("handoff capacity status quo (DIFF-HANDOFF-20 / HD-01 pending)", () => 
     }
   };
 
+  const requireEl = <T extends Element>(el: T | null | undefined, label: string): T => {
+    if (!el) throw new Error(`Missing expected element: ${label}`);
+    return el;
+  };
+
+  it("ArtifactDetailPage enqueues pinned version 1 (not current version 2) at 19/20 and navigates on mobile", async () => {
+    const seed = makeSeedItems(19);
+    writePendingHandoff(seed);
+    await mountArtifactDetail("/artifacts/web_1?v=1");
+
+    const quoteBtn = requireEl(
+      [...container.querySelectorAll("button")].find((button) =>
+        button.textContent?.includes("引用进对话"),
+      ),
+      "引用进对话 button",
+    );
+    await act(async () => {
+      quoteBtn.click();
+    });
+
+    await waitFor(
+      () => container.querySelector('[data-testid="location"]')?.textContent === "/chat",
+    );
+    const next = readPendingHandoff();
+    expect(next).toHaveLength(20);
+    expect(next.slice(0, 19)).toEqual(seed);
+    expect(next[19]).toEqual({
+      id: "web_1",
+      kind: "artifact",
+      preview: "版本报告 v1",
+      version: 1,
+    });
+  });
+
   it("ArtifactDetailPage blocks overflow at 20/20 with error toast, no write, and stays on pinned version page", async () => {
     const seed = makeSeedItems(20);
     writePendingHandoff(seed);
@@ -296,9 +309,12 @@ describe("handoff capacity status quo (DIFF-HANDOFF-20 / HD-01 pending)", () => 
 
     try {
       await mountArtifactDetail("/artifacts/web_1?v=1");
-      const quoteBtn = [...container.querySelectorAll("button")].find((button) =>
-        button.textContent?.includes("引用进对话"),
-      )!;
+      const quoteBtn = requireEl(
+        [...container.querySelectorAll("button")].find((button) =>
+          button.textContent?.includes("引用进对话"),
+        ),
+        "引用进对话 button",
+      );
       await act(async () => {
         quoteBtn.click();
       });
@@ -335,9 +351,12 @@ describe("handoff capacity status quo (DIFF-HANDOFF-20 / HD-01 pending)", () => 
 
     try {
       await mountArtifactDetail("/artifacts/web_1?v=1");
-      const quoteBtn = [...container.querySelectorAll("button")].find((button) =>
-        button.textContent?.includes("引用进对话"),
-      )!;
+      const quoteBtn = requireEl(
+        [...container.querySelectorAll("button")].find((button) =>
+          button.textContent?.includes("引用进对话"),
+        ),
+        "引用进对话 button",
+      );
       await act(async () => {
         quoteBtn.click();
       });
@@ -363,9 +382,10 @@ describe("handoff capacity status quo (DIFF-HANDOFF-20 / HD-01 pending)", () => 
     const errorToastSpy = vi.spyOn(sdkToast, "error");
     await mountMomentStream([makeMoment("mom_21", "第21条一刻")]);
 
-    const handoffBtn = container.querySelector<HTMLButtonElement>(
-      'button[aria-label="和拾光聊聊"]',
-    )!;
+    const handoffBtn = requireEl(
+      container.querySelector<HTMLButtonElement>('button[aria-label="和拾光聊聊"]'),
+      "card handoff button",
+    );
     await act(async () => {
       handoffBtn.click();
     });
@@ -402,10 +422,13 @@ describe("handoff capacity status quo (DIFF-HANDOFF-20 / HD-01 pending)", () => 
     }
     await waitFor(() => container.textContent?.includes("已选 3 条") ?? false);
 
-    const batchHandoffBtn = [...container.querySelectorAll("button")].find(
-      (button) =>
-        button.textContent?.includes("和拾光聊聊") && button.getAttribute("aria-label") === null,
-    )!;
+    const batchHandoffBtn = requireEl(
+      [...container.querySelectorAll("button")].find(
+        (button) =>
+          button.textContent?.includes("和拾光聊聊") && button.getAttribute("aria-label") === null,
+      ),
+      "batch handoff button",
+    );
     await act(async () => {
       batchHandoffBtn.click();
     });
@@ -428,15 +451,18 @@ describe("handoff capacity status quo (DIFF-HANDOFF-20 / HD-01 pending)", () => 
     const errorToastSpy = vi.spyOn(sdkToast, "error");
     await mountMomentStream([makeMoment("mom_detail_21", "详情第21条")]);
 
-    const card = container.querySelector("article")!;
+    const card = requireEl(container.querySelector("article"), "moment card article");
     await act(async () => {
       card.click();
     });
     await waitFor(() => Boolean(document.querySelector('[role="dialog"]')));
 
-    const dialogHandoffBtn = [
-      ...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
-    ].find((button) => button.textContent?.includes("和拾光聊聊"))!;
+    const dialogHandoffBtn = requireEl(
+      [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((button) =>
+        button.textContent?.includes("和拾光聊聊"),
+      ),
+      "detail dialog handoff button",
+    );
     await act(async () => {
       dialogHandoffBtn.click();
     });

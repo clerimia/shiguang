@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearPendingHandoff,
   consumeChatDraft,
@@ -114,6 +114,10 @@ describe("pending handoff", () => {
 
 describe("planPendingHandoff and enqueuePendingHandoff", () => {
   beforeEach(() => {
+    sessionStorage.clear();
+  });
+
+  afterEach(() => {
     sessionStorage.clear();
   });
 
