@@ -389,6 +389,11 @@ import {
   updateBotProfile,
   updateOwnerPreferences,
 } from "./repos/settings";
+import {
+  formatArtifactHandoff,
+  prepareChatHandoff,
+  validateArtifactRefs as validateArtifactRefList,
+} from "../domains/chat";
 import { MomentService } from "../domains/moment";
 import {
   consumePendingMomentUploads,
@@ -405,12 +410,7 @@ import {
 import { extractDomain } from "../lib/url";
 import * as momentWrites from "./repos/moments";
 import { runMomentMediaGc as executeMomentMediaGc, type MomentGcResult } from "./moment-lifecycle";
-import {
-  getMoment,
-  listMoments,
-  resolveMomentHandoff,
-  type HandoffMoment,
-} from "./repos/moment-reads";
+import { getMoment, listMoments, resolveMomentHandoff } from "./repos/moment-reads";
 import * as threads from "./repos/threads";
 import * as tags from "./repos/tags";
 import {
@@ -476,37 +476,6 @@ const EVENING_BRIEFING_TASK_ID = "sys_evening_briefing";
 const COMPANION_DIARY_TASK_ID = "sys_companion_diary";
 
 const channelRootMeta = (channel: Channel) => getChannelRootSpec(channel);
-
-const formatMomentHandoff = (moments: HandoffMoment[]): string =>
-  moments
-    .map((moment, index) => {
-      const thread = moment.thread_title ? ` · 线索：${moment.thread_title}` : "";
-      return [
-        `【拾光记录 ${index + 1} · ${moment.happened_at}${thread}】`,
-        moment.content,
-        moment.tags.length ? `  标签：${moment.tags.map((tag) => `#${tag}`).join(" ")}` : "",
-        moment.attachment_summaries.length
-          ? `  附件：${moment.attachment_summaries.join("；")}`
-          : "",
-      ]
-        .filter(Boolean)
-        .join("\n");
-    })
-    .join("\n\n");
-
-const formatArtifactHandoff = (
-  details: { artifact: ArtifactSummary; revision: ArtifactRevision }[],
-): string =>
-  details
-    .map((detail, index) => {
-      const rev = detail.revision;
-      const body =
-        rev.content_text !== null
-          ? truncate(rev.content_text, 4000)
-          : `（二进制文件 ${rev.mime_type}，${rev.size_bytes} bytes，下载：${rev.download_url}）`;
-      return `【引用产出物 ${index + 1} · ${detail.artifact.title} (id=${detail.artifact.id}, v${rev.version})】\n${body}`;
-    })
-    .join("\n\n");
 
 const extractToolResultText = (message: ToolResultMessage): string =>
   message.content
@@ -1873,70 +1842,34 @@ export class UserHub extends DurableObject<Env> {
   async sendChat(input: ChatSendRequest): Promise<AcceptedResponse> {
     await this.ready;
     this.assertOperating();
-    const text = input.text?.trim() ?? "";
-    const selectedIds = [...new Set(input.handoff_moment_ids)];
-    const threadIds = [...new Set(input.handoff_thread_ids)];
-    const artifactRefs = [
-      ...new Map(
-        (input.artifact_refs ?? []).map((ref) => [`${ref.artifact_id}:${ref.version}`, ref]),
-      ).values(),
-    ];
-    const channel: Channel = input.channel ?? "web";
-    if (!text && selectedIds.length === 0 && threadIds.length === 0 && artifactRefs.length === 0) {
-      throw new ApiError(400, "EMPTY_MESSAGE", "消息不能为空");
-    }
-
     const now = this.now();
-    const requestId = `chat:${channel}:${input.client_event_id ?? newId("client")}`;
-    const moments = await resolveMomentHandoff(this.db, selectedIds, threadIds);
-    if (!moments) {
-      // A retry may arrive after the referenced Moment was deleted. Acknowledge the
-      // original submission without opening a new conversation or sending again.
-      const root = input.client_event_id && (await getChannelRoot(this.db, channel));
-      if (root) {
+    const handoff = await prepareChatHandoff(input, {
+      resolveMomentHandoff: (momentIds, threadIds) =>
+        resolveMomentHandoff(this.db, momentIds, threadIds),
+      getArtifactRevision: (artifactId, version) =>
+        getArtifactRevision(this.db, artifactId, version),
+      findSubmissionByRequest: async (targetChannel, requestId) => {
+        const root = await getChannelRoot(this.db, targetChannel);
+        if (!root) return null;
         const existing = await this.harness.commit(
           (tx) => tx.submissionByRequest(root.conversation_id as ConversationId, requestId),
           BACKGROUND_CONTEXT,
         );
-        if (existing) {
-          return { accepted: true, event_id: `sub_${existing.id}`, session_id: root.task_id };
-        }
-      }
-      throw badRequest("引用的记录或线索已失效或为空，请移除后重试");
+        return existing
+          ? { accepted: true, event_id: `sub_${existing.id}`, session_id: root.task_id }
+          : null;
+      },
+    });
+    if (handoff.kind === "accepted") {
+      return handoff.response;
     }
-    const momentIds = moments.map((moment) => moment.id);
-    const artifactDetails = await Promise.all(
-      artifactRefs.map((ref) => getArtifactRevision(this.db, ref.artifact_id, ref.version)),
-    );
-    if (artifactDetails.some((detail) => !detail))
-      throw badRequest("引用的交付版本已失效，请移除后重试");
-    const selectedArtifacts = artifactDetails.map((detail) => detail!);
 
+    const { channel, requestId, display, modelContent, triggerType, momentIds, artifactRefs } =
+      handoff;
     const turnId = newId("turn");
     const userMessageId = newId("msg");
-    const display =
-      text ||
-      (threadIds.length > 0 && selectedIds.length === 0
-        ? `想和你聊聊这 ${threadIds.length} 条拾光线索。`
-        : momentIds.length > 0
-          ? `想和你聊聊这 ${momentIds.length} 条拾光记录。`
-          : `请结合这 ${artifactRefs.length} 份交付继续。`);
-
-    const contextBlocks: string[] = [display];
-    if (moments.length > 0) {
-      contextBlocks.push(
-        `以下是用户本次选中的拾光记录（按发生时间排序，只读事实源）：\n\n${formatMomentHandoff(moments)}`,
-      );
-    }
-    if (selectedArtifacts.length > 0) {
-      contextBlocks.push(
-        `以下是用户本次引用的交付：\n\n${formatArtifactHandoff(selectedArtifacts)}`,
-      );
-    }
-    const modelContent = contextBlocks.join("\n\n");
-    const hasMomentRef = moments.length > 0;
-    const triggerType = hasMomentRef ? "moment_handoff" : "user_message";
-    const triggerSource = hasMomentRef ? "handoff" : channelRootMeta(channel).defaultTriggerSource;
+    const triggerSource =
+      triggerType === "moment_handoff" ? "handoff" : channelRootMeta(channel).defaultTriggerSource;
 
     const inputData: ShiguangUserInputData = {
       message_id: userMessageId,
@@ -3192,15 +3125,8 @@ export class UserHub extends DurableObject<Env> {
   }
 
   private async validateArtifactRefs(refs: ArtifactRef[]) {
-    const unique = [
-      ...new Map(refs.map((ref) => [`${ref.artifact_id}:${ref.version}`, ref])).values(),
-    ];
-    const all = await Promise.all(
-      unique.map((ref) => getArtifactRevision(this.db, ref.artifact_id, ref.version)),
-    );
-    if (all.some((item) => !item)) throw badRequest("引用的交付版本已失效，请移除后重试");
-    return all.flatMap((item) =>
-      item ? [{ artifact: item.artifact, revision: item.revision }] : [],
+    return validateArtifactRefList(refs, (artifactId, version) =>
+      getArtifactRevision(this.db, artifactId, version),
     );
   }
 
