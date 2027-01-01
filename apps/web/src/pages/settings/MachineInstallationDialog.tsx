@@ -17,7 +17,7 @@ import {
   useMachineOnlineProbe,
   type MachineTicket,
 } from "@/lib/machine-onboarding-session";
-import type { InstallUser } from "./machineCommands";
+import type { InstallUser } from "@/lib/machine-commands";
 import { safeFailure } from "./safeFailure";
 import { Status, SwitchRow } from "./SettingsUi";
 

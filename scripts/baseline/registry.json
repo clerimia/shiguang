@@ -702,32 +702,6 @@
       "retire": "P6-07"
     },
     {
-      "ruleId": "WEB_TO_PAGE",
-      "object": {
-        "source": "apps/web/src/components/BrowserHandoffView.tsx",
-        "target": "apps/web/src/pages/settings/MachineViewDialog.tsx",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Machine",
-      "reason": "设备接入或接管依赖设置页内部实现",
-      "retire": "P4-03"
-    },
-    {
-      "ruleId": "WEB_TO_PAGE",
-      "object": {
-        "source": "apps/web/src/lib/machine-onboarding-session.ts",
-        "target": "apps/web/src/pages/settings/machineCommands.ts",
-        "scope": "production",
-        "kind": "mixed",
-        "syntax": "import"
-      },
-      "domain": "Machine",
-      "reason": "设备接入或接管依赖设置页内部实现",
-      "retire": "P4-03"
-    },
-    {
       "ruleId": "PACKAGE_PRIVATE",
       "object": {
         "source": "apps/machine/test/bundle-and-installer.test.ts",

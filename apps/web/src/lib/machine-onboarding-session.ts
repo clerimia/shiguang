@@ -14,7 +14,7 @@ import {
   resolveTicketCommand,
   type InstallUser,
   type ResolvedInstallPlatform,
-} from "../pages/settings/machineCommands";
+} from "./machine-commands";
 
 export type MachineTicket = MachineInstallation | MachinePairing;
 export type MachineInstallTarget = MachineInstallationCreate | { node: MachineNode };

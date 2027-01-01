@@ -4,7 +4,7 @@ import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { MachineViewDialog } from "@/pages/settings/MachineViewDialog";
+import { MachineViewDialog } from "@/components/MachineViewDialog";
 import { useToast } from "./toast";
 import { Spinner } from "./ui";
 

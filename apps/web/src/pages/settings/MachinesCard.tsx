@@ -12,7 +12,7 @@ import { api } from "@/lib/api";
 import { useMachineTicketLauncher } from "@/lib/machine-onboarding-session";
 import { resolveActiveView } from "@/lib/machine-view-session";
 import { invalidateMachineQueries } from "@/lib/query-keys";
-import { MachineViewDialog } from "./MachineViewDialog";
+import { MachineViewDialog } from "@/components/MachineViewDialog";
 import { MachineInstallationDialog } from "./MachineInstallationDialog";
 import { safeFailure } from "./safeFailure";
 import { Status, SwitchRow } from "./SettingsUi";
