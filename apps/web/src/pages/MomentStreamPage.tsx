@@ -1,52 +1,20 @@
-import type {
-  MomentAttachmentKind,
-  Moment,
-  Tag,
-  ThreadDetail,
-  ThreadSummary,
-} from "@shiguang/shared/moments";
+import type { Moment, MomentAttachmentKind, Tag, ThreadSummary } from "@shiguang/shared/moments";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  CalendarDays,
-  Plus,
-  Search,
-  SlidersHorizontal,
-  Sparkles,
-  Tag as TagIcon,
-  X,
-} from "lucide-react";
-import {
-  useCallback,
-  useDeferredValue,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type DragEvent,
-} from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useState, type DragEvent } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { StreamSelection } from "@/components/StreamSelection";
+import { StreamHeader } from "@/components/stream/StreamHeader";
 import {
-  StreamSelection,
-  StreamSelectionClear,
-  StreamSelectionSelectAll,
-  StreamSelectionToolbar,
-} from "@/components/StreamSelection";
-import { DateJumpRail } from "@/components/stream/DateJumpRail";
-import { MomentCard } from "@/components/stream/MomentCard";
-import { MomentDetailSheet } from "@/components/stream/MomentDetailSheet";
-import { NewMomentSheet } from "@/components/stream/NewMomentSheet";
-import { ShareMomentModal } from "@/components/stream/ShareMomentModal";
-import { TagManageDialog } from "@/components/stream/TagManageDialog";
-import { ThreadDrawer } from "@/components/stream/ThreadDrawer";
-import { ThreadsListView } from "@/components/stream/ThreadsListView";
+  StreamOverlays,
+  type NewMomentSeed,
+  type StreamShareTarget,
+} from "@/components/stream/StreamOverlays";
+import { StreamSelectionBar } from "@/components/stream/StreamSelectionBar";
+import { StreamTimeline } from "@/components/stream/StreamTimeline";
 import { useToast } from "@/components/toast";
-import { ConfirmDialog, Spinner } from "@/components/ui";
-import { Button } from "@/components/ui/button";
-import { Calendar } from "@/components/ui/calendar";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { api } from "@/lib/api";
 import {
-  mergePendingHandoff,
+  planPendingHandoff,
   readPendingHandoff,
   writePendingHandoff,
   type PendingHandoffItem,
@@ -57,28 +25,20 @@ import {
   momentStreamStore,
   type PendingMoment,
 } from "@/lib/moment-stream-store";
+import {
+  buildBatchMomentHandoffItems,
+  buildDateRange,
+  buildListMomentsParams,
+  buildMomentHandoffItem,
+  buildStreamFeedQueryKey,
+  buildThreadHandoffItem,
+  computeNextSeenDates,
+  hasAnyStreamFilterOrSearch,
+  type ActivePill,
+} from "@/lib/moment-stream/stream-query";
 import { invalidateStreamQueries, queryKeys } from "@/lib/query-keys";
 import { DESKTOP_MEDIA_QUERY } from "@/lib/shell-actions";
-import { dayHeaderWithDate, entryPreviewText, groupByHappenedDay } from "@/lib/stream-helpers";
-import { cn, dayKey, firstLine } from "@/lib/utils";
-
-type ActivePill =
-  { kind: "all" } | { kind: "pinned" } | { kind: "threads" } | { kind: "tag"; name: string };
-
-const KIND_OPTIONS: Array<{ value: MomentAttachmentKind | "all"; label: string }> = [
-  { value: "all", label: "全部" },
-  { value: "image", label: "图片" },
-  { value: "audio", label: "语音" },
-  { value: "file", label: "文件" },
-  { value: "link", label: "链接" },
-];
-
-const KIND_LABEL: Record<MomentAttachmentKind, string> = {
-  image: "图片",
-  audio: "语音",
-  file: "文件",
-  link: "链接",
-};
+import { groupByHappenedDay } from "@/lib/stream-helpers";
 
 const isTypingTarget = (target: EventTarget | null): boolean => {
   if (!(target instanceof HTMLElement)) return false;
@@ -94,45 +54,25 @@ export const MomentStreamPage = () => {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { toast } = useToast();
-  const scrollRef = useRef<HTMLDivElement>(null);
 
   const [pill, setPill] = useState<ActivePill>({ kind: "all" });
   const [search, setSearch] = useState("");
   const deferredSearch = useDeferredValue(search.trim());
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [kindFilter, setKindFilter] = useState<MomentAttachmentKind | "all">("all");
-  const [calendarOpen, setCalendarOpen] = useState(false);
-  const [filterOpen, setFilterOpen] = useState(false);
   const [tagManageOpen, setTagManageOpen] = useState(false);
   const [seenDates, setSeenDates] = useState<Set<string>>(() => new Set());
 
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [newSheetOpen, setNewSheetOpen] = useState(false);
-  const [newSheetThreadId, setNewSheetThreadId] = useState<string | undefined>(undefined);
-  const [newSheetFiles, setNewSheetFiles] = useState<File[] | undefined>(undefined);
-  const [newSheetContent, setNewSheetContent] = useState<string | undefined>(undefined);
-  const [newSheetLinks, setNewSheetLinks] = useState<
-    Array<{ url: string; title?: string }> | undefined
-  >(undefined);
+  const [newSheetSeed, setNewSheetSeed] = useState<NewMomentSeed>({});
   const [detailEntry, setDetailEntry] = useState<Moment | null>(null);
-  const [shareTarget, setShareTarget] = useState<{
-    entry?: Moment | null;
-    thread?: ThreadDetail | null;
-  } | null>(null);
+  const [shareTarget, setShareTarget] = useState<StreamShareTarget | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Moment | null>(null);
   const [draggingOver, setDraggingOver] = useState(false);
-
   const [offlineItems, setOfflineItems] = useState<PendingMoment[]>([]);
 
-  const dateRange = useMemo(() => {
-    if (!selectedDate) return null;
-    const [year, month, day] = selectedDate.split("-").map(Number);
-    if (!year || !month || !day) return null;
-    return {
-      from: new Date(year, month - 1, day, 0, 0, 0, 0).toISOString(),
-      to: new Date(year, month - 1, day + 1, 0, 0, 0, 0).toISOString(),
-    };
-  }, [selectedDate]);
+  const dateRange = useMemo(() => buildDateRange(selectedDate), [selectedDate]);
 
   const tagsQuery = useQuery({
     queryKey: queryKeys.streamTags,
@@ -152,32 +92,24 @@ export const MomentStreamPage = () => {
   const activeTag = pill.kind === "tag" ? pill.name : undefined;
   const pinnedOnly = pill.kind === "pinned" ? true : undefined;
 
-  const feedQueryKey = useMemo(
-    () =>
-      [
-        "stream",
-        deferredSearch,
-        selectedDate,
-        kindFilter,
-        activeTag ?? "",
-        Boolean(pinnedOnly),
-      ] as const,
+  const queryFilters = useMemo(
+    () => ({
+      search: deferredSearch,
+      selectedDate,
+      kindFilter,
+      activeTag,
+      pinnedOnly,
+    }),
     [deferredSearch, selectedDate, kindFilter, activeTag, pinnedOnly],
   );
+
+  const feedQueryKey = useMemo(() => buildStreamFeedQueryKey(queryFilters), [queryFilters]);
 
   const feed = useInfiniteQuery({
     queryKey: feedQueryKey,
     enabled: pill.kind !== "threads",
     queryFn: ({ pageParam }) =>
-      api.listMoments({
-        ...(deferredSearch ? { q: deferredSearch } : {}),
-        ...(activeTag ? { tag: activeTag } : {}),
-        ...(pinnedOnly ? { pinned: true } : {}),
-        ...(kindFilter !== "all" ? { kind: kindFilter } : {}),
-        ...(dateRange ?? {}),
-        ...(pageParam ? { cursor: pageParam } : {}),
-        limit: 30,
-      }),
+      api.listMoments(buildListMomentsParams(queryFilters, dateRange, pageParam)),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.next_cursor ?? undefined,
   });
@@ -187,7 +119,7 @@ export const MomentStreamPage = () => {
     [feed.data],
   );
 
-  // Sync offline captures from IndexedDB and flush on mount / online event
+  // 挂载及联网恢复时同步 IndexedDB 离线队列并补传。
   const reloadOffline = useCallback(async () => {
     const items = await momentStreamStore.listPending();
     setOfflineItems(items);
@@ -218,7 +150,7 @@ export const MomentStreamPage = () => {
     };
   }, [reloadOffline, triggerFlush]);
 
-  // Android PWA Share Target handoff (/stream?shared=1)
+  // Android PWA Share Target 交接（/stream?shared=1）
   useEffect(() => {
     if (searchParams.get("shared") !== "1") return;
     let cancelled = false;
@@ -228,10 +160,11 @@ export const MomentStreamPage = () => {
       next.delete("shared");
       setSearchParams(next, { replace: true });
       if (!payload) return;
-      setNewSheetThreadId(undefined);
-      setNewSheetContent(payload.text || undefined);
-      setNewSheetLinks(payload.url ? [{ url: payload.url }] : undefined);
-      setNewSheetFiles(payload.files.length > 0 ? payload.files : undefined);
+      setNewSheetSeed({
+        content: payload.text || undefined,
+        links: payload.url ? [{ url: payload.url }] : undefined,
+        files: payload.files.length > 0 ? payload.files : undefined,
+      });
       setNewSheetOpen(true);
     });
     return () => {
@@ -239,7 +172,7 @@ export const MomentStreamPage = () => {
     };
   }, [searchParams, setSearchParams]);
 
-  // A source link targets the Moment itself, even outside the loaded timeline.
+  // 来源深链直达单条记录本身，不依赖当前已加载的时间轴页。
   const linkedMoment = useQuery({
     queryKey: ["stream", "moment", momentId],
     queryFn: () => api.getMoment(momentId!),
@@ -253,7 +186,7 @@ export const MomentStreamPage = () => {
     }
   }, [momentId, linkedMoment.isError, navigate, toast]);
 
-  // Keyboard shortcut: N opens New Moment sheet
+  // 快捷键 N 打开「记下一刻」面板。
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
@@ -262,15 +195,14 @@ export const MomentStreamPage = () => {
       if (newSheetOpen || detailEntry !== null || tagManageOpen || deleteTarget !== null) return;
       if (document.querySelector('[role="dialog"]')) return;
       event.preventDefault();
-      setNewSheetThreadId(undefined);
-      setNewSheetFiles(undefined);
+      setNewSheetSeed({});
       setNewSheetOpen(true);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [newSheetOpen, detailEntry, tagManageOpen, deleteTarget]);
 
-  // Paste image opens New Moment sheet with file attached
+  // 粘贴图片直接打开「记下一刻」并带上文件。
   useEffect(() => {
     const onPaste = (event: ClipboardEvent) => {
       if (isTypingTarget(event.target) || newSheetOpen) return;
@@ -279,15 +211,13 @@ export const MomentStreamPage = () => {
       );
       if (files.length === 0) return;
       event.preventDefault();
-      setNewSheetThreadId(undefined);
-      setNewSheetFiles(files);
+      setNewSheetSeed({ files });
       setNewSheetOpen(true);
     };
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
   }, [newSheetOpen]);
 
-  // Merge offline pending items matching active filters
   const visibleOfflineEntries = useMemo(
     () =>
       filterAndProjectOfflineEntries(offlineItems, serverEntries, threads, {
@@ -326,21 +256,16 @@ export const MomentStreamPage = () => {
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const groups = useMemo(() => groupByHappenedDay(orderedEntries), [orderedEntries]);
 
+  const hasAnyFilter = hasAnyStreamFilterOrSearch({
+    search: deferredSearch,
+    selectedDate,
+    kindFilter,
+    pillKind: pill.kind,
+  });
+
   useEffect(() => {
-    const nextDates = orderedEntries.map((entry) => dayKey(entry.happened_at));
-    setSeenDates((current) => {
-      if (!deferredSearch && !selectedDate && pill.kind === "all" && kindFilter === "all") {
-        if (nextDates.length === current.size && nextDates.every((date) => current.has(date))) {
-          return current;
-        }
-        return new Set(nextDates);
-      }
-      if (nextDates.every((date) => current.has(date))) return current;
-      const next = new Set(current);
-      for (const date of nextDates) next.add(date);
-      return next;
-    });
-  }, [orderedEntries, deferredSearch, selectedDate, pill.kind, kindFilter]);
+    setSeenDates((current) => computeNextSeenDates(current, orderedEntries, !hasAnyFilter));
+  }, [orderedEntries, hasAnyFilter]);
 
   useEffect(() => {
     setSelectedIds([]);
@@ -355,7 +280,9 @@ export const MomentStreamPage = () => {
   }, [selectableIds]);
 
   const queueHandoff = (items: PendingHandoffItem[]) => {
-    writePendingHandoff(mergePendingHandoff(readPendingHandoff(), items));
+    // 保持 HD-01 待决策现状：直接使用 planPendingHandoff().next（满 20 静默截断、无错误提示、清空多选、移动端跳 /chat）。
+    const planned = planPendingHandoff(readPendingHandoff(), items);
+    writePendingHandoff(planned.next);
     setSelectedIds([]);
     if (!window.matchMedia(DESKTOP_MEDIA_QUERY).matches) {
       navigate("/chat");
@@ -383,11 +310,12 @@ export const MomentStreamPage = () => {
   });
 
   const openNewMoment = (threadId?: string, files?: File[]) => {
-    setNewSheetThreadId(threadId);
-    setNewSheetFiles(files);
-    setNewSheetContent(undefined);
-    setNewSheetLinks(undefined);
+    setNewSheetSeed({ threadId, files });
     setNewSheetOpen(true);
+  };
+
+  const openThread = (id: string) => {
+    navigate(`/stream/threads/${encodeURIComponent(id)}`);
   };
 
   const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
@@ -409,8 +337,6 @@ export const MomentStreamPage = () => {
     openNewMoment(undefined, files);
   };
 
-  const hasFilters = Boolean(selectedDate || kindFilter !== "all");
-
   return (
     <StreamSelection
       value={selectedIds}
@@ -430,522 +356,99 @@ export const MomentStreamPage = () => {
         </div>
       )}
 
-      {/* Moment Stream filters */}
-      <header className="relative z-20 shrink-0 px-3 pt-2.5 pb-2 sm:px-4">
-        <div className="single-col space-y-2.5">
-          {/* Row 1: glass search pill + calendar + filter */}
-          <div className="flex items-center gap-2">
-            <div className="glass-panel-strong flex h-10 min-w-0 flex-1 items-center gap-2 rounded-full px-3.5">
-              <Search size={15} className="shrink-0 text-muted-foreground" aria-hidden="true" />
-              <input
-                value={search}
-                placeholder="搜索拾光…"
-                aria-label="搜索拾光"
-                className="min-w-0 flex-1 bg-transparent text-[13px] text-heading outline-none placeholder:text-muted-foreground/75"
-                onChange={(event) => setSearch(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Escape") setSearch("");
-                }}
-              />
-              {feed.isFetching && pill.kind !== "threads" && (
-                <Spinner className="size-3.5 shrink-0 text-muted-foreground/60" />
-              )}
-              {search && (
-                <button
-                  type="button"
-                  aria-label="清除搜索"
-                  onClick={() => setSearch("")}
-                  className="flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-secondary hover:text-heading"
-                >
-                  <X size={12} />
-                </button>
-              )}
-            </div>
-
-            <Popover open={calendarOpen} onOpenChange={setCalendarOpen}>
-              <PopoverTrigger
-                render={
-                  <button
-                    type="button"
-                    aria-label="按日期筛选"
-                    className={cn(
-                      "glass-panel-strong flex size-10 shrink-0 items-center justify-center rounded-full text-heading transition-colors hover:bg-white",
-                      (calendarOpen || Boolean(selectedDate)) && "text-brand",
-                    )}
-                  >
-                    <CalendarDays size={16} />
-                  </button>
-                }
-              />
-              <PopoverContent align="end" sideOffset={8} className="w-[268px] p-3">
-                <Calendar
-                  mode="single"
-                  deselectable
-                  value={selectedDate}
-                  markedDates={seenDates}
-                  onValueChange={(next) => {
-                    setSelectedDate(typeof next === "string" ? next : null);
-                    if (pill.kind === "threads") setPill({ kind: "all" });
-                    setCalendarOpen(false);
-                  }}
-                />
-                <div className="mt-1 flex items-center justify-between border-t border-border pt-2">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    onClick={() => {
-                      setSelectedDate(dayKey(new Date().toISOString()));
-                      if (pill.kind === "threads") setPill({ kind: "all" });
-                      setCalendarOpen(false);
-                    }}
-                  >
-                    今天
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    disabled={!selectedDate}
-                    onClick={() => {
-                      setSelectedDate(null);
-                      setCalendarOpen(false);
-                    }}
-                  >
-                    清除
-                  </Button>
-                </div>
-              </PopoverContent>
-            </Popover>
-
-            <Popover open={filterOpen} onOpenChange={setFilterOpen}>
-              <PopoverTrigger
-                render={
-                  <button
-                    type="button"
-                    aria-label="筛选"
-                    className={cn(
-                      "glass-panel-strong flex size-10 shrink-0 items-center justify-center rounded-full text-heading transition-colors hover:bg-white",
-                      (filterOpen || kindFilter !== "all") && "text-brand",
-                    )}
-                  >
-                    <SlidersHorizontal size={16} />
-                  </button>
-                }
-              />
-              <PopoverContent align="end" sideOffset={8} className="w-[228px] space-y-3 p-3">
-                <div className="flex flex-wrap gap-1.5">
-                  {KIND_OPTIONS.map((option) => {
-                    const active = kindFilter === option.value;
-                    return (
-                      <button
-                        key={option.value}
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() => {
-                          setKindFilter(option.value);
-                          if (pill.kind === "threads") setPill({ kind: "all" });
-                          setFilterOpen(false);
-                        }}
-                        className={cn(
-                          "rounded-full px-2.5 py-1 text-xs transition-colors",
-                          active
-                            ? "bg-primary font-medium text-primary-foreground"
-                            : "bg-muted text-heading hover:bg-secondary",
-                        )}
-                      >
-                        {option.label}
-                      </button>
-                    );
-                  })}
-                </div>
-                <div className="border-t border-border pt-2">
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    className="w-full justify-start"
-                    onClick={() => {
-                      setFilterOpen(false);
-                      setTagManageOpen(true);
-                    }}
-                  >
-                    <TagIcon size={13} /> 管理标签
-                  </Button>
-                </div>
-              </PopoverContent>
-            </Popover>
-          </div>
-
-          {/* Row 2: single scrollable horizontal pill strip */}
-          <nav
-            aria-label="拾光分类"
-            className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-0.5"
-          >
-            <button
-              type="button"
-              aria-pressed={pill.kind === "all"}
-              onClick={() => setPill({ kind: "all" })}
-              className={cn(
-                "h-8 shrink-0 rounded-full px-3.5 text-xs whitespace-nowrap transition-colors",
-                pill.kind === "all"
-                  ? "bg-primary font-medium text-primary-foreground"
-                  : "border border-glass-border bg-white/60 text-muted-foreground hover:bg-white/90 hover:text-heading",
-              )}
-            >
-              全部
-            </button>
-            <button
-              type="button"
-              aria-pressed={pill.kind === "pinned"}
-              onClick={() => setPill({ kind: "pinned" })}
-              className={cn(
-                "h-8 shrink-0 rounded-full px-3.5 text-xs whitespace-nowrap transition-colors",
-                pill.kind === "pinned"
-                  ? "bg-primary font-medium text-primary-foreground"
-                  : "border border-glass-border bg-white/60 text-muted-foreground hover:bg-white/90 hover:text-heading",
-              )}
-            >
-              置顶
-            </button>
-            <button
-              type="button"
-              aria-pressed={pill.kind === "threads"}
-              onClick={() => setPill({ kind: "threads" })}
-              className={cn(
-                "h-8 shrink-0 rounded-full px-3.5 text-xs whitespace-nowrap transition-colors",
-                pill.kind === "threads"
-                  ? "bg-primary font-medium text-primary-foreground"
-                  : "border border-glass-border bg-white/60 text-muted-foreground hover:bg-white/90 hover:text-heading",
-              )}
-            >
-              线索
-            </button>
-            {tags.map((tag) => {
-              const active = pill.kind === "tag" && pill.name === tag.name;
-              return (
-                <button
-                  key={tag.id}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => setPill({ kind: "tag", name: tag.name })}
-                  className={cn(
-                    "h-8 shrink-0 rounded-full px-3.5 text-xs whitespace-nowrap transition-colors",
-                    active
-                      ? "bg-primary font-medium text-primary-foreground"
-                      : "border border-glass-border bg-white/60 text-muted-foreground hover:bg-white/90 hover:text-heading",
-                  )}
-                >
-                  #{tag.name}
-                </button>
-              );
-            })}
-          </nav>
-
-          {/* Active date / attachment kind chips */}
-          {hasFilters && pill.kind !== "threads" && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              {selectedDate && (
-                <button
-                  type="button"
-                  onClick={() => setSelectedDate(null)}
-                  className="glass-panel-strong inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-xs text-heading"
-                >
-                  <span>{dayHeaderWithDate(selectedDate)}</span>
-                  <X size={11} className="text-muted-foreground" />
-                </button>
-              )}
-              {kindFilter !== "all" && (
-                <button
-                  type="button"
-                  onClick={() => setKindFilter("all")}
-                  className="glass-panel-strong inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-xs text-heading"
-                >
-                  <span>{KIND_LABEL[kindFilter]}</span>
-                  <X size={11} className="text-muted-foreground" />
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-      </header>
-
-      {/* Main scrollable timeline or threads list */}
-      <div
-        ref={scrollRef}
-        className="scroll-pad-island min-h-0 flex-1 overflow-y-auto px-3 pt-1 sm:px-4"
-      >
-        <div
-          className={cn("single-col", groups.length >= 3 && pill.kind !== "threads" && "lg:pr-12")}
-        >
-          {pill.kind === "threads" ? (
-            <ThreadsListView
-              threads={threads}
-              query={deferredSearch}
-              loading={threadsQuery.isPending}
-              onOpenThread={(id) => navigate(`/stream/threads/${encodeURIComponent(id)}`)}
-            />
-          ) : (
-            <>
-              {feed.isPending && orderedEntries.length === 0 && (
-                <div className="flex justify-center py-16">
-                  <Spinner className="text-muted-foreground/50" />
-                </div>
-              )}
-
-              {!feed.isPending && orderedEntries.length === 0 && (
-                <p className="py-20 text-center text-sm text-muted-foreground">
-                  {deferredSearch || selectedDate || kindFilter !== "all" || pill.kind !== "all"
-                    ? "没有匹配记录"
-                    : "暂无记录"}
-                </p>
-              )}
-
-              <div>
-                {groups.map((group, groupIdx) => {
-                  const isLastGroup = groupIdx === groups.length - 1;
-                  return (
-                    <section key={group.key} data-stream-day={group.key}>
-                      <div className="relative flex items-center gap-2.5 px-1 pt-2 pb-1.5">
-                        {groupIdx > 0 && (
-                          <span
-                            aria-hidden="true"
-                            className="absolute inset-y-0 left-[5.25px] w-[1.5px] bg-warm/30"
-                          />
-                        )}
-                        <span
-                          className={cn(
-                            "shrink-0 text-xs font-medium text-muted-foreground",
-                            groupIdx > 0 && "pl-4",
-                          )}
-                        >
-                          {group.label}
-                        </span>
-                        <span className="h-px flex-1 bg-border-strong/60" aria-hidden="true" />
-                      </div>
-                      <div>
-                        {group.items.map((entry, idx) => {
-                          const offlineItem = offlineMap.get(entry.id);
-                          const isLastInFeed = isLastGroup && idx === group.items.length - 1;
-                          return (
-                            <MomentCard
-                              key={entry.id}
-                              entry={entry}
-                              isLastInFeed={isLastInFeed}
-                              isSelected={selectedSet.has(entry.id)}
-                              isOffline={Boolean(offlineItem)}
-                              offlineError={offlineItem?.error}
-                              onOpenDetail={(target) => setDetailEntry(target)}
-                              onOpenThread={(id) =>
-                                navigate(`/stream/threads/${encodeURIComponent(id)}`)
-                              }
-                              onTagClick={(name) => setPill({ kind: "tag", name })}
-                              onHandoff={(target) =>
-                                queueHandoff([
-                                  {
-                                    id: target.id,
-                                    kind: "moment",
-                                    preview: firstLine(entryPreviewText(target), 90),
-                                  },
-                                ])
-                              }
-                              onShare={(target) => setShareTarget({ entry: target })}
-                              onTogglePin={(target) => togglePin.mutate(target)}
-                              onRequestSelect={(id) =>
-                                setSelectedIds((current) =>
-                                  current.includes(id) ? current : [...current, id],
-                                )
-                              }
-                              onDelete={(target) => setDeleteTarget(target)}
-                              onRetryOffline={offlineItem ? () => void triggerFlush() : undefined}
-                              onDiscardOffline={
-                                offlineItem
-                                  ? () =>
-                                      void momentStreamStore.removePending(
-                                        offlineItem.client_event_id,
-                                      )
-                                  : undefined
-                              }
-                            />
-                          );
-                        })}
-                      </div>
-                    </section>
-                  );
-                })}
-              </div>
-
-              {feed.hasNextPage && (
-                <div className="flex justify-center py-4">
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={feed.isFetchingNextPage}
-                    onClick={() => void feed.fetchNextPage()}
-                  >
-                    {feed.isFetchingNextPage ? <Spinner className="size-3.5" /> : null}
-                    加载更早记录
-                  </Button>
-                </div>
-              )}
-            </>
-          )}
-        </div>
-      </div>
-
-      {pill.kind !== "threads" && (
-        <DateJumpRail dayKeys={groups.map((g) => g.key)} scrollRef={scrollRef} />
-      )}
-
-      {/* Multi-select batch handoff bar */}
-      <StreamSelectionToolbar className="pointer-events-none absolute inset-x-3 bottom-[calc(var(--composer-bottom)+0.25rem)] z-20 flex justify-center sm:inset-x-4">
-        <div className="floating-island pointer-events-auto flex animate-rise items-center gap-2 rounded-full py-1.5 pr-1.5 pl-4">
-          <span
-            role="status"
-            aria-live="polite"
-            className="text-xs font-medium text-heading tabular-nums"
-          >
-            已选 {selectedIds.length} 条
-          </span>
-          <StreamSelectionSelectAll className="inline-flex h-7 items-center rounded-full px-2 text-xs text-muted-foreground transition-colors hover:bg-secondary hover:text-heading">
-            全选
-          </StreamSelectionSelectAll>
-          <StreamSelectionClear className="inline-flex h-7 items-center rounded-full px-2 text-xs text-muted-foreground transition-colors hover:bg-secondary hover:text-heading">
-            清空
-          </StreamSelectionClear>
-          <Button
-            variant="default"
-            size="sm"
-            onClick={() =>
-              queueHandoff(
-                serverEntries
-                  .filter((entry) => selectedSet.has(entry.id))
-                  .map((entry) => ({
-                    id: entry.id,
-                    kind: "moment" as const,
-                    preview: firstLine(entryPreviewText(entry), 90),
-                  })),
-              )
-            }
-          >
-            <Sparkles size={12} /> 和拾光聊聊
-          </Button>
-        </div>
-      </StreamSelectionToolbar>
-
-      {/* Single clean bottom-right ＋ FAB */}
-      {selectedIds.length === 0 && (
-        <div className="pointer-events-none absolute right-4 bottom-[calc(var(--composer-bottom)+0.25rem)] z-20">
-          <button
-            type="button"
-            aria-label="记下一刻"
-            title="记下一刻 (N)"
-            onClick={() => openNewMoment()}
-            className="pointer-events-auto flex size-12 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-float transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-          >
-            <Plus size={20} />
-          </button>
-        </div>
-      )}
-
-      <NewMomentSheet
-        open={newSheetOpen}
-        onClose={() => {
-          setNewSheetOpen(false);
-          setNewSheetThreadId(undefined);
-          setNewSheetFiles(undefined);
-          setNewSheetContent(undefined);
-          setNewSheetLinks(undefined);
-        }}
-        availableTags={tags}
-        threads={threads}
-        defaultThreadId={newSheetThreadId}
-        initialFiles={newSheetFiles}
-        initialContent={newSheetContent}
-        initialLinks={newSheetLinks}
-        onQueuedOffline={() => void reloadOffline()}
+      <StreamHeader
+        search={search}
+        onSearchChange={setSearch}
+        isFetching={feed.isFetching}
+        pill={pill}
+        onPillChange={setPill}
+        selectedDate={selectedDate}
+        onSelectedDateChange={setSelectedDate}
+        kindFilter={kindFilter}
+        onKindFilterChange={setKindFilter}
+        seenDates={seenDates}
+        tags={tags}
+        onOpenTagManage={() => setTagManageOpen(true)}
       />
 
-      <MomentDetailSheet
-        entry={momentId ? (linkedMoment.data ?? null) : detailEntry}
-        availableTags={tags}
+      <StreamTimeline
+        pill={pill}
         threads={threads}
-        onClose={() => {
+        deferredSearch={deferredSearch}
+        threadsLoading={threadsQuery.isPending}
+        onOpenThread={openThread}
+        feedPending={feed.isPending}
+        feedHasNextPage={feed.hasNextPage}
+        feedFetchingNextPage={feed.isFetchingNextPage}
+        onFetchNextPage={() => void feed.fetchNextPage()}
+        orderedEntryCount={orderedEntries.length}
+        hasAnyFilter={hasAnyFilter}
+        groups={groups}
+        offlineMap={offlineMap}
+        selectedSet={selectedSet}
+        onOpenDetail={setDetailEntry}
+        onTagClick={(name) => setPill({ kind: "tag", name })}
+        onHandoff={(target) => queueHandoff([buildMomentHandoffItem(target)])}
+        onShare={(target) => setShareTarget({ entry: target })}
+        onTogglePin={(target) => togglePin.mutate(target)}
+        onRequestSelect={(id) =>
+          setSelectedIds((current) => (current.includes(id) ? current : [...current, id]))
+        }
+        onDelete={setDeleteTarget}
+        onRetryOffline={() => void triggerFlush()}
+        onDiscardOffline={(clientEventId) => void momentStreamStore.removePending(clientEventId)}
+      />
+
+      <StreamSelectionBar
+        selectedCount={selectedIds.length}
+        onBatchHandoff={() =>
+          queueHandoff(buildBatchMomentHandoffItems(serverEntries, selectedSet))
+        }
+        onOpenNewMoment={() => openNewMoment()}
+      />
+
+      <StreamOverlays
+        tags={tags}
+        threads={threads}
+        newSheetOpen={newSheetOpen}
+        newSheetSeed={newSheetSeed}
+        onCloseNewSheet={() => {
+          setNewSheetOpen(false);
+          setNewSheetSeed({});
+        }}
+        onQueuedOffline={() => void reloadOffline()}
+        detailEntry={momentId ? (linkedMoment.data ?? null) : detailEntry}
+        onCloseDetail={() => {
           setDetailEntry(null);
           if (momentId) navigate("/stream", { replace: true });
         }}
-        onHandoff={(entry) =>
-          queueHandoff([
-            {
-              id: entry.id,
-              kind: "moment",
-              preview: firstLine(entryPreviewText(entry), 90),
-            },
-          ])
-        }
-        onShare={(entry) => setShareTarget({ entry })}
-        onOpenThread={(id) => navigate(`/stream/threads/${encodeURIComponent(id)}`)}
-        onDeleted={(id) => {
-          setSelectedIds((current) => current.filter((item) => item !== id));
-        }}
-      />
-
-      {activeThreadId && (
-        <ThreadDrawer
-          threadId={activeThreadId}
-          onClose={() => {
-            navigate("/stream");
-          }}
-          onAppend={(id) => openNewMoment(id)}
-          onHandoffThread={(id, title) =>
-            queueHandoff([
-              {
-                id,
-                kind: "thread",
-                preview: firstLine(title, 90),
-              },
-            ])
-          }
-          onShareThread={(detail) => setShareTarget({ thread: detail })}
-          onOpenMoment={(entry) => setDetailEntry(entry)}
-        />
-      )}
-
-      <ShareMomentModal
-        open={shareTarget !== null}
-        entry={shareTarget?.entry ?? null}
-        thread={shareTarget?.thread ?? null}
-        onClose={() => setShareTarget(null)}
-      />
-
-      <TagManageDialog
-        open={tagManageOpen}
-        tags={tags}
-        onClose={() => setTagManageOpen(false)}
+        onHandoffMoment={(entry) => queueHandoff([buildMomentHandoffItem(entry)])}
+        onShareMoment={(entry) => setShareTarget({ entry })}
+        onOpenThread={openThread}
+        onMomentDeleted={(id) => setSelectedIds((current) => current.filter((item) => item !== id))}
+        activeThreadId={activeThreadId}
+        onCloseThread={() => navigate("/stream")}
+        onAppendToThread={(id) => openNewMoment(id)}
+        onHandoffThread={(id, title) => queueHandoff([buildThreadHandoffItem(id, title)])}
+        onShareThread={(detail) => setShareTarget({ thread: detail })}
+        onOpenMomentFromThread={setDetailEntry}
+        shareTarget={shareTarget}
+        onCloseShare={() => setShareTarget(null)}
+        tagManageOpen={tagManageOpen}
+        onCloseTagManage={() => setTagManageOpen(false)}
         onTagDeleted={(name) => {
           if (pill.kind === "tag" && pill.name === name) setPill({ kind: "all" });
         }}
         onTagRenamed={(from, to) => {
           if (pill.kind === "tag" && pill.name === from) setPill({ kind: "tag", name: to });
         }}
-      />
-
-      <ConfirmDialog
-        open={deleteTarget !== null}
-        onClose={() => setDeleteTarget(null)}
-        title="删除这条记录？"
-        description="已带入对话的内容不受影响。"
-        confirmLabel="确认删除"
-        pending={remove.isPending}
-        onConfirm={() => {
+        deleteTarget={deleteTarget}
+        deletePending={remove.isPending}
+        onCloseDelete={() => setDeleteTarget(null)}
+        onConfirmDelete={() => {
           if (deleteTarget) remove.mutate(deleteTarget.id);
         }}
-      >
-        {deleteTarget?.content && (
-          <p className="line-clamp-3 text-xs leading-5 text-muted-foreground">
-            {deleteTarget.content}
-          </p>
-        )}
-      </ConfirmDialog>
+      />
     </StreamSelection>
   );
 };

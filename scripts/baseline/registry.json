@@ -39,13 +39,6 @@
     },
     {
       "ruleId": "SIZE_BLOCK_NEW_801_1000",
-      "object": "apps/web/src/pages/MomentStreamPage.tsx",
-      "domain": "Moment",
-      "reason": "页面仍编排筛选、分页和离线补传",
-      "retire": "P3-04"
-    },
-    {
-      "ruleId": "SIZE_BLOCK_NEW_801_1000",
       "object": "apps/api/src/durable/migrations.ts",
       "domain": "Storage",
       "reason": "冻结迁移声明与执行逻辑共存，拆分需保持版本和校验和",
@@ -64,13 +57,6 @@
       "domain": "Bot",
       "reason": "初见页面仍编排分步配置、头像与保存流程",
       "retire": "P5-02"
-    },
-    {
-      "ruleId": "SIZE_BLOCK_NEW_801_1000",
-      "object": "apps/web/src/lib/moment-stream-store.ts",
-      "domain": "Moment",
-      "reason": "离线队列、草稿和存储升级共用入口",
-      "retire": "P3-04"
     },
     {
       "ruleId": "API_PRIVATE_REPO",
