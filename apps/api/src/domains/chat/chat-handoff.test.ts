@@ -380,6 +380,25 @@ describe("prepareChatHandoff", () => {
     expect(deps.findSubmissionByRequest).not.toHaveBeenCalled();
   });
 
+  it("rejects new request with deleted artifact revision and no client_event_id without receipt lookup", async () => {
+    const deps = createDeps({
+      resolveMomentHandoff: vi.fn(async () => []),
+      getArtifactRevision: vi.fn(async () => null),
+    });
+
+    await expect(
+      prepareChatHandoff(
+        baseInput({ artifact_refs: [{ artifact_id: "art_deleted", version: 1 }] }),
+        deps,
+      ),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "BAD_REQUEST",
+      message: "引用的交付版本已失效，请移除后重试",
+    });
+    expect(deps.findSubmissionByRequest).not.toHaveBeenCalled();
+  });
+
   // 已知缺陷边界观测（DEF-03），非长期预期行为：
   // 现状缺失交付版本时直接抛出 400，未先查询 findSubmissionByRequest 回放已受理回执。
   it("DEF-03 status-quo boundary: throws 400 on deleted artifact revision before checking submissionByRequest", async () => {
