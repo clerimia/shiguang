@@ -8,7 +8,7 @@ import type {
   TestResult,
 } from "@playwright/test/reporter";
 
-export const REQUIRED_JOURNEYS = [
+const REQUIRED_JOURNEYS = [
   {
     file: "core-flows.spec.ts",
     suite: "Core user flows",
@@ -108,6 +108,7 @@ export default class JourneyReporter implements Reporter {
     // 只在统一验收和 CI 核对既有旅程，保留开发时按文件或标题定向复跑。
     if (process.env.SHIGUANG_FULL_E2E !== "1") return;
     const issues: string[] = [];
+    const checkedIds = new Set<string>();
     for (const journey of REQUIRED_JOURNEYS) {
       const matches = this.tests.filter((test) => {
         const relFile = path.relative(this.rootDir, test.location.file).split(path.sep).join("/");
@@ -124,15 +125,18 @@ export default class JourneyReporter implements Reporter {
         continue;
       }
       if (matches.length > 1) {
+        for (const item of matches) checkedIds.add(item.id);
         issues.push(`duplicate:${journey.file}:${journey.title}`);
         continue;
       }
       const match = matches[0];
+      if (match) checkedIds.add(match.id);
       if (!match || !isGenuinePass(match, this.attempts.get(match.id) ?? [])) {
         issues.push(`unpassed:${journey.file}:${journey.title}`);
       }
     }
     for (const test of this.tests) {
+      if (checkedIds.has(test.id)) continue;
       if (!isGenuinePass(test, this.attempts.get(test.id) ?? [])) {
         const relFile = path.relative(this.rootDir, test.location.file).split(path.sep).join("/");
         issues.push(`suite-unpassed:${relFile}:${test.title}`);

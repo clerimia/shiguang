@@ -171,16 +171,16 @@ jobs:
             const fs = require("node:fs");
             const BASE = process.env.BASE ?? "";
             const PHASE = process.env.PHASE || undefined;
-            const SHA = /^[a-f0-9]{40}$/;
-            const LAST = { P1: 4, P2: 6, P3: 7, P4: 3, P5: 4, P6: 7, P7: 3, P8: 1 };
-            const WS = ["apps/api", "apps/web", "apps/machine", "packages/shared"];
-            const ARRS = ["workspaces", "added", "worsened", "retained", "removed", "warnings", "typeCycles", "limitations", "errors", "exceptions", "retiredExceptions"];
-            const URL_RE = /^https:\/\/github\.com\/clerimia\/shiguang\/(?:issues\/[1-9]\d*#issuecomment-|pull\/[1-9]\d*#(?:issuecomment-|discussion_r|pullrequestreview-))[1-9]\d*$/;
-            const EDGE_KEYS = ["source", "target", "scope", "kind", "syntax"];
+            const SHA_PATTERN = /^[a-f0-9]{40}$/;
+            const LAST_STEP = { P1: 4, P2: 6, P3: 7, P4: 3, P5: 4, P6: 7, P7: 3, P8: 1 };
+            const WORKSPACES = ["apps/api", "apps/web", "apps/machine", "packages/shared"];
+            const REPORT_ARRAYS = ["workspaces", "added", "worsened", "retained", "removed", "warnings", "typeCycles", "limitations", "errors", "exceptions", "retiredExceptions"];
+            const APPROVAL_URL_PATTERN = /^https:\/\/github\.com\/clerimia\/shiguang\/(?:issues\/[1-9]\d*#issuecomment-|pull\/[1-9]\d*#(?:issuecomment-|discussion_r|pullrequestreview-))[1-9]\d*$/;
+            const EDGE_FIELDS = ["source", "target", "scope", "kind", "syntax"];
             const KINDS = new Set(["type", "mixed", "runtime"]);
             const SYNTAXES = new Set(["import", "export", "side-effect", "import-equals", "import-type", "dynamic"]);
-            const SIZE_OVER = new Set(["SIZE_BLOCK_NEW_801_1000", "SIZE_PRIORITY_GT_1000"]);
-            const BOUNDARY = new Set(["PACKAGE_PRIVATE", "APP_TO_APP", "SHARED_TO_APP", "MACHINE_SHARED_RUNTIME", "PRODUCTION_TO_TEST", "DOMAIN_PRIVATE", "WEB_TO_PAGE", "WEB_UI_BUSINESS", "WEB_RULE_REACT", "API_PRIVATE_REPO", "API_HTTP_AGENT", "API_REPO_UPWARD", "API_SERVICE_DURABLE", "API_SERVICE_AGENT"]);
+            const SIZE_OVER_LIMIT = new Set(["SIZE_BLOCK_NEW_801_1000", "SIZE_PRIORITY_GT_1000"]);
+            const BOUNDARY_RULES = new Set(["PACKAGE_PRIVATE", "APP_TO_APP", "SHARED_TO_APP", "MACHINE_SHARED_RUNTIME", "PRODUCTION_TO_TEST", "DOMAIN_PRIVATE", "WEB_TO_PAGE", "WEB_UI_BUSINESS", "WEB_RULE_REACT", "API_PRIVATE_REPO", "API_HTTP_AGENT", "API_REPO_UPWARD", "API_SERVICE_DURABLE", "API_SERVICE_AGENT"]);
             const ADVICE = {
               SIZE_WARN_601_800: "提醒：修改该文件时评估按职责拆分的时机",
               SIZE_BLOCK_NEW_801_1000: "默认拦截新增违规；存量文件仅允许维持或收缩，不得跨档恶化",
@@ -203,80 +203,80 @@ jobs:
               CYCLE_TYPE: "复核契约归属，考虑将共享类型移到下层。",
               DYNAMIC_UNKNOWN: "人工核对动态目标，能枚举时改用字面量导入。",
             };
-            const obj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
-            const keys = (v, ks) => obj(v) && Object.keys(v).length === ks.length && ks.every((k) => Object.hasOwn(v, k));
-            const str = (v) => typeof v === "string" && v.trim().length > 0;
-            const nn = (v) => Number.isInteger(v) && v >= 0;
-            const pos = (v) => Number.isInteger(v) && v >= 1;
-            const knownPhase = (v) => typeof v === "string" && /^P[1-8]-\d{2}$/.test(v) && Number(v.split("-")[1]) >= 1 && Number(v.split("-")[1]) <= LAST[v.split("-")[0]];
-            const concrete = (v) => str(v) && !/[\\*?]/.test(v) && !v.split("/").some((p) => ["", ".", ".."].includes(p));
-            const file = (v, prod) => concrete(v) && /\.tsx?$/i.test(v) && (WS.some((d) => v.startsWith(`${d}/${prod ? "src/" : ""}`)) || (!prod && v.startsWith("e2e/")));
-            const edge = (e, prodRt = false) => keys(e, EDGE_KEYS) && ["test", "production"].includes(e.scope) && file(e.source, e.scope === "production") && concrete(e.target) && KINDS.has(e.kind) && SYNTAXES.has(e.syntax) && (!prodRt || (e.scope === "production" && e.kind !== "type" && file(e.target, true)));
-            const chainEdge = (e, allowNull = false) => obj(e) && ["test", "production"].includes(e.scope) && file(e.source, e.scope === "production") && pos(e.line) && pos(e.column) && KINDS.has(e.kind) && SYNTAXES.has(e.syntax) && (e.target === null ? allowNull : concrete(e.target)) && (!Object.hasOwn(e, "specifier") || e.specifier === undefined || typeof e.specifier === "string") && (!Object.hasOwn(e, "resolution") || e.resolution === undefined || str(e.resolution)) && (!Object.hasOwn(e, "targetWorkspace") || e.targetWorkspace === undefined || str(e.targetWorkspace));
-            const target = (ruleId, o) => SIZE_OVER.has(ruleId) ? file(o, true) : BOUNDARY.has(ruleId) ? edge(o) : ruleId === "CYCLE_RUNTIME" && keys(o, ["edges"]) && Array.isArray(o.edges) && o.edges.length > 0 && o.edges.every((e) => edge(e, true));
-            const sizeLines = (ruleId, n) => Number.isInteger(n) && (ruleId === "SIZE_BLOCK_NEW_801_1000" ? n >= 801 && n <= 1000 : ruleId === "SIZE_PRIORITY_GT_1000" && n >= 1001);
-            const finding = (row, kind) => {
-              if (!obj(row) || !target(row.ruleId, row.object) || row.suggestion !== ADVICE[row.ruleId]) return false;
-              if (SIZE_OVER.has(row.ruleId)) { if (!sizeLines(row.ruleId, row.lines)) return false; }
-              else if (BOUNDARY.has(row.ruleId)) { if (!pos(row.line) || !pos(row.column)) return false; }
-              else if (row.ruleId === "CYCLE_RUNTIME") { if (!Array.isArray(row.members) || !row.members.length || !row.members.every((m) => file(m, true)) || !Array.isArray(row.chain) || !row.chain.length || !row.chain.every((e) => chainEdge(e))) return false; }
+            const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+            const hasExactKeys = (value, keys) => isPlainObject(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+            const isNonEmptyString = (value) => typeof value === "string" && value.trim().length > 0;
+            const isNonNegInt = (value) => Number.isInteger(value) && value >= 0;
+            const isPosInt = (value) => Number.isInteger(value) && value >= 1;
+            const isKnownPhase = (value) => typeof value === "string" && /^P[1-8]-\d{2}$/.test(value) && Number(value.split("-")[1]) >= 1 && Number(value.split("-")[1]) <= LAST_STEP[value.split("-")[0]];
+            const isConcrete = (value) => isNonEmptyString(value) && !/[\\*?]/.test(value) && !value.split("/").some((part) => ["", ".", ".."].includes(part));
+            const isValidFile = (value, production) => isConcrete(value) && /\.tsx?$/i.test(value) && (WORKSPACES.some((dir) => value.startsWith(`${dir}/${production ? "src/" : ""}`)) || (!production && value.startsWith("e2e/")));
+            const isValidEdge = (edge, productionRuntimeOnly = false, allowUnresolvedTarget = false) => hasExactKeys(edge, EDGE_FIELDS) && ["test", "production"].includes(edge.scope) && isValidFile(edge.source, edge.scope === "production") && (allowUnresolvedTarget ? isNonEmptyString(edge.target) : isConcrete(edge.target)) && KINDS.has(edge.kind) && SYNTAXES.has(edge.syntax) && (!productionRuntimeOnly || (edge.scope === "production" && edge.kind !== "type" && isValidFile(edge.target, true)));
+            const isValidChainEdge = (edge, allowNullTarget = false) => isPlainObject(edge) && ["test", "production"].includes(edge.scope) && isValidFile(edge.source, edge.scope === "production") && isPosInt(edge.line) && isPosInt(edge.column) && KINDS.has(edge.kind) && SYNTAXES.has(edge.syntax) && (edge.target === null ? allowNullTarget : isConcrete(edge.target)) && (!Object.hasOwn(edge, "specifier") || edge.specifier === undefined || typeof edge.specifier === "string") && (!Object.hasOwn(edge, "resolution") || edge.resolution === undefined || isNonEmptyString(edge.resolution)) && (!Object.hasOwn(edge, "targetWorkspace") || edge.targetWorkspace === undefined || isNonEmptyString(edge.targetWorkspace));
+            const isValidTarget = (ruleId, object, allowUnresolvedTarget = false) => SIZE_OVER_LIMIT.has(ruleId) ? isValidFile(object, true) : BOUNDARY_RULES.has(ruleId) ? isValidEdge(object, false, allowUnresolvedTarget) : ruleId === "CYCLE_RUNTIME" && hasExactKeys(object, ["edges"]) && Array.isArray(object.edges) && object.edges.length > 0 && object.edges.every((edge) => isValidEdge(edge, true, false));
+            const isValidSizeLines = (ruleId, lines) => Number.isInteger(lines) && (ruleId === "SIZE_BLOCK_NEW_801_1000" ? lines >= 801 && lines <= 1000 : ruleId === "SIZE_PRIORITY_GT_1000" && lines >= 1001);
+            const isValidFinding = (row, kind) => {
+              if (!isPlainObject(row) || !isValidTarget(row.ruleId, row.object, true) || row.suggestion !== ADVICE[row.ruleId]) return false;
+              if (SIZE_OVER_LIMIT.has(row.ruleId)) { if (!isValidSizeLines(row.ruleId, row.lines)) return false; }
+              else if (BOUNDARY_RULES.has(row.ruleId)) { if (!isPosInt(row.line) || !isPosInt(row.column)) return false; }
+              else if (row.ruleId === "CYCLE_RUNTIME") { if (!Array.isArray(row.members) || !row.members.length || !row.members.every((member) => isValidFile(member, true)) || !Array.isArray(row.chain) || !row.chain.length || !row.chain.every((edge) => isValidChainEdge(edge))) return false; }
               else return false;
-              if (kind === "worsened") return typeof row.previous === "string" && SIZE_OVER.has(row.previous) && row.previous !== row.ruleId;
-              if (kind === "retained") return row.ruleId === "CYCLE_RUNTIME" ? Array.isArray(row.previousEdges) && row.previousEdges.length > 0 && row.previousEdges.every((e) => edge(e, true)) : typeof row.previous === "string" && (SIZE_OVER.has(row.previous) || BOUNDARY.has(row.previous));
+              if (kind === "worsened") return row.ruleId === "SIZE_PRIORITY_GT_1000" && row.previous === "SIZE_BLOCK_NEW_801_1000";
+              if (kind === "retained") return row.ruleId === "CYCLE_RUNTIME" ? Array.isArray(row.previousEdges) && row.previousEdges.length > 0 && row.previousEdges.every((edge) => isValidEdge(edge, true, false)) : row.previous === row.ruleId || (row.ruleId === "SIZE_BLOCK_NEW_801_1000" && row.previous === "SIZE_PRIORITY_GT_1000");
               return kind === "added";
             };
-            const regItem = (row, exc) => keys(row, exc ? ["ruleId", "object", "reason", "domain", "retire", "owner", "approval"] : ["ruleId", "object", "reason", "domain", "retire"]) && target(row.ruleId, row.object) && str(row.reason) && str(row.domain) && knownPhase(row.retire) && (!exc || (str(row.owner) && URL_RE.test(row.approval)));
-            const warnItem = (row) => obj(row) && row.ruleId === "SIZE_WARN_601_800" && file(row.object, true) && Number.isInteger(row.lines) && row.lines >= 601 && row.lines <= 800 && row.suggestion === ADVICE.SIZE_WARN_601_800;
-            const typeCycleItem = (row) => obj(row) && row.ruleId === "CYCLE_TYPE" && row.scope === "production" && file(row.source, true) && file(row.target, true) && pos(row.line) && pos(row.column) && KINDS.has(row.kind) && Array.isArray(row.members) && row.members.length > 0 && row.members.every((m) => file(m, true)) && Array.isArray(row.chain) && row.chain.length > 0 && row.chain.every((e) => chainEdge(e)) && row.suggestion === ADVICE.CYCLE_TYPE;
-            const limitItem = (row) => obj(row) && row.ruleId === "DYNAMIC_UNKNOWN" && ["production", "test"].includes(row.scope) && file(row.source, row.scope === "production") && row.target === null && pos(row.line) && pos(row.column) && KINDS.has(row.kind) && Array.isArray(row.chain) && row.chain.length > 0 && row.chain.every((e) => chainEdge(e, true)) && row.suggestion === ADVICE.DYNAMIC_UNKNOWN;
-            const hist = (h) => obj(h) && Object.entries(h).every(([k, v]) => /^\d+$/.test(k) && nn(v));
-            const hotspot = (i) => obj(i) && file(i.path, true) && WS.includes(i.workspace) && str(i.name) && pos(i.startLine) && pos(i.endLine) && i.endLine >= i.startLine && pos(i.lines) && nn(i.paramCount) && nn(i.maxNestingDepth) && typeof i.isComponent === "boolean" && typeof i.isHook === "boolean";
-            const validComplexity = (c) => {
-              if (!obj(c) || c.mode !== "report_only" || c.hardBlocking !== false) return false;
-              const d = c.definitions, f = c.functions, cp = c.components, hk = c.hooks, p = c.parameters, n = c.nesting, hs = c.hotspots;
-              if (!obj(d) || d.mode !== "report_only" || d.hardBlocking !== false || !Array.isArray(d.functionNodes) || !d.functionNodes.length || !d.functionNodes.every(str) || !Array.isArray(d.nestingControlFlowNodes) || !d.nestingControlFlowNodes.length || !d.nestingControlFlowNodes.every(str) || !["functionLines", "componentRule", "hookRule", "parameterCount", "nestedFunctionScope"].every((k) => str(d[k]))) return false;
-              if (!keys(f, ["total", "gt100", "gt150", "gt200", "gt300"]) || !Object.values(f).every(nn) || !(f.total >= f.gt100 && f.gt100 >= f.gt150 && f.gt150 >= f.gt200 && f.gt200 >= f.gt300)) return false;
-              if (!keys(cp, ["total", "gt150", "gt250"]) || !Object.values(cp).every(nn) || !(cp.total >= cp.gt150 && cp.gt150 >= cp.gt250)) return false;
-              if (!keys(hk, ["total", "gt100", "gt150"]) || !Object.values(hk).every(nn) || !(hk.total >= hk.gt100 && hk.gt100 >= hk.gt150)) return false;
-              if (!keys(p, ["ge5", "ge6", "ge7", "max", "histogram"]) || ![p.ge5, p.ge6, p.ge7, p.max].every(nn) || !(p.ge5 >= p.ge6 && p.ge6 >= p.ge7) || !hist(p.histogram)) return false;
-              if (!keys(n, ["ge4", "ge5", "ge6", "max", "histogram"]) || ![n.ge4, n.ge5, n.ge6, n.max].every(nn) || !(n.ge4 >= n.ge5 && n.ge5 >= n.ge6) || !hist(n.histogram)) return false;
-              return keys(hs, ["longestFunctions", "longestComponents", "longestHooks", "mostParameters", "deepestNesting"]) && Object.values(hs).every((arr) => Array.isArray(arr) && arr.every(hotspot));
+            const isValidRegistryItem = (row, isException) => hasExactKeys(row, isException ? ["ruleId", "object", "reason", "domain", "retire", "owner", "approval"] : ["ruleId", "object", "reason", "domain", "retire"]) && isValidTarget(row.ruleId, row.object, false) && isNonEmptyString(row.reason) && isNonEmptyString(row.domain) && isKnownPhase(row.retire) && (!isException || (isNonEmptyString(row.owner) && APPROVAL_URL_PATTERN.test(row.approval)));
+            const isValidWarning = (row) => isPlainObject(row) && row.ruleId === "SIZE_WARN_601_800" && isValidFile(row.object, true) && Number.isInteger(row.lines) && row.lines >= 601 && row.lines <= 800 && row.suggestion === ADVICE.SIZE_WARN_601_800;
+            const isValidTypeCycle = (row) => isPlainObject(row) && row.ruleId === "CYCLE_TYPE" && row.scope === "production" && isValidFile(row.source, true) && isValidFile(row.target, true) && isPosInt(row.line) && isPosInt(row.column) && KINDS.has(row.kind) && Array.isArray(row.members) && row.members.length > 0 && row.members.every((member) => isValidFile(member, true)) && Array.isArray(row.chain) && row.chain.length > 0 && row.chain.every((edge) => isValidChainEdge(edge)) && row.suggestion === ADVICE.CYCLE_TYPE;
+            const isValidLimitation = (row) => isPlainObject(row) && row.ruleId === "DYNAMIC_UNKNOWN" && ["production", "test"].includes(row.scope) && isValidFile(row.source, row.scope === "production") && row.target === null && isPosInt(row.line) && isPosInt(row.column) && KINDS.has(row.kind) && Array.isArray(row.chain) && row.chain.length > 0 && row.chain.every((edge) => isValidChainEdge(edge, true)) && row.suggestion === ADVICE.DYNAMIC_UNKNOWN;
+            const isValidHistogram = (histogram) => isPlainObject(histogram) && Object.entries(histogram).every(([key, value]) => /^\d+$/.test(key) && isNonNegInt(value));
+            const isValidHotspot = (item) => isPlainObject(item) && isValidFile(item.path, true) && WORKSPACES.includes(item.workspace) && typeof item.name === "string" && isPosInt(item.startLine) && isPosInt(item.endLine) && item.endLine >= item.startLine && isPosInt(item.lines) && isNonNegInt(item.paramCount) && isNonNegInt(item.maxNestingDepth) && typeof item.isComponent === "boolean" && typeof item.isHook === "boolean";
+            const isValidComplexity = (complexity) => {
+              if (!isPlainObject(complexity) || complexity.mode !== "report_only" || complexity.hardBlocking !== false) return false;
+              const { definitions: defs, functions: fns, components: comps, hooks, parameters: params, nesting: nest, hotspots } = complexity;
+              if (!isPlainObject(defs) || defs.mode !== "report_only" || defs.hardBlocking !== false || !Array.isArray(defs.functionNodes) || !defs.functionNodes.length || !defs.functionNodes.every(isNonEmptyString) || !Array.isArray(defs.nestingControlFlowNodes) || !defs.nestingControlFlowNodes.length || !defs.nestingControlFlowNodes.every(isNonEmptyString) || !["functionLines", "componentRule", "hookRule", "parameterCount", "nestedFunctionScope"].every((key) => isNonEmptyString(defs[key]))) return false;
+              if (!hasExactKeys(fns, ["total", "gt100", "gt150", "gt200", "gt300"]) || !Object.values(fns).every(isNonNegInt) || !(fns.total >= fns.gt100 && fns.gt100 >= fns.gt150 && fns.gt150 >= fns.gt200 && fns.gt200 >= fns.gt300)) return false;
+              if (!hasExactKeys(comps, ["total", "gt150", "gt250"]) || !Object.values(comps).every(isNonNegInt) || !(comps.total >= comps.gt150 && comps.gt150 >= comps.gt250)) return false;
+              if (!hasExactKeys(hooks, ["total", "gt100", "gt150"]) || !Object.values(hooks).every(isNonNegInt) || !(hooks.total >= hooks.gt100 && hooks.gt100 >= hooks.gt150)) return false;
+              if (!hasExactKeys(params, ["ge5", "ge6", "ge7", "max", "histogram"]) || ![params.ge5, params.ge6, params.ge7, params.max].every(isNonNegInt) || !(params.ge5 >= params.ge6 && params.ge6 >= params.ge7) || !isValidHistogram(params.histogram)) return false;
+              if (!hasExactKeys(nest, ["ge4", "ge5", "ge6", "max", "histogram"]) || ![nest.ge4, nest.ge5, nest.ge6, nest.max].every(isNonNegInt) || !(nest.ge4 >= nest.ge5 && nest.ge5 >= nest.ge6) || !isValidHistogram(nest.histogram)) return false;
+              return hasExactKeys(hotspots, ["longestFunctions", "longestComponents", "longestHooks", "mostParameters", "deepestNesting"]) && Object.values(hotspots).every((items) => Array.isArray(items) && items.every(isValidHotspot));
             };
-            const validWorkspaces = (ws) => {
+            const isValidWorkspaces = (workspaces) => {
               const hasE2e = fs.readdirSync(process.cwd()).includes("e2e");
-              if (ws.length !== (hasE2e ? WS.length + 1 : WS.length)) return false;
+              if (workspaces.length !== (hasE2e ? WORKSPACES.length + 1 : WORKSPACES.length)) return false;
               const seen = new Set();
-              for (const row of ws) {
-                if (!keys(row, ["dir", "production", "test"]) || typeof row.dir !== "string" || seen.has(row.dir)) return false;
-                if (WS.includes(row.dir)) { if (!pos(row.production) || !nn(row.test)) return false; }
-                else if (hasE2e && row.dir === "e2e") { if (row.production !== 0 || !nn(row.test)) return false; }
+              for (const row of workspaces) {
+                if (!hasExactKeys(row, ["dir", "production", "test"]) || typeof row.dir !== "string" || seen.has(row.dir)) return false;
+                if (WORKSPACES.includes(row.dir)) { if (!isPosInt(row.production) || !isNonNegInt(row.test)) return false; }
+                else if (hasE2e && row.dir === "e2e") { if (row.production !== 0 || !isNonNegInt(row.test)) return false; }
                 else return false;
                 seen.add(row.dir);
               }
-              return WS.every((d) => seen.has(d)) && (!hasE2e || seen.has("e2e"));
+              return WORKSPACES.every((dir) => seen.has(dir)) && (!hasE2e || seen.has("e2e"));
             };
             try {
-              if (!SHA.test(BASE) || (PHASE !== undefined && !knownPhase(PHASE))) throw new Error();
+              if (!SHA_PATTERN.test(BASE) || (PHASE !== undefined && !isKnownPhase(PHASE))) throw new Error();
               const args = ["../trusted/scripts/check-baseline.mjs", "--base", BASE];
               if (PHASE !== undefined) args.push("--phase", PHASE);
               args.push("--format", "json");
               const child = spawnSync(process.execPath, args, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
               if (child.error != null || child.signal != null) throw new Error();
-              const r = JSON.parse(child.stdout);
-              if (!obj(r) || child.status !== r.exitCode || ![0, 1].includes(child.status) || r.base !== BASE || !SHA.test(r.source) || (PHASE === undefined ? r.phase !== undefined : r.phase !== PHASE)) throw new Error();
-              if (!ARRS.every((k) => Array.isArray(r[k]))) throw new Error();
-              const expectedExit = r.errors.length || r.added.length || r.worsened.length ? 1 : 0;
-              if (r.exitCode !== expectedExit || (r.exceptions.length > 0 && !knownPhase(PHASE))) throw new Error();
-              if (!validWorkspaces(r.workspaces) || !validComplexity(r.complexity)) throw new Error();
-              if (!r.added.every((x) => finding(x, "added")) || !r.worsened.every((x) => finding(x, "worsened")) || !r.retained.every((x) => finding(x, "retained")) || !r.removed.every((x) => regItem(x, false)) || !r.exceptions.every((x) => regItem(x, true)) || !r.retiredExceptions.every((x) => regItem(x, true)) || !r.warnings.every(warnItem) || !r.typeCycles.every(typeCycleItem) || !r.limitations.every(limitItem) || !r.errors.every(str)) throw new Error();
-              console.log(`Retained ${r.retained.length}, removed ${r.removed.length}, added ${r.added.length}, worsened ${r.worsened.length}`);
-              console.log(`Warnings ${r.warnings.length}, type cycles ${r.typeCycles.length}, dynamic targets ${r.limitations.length}`);
-              for (const row of [...r.added, ...r.worsened]) {
-                const loc = typeof row.object === "string" ? `${row.object} (${row.lines} lines)` : (row.object.edges ?? [row.object]).map((e) => `${e.source}${row.line ? `:${row.line}:${row.column}` : ""} -> ${e.target}`).join(" / ");
+              const report = JSON.parse(child.stdout);
+              if (!isPlainObject(report) || child.status !== report.exitCode || ![0, 1].includes(child.status) || report.base !== BASE || !SHA_PATTERN.test(report.source) || (PHASE === undefined ? report.phase !== undefined : report.phase !== PHASE)) throw new Error();
+              if (!REPORT_ARRAYS.every((key) => Array.isArray(report[key]))) throw new Error();
+              const expectedExit = report.errors.length || report.added.length || report.worsened.length ? 1 : 0;
+              if (report.exitCode !== expectedExit || ((report.exceptions.length > 0 || report.retiredExceptions.length > 0) && !isKnownPhase(PHASE))) throw new Error();
+              if (!isValidWorkspaces(report.workspaces) || !isValidComplexity(report.complexity)) throw new Error();
+              if (!report.added.every((row) => isValidFinding(row, "added")) || !report.worsened.every((row) => isValidFinding(row, "worsened")) || !report.retained.every((row) => isValidFinding(row, "retained")) || !report.removed.every((row) => isValidRegistryItem(row, false)) || !report.exceptions.every((row) => isValidRegistryItem(row, true)) || !report.retiredExceptions.every((row) => isValidRegistryItem(row, true)) || !report.warnings.every(isValidWarning) || !report.typeCycles.every(isValidTypeCycle) || !report.limitations.every(isValidLimitation) || !report.errors.every(isNonEmptyString)) throw new Error();
+              console.log(`Retained ${report.retained.length}, removed ${report.removed.length}, added ${report.added.length}, worsened ${report.worsened.length}`);
+              console.log(`Warnings ${report.warnings.length}, type cycles ${report.typeCycles.length}, dynamic targets ${report.limitations.length}`);
+              for (const row of [...report.added, ...report.worsened]) {
+                const loc = typeof row.object === "string" ? `${row.object} (${row.lines} lines)` : (row.object.edges ?? [row.object]).map((edge) => `${edge.source}${row.line ? `:${row.line}:${row.column}` : ""} -> ${edge.target}`).join(" / ");
                 console.log(`${row.ruleId} ${JSON.stringify(loc)} ${ADVICE[row.ruleId]}`);
               }
-              if (r.errors.length) console.log(`Registry mismatch (${r.errors.length} item(s)); inspect locally with check:baseline.`);
-              process.exitCode = child.status || r.errors.length || r.added.length || r.worsened.length ? 1 : 0;
+              if (report.errors.length) console.log(`Registry mismatch (${report.errors.length} item(s)); inspect locally with check:baseline.`);
+              process.exitCode = child.status || report.errors.length || report.added.length || report.worsened.length ? 1 : 0;
             } catch {
               console.error("Invalid baseline report. Check trusted history, registry, phase, and scan inputs.");
               process.exitCode = 2;

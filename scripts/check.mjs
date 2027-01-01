@@ -55,7 +55,7 @@ function run({ quick, base, phase }) {
         continue;
       }
       args.push("--base", base);
-      if (phase) args.push("--phase", phase);
+      if (phase !== undefined) args.push("--phase", phase);
     }
     log(`\n▶ pnpm ${command}`);
     const child = spawnSync(process.execPath, [process.env.npm_execpath, ...args], {
@@ -73,15 +73,19 @@ function run({ quick, base, phase }) {
   return failed ? 1 : 0;
 }
 
+let values;
 try {
-  const { values, tokens } = parseArgs({
+  const parsed = parseArgs({
     args: process.argv.slice(2).filter((arg) => arg !== "--"),
     tokens: true,
     options: { quick: { type: "boolean" }, base: { type: "string" }, phase: { type: "string" } },
   });
-  if (new Set(tokens.map((token) => token.name)).size !== tokens.length) throw new Error();
-  process.exitCode = run(values);
+  if (new Set(parsed.tokens.map((token) => token.name)).size !== parsed.tokens.length) {
+    throw new Error();
+  }
+  values = parsed.values;
 } catch {
   error("参数无效或重复，仅支持单次 --quick、--base <可信提交完整SHA>、--phase <阶段编号>。");
   process.exitCode = 2;
 }
+if (values) process.exitCode = run(values);

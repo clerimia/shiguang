@@ -4,13 +4,12 @@ import fs from "node:fs";
 import process from "node:process";
 import { fileURLToPath, URL } from "node:url";
 import { parseArgs } from "node:util";
+import { edgeFields, isKnownPhase } from "./baseline/registry.mjs";
+import { DEFAULT_WORKSPACES, RULES } from "./check-size.mjs";
 
 // 比较器及其依赖随此脚本从可信目录加载，工作目录始终是候选树。
-// 保持单文件自包含，避免独立拷贝校验时反向依赖候选目录或兄弟模块。
 const cli = fileURLToPath(new URL("./check-baseline.mjs", import.meta.url));
 const SHA_PATTERN = /^[a-f0-9]{40}$/;
-const LAST_STEP = { P1: 4, P2: 6, P3: 7, P4: 3, P5: 4, P6: 7, P7: 3, P8: 1 };
-const REQUIRED_WORKSPACES = ["apps/api", "apps/web", "apps/machine", "packages/shared"];
 const REPORT_ARRAYS = [
   "workspaces",
   "added",
@@ -26,7 +25,6 @@ const REPORT_ARRAYS = [
 ];
 const APPROVAL_URL_PATTERN =
   /^https:\/\/github\.com\/clerimia\/shiguang\/(?:issues\/[1-9]\d*#issuecomment-|pull\/[1-9]\d*#(?:issuecomment-|discussion_r|pullrequestreview-))[1-9]\d*$/;
-const EDGE_FIELDS = ["source", "target", "scope", "kind", "syntax"];
 const KINDS = new Set(["type", "mixed", "runtime"]);
 const SYNTAXES = new Set([
   "import",
@@ -36,7 +34,11 @@ const SYNTAXES = new Set([
   "import-type",
   "dynamic",
 ]);
-const SIZE_OVER_LIMIT_RULES = new Set(["SIZE_BLOCK_NEW_801_1000", "SIZE_PRIORITY_GT_1000"]);
+const SIZE_OVER_LIMIT_RULES = new Set(
+  Object.values(RULES)
+    .filter((rule) => rule.level === "over_limit")
+    .map((rule) => rule.ruleId),
+);
 const BOUNDARY_RULES = new Set([
   "PACKAGE_PRIVATE",
   "APP_TO_APP",
@@ -54,9 +56,9 @@ const BOUNDARY_RULES = new Set([
   "API_SERVICE_AGENT",
 ]);
 const KNOWN_SUGGESTIONS = {
-  SIZE_WARN_601_800: "提醒：修改该文件时评估按职责拆分的时机",
-  SIZE_BLOCK_NEW_801_1000: "默认拦截新增违规；存量文件仅允许维持或收缩，不得跨档恶化",
-  SIZE_PRIORITY_GT_1000: "重点治理：原则上禁止新增，须按所属领域排期拆分或登记有期限例外",
+  SIZE_WARN_601_800: RULES.SIZE_WARN_601_800.suggestedAction,
+  SIZE_BLOCK_NEW_801_1000: RULES.SIZE_BLOCK_NEW_801_1000.suggestedAction,
+  SIZE_PRIORITY_GT_1000: RULES.SIZE_PRIORITY_GT_1000.suggestedAction,
   PACKAGE_PRIVATE: "改用目标包 exports 声明的公开入口，禁止跨包直引源码。",
   APP_TO_APP: "应用之间通过协议通信，共用契约经 Shared 公开。",
   SHARED_TO_APP: "Shared 保持独立，将应用逻辑留在调用方。",
@@ -100,12 +102,6 @@ function isPosInt(value) {
   return Number.isInteger(value) && value >= 1;
 }
 
-function isKnownPhase(value) {
-  if (typeof value !== "string" || !/^P[1-8]-\d{2}$/.test(value)) return false;
-  const [phase, step] = value.split("-");
-  return Number(step) >= 1 && Number(step) <= LAST_STEP[phase];
-}
-
 function isConcrete(value) {
   return (
     isNonEmptyString(value) &&
@@ -117,17 +113,20 @@ function isConcrete(value) {
 function isValidFile(value, production) {
   if (!isConcrete(value) || !/\.tsx?$/i.test(value)) return false;
   return (
-    REQUIRED_WORKSPACES.some((dir) => value.startsWith(`${dir}/${production ? "src/" : ""}`)) ||
+    DEFAULT_WORKSPACES.some((dir) => value.startsWith(`${dir}/${production ? "src/" : ""}`)) ||
     (!production && value.startsWith("e2e/"))
   );
 }
 
-function isValidEdge(row, productionRuntimeOnly = false) {
+function isValidEdge(row, productionRuntimeOnly = false, allowUnresolvedTarget = false) {
+  const targetValid = allowUnresolvedTarget
+    ? isNonEmptyString(row?.target)
+    : isConcrete(row?.target);
   if (
-    !hasExactKeys(row, EDGE_FIELDS) ||
+    !hasExactKeys(row, edgeFields) ||
     !["test", "production"].includes(row.scope) ||
     !isValidFile(row.source, row.scope === "production") ||
-    !isConcrete(row.target) ||
+    !targetValid ||
     !KINDS.has(row.kind) ||
     !SYNTAXES.has(row.syntax)
   ) {
@@ -160,15 +159,15 @@ function isValidChainEdge(row, allowNullTarget = false) {
   return true;
 }
 
-function isValidRuleTarget(ruleId, object) {
+function isValidRuleTarget(ruleId, object, allowUnresolvedTarget = false) {
   if (SIZE_OVER_LIMIT_RULES.has(ruleId)) return isValidFile(object, true);
-  if (BOUNDARY_RULES.has(ruleId)) return isValidEdge(object);
+  if (BOUNDARY_RULES.has(ruleId)) return isValidEdge(object, false, allowUnresolvedTarget);
   if (ruleId === "CYCLE_RUNTIME") {
     return (
       hasExactKeys(object, ["edges"]) &&
       Array.isArray(object.edges) &&
       object.edges.length > 0 &&
-      object.edges.every((edge) => isValidEdge(edge, true))
+      object.edges.every((edge) => isValidEdge(edge, true, false))
     );
   }
   return false;
@@ -184,7 +183,7 @@ function isValidSizeLines(ruleId, lines) {
 function isValidFinding(row, kind) {
   if (!isPlainObject(row)) return false;
   const { ruleId, object, suggestion } = row;
-  if (!isValidRuleTarget(ruleId, object)) return false;
+  if (!isValidRuleTarget(ruleId, object, true)) return false;
   if (suggestion !== KNOWN_SUGGESTIONS[ruleId]) return false;
 
   if (SIZE_OVER_LIMIT_RULES.has(ruleId)) {
@@ -207,23 +206,20 @@ function isValidFinding(row, kind) {
   }
 
   if (kind === "worsened") {
-    return (
-      typeof row.previous === "string" &&
-      SIZE_OVER_LIMIT_RULES.has(row.previous) &&
-      row.previous !== ruleId
-    );
+    // 只有 801-1000 升至 >1000 会进入恶化清单，拒绝降档或跨类规则伪装。
+    return ruleId === "SIZE_PRIORITY_GT_1000" && row.previous === "SIZE_BLOCK_NEW_801_1000";
   }
   if (kind === "retained") {
     if (ruleId === "CYCLE_RUNTIME") {
       return (
         Array.isArray(row.previousEdges) &&
         row.previousEdges.length > 0 &&
-        row.previousEdges.every((edge) => isValidEdge(edge, true))
+        row.previousEdges.every((edge) => isValidEdge(edge, true, false))
       );
     }
     return (
-      typeof row.previous === "string" &&
-      (SIZE_OVER_LIMIT_RULES.has(row.previous) || BOUNDARY_RULES.has(row.previous))
+      row.previous === ruleId ||
+      (ruleId === "SIZE_BLOCK_NEW_801_1000" && row.previous === "SIZE_PRIORITY_GT_1000")
     );
   }
   return kind === "added";
@@ -235,7 +231,7 @@ function isValidRegistryItem(row, isException) {
     : ["ruleId", "object", "reason", "domain", "retire"];
   return (
     hasExactKeys(row, keys) &&
-    isValidRuleTarget(row.ruleId, row.object) &&
+    isValidRuleTarget(row.ruleId, row.object, false) &&
     isNonEmptyString(row.reason) &&
     isNonEmptyString(row.domain) &&
     isKnownPhase(row.retire) &&
@@ -303,8 +299,9 @@ function isValidHotspot(item) {
   return (
     isPlainObject(item) &&
     isValidFile(item.path, true) &&
-    REQUIRED_WORKSPACES.includes(item.workspace) &&
-    isNonEmptyString(item.name) &&
+    DEFAULT_WORKSPACES.includes(item.workspace) &&
+    // 允许合法 TS 空字符串字面量方法名（如 { ""() {} }）。
+    typeof item.name === "string" &&
     isPosInt(item.startLine) &&
     isPosInt(item.endLine) &&
     item.endLine >= item.startLine &&
@@ -398,13 +395,13 @@ function isValidComplexity(complexity) {
 
 function validateWorkspaces(workspaces) {
   const hasE2e = fs.readdirSync(process.cwd()).includes("e2e");
-  const expectedCount = hasE2e ? REQUIRED_WORKSPACES.length + 1 : REQUIRED_WORKSPACES.length;
+  const expectedCount = hasE2e ? DEFAULT_WORKSPACES.length + 1 : DEFAULT_WORKSPACES.length;
   if (workspaces.length !== expectedCount) return false;
   const seen = new Set();
   for (const row of workspaces) {
     if (!hasExactKeys(row, ["dir", "production", "test"])) return false;
     if (typeof row.dir !== "string" || seen.has(row.dir)) return false;
-    if (REQUIRED_WORKSPACES.includes(row.dir)) {
+    if (DEFAULT_WORKSPACES.includes(row.dir)) {
       if (!isPosInt(row.production) || !isNonNegInt(row.test)) return false;
     } else if (hasE2e && row.dir === "e2e") {
       if (row.production !== 0 || !isNonNegInt(row.test)) return false;
@@ -413,7 +410,7 @@ function validateWorkspaces(workspaces) {
     }
     seen.add(row.dir);
   }
-  return REQUIRED_WORKSPACES.every((dir) => seen.has(dir)) && (!hasE2e || seen.has("e2e"));
+  return DEFAULT_WORKSPACES.every((dir) => seen.has(dir)) && (!hasE2e || seen.has("e2e"));
 }
 
 function validateReport(report, child, base, phase) {
@@ -426,7 +423,12 @@ function validateReport(report, child, base, phase) {
   const expectedExit =
     report.errors.length || report.added.length || report.worsened.length ? 1 : 0;
   if (report.exitCode !== expectedExit) return false;
-  if (report.exceptions.length > 0 && !isKnownPhase(phase)) return false;
+  if (
+    (report.exceptions.length > 0 || report.retiredExceptions.length > 0) &&
+    !isKnownPhase(phase)
+  ) {
+    return false;
+  }
   if (!validateWorkspaces(report.workspaces)) return false;
   if (!isValidComplexity(report.complexity)) return false;
   if (!report.added.every((row) => isValidFinding(row, "added"))) return false;

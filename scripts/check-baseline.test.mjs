@@ -42,13 +42,34 @@ test("架构作业允许存量，跨档、越层、擅改登记和缺可信提�
 function extractCiCompatScript() {
   const workflowPath = new URL("../.github/workflows/ci.yml", import.meta.url);
   const yaml = fs.readFileSync(workflowPath, "utf8");
-  const marker = "          node -e '";
-  const start = yaml.indexOf(marker);
-  assert.ok(start !== -1, "ci.yml 缺少 P2-04 兼容校验脚本");
-  const bodyStart = start + marker.length;
-  const end = yaml.indexOf("\n          '", bodyStart);
-  assert.ok(end !== -1, "ci.yml 兼容校验脚本未正确闭合");
-  return yaml.slice(bodyStart, end);
+  const match = yaml.match(/^\s*# 首次从 P2-04 升级时[^\n]*\n(\s*)node -e '\n([\s\S]*?)\n\1'/m);
+  assert.ok(match, "ci.yml 缺少 P2-04 兼容校验脚本或未正确闭合");
+  return match[2];
+}
+
+function stageTrustedScripts(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "trusted-arch-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const scriptsRoot = fileURLToPath(new URL(".", import.meta.url));
+  const dest = path.join(root, "scripts");
+  fs.mkdirSync(path.join(dest, "baseline"), { recursive: true });
+  fs.mkdirSync(path.join(dest, "deps"), { recursive: true });
+  for (const name of ["check-architecture.mjs", "check-size.mjs"]) {
+    fs.copyFileSync(path.join(scriptsRoot, name), path.join(dest, name));
+  }
+  for (const sub of ["baseline", "deps"]) {
+    for (const file of fs.readdirSync(path.join(scriptsRoot, sub))) {
+      if (file.endsWith(".mjs") && !file.endsWith(".test.mjs")) {
+        fs.copyFileSync(path.join(scriptsRoot, sub, file), path.join(dest, sub, file));
+      }
+    }
+  }
+  fs.symlinkSync(
+    path.resolve(scriptsRoot, "../node_modules"),
+    path.join(root, "node_modules"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  return dest;
 }
 
 test("架构作业与 P2-04 兼容路径一致拦截不完整报告、退出码不符、异常日志泄露和重复参数", (t) => {
@@ -57,8 +78,8 @@ test("架构作业与 P2-04 兼容路径一致拦截不完整报告、退出码�
   const validReport = repo.check();
   assert.equal(validReport.exitCode, 0);
 
-  const archEntry = path.join(repo.root, "check-architecture.mjs");
-  fs.copyFileSync(new URL("./check-architecture.mjs", import.meta.url), archEntry);
+  const trustedScripts = stageTrustedScripts(t);
+  const archEntry = path.join(trustedScripts, "check-architecture.mjs");
   const compatCode = extractCiCompatScript();
   const compatRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ci-compat-"));
   t.after(() => fs.rmSync(compatRoot, { recursive: true, force: true }));
@@ -71,7 +92,7 @@ test("架构作业与 P2-04 兼容路径一致拦截不完整报告、退出码�
     scriptBody,
     { phase, expectedStatus, expectSanitized = true, e2eDir = false } = {},
   ) {
-    repo.put("check-baseline.mjs", scriptBody);
+    fs.writeFileSync(path.join(trustedScripts, "check-baseline.mjs"), scriptBody);
     fs.writeFileSync(path.join(compatTrusted, "check-baseline.mjs"), scriptBody);
     const e2ePath = path.join(compatCandidate, "e2e");
     if (e2eDir) fs.mkdirSync(e2ePath, { recursive: true });
@@ -109,6 +130,58 @@ test("架构作业与 P2-04 兼容路径一致拦截不完整报告、退出码�
   assert.match(ok.arch.stdout, /保留 1/);
   assert.match(ok.compat.stdout, /Retained 1/);
 
+  // 有效报告允许 AST 热点空字符串方法名及未解析私有导入目标
+  const emptyNameHotspot = {
+    ...validReport,
+    complexity: {
+      ...validReport.complexity,
+      hotspots: {
+        ...validReport.complexity.hotspots,
+        longestFunctions: [
+          {
+            path: page,
+            workspace: "apps/web",
+            name: "",
+            startLine: 1,
+            endLine: 3,
+            lines: 3,
+            paramCount: 0,
+            maxNestingDepth: 0,
+            isComponent: false,
+            isHook: false,
+          },
+        ],
+      },
+    },
+  };
+  runBoth(`console.log(JSON.stringify(${JSON.stringify(emptyNameHotspot)}));`, {
+    expectedStatus: 0,
+  });
+
+  const unresolvedPrivate = {
+    ...validReport,
+    added: [
+      {
+        ruleId: "PACKAGE_PRIVATE",
+        object: {
+          source: "apps/web/src/lib/a.ts",
+          target: "@shiguang/shared/foo?raw",
+          scope: "production",
+          kind: "runtime",
+          syntax: "import",
+        },
+        line: 1,
+        column: 1,
+        suggestion: "改用目标包 exports 声明的公开入口，禁止跨包直引源码。",
+      },
+    ],
+    exitCode: 1,
+  };
+  runBoth(
+    `console.log(JSON.stringify(${JSON.stringify(unresolvedPrivate)})); process.exitCode = 1;`,
+    { expectedStatus: 1 },
+  );
+
   // 有效违规报告（含 errors 字段）退出 1 且不泄露原始错误信息
   const withErrors = { ...validReport, errors: ["private-sentinel"], exitCode: 1 };
   const errRun = runBoth(
@@ -145,6 +218,49 @@ test("架构作业与 P2-04 兼容路径一致拦截不完整报告、退出码�
       },
     },
     { retained: [{}] },
+    {
+      // 禁止将跨档恶化伪装成存量 retained
+      retained: [
+        {
+          ruleId: priority,
+          object: page,
+          lines: 1001,
+          suggestion: "重点治理：原则上禁止新增，须按所属领域排期拆分或登记有期限例外",
+          previous: block,
+        },
+      ],
+    },
+    {
+      // 禁止跨规则族伪造 retained.previous
+      retained: [
+        {
+          ruleId: "WEB_TO_PAGE",
+          object: edge("apps/web/src/lib/a.ts", page),
+          line: 1,
+          column: 1,
+          suggestion: "由页面组装，通用逻辑下沉到 lib 或领域 model。",
+          previous: block,
+        },
+      ],
+    },
+    {
+      // 禁止将降档记录伪装成 worsened
+      worsened: [
+        {
+          ruleId: block,
+          object: page,
+          lines: 801,
+          suggestion: "默认拦截新增违规；存量文件仅允许维持或收缩，不得跨档恶化",
+          previous: priority,
+        },
+      ],
+      exitCode: 1,
+      __childStatus: 1,
+    },
+    {
+      // retiredExceptions 非空但缺少 --phase 须拒绝
+      retiredExceptions: [{ ...approval }],
+    },
     { removed: [{}] },
     { added: [{}] },
     { worsened: [{}] },
@@ -154,6 +270,8 @@ test("架构作业与 P2-04 兼容路径一致拦截不完整报告、退出码�
     { typeCycles: [{}] },
     { limitations: [{}] },
     { errors: [""] },
+    { errors: ["private-sentinel"], exitCode: 0 },
+    { exitCode: 2, __childStatus: 2 },
     {
       retained: [{ ...validReport.retained[0], suggestion: "private-sentinel" }],
     },
@@ -199,19 +317,21 @@ test("架构作业与 P2-04 兼容路径一致拦截不完整报告、退出码�
     );
   }
 
-  // R5: check-architecture.mjs 拒绝重复 --base 与重复 --phase，不回显合成值
+  // 拒绝重复 --base 与重复 --phase，且不回显合成值
   const dupBase = spawnSync(
     process.execPath,
     [archEntry, "--base", "0".repeat(40), "--base", repo.base],
     { cwd: repo.root, encoding: "utf8" },
   );
   assert.equal(dupBase.status, 2);
+  assert.doesNotMatch(dupBase.stdout + dupBase.stderr, /00000000/);
   const dupPhase = spawnSync(
     process.execPath,
     [archEntry, "--base", repo.base, "--phase", "P2-06", "--phase", "P3-01"],
     { cwd: repo.root, encoding: "utf8" },
   );
   assert.equal(dupPhase.status, 2);
+  assert.doesNotMatch(dupPhase.stdout + dupPhase.stderr, /P2-06|P3-01/);
 });
 
 test("架构作业允许存量并支持单次 --phase", (t) => {

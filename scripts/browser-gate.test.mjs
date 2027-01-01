@@ -61,23 +61,22 @@ function writeSuite(root, { mutate, configExtras = "" } = {}) {
     `import config from ${JSON.stringify(path.resolve("playwright.config.ts"))};
     export default { ...config, testDir: __dirname, outputDir: __dirname + '/out'${configExtras} };`,
   );
-  const grouped = new Map();
-  for (const journey of REQUIRED_JOURNEYS) {
-    const key = `${journey.file}::${journey.suite}`;
-    const list = grouped.get(key) ?? [];
-    list.push({ ...journey, body: "" });
-    grouped.set(key, list);
-  }
   const files = new Map();
-  for (const [key, entries] of grouped) {
-    const [file, suite] = key.split("::");
-    const tests = entries.map((entry) => ({ ...entry }));
-    const suites = files.get(file) ?? [];
-    suites.push({ suite, tests });
-    files.set(file, suites);
+  for (const journey of REQUIRED_JOURNEYS) {
+    const suites = files.get(journey.file) ?? new Map();
+    const tests = suites.get(journey.suite) ?? [];
+    tests.push({ ...journey, body: "" });
+    suites.set(journey.suite, tests);
+    files.set(journey.file, suites);
   }
-  if (mutate) mutate(files);
-  for (const [file, suites] of files) {
+  const normalized = new Map(
+    [...files.entries()].map(([file, suites]) => [
+      file,
+      [...suites.entries()].map(([suite, tests]) => ({ suite, tests })),
+    ]),
+  );
+  if (mutate) mutate(normalized);
+  for (const [file, suites] of normalized) {
     const full = path.join(root, file);
     fs.mkdirSync(path.dirname(full), { recursive: true });
     const lines = [`const { test, expect } = require(${api});`];
@@ -139,19 +138,21 @@ test("允许定向复跑，完整入口核验精确唯一旅程身份、真实�
   assert.equal(retryRun.status, 0, retryRun.stdout + retryRun.stderr);
 
   // 拦截缺失、近似标题、错误分组、嵌套路径、重复、跳过、静态/动态 test.fail 与本地 only
-  const failures = [
-    ["缺失旅程", (files) => files.get("core-flows.spec.ts")[0].tests.pop()],
+  for (const [label, mutate, expectedCount] of [
+    ["缺失旅程", (files) => files.get("core-flows.spec.ts")[0].tests.pop(), 1],
     [
       "近似前缀标题",
       (files) => {
         files.get("core-flows.spec.ts")[0].tests[0].title += " extra";
       },
+      1,
     ],
     [
       "错误分组名称",
       (files) => {
         files.get("core-flows.spec.ts")[0].suite = "Other suite";
       },
+      undefined,
     ],
     [
       "嵌套子目录同名文件",
@@ -159,6 +160,7 @@ test("允许定向复跑，完整入口核验精确唯一旅程身份、真实�
         files.set("nested/core-flows.spec.ts", files.get("core-flows.spec.ts"));
         files.delete("core-flows.spec.ts");
       },
+      undefined,
     ],
     [
       "重复必需旅程",
@@ -166,18 +168,21 @@ test("允许定向复跑，完整入口核验精确唯一旅程身份、真实�
         const list = files.get("core-flows.spec.ts")[0].tests;
         list.push({ ...list[0] });
       },
+      undefined,
     ],
     [
       "静态跳过",
       (files) => {
         files.get("pwa-offline.spec.ts")[0].tests[0].modifier = "skip";
       },
+      1,
     ],
     [
       "运行时跳过",
       (files) => {
         files.get("pwa-offline.spec.ts")[0].tests[0].body = "test.skip(true);";
       },
+      1,
     ],
     [
       "静态预期失败",
@@ -186,19 +191,23 @@ test("允许定向复跑，完整入口核验精确唯一旅程身份、真实�
         item.modifier = "fail";
         item.body = "expect(1).toBe(2);";
       },
+      1,
     ],
     [
       "动态预期失败",
       (files) => {
         files.get("core-flows.spec.ts")[0].tests[0].body = "test.fail(); expect(1).toBe(2);";
       },
+      1,
     ],
-  ];
-  for (const [label, mutate] of failures) {
+  ]) {
     const root = makeRoot();
     const cfg = writeSuite(root, { mutate });
     const res = runPlaywright(root, cfg, { full: true });
     assert.equal(res.status, 1, `${label} 不应通过: ${res.stdout}${res.stderr}`);
+    if (expectedCount !== undefined) {
+      assert.match(res.stderr, new RegExp(`（${expectedCount} 项）`), `${label}: ${res.stderr}`);
+    }
   }
 
   // 本地 only 仍被拒绝
@@ -233,13 +242,15 @@ test("隔离 Chromium 断言失败传至 browser 与汇总，日志不带页面�
       expect(await page.title()).toBe('expected');
     });`,
   );
+  const env = { ...process.env, CI: "true" };
+  delete env.SHIGUANG_FULL_E2E;
   const child = spawnSync(
     process.execPath,
     [require.resolve("@playwright/test/cli"), "test", "--config", config],
     {
       cwd: root,
       encoding: "utf8",
-      env: { ...process.env, CI: "true" },
+      env,
     },
   );
   const log = child.stdout + child.stderr;
