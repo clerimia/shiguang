@@ -248,9 +248,11 @@ test.describe("PWA safe update & offline compatibility (#23)", () => {
     appServer,
   }) => {
     await loginAndSkipOnboarding(page, appServer);
-    await page.goto(`${appServer.baseUrl}/stream`);
-    await expect(page.getByRole("button", { name: "记下一刻" })).toBeVisible();
-
+    // 保持待补传样本离线，避免页面挂载时的正常补传先于更新检查清空队列。
+    // 只中断创建请求，页面加载、鉴权、查询和更新后的真实补传都走隔离 Worker。
+    await page.route("**/api/moments", (route) =>
+      route.request().method() === "POST" ? route.abort("internetdisconnected") : route.continue(),
+    );
     // Seed a pending offline record and type an unsent draft.
     await seedPendingMomentsDb(page, {
       version: 2,
@@ -267,6 +269,8 @@ test.describe("PWA safe update & offline compatibility (#23)", () => {
         },
       ],
     });
+    await page.goto(`${appServer.baseUrl}/stream`);
+    await expect(page.getByRole("button", { name: "记下一刻" })).toBeVisible();
     await page.getByRole("button", { name: "记下一刻" }).click();
     await page.getByPlaceholder("记下此刻的想法，支持 #标签…").fill("更新前未发送草稿内容");
 
@@ -296,6 +300,7 @@ test.describe("PWA safe update & offline compatibility (#23)", () => {
 
     // Unblock lazy chunk and apply update via recovery button.
     await page.unroute("**/assets/BriefingPage-*.js");
+    await page.unroute("**/api/moments");
     await page.getByRole("button", { name: "立即更新" }).click();
     await expect(page.getByText("已保留未发送草稿")).toBeVisible();
     await page.goto(`${appServer.baseUrl}/stream`);
