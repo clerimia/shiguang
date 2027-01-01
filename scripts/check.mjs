@@ -55,6 +55,7 @@ function run({ quick, base, phase }) {
     log(`\n▶ pnpm ${command}`);
     const child = spawnSync(process.execPath, [process.env.npm_execpath, ...args], {
       stdio: "inherit",
+      env: command === "test:e2e" ? { ...process.env, SHIGUANG_FULL_E2E: "1" } : process.env,
     });
     if (child.status === 0) results.push(`通过    ${command}`);
     else {

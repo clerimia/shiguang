@@ -41,7 +41,34 @@ function compare() {
     "exceptions",
     "retiredExceptions",
   ];
-  if (!fields.every((key) => Array.isArray(report[key]))) throw new Error();
+  const metrics = [
+    "definitions",
+    "functions",
+    "components",
+    "hooks",
+    "parameters",
+    "nesting",
+    "hotspots",
+  ];
+  if (
+    !fields.every((key) => Array.isArray(report[key])) ||
+    !/^[a-f0-9]{40}$/.test(report.source) ||
+    report.complexity?.mode !== "report_only" ||
+    report.complexity.hardBlocking !== false ||
+    !metrics.every((key) => Object.keys(report.complexity[key]).length > 0)
+  )
+    throw new Error();
+  for (const dir of ["apps/api", "apps/web", "apps/machine", "packages/shared"]) {
+    const rows = report.workspaces.filter((row) => row.dir === dir);
+    if (
+      rows.length !== 1 ||
+      !Number.isInteger(rows[0].production) ||
+      rows[0].production < 1 ||
+      !Number.isInteger(rows[0].test) ||
+      rows[0].test < 0
+    )
+      throw new Error();
+  }
   const { added, worsened, retained, removed, errors, warnings, typeCycles, limitations } = report;
   log(
     `可信提交 ${base} · 保留 ${retained.length} · 消除 ${removed.length} · 新增 ${added.length} · 恶化 ${worsened.length}`,

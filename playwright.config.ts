@@ -22,7 +22,7 @@ export default defineConfig({
   testDir: "./e2e",
   fullyParallel: false,
   workers: 1,
-  forbidOnly: Boolean(process.env.CI),
+  forbidOnly: Boolean(process.env.CI) || process.env.SHIGUANG_FULL_E2E === "1",
   retries: process.env.CI ? 1 : 0,
   timeout: 60_000,
   expect: {

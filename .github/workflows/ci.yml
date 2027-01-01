@@ -161,8 +161,25 @@ jobs:
           [[ "$(git -C ../trusted rev-parse HEAD)" == "$BASE" ]]
           args=(--base "$BASE")
           if [[ -n "$PHASE" ]]; then args+=(--phase "$PHASE"); fi
-          GIT_DIR="$GITHUB_WORKSPACE/trusted/.git" GIT_WORK_TREE="$PWD" \
-            node ../trusted/scripts/check-architecture.mjs "${args[@]}"
+          export GIT_DIR="$GITHUB_WORKSPACE/trusted/.git" GIT_WORK_TREE="$PWD"
+          if [[ -f ../trusted/scripts/check-architecture.mjs ]]; then
+            exec node ../trusted/scripts/check-architecture.mjs "${args[@]}"
+          fi
+          # 首次从 P2-04 升级时只有原比较器。保留 pipefail，不借用候选脚本。
+          node ../trusted/scripts/check-baseline.mjs "${args[@]}" --format json | node -e '
+            const r = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            if (r.base !== process.env.BASE || !/^[a-f0-9]{40}$/.test(r.source) ||
+                r.phase !== (process.env.PHASE || undefined) || r.complexity?.mode !== "report_only" ||
+                !["apps/api", "apps/machine", "apps/web", "packages/shared"].every(dir =>
+                  r.workspaces.some(w => w.dir === dir && w.production > 0)) ||
+                !["added", "worsened", "retained", "removed", "errors", "exceptions", "retiredExceptions", "warnings", "typeCycles", "limitations"].every(k => Array.isArray(r[k]))) {
+              console.error("Invalid baseline report. Check trusted history, registry and phase.");
+              process.exit(2);
+            }
+            console.log(`Retained ${r.retained.length}, registry errors ${r.errors.length}`);
+            for (const row of [...r.added, ...r.worsened]) console.log(row.ruleId, JSON.stringify(row.object), row.suggestion);
+            if (r.exitCode !== 0 || r.added.length || r.worsened.length || r.errors.length) process.exitCode = 1;
+          '
 
   tools:
     name: Governance self-tests
@@ -372,6 +389,8 @@ jobs:
 
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm test:e2e
+        env:
+          SHIGUANG_FULL_E2E: "1"
       - run: pnpm test:browser-gate
 
   build:

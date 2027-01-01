@@ -39,6 +39,26 @@ test("架构作业允许存量，跨档、越层、擅改登记和缺可信提�
   verify(false, /可信提交/, "0".repeat(40));
 });
 
+test("架构作业拒绝退出码为零但丢失采集版本、统计或包覆盖的报告", (t) => {
+  const repo = project(t);
+  const report = repo.check();
+  const entry = path.join(repo.root, "check-architecture.mjs");
+  fs.copyFileSync(new URL("./check-architecture.mjs", import.meta.url), entry);
+  for (const delta of [
+    { source: undefined },
+    { complexity: {} },
+    { workspaces: [] },
+    { workspaces: report.workspaces.slice(1) },
+  ]) {
+    repo.put(
+      "check-baseline.mjs",
+      `console.log(JSON.stringify(${JSON.stringify({ ...report, ...delta })}));`,
+    );
+    const child = spawnSync(process.execPath, [entry, "--base", repo.base], { cwd: repo.root });
+    assert.equal(child.status, 2, Object.keys(delta).join());
+  }
+});
+
 test("检查器失败或结构化报告缺项，拒绝当作空集", (t) => {
   const repo = project(t);
   repo.put("apps/api/src/broken.ts", 'import "./missing";');

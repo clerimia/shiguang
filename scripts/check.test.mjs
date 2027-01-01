@@ -17,7 +17,7 @@ test("递归类型检查不能因某个 workspace 缺少脚本而静默通过", 
   }
 });
 
-function check(t, args, fail = "", platform = "linux") {
+function check(t, args, { failScript, pnpmMissing, platform = "linux" } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "check-runner-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const pnpm = path.join(root, "pnpm.cjs");
@@ -29,13 +29,13 @@ function check(t, args, fail = "", platform = "linux") {
   fs.writeFileSync(host, `Object.defineProperty(process, 'platform', {value: '${platform}'});`);
   const child = spawnSync(process.execPath, ["--require", host, cli, ...args], {
     encoding: "utf8",
-    env: { ...process.env, npm_execpath: fail === "missing" ? undefined : pnpm, FAIL_SCRIPT: fail },
+    env: { ...process.env, npm_execpath: pnpmMissing ? undefined : pnpm, FAIL_SCRIPT: failScript },
   });
   return { status: child.status, log: child.stdout + child.stderr };
 }
 
 test("快速反馈明确列出未执行项，中途失败不会被后续通过覆盖", (t) => {
-  const result = check(t, ["--quick"], "lint");
+  const result = check(t, ["--quick"], { failScript: "lint" });
   assert.equal(result.status, 1);
   assert.match(result.log, /失败.*lint.*17/);
   assert.match(result.log, /通过.*typecheck:e2e/);
@@ -47,10 +47,10 @@ test("快速反馈明确列出未执行项，中途失败不会被后续通过�
 const base = ["--base", "a".repeat(40)];
 
 test("缺少 pnpm 或宿主不支持均须指明未执行项并拒绝完整通过", (t) => {
-  const missing = check(t, ["--quick"], "missing");
+  const missing = check(t, ["--quick"], { pnpmMissing: true });
   assert.equal(missing.status, 1);
   assert.match(missing.log, /未执行.*lint.*pnpm/);
-  const foreign = check(t, base, "", "darwin");
+  const foreign = check(t, base, { platform: "darwin" });
   assert.equal(foreign.status, 1);
   assert.match(foreign.log, /未执行.*test:installer.*Linux/);
   assert.match(foreign.log, /未执行.*check:go.*Linux/);

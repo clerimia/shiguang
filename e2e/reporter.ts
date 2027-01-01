@@ -32,9 +32,22 @@ export default class JourneyReporter implements Reporter {
   }
 
   async onEnd() {
-    const required = ["core-flows.spec.ts", "pwa-offline.spec.ts"];
+    // 只在统一验收和 CI 核对既有旅程，保留开发时按文件或标题定向复跑。
+    if (process.env.SHIGUANG_FULL_E2E !== "1") return;
+    const required = [
+      ["core-flows.spec.ts", "enforces real passcode auth"],
+      ["core-flows.spec.ts", "completes onboarding, gets chat reply"],
+      ["core-flows.spec.ts", "verifies two-column vs single-column layout"],
+      ["pwa-offline.spec.ts", "upgrades legacy v1 IndexedDB queue"],
+      ["pwa-offline.spec.ts", "queues text moment offline"],
+      ["pwa-offline.spec.ts", "recovers from stale lazy chunk failure"],
+      ["pwa-offline.spec.ts", "handles future DB rollback version"],
+    ] as const;
     const missing = required.filter(
-      (name) => !this.tests.some((test) => basename(test.location.file) === name),
+      ([name, title]) =>
+        !this.tests.some(
+          (test) => basename(test.location.file) === name && test.title.startsWith(title),
+        ),
     );
     if (missing.length || this.tests.some((test) => test.outcome() === "skipped")) {
       process.stderr.write(`浏览器旅程缺失或跳过 ${missing.join(" ")}\n`);

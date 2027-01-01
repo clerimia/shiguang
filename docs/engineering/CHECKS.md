@@ -27,12 +27,12 @@
 
 PR 使用事件中的 `pull_request.base.sha`，`main` 推送使用 `before`。CI 分开检出候选和可信提交，使用可信目录的锁文件、依赖、比较器及 Git 历史，从候选目录只读扫描。可信目录安装禁用生命周期脚本。若可信登记含例外，维护者通过仓库 Actions 变量 `CI_GOVERNANCE_PHASE` 指定真实执行阶段。
 
-首次目标没有登记时，维护者在核对[首份清单](https://github.com/clerimia/shiguang/issues/72#issuecomment-8221834870)、比较器和工作流后，可将仓库 Actions 变量 `CI_BASELINE_BOOTSTRAP` 设为 `目标完整SHA:已复核完整SHA`。后者须可从本仓库检出，含登记、`scripts/check-architecture.mjs` 及采集祖先。目标已有登记时忽略该变量。首次集成保留采集历史，待对应 `main` 推送完成后移除变量。目标前进须重新验证。目标缺失、未绑定正确目标、提交不可取或历史不完整均阻止通过。
+首次目标没有登记时，维护者在核对[首份清单](https://github.com/clerimia/shiguang/issues/72#issuecomment-8221834870)、比较器和工作流后，可将仓库 Actions 变量 `CI_BASELINE_BOOTSTRAP` 设为 `目标完整SHA:已复核完整SHA`。后者须可从本仓库检出，含登记、`scripts/check-baseline.mjs` 及采集祖先。首次从仅有 P2-04 的版本升级时，CI 直接运行其比较器，检查结构化输出和进程退出码。目标已有登记时忽略该变量。首次集成保留采集历史，待对应 `main` 推送完成后移除变量。目标前进须重新验证。目标缺失、未绑定正确目标、提交不可取或历史不完整均阻止通过。
 
 ## 查看结果
 
 [汇总守卫](../../scripts/ci-gate.mjs)逐项比对工作流、`ci-gate.needs` 和必需清单。CI Summary Gate 始终检查 13 个直接依赖，仅接受精确的 `success`。失败、缺失、取消、异常跳过、未知值和损坏载荷均不放行。查看 Actions 摘要后进入对应作业，按表中命令复现。修改作业时同步三处，运行 `pnpm test:guards`。
 
-浏览器使用随机回环端口、临时存储、合成凭据及 mock 模型，详见[隔离测试说明](../../CONTRIBUTING.md#测试)。日志只保留旅程名、位置、状态和失败类别。分享前核对命令输出，仅摘录规则、相对路径、旅程、计数和退出状态，排除凭据、会话、原始响应、私人内容和本机路径。
+浏览器使用随机回环端口、临时存储、合成凭据及 mock 模型，详见[隔离测试说明](../../CONTRIBUTING.md#测试)。完整入口和 CI 通过 `SHIGUANG_FULL_E2E=1` 禁止聚焦用例，核对两套共七条既有旅程并拒绝跳过。定向复跑可单独用 `pnpm exec playwright test e2e/core-flows.spec.ts`，不计完整通过。日志只保留旅程名、位置、状态和失败类别。分享前核对命令输出，仅摘录规则、相对路径、旅程、计数和退出状态，排除凭据、会话、原始响应、私人内容和本机路径。
 
 本地模拟验证守卫判定，远端证据需注明 Actions 运行链接和提交。真实设备、云端恢复、staging 和生产发布另按[演练与发布流程](../runbooks/release-and-rollback.md)执行。撤回统一入口时同步撤回新增作业、对应 `needs`、守卫清单和自测接线，恢复原有 Linux 命令和守卫执行位置，复验原分阶段 CI。保留独立扫描器、收缩后的登记及隔离浏览器套件。
