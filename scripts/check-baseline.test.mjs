@@ -251,6 +251,44 @@ test("同一依赖有多份批准，收缩时保留哪份有效记录不受原�
   assert.equal(repo.check("--phase", "P3-03").exitCode, 1);
 });
 
+test("重复存量收缩可保留任一原登记，顺序不影响结果且每笔只能使用一次", (t) => {
+  const source = "apps/web/src/lib/handoff.ts";
+  const first = item("WEB_TO_PAGE", edge(source, page));
+  const second = { ...first, reason: "另一处页面引用", retire: "P3-05" };
+  const repo = project(t, [first, first, second]);
+  repo.put(page, "export {};");
+  const statement = 'import "../pages/MomentPage";\n';
+  repo.put(source, statement.repeat(3));
+  repo.register([second, first, first]);
+  const reversed = repo.commit();
+  repo.put(source, statement.repeat(2));
+  for (const base of [repo.base, reversed]) {
+    repo.register([second, first]);
+    const valid = repo.run("--base", base);
+    assert.equal(valid.exitCode, 0, valid.errors.join());
+    assert.equal(valid.retained.length, 2);
+    assert.deepEqual(valid.removed, [first]);
+    repo.register([first, first]);
+    const other = repo.run("--base", base);
+    assert.equal(other.exitCode, 0, other.errors.join());
+    assert.deepEqual(other.removed, [second]);
+    for (const invalid of [
+      [second, second],
+      [first, { ...second, retire: "P3-06" }],
+    ]) {
+      repo.register(invalid);
+      assert.equal(repo.run("--base", base).exitCode, 1);
+    }
+  }
+  repo.register([second, first]);
+  const reduced = repo.commit();
+  repo.put(source, statement.repeat(3));
+  repo.register([first, first, second]);
+  const replay = repo.run("--base", reduced);
+  assert.equal(replay.exitCode, 1);
+  assert.equal(replay.added.length, 1);
+});
+
 test("行号和顺序漂移保留原依赖，重复声明、目标、类型和语法变化逐项比较", (t) => {
   const source = "apps/web/src/lib/handoff.ts";
   const other = "apps/web/src/pages/ChatPage.tsx";
@@ -318,6 +356,21 @@ const approval = {
   owner: "maintainer",
   approval: "https://github.com/clerimia/shiguang/issues/1#issuecomment-123",
 };
+
+test("执行阶段与回收期限须属于定稿路线，未知编号不能延长批准", (t) => {
+  const last = { ...approval, retire: "P8-01" };
+  const repo = project(t, [], [last]);
+  repo.put(page, "//\n".repeat(801));
+  assert.equal(repo.check("--phase", "P8-01").exitCode, 0);
+  assert.equal(repo.check("--phase", "P3-08").exitCode, 2);
+  const invalid = { ...last, retire: "P8-99" };
+  repo.register([], [invalid]);
+  assert.equal(repo.check("--phase", "P8-01").exitCode, 2);
+  const badBase = repo.commit();
+  assert.equal(repo.run("--base", badBase, "--phase", "P8-01").exitCode, 2);
+  repo.register([{ ...item(block, page), retire: "P4-04" }]);
+  assert.equal(repo.check("--phase", "P3-01").exitCode, 2);
+});
 
 test("方括号属于精确文件名，批准不能匹配同目录其他页面", (t) => {
   const object = "apps/web/src/pages/[id].tsx";

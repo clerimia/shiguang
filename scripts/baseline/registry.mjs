@@ -6,7 +6,15 @@ import { DEFAULT_WORKSPACES, RULES } from "../check-size.mjs";
 
 const ledger = "scripts/baseline/registry.json";
 const sha = /^[a-f0-9]{40}$/;
-export const phasePattern = /^P[1-8]-(?!00)\d{2}$/;
+// 只保留离线校验所需的各阶段末项编号。路线变更时对照 Issue 56 的执行清单复核。
+const lastStep = { P1: 4, P2: 6, P3: 7, P4: 3, P5: 4, P6: 7, P7: 3, P8: 1 };
+
+export function isKnownPhase(value) {
+  if (typeof value !== "string" || !/^P[1-8]-\d{2}$/.test(value)) return false;
+  const [phase, step] = value.split("-");
+  return Number(step) >= 1 && Number(step) <= lastStep[phase];
+}
+
 const approvalUrlPattern =
   /^https:\/\/github\.com\/clerimia\/shiguang\/(?:issues\/[1-9]\d*#issuecomment-|pull\/[1-9]\d*#(?:issuecomment-|discussion_r|pullrequestreview-))[1-9]\d*$/;
 export const edgeFields = ["source", "target", "scope", "kind", "syntax"];
@@ -112,8 +120,7 @@ function validate(registry) {
         !fields(row, keys) ||
         !text(row.reason) ||
         !text(row.domain) ||
-        !text(row.retire) ||
-        !phasePattern.test(row.retire) ||
+        !isKnownPhase(row.retire) ||
         !isValidTarget(row) ||
         (exception &&
           (!text(row.owner) || !text(row.approval) || !approvalUrlPattern.test(row.approval)))

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { RULES } from "../check-size.mjs";
-import { phasePattern } from "./registry.mjs";
+import { isKnownPhase } from "./registry.mjs";
 
 function compareEdges(a, b) {
   const key = ({ source, target, kind, syntax }) => JSON.stringify([source, target, kind, syntax]);
@@ -11,6 +11,13 @@ function compareEdges(a, b) {
 function take(items, predicate) {
   const index = items.findIndex(predicate);
   if (index >= 0) return items.splice(index, 1)[0];
+}
+
+function takeUnchanged(trusted, candidate, matches) {
+  return take(
+    trusted,
+    (row) => matches(row) && take(candidate, (kept) => isDeepStrictEqual(row, kept)),
+  );
 }
 
 function checkChanges(label, expected, actual, errors) {
@@ -26,8 +33,8 @@ function checkChanges(label, expected, actual, errors) {
 export function compare(trusted, candidate, findings, phase) {
   const removed = [...trusted.entries];
   const unused = [...trusted.exceptions];
-  if ((unused.length || phase !== undefined) && !phasePattern.test(phase)) {
-    throw new Error("校验例外需要可信的当前阶段 --phase Pn-xx");
+  if ((unused.length || phase !== undefined) && !isKnownPhase(phase)) {
+    throw new Error("--phase 须指定治理执行清单中的当前阶段，可信登记含例外时必填");
   }
   for (const row of [
     ...removed,
@@ -42,6 +49,7 @@ export function compare(trusted, candidate, findings, phase) {
   const added = [];
   const worsened = [];
   const exceptions = [];
+  const keptEntries = [...candidate.entries];
   const available = [...candidate.exceptions];
   const errors = [];
   const expected = [];
@@ -64,7 +72,12 @@ export function compare(trusted, candidate, findings, phase) {
         continue;
       }
     }
-    const old = take(removed, typeof current.object === "string" ? sameObject : exact);
+    // 重复声明收缩后，优先消耗候选原样保留的可信登记，每笔只用一次。
+    // 未原样保留时仍按可信记录生成期望值，交给 checkChanges 拒绝擅改。
+    const old =
+      typeof current.object === "string"
+        ? take(removed, sameObject)
+        : (takeUnchanged(removed, keptEntries, exact) ?? take(removed, exact));
     if (old && (exact(old) || RULES[current.ruleId]?.tier === "block_new")) {
       retained.push({ ...current, previous: old.ruleId });
       expected.push({ ...old, ruleId: current.ruleId });
@@ -73,13 +86,7 @@ export function compare(trusted, candidate, findings, phase) {
     // 跨档特批不改变原有档位，回收后仍需恢复到原档或更低。
     if (old) expected.push(old);
     // 重复声明可分别批准。只消耗仍有效、且候选原样保留的可信记录。
-    const approval = take(
-      unused,
-      (row) =>
-        exact(row) &&
-        phase <= row.retire &&
-        take(available, (kept) => isDeepStrictEqual(row, kept)),
-    );
+    const approval = takeUnchanged(unused, available, (row) => exact(row) && phase <= row.retire);
     if (approval) {
       exceptions.push(approval);
       continue;
