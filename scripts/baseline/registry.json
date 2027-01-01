@@ -771,37 +771,6 @@
       "object": {
         "edges": [
           {
-            "source": "apps/api/src/lib/errors.ts",
-            "target": "apps/api/src/lib/logger.ts",
-            "scope": "production",
-            "kind": "mixed",
-            "syntax": "import"
-          },
-          {
-            "source": "apps/api/src/lib/logger.ts",
-            "target": "apps/api/src/lib/text.ts",
-            "scope": "production",
-            "kind": "runtime",
-            "syntax": "import"
-          },
-          {
-            "source": "apps/api/src/lib/text.ts",
-            "target": "apps/api/src/lib/errors.ts",
-            "scope": "production",
-            "kind": "runtime",
-            "syntax": "import"
-          }
-        ]
-      },
-      "domain": "基础工具",
-      "reason": "分量内模块在运行时相互引用，需拆出单向依赖",
-      "retire": "P4-02"
-    },
-    {
-      "ruleId": "CYCLE_RUNTIME",
-      "object": {
-        "edges": [
-          {
             "source": "apps/api/src/durable/repos/tasks.ts",
             "target": "apps/api/src/durable/repos/triggers.ts",
             "scope": "production",
