@@ -3,6 +3,10 @@ export {
   type CreateMomentResult,
   type MomentAttachmentDraft,
   type MomentCreateRecord,
-  type MomentCreateRepo,
+  type MomentLifecycleRepo,
+  type MomentLinkPreviewResult,
+  type MomentMutableRow,
+  type MomentRepo,
   type MomentServiceDeps,
+  type MomentUpdateRecord,
 } from "./moment.service";

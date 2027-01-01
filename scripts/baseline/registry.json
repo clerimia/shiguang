@@ -437,32 +437,6 @@
       "retire": "P5-03"
     },
     {
-      "ruleId": "API_REPO_UPWARD",
-      "object": {
-        "source": "apps/api/src/durable/repos/moments.ts",
-        "target": "apps/api/src/services/link-preview.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Moment",
-      "reason": "仓储依赖上层实现，存储与业务决策尚未分离",
-      "retire": "P3-03"
-    },
-    {
-      "ruleId": "API_REPO_UPWARD",
-      "object": {
-        "source": "apps/api/src/durable/repos/moments.ts",
-        "target": "apps/api/src/durable/moment-lifecycle.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Moment",
-      "reason": "仓储依赖上层实现，存储与业务决策尚未分离",
-      "retire": "P3-03"
-    },
-    {
       "ruleId": "API_PRIVATE_REPO",
       "object": {
         "source": "apps/api/src/durable/repos/push.ts",

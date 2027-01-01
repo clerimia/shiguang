@@ -1,7 +1,13 @@
 import { newId } from "@shiguang/shared";
-import type { CreateMomentRequest, Moment, MomentAttachmentInput } from "@shiguang/shared/moments";
+import type {
+  CreateMomentRequest,
+  Moment,
+  MomentAttachmentInput,
+  UpdateMomentRequest,
+} from "@shiguang/shared/moments";
 import type { SqliteExecutor } from "../../durable/sqlite";
 import { badRequest } from "../../lib/errors";
+import type { RestoreMomentResult } from "./moment-lifecycle.repo";
 
 const URL_EXTRACT_PATTERN = /https?:\/\/[^\s<>()]+/gi;
 const URL_TRAILING_PUNCT = /[.,;!?，。；！？、)）】》」』”’]+$/;
@@ -169,15 +175,35 @@ export interface MomentCreateRecord {
   now: number;
 }
 
-export interface MomentCreateRepo {
+export interface MomentMutableRow {
+  id: string;
+  content: string;
+  happened_at: number;
+  pinned: number;
+  thread_id: string | null;
+  deleted_at: number | null;
+}
+
+export interface MomentUpdateRecord {
+  id: string;
+  content: string;
+  happenedAt: number;
+  pinned: number;
+  threadId: string | null;
+  now: number;
+}
+
+export interface MomentLinkPreviewResult {
+  updated: boolean;
+  momentId: string | null;
+}
+
+export interface MomentRepo {
   findByClientEventId(
     tx: SqliteExecutor,
     clientEventId: string,
   ): Promise<{ id: string; deleted_at: number | null } | null>;
-  findTombstonedByClientEventId(
-    tx: SqliteExecutor,
-    clientEventId: string,
-  ): Promise<{ id: string; purged: boolean } | null>;
+  getMomentRow(tx: SqliteExecutor, id: string): Promise<MomentMutableRow | null>;
   getMoment(tx: SqliteExecutor, id: string): Promise<Moment | null>;
   resolveOrCreateThreadId(
     tx: SqliteExecutor,
@@ -185,21 +211,54 @@ export interface MomentCreateRepo {
     threadTitle: string | undefined,
     now: number,
   ): Promise<string | null>;
+  findActiveThreadId(tx: SqliteExecutor, threadId: string): Promise<string | null>;
   insertMoment(tx: SqliteExecutor, record: MomentCreateRecord): Promise<void>;
+  updateMomentRow(tx: SqliteExecutor, record: MomentUpdateRecord): Promise<void>;
   touchThread(tx: SqliteExecutor, threadId: string, now: number): Promise<void>;
+  listLinkAttachments(
+    tx: SqliteExecutor,
+    momentId: string,
+  ): Promise<Array<{ url: string | null; title: string | null }>>;
+  deleteAttachments(tx: SqliteExecutor, momentId: string): Promise<void>;
   insertAttachments(
     tx: SqliteExecutor,
     momentId: string,
     rows: MomentAttachmentDraft[],
     now: number,
   ): Promise<Array<{ id: string; url: string }>>;
-  consumePendingUploads(tx: SqliteExecutor, r2Keys: string[]): Promise<void>;
+  appendLinkAttachments(
+    tx: SqliteExecutor,
+    momentId: string,
+    links: Array<{ id: string; url: string; domain: string | null }>,
+    now: number,
+  ): Promise<void>;
+  getAttachmentPreview(
+    tx: SqliteExecutor,
+    attachmentId: string,
+  ): Promise<{ moment_id: string; title: string | null; domain: string | null } | null>;
+  updateAttachmentPreview(
+    tx: SqliteExecutor,
+    attachmentId: string,
+    preview: { title: string | null; domain: string | null },
+  ): Promise<void>;
+  listTagNames(tx: SqliteExecutor, momentId: string): Promise<string[]>;
   replaceTags(tx: SqliteExecutor, momentId: string, tags: string[], now: number): Promise<void>;
   rebuildFts(tx: SqliteExecutor, momentId: string): Promise<void>;
 }
 
+export interface MomentLifecycleRepo {
+  findTombstonedByClientEventId(
+    tx: SqliteExecutor,
+    clientEventId: string,
+  ): Promise<{ id: string; purged: boolean } | null>;
+  consumePendingUploads(tx: SqliteExecutor, r2Keys: string[]): Promise<void>;
+  deleteMoment(tx: SqliteExecutor, id: string, now: number): Promise<boolean>;
+  restoreMoment(tx: SqliteExecutor, id: string, now: number): Promise<RestoreMomentResult>;
+}
+
 export interface MomentServiceDeps {
-  repo: MomentCreateRepo;
+  repo: MomentRepo;
+  lifecycle: MomentLifecycleRepo;
   now: () => number;
   isValidMediaKey: (key: string) => boolean;
   extractDomain: (url: string) => string | null;
@@ -229,7 +288,7 @@ export class MomentService {
    */
   async create(tx: SqliteExecutor, input: CreateMomentRequest): Promise<CreateMomentResult> {
     this.validateCreateInput(input);
-    const { repo } = this.deps;
+    const { repo, lifecycle } = this.deps;
 
     if (input.client_event_id) {
       const existing = await repo.findByClientEventId(tx, input.client_event_id);
@@ -247,7 +306,7 @@ export class MomentService {
         const mapped = await repo.getMoment(tx, existing.id);
         if (mapped) return { moment: mapped, linksToEnrich: [], deduplicated: true };
       }
-      const tombstoned = await repo.findTombstonedByClientEventId(tx, input.client_event_id);
+      const tombstoned = await lifecycle.findTombstonedByClientEventId(tx, input.client_event_id);
       if (tombstoned) {
         return {
           moment: null,
@@ -287,7 +346,7 @@ export class MomentService {
 
     const attachmentRows = buildAttachmentRows(content, input.attachments, this.deps.extractDomain);
     const linksToEnrich = await repo.insertAttachments(tx, id, attachmentRows, now);
-    await repo.consumePendingUploads(
+    await lifecycle.consumePendingUploads(
       tx,
       attachmentRows.map((item) => item.r2_key ?? ""),
     );
@@ -301,5 +360,128 @@ export class MomentService {
     const moment = await repo.getMoment(tx, id);
     if (!moment) throw new Error(`新建 Moment 读回失败: ${id}`);
     return { moment, linksToEnrich, deduplicated: false };
+  }
+
+  /**
+   * 更新 Moment 正文、时间、线索、附件与标签；编辑附件时保留同 URL 已抓取标题。
+   */
+  async update(
+    tx: SqliteExecutor,
+    id: string,
+    input: UpdateMomentRequest,
+  ): Promise<{ moment: Moment; linksToEnrich: Array<{ id: string; url: string }> } | null> {
+    this.validateAttachments(input.attachments);
+    const { repo, lifecycle } = this.deps;
+    const row = await repo.getMomentRow(tx, id);
+    if (!row || row.deleted_at !== null) return null;
+
+    const now = this.deps.now();
+    const nextContent = input.content?.trim() ?? row.content;
+    const nextHappenedAt =
+      input.happened_at !== undefined
+        ? parseTimestampOrNow(input.happened_at, row.happened_at)
+        : row.happened_at;
+    const nextPinned = input.pinned !== undefined ? (input.pinned ? 1 : 0) : row.pinned;
+    let nextThreadId = row.thread_id;
+    if (input.thread_id !== undefined) {
+      nextThreadId =
+        input.thread_id === null ? null : await repo.findActiveThreadId(tx, input.thread_id);
+    }
+
+    let linksToEnrich: Array<{ id: string; url: string }> = [];
+    await repo.updateMomentRow(tx, {
+      id,
+      content: nextContent,
+      happenedAt: nextHappenedAt,
+      pinned: nextPinned,
+      threadId: nextThreadId,
+      now,
+    });
+
+    if (input.attachments !== undefined) {
+      // 保留相同 URL 已抓取的链接标题，避免无关编辑触发重复抓取或丢失标题。
+      const existingLinks = await repo.listLinkAttachments(tx, id);
+      const titleByUrl = new Map<string, string>();
+      for (const el of existingLinks) {
+        if (el.url && el.title) titleByUrl.set(el.url, el.title);
+      }
+      await repo.deleteAttachments(tx, id);
+      const rowsToInsert = buildAttachmentRows(
+        nextContent,
+        input.attachments,
+        this.deps.extractDomain,
+      ).map((item) =>
+        item.kind === "link" && item.url && !item.title && titleByUrl.has(item.url)
+          ? { ...item, title: titleByUrl.get(item.url)! }
+          : item,
+      );
+      linksToEnrich = await repo.insertAttachments(tx, id, rowsToInsert, now);
+      await lifecycle.consumePendingUploads(
+        tx,
+        rowsToInsert.map((item) => item.r2_key ?? ""),
+      );
+    } else if (input.content !== undefined) {
+      const existingLinks = await repo.listLinkAttachments(tx, id);
+      const existingUrls = new Set(existingLinks.map((l) => l.url).filter(Boolean));
+      const newLinks: Array<{ id: string; url: string; domain: string | null }> = [];
+      for (const bareUrl of extractBareUrls(nextContent)) {
+        if (existingUrls.has(bareUrl)) continue;
+        existingUrls.add(bareUrl);
+        const attId = newId("att");
+        newLinks.push({ id: attId, url: bareUrl, domain: this.deps.extractDomain(bareUrl) });
+        linksToEnrich.push({ id: attId, url: bareUrl });
+      }
+      if (newLinks.length > 0) {
+        await repo.appendLinkAttachments(tx, id, newLinks, now);
+      }
+    }
+
+    if (input.tags !== undefined) {
+      await repo.replaceTags(tx, id, input.tags, now);
+    } else if (input.content !== undefined) {
+      const inlineTags = extractInlineTags(nextContent);
+      if (inlineTags.length > 0) {
+        const existingTags = await repo.listTagNames(tx, id);
+        await repo.replaceTags(tx, id, [...existingTags, ...inlineTags], now);
+      }
+    }
+
+    if (nextThreadId) {
+      await repo.touchThread(tx, nextThreadId, now);
+    }
+    await repo.rebuildFts(tx, id);
+    const moment = await repo.getMoment(tx, id);
+    if (!moment) throw new Error(`更新 Moment 读回失败: ${id}`);
+    return { moment, linksToEnrich };
+  }
+
+  /** 仅回填仍为空的链接标题或域名，并在发生变更时重建 FTS。 */
+  async applyLinkPreview(
+    tx: SqliteExecutor,
+    attachmentId: string,
+    preview: { title: string | null; domain: string | null },
+  ): Promise<MomentLinkPreviewResult> {
+    const { repo } = this.deps;
+    const row = await repo.getAttachmentPreview(tx, attachmentId);
+    if (!row) return { updated: false, momentId: null };
+    const nextTitle = row.title || preview.title;
+    const nextDomain = row.domain || preview.domain;
+    if (nextTitle === row.title && nextDomain === row.domain) {
+      return { updated: false, momentId: row.moment_id };
+    }
+    await repo.updateAttachmentPreview(tx, attachmentId, {
+      title: nextTitle,
+      domain: nextDomain,
+    });
+    await repo.rebuildFts(tx, row.moment_id);
+    return { updated: true, momentId: row.moment_id };
+  }
+
+  delete(tx: SqliteExecutor, id: string): Promise<boolean> {
+    return this.deps.lifecycle.deleteMoment(tx, id, this.deps.now());
+  }
+
+  restore(tx: SqliteExecutor, id: string): Promise<RestoreMomentResult> {
+    return this.deps.lifecycle.restoreMoment(tx, id, this.deps.now());
   }
 }

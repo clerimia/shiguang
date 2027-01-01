@@ -390,19 +390,21 @@ import {
   updateOwnerPreferences,
 } from "./repos/settings";
 import { MomentService } from "../domains/moment";
-import { extractDomain } from "../services/link-preview";
-import * as momentWrites from "./repos/moments";
 import {
+  consumePendingMomentUploads,
+  deleteMomentWithLifecycle,
+  findTombstonedMomentByClientEventId,
   isMomentMediaAccessible as checkMomentMediaAccessible,
   listDeletedMoments as listDeletedMomentRows,
   nextMomentGcAt,
   registerPendingMomentUpload as recordPendingMomentUpload,
   restoreMomentWithLifecycle,
-  runMomentMediaGc as executeMomentMediaGc,
   type DeletedMomentItem,
-  type MomentGcResult,
   type RestoreMomentResult,
-} from "./moment-lifecycle";
+} from "../domains/moment/moment-lifecycle.repo";
+import { extractDomain } from "../lib/url";
+import * as momentWrites from "./repos/moments";
+import { runMomentMediaGc as executeMomentMediaGc, type MomentGcResult } from "./moment-lifecycle";
 import {
   getMoment,
   listMoments,
@@ -629,7 +631,13 @@ export class UserHub extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.momentService = new MomentService({
-      repo: momentWrites.momentCreateRepo,
+      repo: momentWrites.momentRepo,
+      lifecycle: {
+        findTombstonedByClientEventId: findTombstonedMomentByClientEventId,
+        consumePendingUploads: consumePendingMomentUploads,
+        deleteMoment: deleteMomentWithLifecycle,
+        restoreMoment: restoreMomentWithLifecycle,
+      },
       now: () => this.now(),
       isValidMediaKey: isValidMomentMediaKey,
       extractDomain,
@@ -1414,7 +1422,7 @@ export class UserHub extends DurableObject<Env> {
     this.assertOperating();
     this.momentService.validateAttachments(input.attachments);
     const result = await this.withMomentLifecycleLock(() =>
-      this.db.transaction((tx) => momentWrites.updateMoment(tx, id, input, this.now())),
+      this.db.transaction((tx) => this.momentService.update(tx, id, input)),
     );
     if (!result) throw notFound("记录不存在或已删除");
     await this.broadcast({ type: "moments.updated" });
@@ -1425,7 +1433,7 @@ export class UserHub extends DurableObject<Env> {
     await this.ready;
     this.assertOperating();
     const ok = await this.withMomentLifecycleLock(() =>
-      this.db.transaction((tx) => momentWrites.deleteMoment(tx, id, this.now())),
+      this.db.transaction((tx) => this.momentService.delete(tx, id)),
     );
     if (ok) {
       await this.syncAlarm();
@@ -1438,7 +1446,7 @@ export class UserHub extends DurableObject<Env> {
     await this.ready;
     this.assertOperating();
     const result = await this.withMomentLifecycleLock(() =>
-      this.db.transaction((tx) => restoreMomentWithLifecycle(tx, id, this.now())),
+      this.db.transaction((tx) => this.momentService.restore(tx, id)),
     );
     if (result.status === "restored" && !result.alreadyActive) {
       await this.syncAlarm();
@@ -1464,7 +1472,7 @@ export class UserHub extends DurableObject<Env> {
     await this.ready;
     this.assertOperating();
     const res = await this.db.transaction((tx) =>
-      momentWrites.updateMomentAttachmentPreview(tx, attachmentId, preview),
+      this.momentService.applyLinkPreview(tx, attachmentId, preview),
     );
     if (res.updated) {
       await this.broadcast({ type: "moments.updated" });

@@ -1,148 +1,16 @@
 import { newId } from "@shiguang/shared";
-import type { Moment, MomentAttachmentInput, UpdateMomentRequest } from "@shiguang/shared/moments";
-import { extractDomain } from "../../services/link-preview";
-import { getMoment, type AttachmentRow, type MomentRow } from "./moment-reads";
-import { rebuildMomentFts } from "./moment-index";
-import {
-  consumePendingMomentUploads,
-  deleteMomentWithLifecycle,
-  findTombstonedMomentByClientEventId,
-} from "../moment-lifecycle";
-import { resolveOrCreateThreadId } from "./threads";
-import { replaceMomentTags } from "./tags";
 import type { SqliteExecutor } from "../sqlite";
-
-const URL_EXTRACT_PATTERN = /https?:\/\/[^\s<>()]+/gi;
-const URL_TRAILING_PUNCT = /[.,;!?，。；！？、)）】》」』”’]+$/;
-const INLINE_TAG_PATTERN = /(^|[\s([{"'“‘（【「『])#([\p{L}\p{N}_-]{1,32})/gu;
-
-const extractInlineTags = (content: string): string[] => {
-  if (!content) return [];
-  // Strip URLs before scanning tags so https://example.com/a#anchor is never treated as a tag.
-  const withoutUrls = content.replace(URL_EXTRACT_PATTERN, " ");
-  const tags: string[] = [];
-  INLINE_TAG_PATTERN.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = INLINE_TAG_PATTERN.exec(withoutUrls)) !== null) {
-    const tag = match[2];
-    if (tag) tags.push(tag);
-  }
-  return [...new Set(tags)].slice(0, 20);
-};
-
-const extractBareUrls = (content: string): string[] => {
-  if (!content) return [];
-  const urls: string[] = [];
-  const seen = new Set<string>();
-  URL_EXTRACT_PATTERN.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = URL_EXTRACT_PATTERN.exec(content)) !== null) {
-    const candidate = match[0].replace(URL_TRAILING_PUNCT, "");
-    try {
-      const parsed = new URL(candidate);
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
-      const normalized = parsed.toString();
-      if (!seen.has(normalized)) {
-        seen.add(normalized);
-        urls.push(candidate);
-      }
-    } catch {
-      // ignore malformed URLs
-    }
-    if (urls.length >= 10) break;
-  }
-  return urls;
-};
-
-const parseTimestampOrNow = (iso: string | undefined, fallback: number): number => {
-  if (!iso) return fallback;
-  const parsed = Date.parse(iso);
-  return Number.isNaN(parsed) ? fallback : parsed;
-};
+import { rebuildMomentFts } from "./moment-index";
+import { getMoment, type AttachmentRow, type MomentRow } from "./moment-reads";
+import { replaceMomentTags } from "./tags";
+import { resolveOrCreateThreadId } from "./threads";
 
 type AttachmentValues = Omit<AttachmentRow, "id" | "moment_id" | "sort_order" | "created_at">;
-
-const buildAttachmentRows = (
-  content: string,
-  explicit?: MomentAttachmentInput[],
-): AttachmentValues[] => {
-  const out: AttachmentValues[] = [];
-  const seenKeys = new Set<string>();
-  const seenUrls = new Set<string>();
-
-  for (const item of explicit ?? []) {
-    if (item.kind === "link") {
-      let normalized = item.url;
-      try {
-        normalized = new URL(item.url).toString();
-      } catch {
-        // keep raw
-      }
-      if (seenUrls.has(normalized)) continue;
-      seenUrls.add(normalized);
-      out.push({
-        kind: "link",
-        r2_key: null,
-        filename: null,
-        mime_type: null,
-        size_bytes: null,
-        duration_ms: null,
-        width: null,
-        height: null,
-        url: item.url,
-        title: item.title?.trim() || null,
-        domain: extractDomain(item.url),
-      });
-    } else {
-      if (seenKeys.has(item.r2_key)) continue;
-      seenKeys.add(item.r2_key);
-      out.push({
-        kind: item.kind,
-        r2_key: item.r2_key,
-        filename: item.filename ?? null,
-        mime_type: item.mime_type ?? null,
-        size_bytes: item.size_bytes ?? null,
-        duration_ms: item.duration_ms ?? null,
-        width: item.width ?? null,
-        height: item.height ?? null,
-        url: null,
-        title: null,
-        domain: null,
-      });
-    }
-  }
-
-  for (const bareUrl of extractBareUrls(content)) {
-    let normalized: string;
-    try {
-      normalized = new URL(bareUrl).toString();
-    } catch {
-      continue;
-    }
-    if (seenUrls.has(normalized)) continue;
-    seenUrls.add(normalized);
-    out.push({
-      kind: "link",
-      r2_key: null,
-      filename: null,
-      mime_type: null,
-      size_bytes: null,
-      duration_ms: null,
-      width: null,
-      height: null,
-      url: bareUrl,
-      title: null,
-      domain: extractDomain(bareUrl),
-    });
-  }
-
-  return out;
-};
 
 const insertMomentAttachments = async (
   db: SqliteExecutor,
   momentId: string,
-  items: ReturnType<typeof buildAttachmentRows>,
+  items: AttachmentValues[],
   now: number,
 ): Promise<Array<{ id: string; url: string }>> => {
   const linksToEnrich: Array<{ id: string; url: string }> = [];
@@ -180,7 +48,8 @@ const insertMomentAttachments = async (
 const getMomentRow = async (db: SqliteExecutor, id: string): Promise<MomentRow | null> =>
   (await db.get<MomentRow>(`SELECT * FROM moments WHERE id = ?`, id)) ?? null;
 
-export const momentCreateRepo = {
+/** Moment 领域纯 SQL 仓储，不依赖上层服务或生命周期编排模块。 */
+export const momentRepo = {
   async findByClientEventId(
     db: SqliteExecutor,
     clientEventId: string,
@@ -192,9 +61,16 @@ export const momentCreateRepo = {
       )) ?? null
     );
   },
-  findTombstonedByClientEventId: findTombstonedMomentByClientEventId,
+  getMomentRow,
   getMoment,
   resolveOrCreateThreadId,
+  async findActiveThreadId(db: SqliteExecutor, threadId: string): Promise<string | null> {
+    const exists = await db.get<{ id: string }>(
+      `SELECT id FROM threads WHERE id = ? AND deleted_at IS NULL`,
+      threadId,
+    );
+    return exists?.id ?? null;
+  },
   async insertMoment(
     db: SqliteExecutor,
     record: {
@@ -221,154 +97,102 @@ export const momentCreateRepo = {
       record.now,
     );
   },
+  async updateMomentRow(
+    db: SqliteExecutor,
+    record: {
+      id: string;
+      content: string;
+      happenedAt: number;
+      pinned: number;
+      threadId: string | null;
+      now: number;
+    },
+  ): Promise<void> {
+    await db.run(
+      `UPDATE moments
+          SET content = ?, happened_at = ?, pinned = ?, thread_id = ?, updated_at = ?
+        WHERE id = ?`,
+      record.content,
+      record.happenedAt,
+      record.pinned,
+      record.threadId,
+      record.now,
+      record.id,
+    );
+  },
   async touchThread(db: SqliteExecutor, threadId: string, now: number): Promise<void> {
     await db.run(`UPDATE threads SET updated_at = ? WHERE id = ?`, now, threadId);
   },
-  insertAttachments: insertMomentAttachments,
-  consumePendingUploads: consumePendingMomentUploads,
-  replaceTags: replaceMomentTags,
-  rebuildFts: rebuildMomentFts,
-};
-
-export const updateMoment = async (
-  db: SqliteExecutor,
-  id: string,
-  input: UpdateMomentRequest,
-  now: number,
-): Promise<{ moment: Moment; linksToEnrich: Array<{ id: string; url: string }> } | null> => {
-  const row = await getMomentRow(db, id);
-  if (!row || row.deleted_at !== null) return null;
-
-  const nextContent = input.content?.trim() ?? row.content;
-  const nextHappenedAt =
-    input.happened_at !== undefined
-      ? parseTimestampOrNow(input.happened_at, row.happened_at)
-      : row.happened_at;
-  const nextPinned = input.pinned !== undefined ? (input.pinned ? 1 : 0) : row.pinned;
-  let nextThreadId = row.thread_id;
-  if (input.thread_id !== undefined) {
-    if (input.thread_id === null) {
-      nextThreadId = null;
-    } else {
-      const exists = await db.get<{ id: string }>(
-        `SELECT id FROM threads WHERE id = ? AND deleted_at IS NULL`,
-        input.thread_id,
-      );
-      nextThreadId = exists?.id ?? null;
-    }
-  }
-
-  let linksToEnrich: Array<{ id: string; url: string }> = [];
-  await db.run(
-    `UPDATE moments
-        SET content = ?, happened_at = ?, pinned = ?, thread_id = ?, updated_at = ?
-      WHERE id = ?`,
-    nextContent,
-    nextHappenedAt,
-    nextPinned,
-    nextThreadId,
-    now,
-    id,
-  );
-
-  if (input.attachments !== undefined) {
-    // Preserve already-fetched titles for identical link URLs.
-    const existingLinks = await db.all<{ url: string | null; title: string | null }>(
+  listLinkAttachments(
+    db: SqliteExecutor,
+    momentId: string,
+  ): Promise<Array<{ url: string | null; title: string | null }>> {
+    return db.all<{ url: string | null; title: string | null }>(
       `SELECT url, title FROM moment_attachments WHERE moment_id = ? AND kind = 'link'`,
-      id,
+      momentId,
     );
-    const titleByUrl = new Map<string, string>();
-    for (const el of existingLinks) {
-      if (el.url && el.title) titleByUrl.set(el.url, el.title);
-    }
-    await db.run(`DELETE FROM moment_attachments WHERE moment_id = ?`, id);
-    const rowsToInsert = buildAttachmentRows(nextContent, input.attachments).map((item) =>
-      item.kind === "link" && item.url && !item.title && titleByUrl.has(item.url)
-        ? { ...item, title: titleByUrl.get(item.url)! }
-        : item,
-    );
-    linksToEnrich = await insertMomentAttachments(db, id, rowsToInsert, now);
-    await consumePendingMomentUploads(
-      db,
-      rowsToInsert.map((item) => item.r2_key ?? ""),
-    );
-  } else if (input.content !== undefined) {
-    const existingLinks = await db.all<{ url: string | null }>(
-      `SELECT url FROM moment_attachments WHERE moment_id = ? AND kind = 'link'`,
-      id,
-    );
-    const existingUrls = new Set(existingLinks.map((l) => l.url).filter(Boolean));
+  },
+  async deleteAttachments(db: SqliteExecutor, momentId: string): Promise<void> {
+    await db.run(`DELETE FROM moment_attachments WHERE moment_id = ?`, momentId);
+  },
+  insertAttachments: insertMomentAttachments,
+  async appendLinkAttachments(
+    db: SqliteExecutor,
+    momentId: string,
+    links: Array<{ id: string; url: string; domain: string | null }>,
+    now: number,
+  ): Promise<void> {
     const maxSortRow = await db.get<{ m: number | null }>(
       `SELECT MAX(sort_order) AS m FROM moment_attachments WHERE moment_id = ?`,
-      id,
+      momentId,
     );
     let nextSort = Number(maxSortRow?.m ?? -1) + 1;
-    for (const bareUrl of extractBareUrls(nextContent)) {
-      if (existingUrls.has(bareUrl)) continue;
-      existingUrls.add(bareUrl);
-      const attId = newId("att");
+    for (const link of links) {
       await db.run(
         `INSERT INTO moment_attachments
           (id, moment_id, kind, url, title, domain, sort_order, created_at)
          VALUES (?, ?, 'link', ?, NULL, ?, ?, ?)`,
-        attId,
-        id,
-        bareUrl,
-        extractDomain(bareUrl),
+        link.id,
+        momentId,
+        link.url,
+        link.domain,
         nextSort++,
         now,
       );
-      linksToEnrich.push({ id: attId, url: bareUrl });
     }
-  }
-
-  if (input.tags !== undefined) {
-    await replaceMomentTags(db, id, input.tags, now);
-  } else if (input.content !== undefined) {
-    const inlineTags = extractInlineTags(nextContent);
-    if (inlineTags.length > 0) {
-      const existingTags = await db.all<{ name: string }>(
-        `SELECT tg.name FROM moment_tags et
-           JOIN tags tg ON tg.id = et.tag_id
-          WHERE et.moment_id = ?`,
-        id,
-      );
-      await replaceMomentTags(db, id, [...existingTags.map((t) => t.name), ...inlineTags], now);
-    }
-  }
-
-  if (nextThreadId) {
-    await db.run(`UPDATE threads SET updated_at = ? WHERE id = ?`, now, nextThreadId);
-  }
-  await rebuildMomentFts(db, id);
-  const moment = (await getMoment(db, id))!;
-  return { moment, linksToEnrich };
+  },
+  async getAttachmentPreview(
+    db: SqliteExecutor,
+    attachmentId: string,
+  ): Promise<{ moment_id: string; title: string | null; domain: string | null } | null> {
+    return (
+      (await db.get<{ moment_id: string; title: string | null; domain: string | null }>(
+        `SELECT moment_id, title, domain FROM moment_attachments WHERE id = ?`,
+        attachmentId,
+      )) ?? null
+    );
+  },
+  async updateAttachmentPreview(
+    db: SqliteExecutor,
+    attachmentId: string,
+    preview: { title: string | null; domain: string | null },
+  ): Promise<void> {
+    await db.run(
+      `UPDATE moment_attachments SET title = ?, domain = ? WHERE id = ?`,
+      preview.title,
+      preview.domain,
+      attachmentId,
+    );
+  },
+  async listTagNames(db: SqliteExecutor, momentId: string): Promise<string[]> {
+    const rows = await db.all<{ name: string }>(
+      `SELECT tg.name FROM moment_tags et
+         JOIN tags tg ON tg.id = et.tag_id
+        WHERE et.moment_id = ?`,
+      momentId,
+    );
+    return rows.map((row) => row.name);
+  },
+  replaceTags: replaceMomentTags,
+  rebuildFts: rebuildMomentFts,
 };
-
-export const updateMomentAttachmentPreview = async (
-  db: SqliteExecutor,
-  attachmentId: string,
-  preview: { title: string | null; domain: string | null },
-): Promise<{ updated: boolean; momentId: string | null }> => {
-  const row = await db.get<{ moment_id: string; title: string | null; domain: string | null }>(
-    `SELECT moment_id, title, domain FROM moment_attachments WHERE id = ?`,
-    attachmentId,
-  );
-  if (!row) return { updated: false, momentId: null };
-  const nextTitle = row.title || preview.title;
-  const nextDomain = row.domain || preview.domain;
-  if (nextTitle === row.title && nextDomain === row.domain) {
-    return { updated: false, momentId: row.moment_id };
-  }
-  await db.run(
-    `UPDATE moment_attachments SET title = ?, domain = ? WHERE id = ?`,
-    nextTitle,
-    nextDomain,
-    attachmentId,
-  );
-  await rebuildMomentFts(db, row.moment_id);
-  return { updated: true, momentId: row.moment_id };
-};
-
-export const deleteMoment = async (db: SqliteExecutor, id: string, now: number): Promise<boolean> =>
-  deleteMomentWithLifecycle(db, id, now);
