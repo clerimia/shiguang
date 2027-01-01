@@ -4,7 +4,7 @@ import type {
   Tag,
   ThreadDetail,
   ThreadSummary,
-} from "@shiguang/shared";
+} from "@shiguang/shared/moments";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CalendarDays,

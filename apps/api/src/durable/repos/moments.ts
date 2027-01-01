@@ -1,10 +1,10 @@
-import {
-  newId,
-  type CreateMomentRequest,
-  type UpdateMomentRequest,
-  type Moment,
-  type MomentAttachmentInput,
-} from "@shiguang/shared";
+import { newId } from "@shiguang/shared";
+import type {
+  CreateMomentRequest,
+  Moment,
+  MomentAttachmentInput,
+  UpdateMomentRequest,
+} from "@shiguang/shared/moments";
 import { extractDomain } from "../../services/link-preview";
 import { getMoment, type AttachmentRow, type MomentRow } from "./moment-reads";
 import { rebuildMomentFts } from "./moment-index";
@@ -185,11 +185,7 @@ const insertMomentAttachments = async (
 const getMomentRow = async (db: SqliteExecutor, id: string): Promise<MomentRow | null> =>
   (await db.get<MomentRow>(`SELECT * FROM moments WHERE id = ?`, id)) ?? null;
 
-export const createMoment = async (
-  db: SqliteExecutor,
-  input: CreateMomentRequest,
-  now: number,
-): Promise<
+export type CreateMomentResult =
   | {
       moment: Moment;
       linksToEnrich: Array<{ id: string; url: string }>;
@@ -203,8 +199,13 @@ export const createMoment = async (
       deleted: true;
       deletedId: string;
       purged: boolean;
-    }
-> => {
+    };
+
+export const createMoment = async (
+  db: SqliteExecutor,
+  input: CreateMomentRequest,
+  now: number,
+): Promise<CreateMomentResult> => {
   // UserHub serializes the lookup and all dependent writes in one SQLite transaction.
   if (input.client_event_id) {
     const existing = await db.get<{ id: string; deleted_at: number | null }>(

@@ -1,6 +1,6 @@
 import { Hono, type Context } from "hono";
+import { clientEventIdSchema } from "@shiguang/shared";
 import {
-  clientEventIdSchema,
   createMomentSchema,
   createTagSchema,
   createThreadSchema,
@@ -10,7 +10,7 @@ import {
   updateTagSchema,
   updateThreadSchema,
   type MomentAttachmentInput,
-} from "@shiguang/shared";
+} from "@shiguang/shared/moments";
 import { getHub } from "../../durable/user-hub";
 import { badRequest, notFound, unauthorized } from "../../lib/errors";
 import { fetchLinkTitle } from "../../services/link-preview";

@@ -5,7 +5,8 @@
   "type": "module",
   "description": "Shared API contracts, domain types and validation schemas for ShiGuang",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./moments": "./src/moments.ts"
   },
   "types": "./src/index.ts",
   "scripts": {

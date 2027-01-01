@@ -5,7 +5,7 @@ import type {
   MomentAttachmentKind,
   MomentMediaUploadResponse,
   ThreadSummary,
-} from "@shiguang/shared";
+} from "@shiguang/shared/moments";
 import { api } from "./api";
 import {
   attachmentToInput,

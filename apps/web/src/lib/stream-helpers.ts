@@ -1,4 +1,4 @@
-import type { MomentAttachment, MomentAttachmentInput } from "@shiguang/shared";
+import type { MomentAttachment, MomentAttachmentInput } from "@shiguang/shared/moments";
 import { dayKey } from "./utils";
 
 const HASHTAG_REGEX =

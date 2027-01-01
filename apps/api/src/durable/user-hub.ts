@@ -390,6 +390,7 @@ import {
   updateBotProfile,
   updateOwnerPreferences,
 } from "./repos/settings";
+import { MomentService } from "../domains/moment";
 import * as momentWrites from "./repos/moments";
 import {
   isMomentMediaAccessible as checkMomentMediaAccessible,
@@ -559,6 +560,7 @@ export class UserHub extends DurableObject<Env> {
   private avatarQueue = Promise.resolve();
   private momentLifecycleQueue = Promise.resolve();
   private artifactLifecycleQueue = Promise.resolve();
+  private readonly momentService: MomentService;
   private scheduler!: TaskScheduler;
   private taskCoordinator!: TaskCoordinator;
   private models!: ReturnType<typeof createRuntimeModels>;
@@ -626,6 +628,11 @@ export class UserHub extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.momentService = new MomentService({
+      repo: momentWrites,
+      now: () => this.now(),
+      isValidMediaKey: isValidMomentMediaKey,
+    });
     const ready = this.ctx.blockConcurrencyWhile(async () => {
       this.db = new DurableObjectSqliteDatabase(this.ctx.storage);
       this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -1398,11 +1405,8 @@ export class UserHub extends DurableObject<Env> {
   async createMoment(input: CreateMomentRequest) {
     await this.ready;
     this.assertOperating();
-    this.validateMomentAttachments(input.attachments);
-    if (!input.content?.trim() && !input.attachments?.length)
-      throw badRequest("内容或附件不能为空");
     const created = await this.withMomentLifecycleLock(() =>
-      this.db.transaction((tx) => momentWrites.createMoment(tx, input, this.now())),
+      this.db.transaction((tx) => this.momentService.create(tx, input)),
     );
     if (!created.deduplicated && !created.deleted) {
       await this.broadcast({ type: "moments.updated" });
