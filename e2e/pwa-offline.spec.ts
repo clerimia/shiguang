@@ -250,10 +250,17 @@ test.describe("PWA safe update & offline compatibility (#23)", () => {
     await loginAndSkipOnboarding(page, appServer);
     // 保持待补传样本离线，避免页面挂载时的正常补传先于更新检查清空队列。
     // 只中断创建请求，页面加载、鉴权、查询和更新后的真实补传都走隔离 Worker。
-    await page.route("**/api/moments", (route) =>
-      route.request().method() === "POST" ? route.abort("internetdisconnected") : route.continue(),
-    );
-    // Seed a pending offline record and type an unsent draft.
+    // Service Worker 可能已接管导航；其转发请求只能由 context 路由捕获。
+    await page
+      .context()
+      .route("**/api/moments", (route) =>
+        route.request().method() === "POST"
+          ? route.abort("internetdisconnected")
+          : route.continue(),
+      );
+    // 先离开会打开队列的应用文档。否则删除被阻塞时，页面可能抢先重建同版本空库，
+    // 导致样本写入所依赖的 onupgradeneeded 不再触发。保留同源存储和真实登录态。
+    await page.goto(`${appServer.baseUrl}/api/auth/config`);
     await seedPendingMomentsDb(page, {
       version: 2,
       keyPath: "client_event_id",
@@ -300,14 +307,14 @@ test.describe("PWA safe update & offline compatibility (#23)", () => {
 
     // Unblock lazy chunk and apply update via recovery button.
     await page.unroute("**/assets/BriefingPage-*.js");
-    await page.unroute("**/api/moments");
+    await page.context().unroute("**/api/moments");
     await page.getByRole("button", { name: "立即更新" }).click();
     await expect(page.getByText("已保留未发送草稿")).toBeVisible();
     await page.goto(`${appServer.baseUrl}/stream`);
     await expect(page.getByText("更新期间必须保住的离线记录")).toHaveCount(1);
 
     // Verify 426 incompatible API response triggers non-destructive update prompt.
-    await page.route("**/api/briefings", (route) =>
+    await page.context().route("**/api/briefings", (route) =>
       route.fulfill({
         status: 426,
         contentType: "application/json",
@@ -318,7 +325,7 @@ test.describe("PWA safe update & offline compatibility (#23)", () => {
     );
     await page.getByRole("tab", { name: "简报" }).click();
     await expect(page.getByText("发现新版本")).toBeVisible();
-    await page.unroute("**/api/briefings");
+    await page.context().unroute("**/api/briefings");
   });
 
   test("handles future DB rollback version gracefully and registers sw.js without caching /api/*", async ({
