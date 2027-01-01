@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { chromium, defineConfig } from "@playwright/test";
 
 function resolveChromiumChannel(): string | undefined {
@@ -26,10 +28,12 @@ export default defineConfig({
   expect: {
     timeout: 15_000,
   },
-  reporter: process.env.CI ? [["list"], ["html", { open: "never" }]] : [["list"]],
+  reporter: [[require.resolve("./e2e/reporter.ts")]],
+  outputDir: path.join(os.tmpdir(), `shiguang-playwright-${process.pid}-${Date.now()}`),
+  preserveOutput: "never",
   use: {
-    trace: "retain-on-failure",
-    screenshot: "only-on-failure",
+    trace: "off",
+    screenshot: "off",
     video: "off",
     locale: "zh-CN",
     timezoneId: "Asia/Shanghai",

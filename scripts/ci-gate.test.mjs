@@ -26,6 +26,7 @@ function runGateCli(needsPayload, customWorkflowPath = workflowPath) {
   return spawnSync(process.execPath, [gateCliPath, "--workflow", customWorkflowPath], {
     env: {
       ...process.env,
+      GITHUB_STEP_SUMMARY: undefined,
       CI_NEEDS_JSON: typeof needsPayload === "string" ? needsPayload : JSON.stringify(needsPayload),
     },
     encoding: "utf8",
@@ -37,6 +38,21 @@ test("workflow contract: all CI jobs are wired into ci-gate without secrets", ()
   const contract = extractWorkflowGateContract(yamlText);
 
   assert.ok(contract.workflowJobs.includes(GATE_JOB_ID));
+  assert.deepEqual(contract.nonGateJobs, [
+    "format",
+    "lint",
+    "typecheck",
+    "architecture",
+    "tools",
+    "test-shared",
+    "test-machine",
+    "test-web",
+    "test-api",
+    "installer-sandbox",
+    "go-machine",
+    "browser",
+    "build",
+  ]);
   assert.deepEqual(contract.nonGateJobs, REQUIRED_CI_JOBS);
   assert.deepEqual(contract.ciGateNeeds, REQUIRED_CI_JOBS);
   assert.match(yamlText, /if:\s*always\(\)/);
@@ -59,7 +75,7 @@ test("passing simulation: gate succeeds only when every required job is success"
 
   const cli = runGateCli(makeAllPassingNeeds());
   assert.equal(cli.status, 0, cli.stderr);
-  assert.match(cli.stdout, /PASS: all 10 required jobs succeeded/);
+  assert.match(cli.stdout, /PASS: all 13 required jobs succeeded/);
 });
 
 test("intentional failure: single failed job fails gate and pinpoints job ID", () => {
@@ -96,6 +112,19 @@ test("intentional failure: missing required job in needs fails the gate", () => 
   const cli = runGateCli(needs);
   assert.equal(cli.status, 1);
   assert.match(cli.stderr, /build \[missing\]: required job missing from needs/);
+});
+
+test("未知或带空白的结果不能通过，摘要及 stderr 不回显任意载荷", () => {
+  for (const value of [" success ", "unknown-private-sentinel", "{private-sentinel"]) {
+    const needs = makeAllPassingNeeds();
+    needs.build.result = value;
+    const evaluation = evaluateGate({ needs });
+    assert.equal(evaluation.ok, false);
+    assert.doesNotMatch(evaluation.summaryMarkdown, /private-sentinel/);
+    const cli = runGateCli(value.startsWith("{") ? value : needs);
+    assert.equal(cli.status, 1);
+    assert.doesNotMatch(cli.stderr, /private-sentinel/);
+  }
 });
 
 test("intentional failure: invalid or empty CI_NEEDS_JSON fails closed", () => {

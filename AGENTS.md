@@ -45,7 +45,7 @@
 
 ## 3. 常用命令
 
-前置：Node ≥ 22.12、pnpm 9.15（`corepack enable`）。
+前置：Node ≥ 22.12、pnpm 9.15（`corepack enable`）。选择可信提交、补验 Linux 或排查 CI 时读[统一验收](docs/engineering/CHECKS.md)。
 
 ```bash
 pnpm install
@@ -60,7 +60,9 @@ pnpm format:check   # Prettier 格式检查（CI format 作业执行）
 pnpm test           # Vitest：shared / machine / api / web
 pnpm test:api
 pnpm test:web
-pnpm test:e2e       # 隔离浏览器 Playwright 套件（尚未接入常规 CI，待 P2-06）
+pnpm test:e2e       # 隔离 Playwright 套件（CI browser）
+pnpm check:quick    # 格式、Lint 和类型，列出剩余项
+pnpm check -- --base <可信提交完整SHA>  # 完整检查
 pnpm format         # Prettier 格式化
 ```
 

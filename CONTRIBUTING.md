@@ -81,6 +81,8 @@ pnpm build
 
 ## 测试
 
+提交前按[统一验收](docs/engineering/CHECKS.md)选择可信提交、核实完整检查和 CI 必需项。快速反馈用 `pnpm check:quick`。
+
 - API 集成测试在 `apps/api/test/`，基于 `@cloudflare/vitest-plugin`（配置见 `apps/api/vitest.config.ts`，非旧版 pool 插件）：
   - `cloudflare:test` 中的 `SELF` 与 `env` 均已标注 `@deprecated`（当前存量测试仍多处导入 `env`，未使用 `SELF`）；新测试的默认替代方式为从 `"cloudflare:workers"` 导入 `exports` 与 `env`，普通请求使用 `exports.default.fetch()` 走默认 `main` Worker 与测试绑定。
   - 需要按用例注入自定义 `Env`（例如切换 `PUBLIC_SHARE_ENABLED`、`RECOVERY_MODE`、`APP_ENV` 或自定义绑定）时，因 `exports.default.fetch()` 固定使用 Miniflare 默认绑定，应显式调用 `worker.fetch(request, customEnv, createExecutionContext())`（或针对 Hono 路由层调用 `app.request(..., customEnv)`），并在涉及 `waitUntil` 时配合 `waitOnExecutionContext(ctx)`。
@@ -88,9 +90,9 @@ pnpm build
 - 纯逻辑与 UI 辅助函数用 Vitest 单测；组件测试目前只覆盖工具层，新增测试请沿用现有环境。
 - E2E 类型检查覆盖 `playwright.config.ts`、`e2e/harness.ts` 与两套 Playwright 套件（`e2e/core-flows.spec.ts`、`e2e/pwa-offline.spec.ts`）：
   - `pnpm typecheck:e2e`：仅校验 E2E 配置、辅助代码与测试文件（已并入 `pnpm typecheck`，随现有 CI `typecheck` 作业自动执行，不改变四个 workspace 的检查范围）。
-  - `pnpm test:e2e`：先构建 `apps/web/dist`，再以临时持久化目录、随机回环端口、合成口令/密钥与 `mock` LLM 启动隔离 `wrangler dev` 执行真实鉴权、持久化与浏览器套件（尚未接入常规 CI，待 P2-06）。`e2e/harness.ts` 会显式覆盖 `.dev.vars.example` 中的外部凭据变量，避免本地 `.dev.vars` 漏入测试进程。
+  - `pnpm test:e2e`：先构建 `apps/web/dist`，再以临时持久化目录、随机回环端口、合成口令/密钥与 `mock` LLM 启动隔离 `wrangler dev` 执行真实鉴权、持久化与浏览器套件（CI `browser`）。`e2e/harness.ts` 会显式覆盖 `.dev.vars.example` 中的外部凭据变量，避免本地 `.dev.vars` 漏入测试进程。
   - 若未安装 Playwright 内置 Chromium，在 Windows/macOS 会自动回退系统 Chrome；也可通过 `PLAYWRIGHT_CHROMIUM_CHANNEL` 指定通道，或在 Linux/CI 先执行 `pnpm exec playwright install chromium`。
-  - 排查失败时先看报错阶段：`wrangler dev exited early`、`Timed out waiting for isolated wrangler dev`、浏览器可执行文件缺失属于**环境失败**；`expect(...)` 断言失败并附带视口标签、截图与 `test-results/**/trace.zip` 属于**行为回归**。`test-results/` 与 `playwright-report/` 已 gitignore，不提交到仓库。
+  - 按旅程、源码行和失败类别定位。`Chromium`、`Wrangler` 先检查安装和本地启动，`expect` 先复核相应行为。默认关闭截图、视频、trace 和 HTML 报告，避免记录认证信息与页面正文。
 - 修复 bug 时先补一个会失败的测试，再修。
 
 ## 安全

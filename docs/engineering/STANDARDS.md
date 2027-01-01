@@ -29,7 +29,7 @@
 
 阅读或修改代码时，必须明确区分实现状态与目标设计，避免把计划误当成已交付能力，或把待决分歧误当成已批准需求。全仓文档校准统一采用五档状态：**已实现 / 部分实现 / 尚未实现 / 存在冲突 / 待人工确认**，具体对应三类口径：
 
-- **当前实现**：以当前仓库源码与测试为准（例如前端测试目前集中在 `apps/web/src/test/`，部分业务域尚未完成按域拆分；`pnpm format:check`、四个 workspace 类型检查与 `pnpm typecheck:e2e` 均已进入常规 CI，而浏览器 `pnpm test:e2e` 待 P2-06、自动规模/依赖门禁待 P2-02+ 接入）。
+- **当前实现**：以当前仓库源码与测试为准（例如前端测试目前集中在 `apps/web/src/test/`，部分业务域尚未完成按域拆分；`pnpm format:check`、四个 workspace 类型检查与 `pnpm typecheck:e2e` 均已进入常规 CI，[统一验收](CHECKS.md)还包括隔离浏览器、规模和依赖增量检查及 Linux 专项）。
 - **已定原则**：本文第 3–6 节记录的通用规范、生产 TS/TSX 规模预算、AI 三级权限、例外六要素与测试组织方向，新增代码与重构迁移均须遵守。
 - **待决事项与冲突项**：涉及产品交互分歧、尚未校准的复杂度硬阈值（见 §4.2），以及已核实存在实现/文档冲突的条目（如 `HD-06` Mock 测试环境、`HD-07` Schema 冻结版本与维护规则、`HD-08` 实际工具面与 RFC-0002 差异），在维护者书面确认前维持现有实现与安全保护；完整核对矩阵与决策入口见 [GitHub Issues 治理索引](https://github.com/clerimia/shiguang/issues/51#issuecomment-8180451610) 与 [Issue #66](https://github.com/clerimia/shiguang/issues/66)。
 

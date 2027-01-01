@@ -9,6 +9,35 @@ import { fileURLToPath, URL } from "node:url";
 import { scanRepository as scanDeps } from "./check-deps.mjs";
 import { scanRepository as scanSize } from "./check-size.mjs";
 import { collect } from "./baseline/reports.mjs";
+import { evaluateGate, REQUIRED_CI_JOBS } from "./ci-gate.mjs";
+
+test("架构作业允许存量，跨档、越层、擅改登记和缺可信提交逐项传至汇总门禁", (t) => {
+  const repo = project(t, [item(block, page)]);
+  const command = fileURLToPath(new URL("./check-architecture.mjs", import.meta.url));
+  function verify(pass, match, base = repo.base) {
+    const child = spawnSync(process.execPath, [command, "--base", base], {
+      cwd: repo.root,
+      encoding: "utf8",
+    });
+    const log = child.stdout + child.stderr;
+    assert.match(log, match);
+    assert.doesNotMatch(log, /private-sentinel/);
+    const needs = Object.fromEntries(REQUIRED_CI_JOBS.map((id) => [id, { result: "success" }]));
+    needs.architecture = { result: child.status === 0 ? "success" : "failure" };
+    assert.equal(evaluateGate({ needs }).ok, pass, log);
+  }
+  repo.put(page, "//\n".repeat(1000));
+  verify(true, /保留 1/);
+  repo.put(page, "//\n".repeat(1001));
+  verify(false, /SIZE_PRIORITY_GT_1000.*MomentPage.tsx/);
+  repo.put(page, "//\n".repeat(1000));
+  repo.put("apps/web/src/lib/invalid.ts", 'import "../pages/MomentPage";');
+  verify(false, /WEB_TO_PAGE.*invalid.ts.*MomentPage.tsx/);
+  repo.put("apps/web/src/lib/invalid.ts", "export {};");
+  repo.register([{ ...item(block, page), reason: "private-sentinel" }]);
+  verify(false, /登记/);
+  verify(false, /可信提交/, "0".repeat(40));
+});
 
 test("检查器失败或结构化报告缺项，拒绝当作空集", (t) => {
   const repo = project(t);

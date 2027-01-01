@@ -98,6 +98,102 @@ jobs:
       - name: Run workspace typecheck
         run: pnpm typecheck
 
+  architecture:
+    name: Architecture (size and dependency changes)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select trusted comparison commit
+        id: baseline
+        shell: bash
+        env:
+          TARGET: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BOOTSTRAP: ${{ vars.CI_BASELINE_BOOTSTRAP }}
+        run: |
+          [[ "$TARGET" =~ ^[0-9a-f]{40}$ ]]
+          git -C candidate cat-file -e "$TARGET^{commit}"
+          base="$TARGET"
+          ledger=$(git -C candidate ls-tree "$TARGET" -- scripts/baseline/registry.json)
+          # 首次接入只能使用维护者绑定到本次目标的复核版本，目标前进即失效。
+          if [[ -z "$ledger" ]]; then
+            if [[ ! "$BOOTSTRAP" =~ ^$TARGET:([0-9a-f]{40})$ ]]; then
+              echo 'Target has no registry. A reviewed CI_BASELINE_BOOTSTRAP pair is required.' >&2
+              exit 1
+            fi
+            base="${BASH_REMATCH[1]}"
+          fi
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.baseline.outputs.sha }}
+          path: trusted
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+          package_json_file: trusted/package.json
+          run_install: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: trusted/.nvmrc
+
+      - name: Install only trusted dependencies
+        working-directory: trusted
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Verify candidate against trusted history
+        working-directory: candidate
+        shell: bash
+        env:
+          BASE: ${{ steps.baseline.outputs.sha }}
+          PHASE: ${{ vars.CI_GOVERNANCE_PHASE }}
+        run: |
+          [[ "$(git -C ../trusted rev-parse HEAD)" == "$BASE" ]]
+          args=(--base "$BASE")
+          if [[ -n "$PHASE" ]]; then args+=(--phase "$PHASE"); fi
+          GIT_DIR="$GITHUB_WORKSPACE/trusted/.git" GIT_WORK_TREE="$PWD" \
+            node ../trusted/scripts/check-architecture.mjs "${args[@]}"
+
+  tools:
+    name: Governance self-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+          run_install: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - run: pnpm test:size
+      - run: pnpm test:deps
+      - run: pnpm test:baseline
+      - run: pnpm test:check
+      - run: pnpm test:guards
+
   test-shared:
     name: Unit Tests (Shared)
     runs-on: ubuntu-latest
@@ -123,7 +219,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Run shared tests
-        run: pnpm --filter @shiguang/shared test
+        run: pnpm --dir packages/shared run test
 
   test-machine:
     name: Unit Tests (Machine)
@@ -150,7 +246,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Run machine tests
-        run: pnpm --filter @shiguang/machine test
+        run: pnpm --dir apps/machine run test
 
   test-web:
     name: Unit Tests (Web)
@@ -177,7 +273,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Run web tests
-        run: pnpm --filter @shiguang/web test
+        run: pnpm --dir apps/web run test
 
   test-api:
     name: Integration Tests (API & DO)
@@ -204,7 +300,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Run API & DO integration tests
-        run: pnpm --filter @shiguang/api test
+        run: pnpm --dir apps/api run test
 
   installer-sandbox:
     name: Signed Linux Installer Sandbox
@@ -231,15 +327,12 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Verify signed Linux installer in isolated shell
-        run: pnpm --filter @shiguang/api exec vitest run --root ../.. apps/api/test/machine-installer.test.ts
+        run: pnpm test:installer
 
   go-machine:
     name: Go Machine (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: apps/machine/go
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -250,19 +343,36 @@ jobs:
           go-version-file: apps/machine/go/go.mod
           cache-dependency-path: apps/machine/go/go.sum
 
-      - name: Verify Go modules, vet, and race tests
-        run: |
-          go mod verify
-          go vet ./...
-          go test -race ./...
+      - name: Verify Go modules, vet, race tests and both Linux binaries
+        run: bash scripts/check-go.sh
 
-      - name: Cross-compile static Linux binaries (amd64 & arm64)
-        run: |
-          for arch in amd64 arm64; do
-            out="$RUNNER_TEMP/shiguang-machine-linux-$arch"
-            CGO_ENABLED=0 GOARCH="$arch" go build -trimpath -o "$out" .
-            test -s "$out"
-          done
+  browser:
+    name: Chromium (core flows and offline PWA)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+          run_install: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm test:e2e
+      - run: pnpm test:browser-gate
 
   build:
     name: Build (Web + Worker Dry-Run)
@@ -289,10 +399,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Build Machine bundle, Web assets, and Worker dry-run
-        run: |
-          pnpm --filter @shiguang/machine build
-          pnpm --filter @shiguang/web build
-          pnpm --filter @shiguang/api build
+        run: pnpm build
 
   ci-gate:
     name: CI Summary Gate
@@ -302,12 +409,15 @@ jobs:
       - format
       - lint
       - typecheck
+      - architecture
+      - tools
       - test-shared
       - test-machine
       - test-web
       - test-api
       - installer-sandbox
       - go-machine
+      - browser
       - build
     if: always()
     steps:
@@ -318,12 +428,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
-
-      - name: Run CI gate, staging guard, and release guard self-tests
-        run: |
-          node --test scripts/ci-gate.test.mjs scripts/staging-guard.test.mjs scripts/staging-smoke.test.mjs scripts/release-guard.test.mjs scripts/release-archive.test.mjs
-          node scripts/staging-guard.mjs --mode auto
-          node scripts/release-guard.mjs check-workflow --workflow .github/workflows/release.yml
 
       - name: Verify all required CI jobs succeeded
         env:

@@ -9,12 +9,15 @@ export const REQUIRED_CI_JOBS = [
   "format",
   "lint",
   "typecheck",
+  "architecture",
+  "tools",
   "test-shared",
   "test-machine",
   "test-web",
   "test-api",
   "installer-sandbox",
   "go-machine",
+  "browser",
   "build",
 ];
 
@@ -168,7 +171,7 @@ export function evaluateGate({ needs, requiredJobs = REQUIRED_CI_JOBS, workflowC
       typeof entry === "object" &&
       !Array.isArray(entry) &&
       typeof entry.result === "string"
-        ? entry.result.trim()
+        ? entry.result
         : null;
 
     if (!hasEntry || !rawResult) {
@@ -183,9 +186,10 @@ export function evaluateGate({ needs, requiredJobs = REQUIRED_CI_JOBS, workflowC
       continue;
     }
 
-    const reason = `job ended with "${rawResult}" (expected "success")`;
-    results.push({ jobId, status: rawResult, passed: false, reason });
-    failures.push({ jobId, status: rawResult, reason });
+    const status = ["failure", "cancelled", "skipped"].includes(rawResult) ? rawResult : "unknown";
+    const reason = `job ended with "${status}" (expected "success")`;
+    results.push({ jobId, status, passed: false, reason });
+    failures.push({ jobId, status, reason });
   }
 
   for (const err of contractErrors) {
@@ -261,8 +265,8 @@ export function runCli(argv = process.argv.slice(2), env = process.env) {
   } else {
     try {
       parsedNeeds = JSON.parse(rawJson);
-    } catch (error) {
-      parseError = `Failed to parse CI_NEEDS_JSON: ${error instanceof Error ? error.message : String(error)}`;
+    } catch {
+      parseError = "Failed to parse CI_NEEDS_JSON";
     }
   }
 

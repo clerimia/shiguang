@@ -77,6 +77,8 @@ pnpm dev
 
 ## 常用脚本
 
+`pnpm check:quick` 先跑格式、Lint、四包及 E2E 类型检查，列出未执行项。提交前用 `pnpm check -- --base <可信提交完整SHA>` 查看逐项结果。完整通过需要 Chromium 和 Linux 专项，缺少基准或宿主不支持时退出非零。见[本地与 CI 对照、可信版本选择和失败定位](docs/engineering/CHECKS.md)。
+
 | 命令                                | 作用                                                                                                            |
 | :---------------------------------- | :-------------------------------------------------------------------------------------------------------------- |
 | `pnpm dev`                          | 构建 Web，并行启动 Worker（8787）与 Vite（5173）                                                                |
@@ -95,7 +97,7 @@ pnpm dev
 | `pnpm test:baseline`                | 在隔离工程中验证报告完整性、逐项收缩与例外                                                                      |
 | `pnpm test`                         | 运行 shared / machine / api / web 全部单元测试与集成测试                                                        |
 | `pnpm test:api` / `pnpm test:web`   | 仅运行后端（`@cloudflare/vitest-plugin`）/ 前端测试                                                             |
-| `pnpm test:e2e`                     | 构建 Web 后运行隔离环境 Playwright 浏览器 E2E 套件（尚未接入常规 CI，待 P2-06）                                 |
+| `pnpm test:e2e`                     | 构建 Web 后在真实 Chromium 中验证核心旅程和 PWA 离线场景（CI `browser`）                                        |
 | `pnpm deploy`                       | 执行 `pnpm build` 后运行 `wrangler deploy`                                                                      |
 
 ---
