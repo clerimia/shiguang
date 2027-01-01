@@ -459,7 +459,6 @@ describe("Moment deletion, restore, and media lifecycle (#28)", () => {
     expect(rotateRes.status).toBe(200);
     const { token } = (await rotateRes.json()) as { token: string };
 
-    // Create and soft-delete a Moment carrying evt_mp_tomb_001.
     const createRes = await api(cookie, "/api/moments", {
       method: "POST",
       body: { content: "将被软删的记录", client_event_id: "evt_mp_tomb_001" },
@@ -471,40 +470,45 @@ describe("Moment deletion, restore, and media lifecycle (#28)", () => {
     );
 
     const beforeKeys = (await bindings.MEDIA.list()).objects.map((obj) => obj.key);
-
-    // Soft-deleted tombstone retry via multipart/form-data with PNG file returns 200 and leaves no orphan upload.
     const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9]);
-    const formSoft = new FormData();
-    formSoft.append("content", "multipart soft tombstone retry");
-    formSoft.append("client_event_id", "evt_mp_tomb_001");
-    formSoft.append("files", new File([pngBytes], "retry-soft.png", { type: "image/png" }));
 
-    const softRes = await app.request(
-      "/api/moments/capture",
-      {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: formSoft,
-      },
-      bindings,
-    );
-    expect(softRes.status).toBe(200);
-    expect(await softRes.json()).toMatchObject({
-      id: created.id,
-      created: false,
-      deleted: true,
-    });
-    expect((await bindings.MEDIA.list()).objects.map((obj) => obj.key)).toEqual(beforeKeys);
-    expect(
-      (
-        await api(cookie, "/api/moments", {
+    const verifyDualRetry = async (label: string) => {
+      const form = new FormData();
+      form.append("content", `${label} multipart retry`);
+      form.append("client_event_id", "evt_mp_tomb_001");
+      form.append("files", new File([pngBytes], `${label}.png`, { type: "image/png" }));
+
+      const capRes = await app.request(
+        "/api/moments/capture",
+        {
           method: "POST",
-          body: { content: "normal retry", client_event_id: "evt_mp_tomb_001" },
-        })
-      ).status,
-    ).toBe(410);
+          headers: { authorization: `Bearer ${token}` },
+          body: form,
+        },
+        bindings,
+      );
+      expect(capRes.status).toBe(200);
+      expect(await capRes.json()).toMatchObject({
+        id: created.id,
+        created: false,
+        deleted: true,
+      });
+      // 重试命中墓碑时，本次临时上传的 R2 对象必须被清理。
+      expect((await bindings.MEDIA.list()).objects.map((obj) => obj.key)).toEqual(beforeKeys);
 
-    // Purge past retention window so only the permanent tombstone row remains, then retry via multipart again.
+      const normalRes = await api(cookie, "/api/moments", {
+        method: "POST",
+        body: { content: `${label} normal retry`, client_event_id: "evt_mp_tomb_001" },
+      });
+      expect(normalRes.status).toBe(410);
+      expect(await normalRes.json()).toMatchObject({
+        error: { code: "MOMENT_DELETED" },
+      });
+    };
+
+    await verifyDualRetry("soft-deleted");
+
+    // 超过保留窗口触发 GC 后仅保留永久墓碑，multipart 重试仍返回 200 且不复活。
     const hub = bindings.USER_HUB.get(bindings.USER_HUB.idFromName("owner"));
     await runInDurableObject(hub, async (_instance, state) => {
       const db = new DurableObjectSqliteDatabase(state.storage);
@@ -516,34 +520,11 @@ describe("Moment deletion, restore, and media lifecycle (#28)", () => {
       expect(state.storage.sql.exec(`SELECT COUNT(*) AS c FROM moments`).one().c).toBe(0);
     });
 
-    const formPurged = new FormData();
-    formPurged.append("content", "multipart purged tombstone retry");
-    formPurged.append("client_event_id", "evt_mp_tomb_001");
-    formPurged.append("files", new File([pngBytes], "retry-purged.png", { type: "image/png" }));
+    await verifyDualRetry("purged");
 
-    const purgedRes = await app.request(
-      "/api/moments/capture",
-      {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}` },
-        body: formPurged,
-      },
-      bindings,
-    );
-    expect(purgedRes.status).toBe(200);
-    expect(await purgedRes.json()).toMatchObject({
-      id: created.id,
-      created: false,
-      deleted: true,
+    // 确认捕获、删除与双入口墓碑重试全程零 AI 运行。
+    await runInDurableObject(hub, async (_instance, state) => {
+      expect(state.storage.sql.exec(`SELECT COUNT(*) AS c FROM run_traces`).one().c).toBe(0);
     });
-    expect((await bindings.MEDIA.list()).objects.map((obj) => obj.key)).toEqual(beforeKeys);
-    expect(
-      (
-        await api(cookie, "/api/moments", {
-          method: "POST",
-          body: { content: "normal retry after purge", client_event_id: "evt_mp_tomb_001" },
-        })
-      ).status,
-    ).toBe(410);
   });
 });
