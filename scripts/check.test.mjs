@@ -85,3 +85,110 @@ test("完整检查需要可信版本、工具和守卫、四包、浏览器、Li
   assert.equal(noBase.status, 1);
   assert.match(noBase.log, /未执行.*check:architecture.*--base/);
 });
+
+test("完整入口向四包与安装沙盒传递 --allowOnly=false，非 CI 宿主拒绝聚焦并保留平台 skipIf", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "check-allow-only-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const logFile = path.join(root, "args.log");
+  const pnpm = path.join(root, "pnpm.cjs");
+  fs.writeFileSync(
+    pnpm,
+    `require("node:fs").appendFileSync(${JSON.stringify(logFile)}, process.argv.slice(2).join(" ") + "\\n");`,
+  );
+  const host = path.join(root, "host.cjs");
+  fs.writeFileSync(host, `Object.defineProperty(process, "platform", { value: "linux" });`);
+  const env = { ...process.env, npm_execpath: pnpm };
+  delete env.CI;
+  const run = spawnSync(process.execPath, ["--require", host, cli, ...base], {
+    encoding: "utf8",
+    env,
+  });
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  const invocations = fs.readFileSync(logFile, "utf8").trim().split(/\r?\n/);
+  for (const expected of [
+    "--dir packages/shared run test --allowOnly=false",
+    "--dir apps/machine run test --allowOnly=false",
+    "--dir apps/web run test --allowOnly=false",
+    "--dir apps/api run test --allowOnly=false",
+    "test:installer --allowOnly=false",
+  ]) {
+    assert.ok(invocations.includes(expected), `缺少 ${expected}`);
+  }
+
+  // 在非 CI 环境变量下用真实 Vitest 验证聚焦用例被拦截，且平台 skipIf 仍可通过
+  const vitestBin = path.resolve("packages/shared/node_modules/vitest/vitest.mjs");
+  const vitestEntry = path
+    .resolve("packages/shared/node_modules/vitest/dist/index.js")
+    .replaceAll("\\", "/");
+  const onlyFile = path.join(root, "only.test.mjs");
+  fs.writeFileSync(
+    onlyFile,
+    `import { it, expect } from "${vitestEntry}";
+    it.only("focused", () => expect(1).toBe(1));
+    it("unexecuted", () => expect(1).toBe(2));\n`,
+  );
+  const plainOnly = spawnSync(process.execPath, [vitestBin, "run", "only.test.mjs"], {
+    cwd: root,
+    encoding: "utf8",
+    env,
+  });
+  assert.equal(plainOnly.status, 0, "对照基线：非 CI 下默认允许 .only");
+  const blockedOnly = spawnSync(
+    process.execPath,
+    [vitestBin, "run", "--allowOnly=false", "only.test.mjs"],
+    { cwd: root, encoding: "utf8", env },
+  );
+  assert.notEqual(blockedOnly.status, 0, "禁止聚焦时必须非零退出");
+
+  const skipFile = path.join(root, "skip.test.mjs");
+  fs.writeFileSync(
+    skipFile,
+    `import { it, expect } from "${vitestEntry}";
+    it.skipIf(true)("platform skipped", () => expect(1).toBe(2));
+    it("normal", () => expect(1).toBe(1));\n`,
+  );
+  const allowedSkip = spawnSync(
+    process.execPath,
+    [vitestBin, "run", "--allowOnly=false", "skip.test.mjs"],
+    { cwd: root, encoding: "utf8", env },
+  );
+  assert.equal(allowedSkip.status, 0, allowedSkip.stdout + allowedSkip.stderr);
+});
+
+test("拒绝重复参数且不执行任何检查，合法单次 --base 与 --phase 正常转发", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "check-dup-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const logFile = path.join(root, "args.log");
+  const pnpm = path.join(root, "pnpm.cjs");
+  fs.writeFileSync(
+    pnpm,
+    `require("node:fs").appendFileSync(${JSON.stringify(logFile)}, process.argv.slice(2).join(" ") + "\\n");`,
+  );
+  const host = path.join(root, "host.cjs");
+  fs.writeFileSync(host, `Object.defineProperty(process, "platform", { value: "linux" });`);
+  const baseEnv = { ...process.env, npm_execpath: pnpm };
+  delete baseEnv.CI;
+
+  for (const args of [
+    ["--base", "0".repeat(40), "--base", "a".repeat(40)],
+    ["--base", "a".repeat(40), "--phase", "P2-06", "--phase", "P3-01"],
+    ["--quick", "--quick"],
+  ]) {
+    const dup = spawnSync(process.execPath, ["--require", host, cli, ...args], {
+      encoding: "utf8",
+      env: baseEnv,
+    });
+    assert.equal(dup.status, 2, args.join(" "));
+    assert.equal(fs.existsSync(logFile), false, `重复参数不应执行命令: ${args.join(" ")}`);
+    assert.doesNotMatch(dup.stdout + dup.stderr, /完整检查通过|00000000|P3-01/);
+  }
+
+  const single = spawnSync(
+    process.execPath,
+    ["--require", host, cli, "--base", "a".repeat(40), "--phase", "P2-06"],
+    { encoding: "utf8", env: baseEnv },
+  );
+  assert.equal(single.status, 0, single.stdout + single.stderr);
+  const invocations = fs.readFileSync(logFile, "utf8").trim().split(/\r?\n/);
+  assert.ok(invocations.includes(`check:architecture --base ${"a".repeat(40)} --phase P2-06`));
+});

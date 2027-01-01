@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { log } from "node:console";
+import { error, log } from "node:console";
 import { existsSync } from "node:fs";
 import process from "node:process";
 import { parseArgs } from "node:util";
@@ -9,6 +9,7 @@ const packages = ["packages/shared", "apps/machine", "apps/web", "apps/api"];
 const workspace = (script) => packages.map((dir) => `--dir ${dir} run ${script}`);
 const fast = ["format:check", "lint", ...workspace("typecheck"), "typecheck:e2e"];
 const linux = ["test:installer", "check:go"];
+const vitestCommands = new Set([...workspace("test"), "test:installer"]);
 const full = [
   ...fast,
   "check:architecture",
@@ -43,6 +44,10 @@ function run({ quick, base, phase }) {
       continue;
     }
     const args = command.split(" ");
+    if (vitestCommands.has(command)) {
+      // 非 CI 宿主默认允许 .only，统一完整入口显式禁用聚焦避免漏跑用例。
+      args.push("--allowOnly=false");
+    }
     if (command === "check:architecture") {
       if (!base) {
         results.push(`未执行  ${command}（缺少 --base 可信提交）`);
@@ -68,8 +73,15 @@ function run({ quick, base, phase }) {
   return failed ? 1 : 0;
 }
 
-const { values } = parseArgs({
-  args: process.argv.slice(2).filter((arg) => arg !== "--"),
-  options: { quick: { type: "boolean" }, base: { type: "string" }, phase: { type: "string" } },
-});
-process.exitCode = run(values);
+try {
+  const { values, tokens } = parseArgs({
+    args: process.argv.slice(2).filter((arg) => arg !== "--"),
+    tokens: true,
+    options: { quick: { type: "boolean" }, base: { type: "string" }, phase: { type: "string" } },
+  });
+  if (new Set(tokens.map((token) => token.name)).size !== tokens.length) throw new Error();
+  process.exitCode = run(values);
+} catch {
+  error("参数无效或重复，仅支持单次 --quick、--base <可信提交完整SHA>、--phase <阶段编号>。");
+  process.exitCode = 2;
+}

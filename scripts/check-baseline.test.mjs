@@ -39,24 +39,191 @@ test("架构作业允许存量，跨档、越层、擅改登记和缺可信提�
   verify(false, /可信提交/, "0".repeat(40));
 });
 
-test("架构作业拒绝退出码为零但丢失采集版本、统计或包覆盖的报告", (t) => {
-  const repo = project(t);
-  const report = repo.check();
-  const entry = path.join(repo.root, "check-architecture.mjs");
-  fs.copyFileSync(new URL("./check-architecture.mjs", import.meta.url), entry);
-  for (const delta of [
-    { source: undefined },
-    { complexity: {} },
-    { workspaces: [] },
-    { workspaces: report.workspaces.slice(1) },
-  ]) {
-    repo.put(
-      "check-baseline.mjs",
-      `console.log(JSON.stringify(${JSON.stringify({ ...report, ...delta })}));`,
-    );
-    const child = spawnSync(process.execPath, [entry, "--base", repo.base], { cwd: repo.root });
-    assert.equal(child.status, 2, Object.keys(delta).join());
+function extractCiCompatScript() {
+  const workflowPath = new URL("../.github/workflows/ci.yml", import.meta.url);
+  const yaml = fs.readFileSync(workflowPath, "utf8");
+  const marker = "          node -e '";
+  const start = yaml.indexOf(marker);
+  assert.ok(start !== -1, "ci.yml 缺少 P2-04 兼容校验脚本");
+  const bodyStart = start + marker.length;
+  const end = yaml.indexOf("\n          '", bodyStart);
+  assert.ok(end !== -1, "ci.yml 兼容校验脚本未正确闭合");
+  return yaml.slice(bodyStart, end);
+}
+
+test("架构作业与 P2-04 兼容路径一致拦截不完整报告、退出码不符、异常日志泄露和重复参数", (t) => {
+  const repo = project(t, [item(block, page)]);
+  repo.put(page, "//\n".repeat(1000));
+  const validReport = repo.check();
+  assert.equal(validReport.exitCode, 0);
+
+  const archEntry = path.join(repo.root, "check-architecture.mjs");
+  fs.copyFileSync(new URL("./check-architecture.mjs", import.meta.url), archEntry);
+  const compatCode = extractCiCompatScript();
+  const compatRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ci-compat-"));
+  t.after(() => fs.rmSync(compatRoot, { recursive: true, force: true }));
+  const compatCandidate = path.join(compatRoot, "candidate");
+  const compatTrusted = path.join(compatRoot, "trusted", "scripts");
+  fs.mkdirSync(compatCandidate, { recursive: true });
+  fs.mkdirSync(compatTrusted, { recursive: true });
+
+  function runBoth(
+    scriptBody,
+    { phase, expectedStatus, expectSanitized = true, e2eDir = false } = {},
+  ) {
+    repo.put("check-baseline.mjs", scriptBody);
+    fs.writeFileSync(path.join(compatTrusted, "check-baseline.mjs"), scriptBody);
+    const e2ePath = path.join(compatCandidate, "e2e");
+    if (e2eDir) fs.mkdirSync(e2ePath, { recursive: true });
+    else fs.rmSync(e2ePath, { recursive: true, force: true });
+    const repoE2ePath = path.join(repo.root, "e2e");
+    if (e2eDir) fs.mkdirSync(repoE2ePath, { recursive: true });
+    else fs.rmSync(repoE2ePath, { recursive: true, force: true });
+
+    const archArgs = [archEntry, "--base", repo.base];
+    if (phase !== undefined) archArgs.push("--phase", phase);
+    const arch = spawnSync(process.execPath, archArgs, { cwd: repo.root, encoding: "utf8" });
+    const compatEnv = { ...process.env, BASE: repo.base };
+    if (phase !== undefined) compatEnv.PHASE = phase;
+    else delete compatEnv.PHASE;
+    const compat = spawnSync(process.execPath, ["-e", compatCode], {
+      cwd: compatCandidate,
+      encoding: "utf8",
+      env: compatEnv,
+    });
+    if (expectedStatus !== undefined) {
+      assert.equal(arch.status, expectedStatus, `arch: ${arch.stdout}${arch.stderr}`);
+      assert.equal(compat.status, expectedStatus, `compat: ${compat.stdout}${compat.stderr}`);
+    }
+    if (expectSanitized) {
+      assert.doesNotMatch(arch.stdout + arch.stderr, /private-sentinel/);
+      assert.doesNotMatch(compat.stdout + compat.stderr, /private-sentinel/);
+    }
+    return { arch, compat };
   }
+
+  // 合法存量（带 AST complexity）在两条路径都通过
+  const ok = runBoth(`console.log(JSON.stringify(${JSON.stringify(validReport)}));`, {
+    expectedStatus: 0,
+  });
+  assert.match(ok.arch.stdout, /保留 1/);
+  assert.match(ok.compat.stdout, /Retained 1/);
+
+  // 有效违规报告（含 errors 字段）退出 1 且不泄露原始错误信息
+  const withErrors = { ...validReport, errors: ["private-sentinel"], exitCode: 1 };
+  const errRun = runBoth(
+    `console.log(JSON.stringify(${JSON.stringify(withErrors)})); process.exitCode = 1;`,
+    { expectedStatus: 1 },
+  );
+  assert.match(errRun.arch.stdout, /登记不一致/);
+  assert.match(errRun.compat.stdout, /Registry mismatch/);
+
+  // 各种不完整或损坏报告均须退出 2（两条路径行为一致）
+  const corruptReports = [
+    { source: undefined },
+    { workspaces: [] },
+    { workspaces: validReport.workspaces.slice(1) },
+    { workspaces: validReport.workspaces.map(({ dir, production }) => ({ dir, production })) },
+    { workspaces: [...validReport.workspaces, { dir: "bogus", production: 1, test: 0 }] },
+    { complexity: {} },
+    { complexity: { ...validReport.complexity, hardBlocking: true } },
+    { complexity: { ...validReport.complexity, functions: { bogus: 1 } } },
+    {
+      complexity: {
+        ...validReport.complexity,
+        functions: { total: 1, gt100: 2, gt150: 0, gt200: 0, gt300: 0 },
+      },
+    },
+    { complexity: { ...validReport.complexity, hotspots: [] } },
+    {
+      complexity: {
+        ...validReport.complexity,
+        hotspots: {
+          ...validReport.complexity.hotspots,
+          longestFunctions: [{ path: "bad" }],
+        },
+      },
+    },
+    { retained: [{}] },
+    { removed: [{}] },
+    { added: [{}] },
+    { worsened: [{}] },
+    { exceptions: [{}] },
+    { retiredExceptions: [{}] },
+    { warnings: [{}] },
+    { typeCycles: [{}] },
+    { limitations: [{}] },
+    { errors: [""] },
+    {
+      retained: [{ ...validReport.retained[0], suggestion: "private-sentinel" }],
+    },
+    { exitCode: 1 }, // 报告 exitCode=1 但子进程退出 0
+    { added: [], worsened: [], errors: [], exitCode: 0, __childStatus: 1 },
+    {
+      warnings: [
+        {
+          ruleId: "SIZE_WARN_601_800",
+          object: page,
+          lines: 999,
+          suggestion: "提醒：修改该文件时评估按职责拆分的时机",
+        },
+      ],
+    },
+  ];
+  for (const delta of corruptReports) {
+    const { __childStatus, ...fields } = delta;
+    const body = `console.log(JSON.stringify(${JSON.stringify({ ...validReport, ...fields })}));${
+      __childStatus !== undefined ? ` process.exitCode = ${__childStatus};` : ""
+    }`;
+    runBoth(body, { expectedStatus: 2 });
+  }
+
+  // 存在 e2e 目录时，报告缺失 e2e 行也必须退出 2
+  runBoth(`console.log(JSON.stringify(${JSON.stringify(validReport)}));`, {
+    expectedStatus: 2,
+    e2eDir: true,
+  });
+
+  // 损坏 JSON 与异常退出均不得回显合成标记（stdout/stderr 双重核对）
+  for (const raw of [
+    "{private-sentinel",
+    "not-json private-sentinel",
+    "\uFEFFprivate-sentinel",
+    "",
+  ]) {
+    runBoth(
+      `process.stdout.write(${JSON.stringify(raw)}); process.stderr.write("private-sentinel");`,
+      {
+        expectedStatus: 2,
+      },
+    );
+  }
+
+  // R5: check-architecture.mjs 拒绝重复 --base 与重复 --phase，不回显合成值
+  const dupBase = spawnSync(
+    process.execPath,
+    [archEntry, "--base", "0".repeat(40), "--base", repo.base],
+    { cwd: repo.root, encoding: "utf8" },
+  );
+  assert.equal(dupBase.status, 2);
+  const dupPhase = spawnSync(
+    process.execPath,
+    [archEntry, "--base", repo.base, "--phase", "P2-06", "--phase", "P3-01"],
+    { cwd: repo.root, encoding: "utf8" },
+  );
+  assert.equal(dupPhase.status, 2);
+});
+
+test("架构作业允许存量并支持单次 --phase", (t) => {
+  const repo = project(t, [], [approval]);
+  repo.put(page, "//\n".repeat(801));
+  const command = fileURLToPath(new URL("./check-architecture.mjs", import.meta.url));
+  const single = spawnSync(process.execPath, [command, "--base", repo.base, "--phase", "P3-02"], {
+    cwd: repo.root,
+    encoding: "utf8",
+  });
+  assert.equal(single.status, 0, single.stdout + single.stderr);
+  assert.match(single.stdout, /保留 0/);
 });
 
 test("检查器失败或结构化报告缺项，拒绝当作空集", (t) => {
