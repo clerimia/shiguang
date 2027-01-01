@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import * as root from "./index";
 import * as moments from "./moments";
 
-const now = new Date().toISOString();
+const now = "2026-11-10T08:00:00.000Z";
 
 describe("@shiguang/shared/moments subpath parity", () => {
   it("re-exports the exact same Moment, Thread, Tag, and Capture schemas from root", () => {

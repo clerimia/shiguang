@@ -107,7 +107,6 @@ import {
   type SystemStatus,
   type SettingsUsage,
   type SkillItem,
-  type MomentAttachmentInput,
   type MomentCaptureRotateResponse,
   type MomentCaptureSettings,
   type Moment,
@@ -391,6 +390,7 @@ import {
   updateOwnerPreferences,
 } from "./repos/settings";
 import { MomentService } from "../domains/moment";
+import { extractDomain } from "../services/link-preview";
 import * as momentWrites from "./repos/moments";
 import {
   isMomentMediaAccessible as checkMomentMediaAccessible,
@@ -629,9 +629,10 @@ export class UserHub extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.momentService = new MomentService({
-      repo: momentWrites,
+      repo: momentWrites.momentCreateRepo,
       now: () => this.now(),
       isValidMediaKey: isValidMomentMediaKey,
+      extractDomain,
     });
     const ready = this.ctx.blockConcurrencyWhile(async () => {
       this.db = new DurableObjectSqliteDatabase(this.ctx.storage);
@@ -1357,13 +1358,6 @@ export class UserHub extends DurableObject<Env> {
   /* Moment Stream (拾光 — pure SQLite write, zero AI trigger)                */
   /* ---------------------------------------------------------------- */
 
-  private validateMomentAttachments(attachments?: MomentAttachmentInput[]): void {
-    for (const att of attachments ?? []) {
-      if (att.kind !== "link" && !isValidMomentMediaKey(att.r2_key))
-        throw badRequest("附件引用不合法");
-    }
-  }
-
   async listMoments(query: MomentListQuery): Promise<MomentListResponse> {
     await this.ready;
     return listMoments(this.db, { ...query, ftsVirtual: this.momentFtsVirtual });
@@ -1405,6 +1399,7 @@ export class UserHub extends DurableObject<Env> {
   async createMoment(input: CreateMomentRequest) {
     await this.ready;
     this.assertOperating();
+    this.momentService.validateCreateInput(input);
     const created = await this.withMomentLifecycleLock(() =>
       this.db.transaction((tx) => this.momentService.create(tx, input)),
     );
@@ -1417,7 +1412,7 @@ export class UserHub extends DurableObject<Env> {
   async updateMoment(id: string, input: UpdateMomentRequest) {
     await this.ready;
     this.assertOperating();
-    this.validateMomentAttachments(input.attachments);
+    this.momentService.validateAttachments(input.attachments);
     const result = await this.withMomentLifecycleLock(() =>
       this.db.transaction((tx) => momentWrites.updateMoment(tx, id, input, this.now())),
     );

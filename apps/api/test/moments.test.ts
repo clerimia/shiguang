@@ -94,6 +94,12 @@ describe("Moment Stream backend", () => {
       const db = new DurableObjectSqliteDatabase(state.storage);
       // Simulate a failure on the second attachment, after a new Thread and Moment exist.
       await db.exec(`CREATE UNIQUE INDEX test_attachment_failure ON moment_attachments(moment_id)`);
+      const broadcastSpy = vi.spyOn(
+        hub as unknown as { broadcast: (frame: { type: string }) => Promise<boolean> },
+        "broadcast",
+      );
+      const countMomentBroadcasts = () =>
+        broadcastSpy.mock.calls.filter(([frame]) => frame?.type === "moments.updated").length;
       const input = {
         client_event_id: "capture-retry-once",
         thread_title: "骑行",
@@ -105,6 +111,7 @@ describe("Moment Stream backend", () => {
         })),
       };
       await expect(hub.createMoment(input)).rejects.toThrow(/unique/i);
+      expect(countMomentBroadcasts()).toBe(0);
       for (const table of [
         "moments",
         "threads",
@@ -118,12 +125,14 @@ describe("Moment Stream backend", () => {
       const saved = await hub.createMoment(input);
       expect(saved.deduplicated).toBe(false);
       if (saved.deleted) throw new Error("expected active moment");
+      expect(countMomentBroadcasts()).toBe(1);
       expect(saved.moment.attachments.map((a) => a.title)).toEqual(["a", "b"]);
       expect(saved.moment.tags).toEqual(["出行"]);
       expect(await hub.createMoment(input)).toMatchObject({
         deduplicated: true,
         moment: { id: saved.moment.id },
       });
+      expect(countMomentBroadcasts()).toBe(1);
       expect(await hub.listThreads()).toMatchObject([{ title: "骑行", moment_count: 1 }]);
     });
   });

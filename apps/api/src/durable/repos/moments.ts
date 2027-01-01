@@ -1,10 +1,5 @@
 import { newId } from "@shiguang/shared";
-import type {
-  CreateMomentRequest,
-  Moment,
-  MomentAttachmentInput,
-  UpdateMomentRequest,
-} from "@shiguang/shared/moments";
+import type { Moment, MomentAttachmentInput, UpdateMomentRequest } from "@shiguang/shared/moments";
 import { extractDomain } from "../../services/link-preview";
 import { getMoment, type AttachmentRow, type MomentRow } from "./moment-reads";
 import { rebuildMomentFts } from "./moment-index";
@@ -185,102 +180,54 @@ const insertMomentAttachments = async (
 const getMomentRow = async (db: SqliteExecutor, id: string): Promise<MomentRow | null> =>
   (await db.get<MomentRow>(`SELECT * FROM moments WHERE id = ?`, id)) ?? null;
 
-export type CreateMomentResult =
-  | {
-      moment: Moment;
-      linksToEnrich: Array<{ id: string; url: string }>;
-      deduplicated: boolean;
-      deleted?: false;
-    }
-  | {
-      moment: null;
-      linksToEnrich: [];
-      deduplicated: true;
-      deleted: true;
-      deletedId: string;
-      purged: boolean;
-    };
-
-export const createMoment = async (
-  db: SqliteExecutor,
-  input: CreateMomentRequest,
-  now: number,
-): Promise<CreateMomentResult> => {
-  // UserHub serializes the lookup and all dependent writes in one SQLite transaction.
-  if (input.client_event_id) {
-    const existing = await db.get<{ id: string; deleted_at: number | null }>(
-      `SELECT id, deleted_at FROM moments WHERE client_event_id = ?`,
-      input.client_event_id,
+export const momentCreateRepo = {
+  async findByClientEventId(
+    db: SqliteExecutor,
+    clientEventId: string,
+  ): Promise<{ id: string; deleted_at: number | null } | null> {
+    return (
+      (await db.get<{ id: string; deleted_at: number | null }>(
+        `SELECT id, deleted_at FROM moments WHERE client_event_id = ?`,
+        clientEventId,
+      )) ?? null
     );
-    if (existing) {
-      if (existing.deleted_at !== null) {
-        return {
-          moment: null,
-          linksToEnrich: [],
-          deduplicated: true,
-          deleted: true,
-          deletedId: existing.id,
-          purged: false,
-        };
-      }
-      const mapped = await getMoment(db, existing.id);
-      if (mapped) return { moment: mapped, linksToEnrich: [], deduplicated: true };
-    }
-    const tombstoned = await findTombstonedMomentByClientEventId(db, input.client_event_id);
-    if (tombstoned) {
-      return {
-        moment: null,
-        linksToEnrich: [],
-        deduplicated: true,
-        deleted: true,
-        deletedId: tombstoned.id,
-        purged: tombstoned.purged,
-      };
-    }
-  }
-
-  const content = input.content?.trim() ?? "";
-  const id = newId("mom");
-  const happenedAtMs = parseTimestampOrNow(input.happened_at, now);
-  const resolvedThreadId = await resolveOrCreateThreadId(
-    db,
-    input.thread_id,
-    input.thread_title,
-    now,
-  );
-  await db.run(
-    `INSERT INTO moments
-        (id, content, happened_at, pinned, thread_id, client_event_id, deleted_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
-    id,
-    content,
-    happenedAtMs,
-    input.pinned ? 1 : 0,
-    resolvedThreadId,
-    input.client_event_id ?? null,
-    now,
-    now,
-  );
-
-  if (resolvedThreadId) {
-    await db.run(`UPDATE threads SET updated_at = ? WHERE id = ?`, now, resolvedThreadId);
-  }
-
-  const attachmentRows = buildAttachmentRows(content, input.attachments);
-  const linksToEnrich = await insertMomentAttachments(db, id, attachmentRows, now);
-  await consumePendingMomentUploads(
-    db,
-    attachmentRows.map((item) => item.r2_key ?? ""),
-  );
-
-  const mergedTags = [...(input.tags ?? []), ...extractInlineTags(content)];
-  if (mergedTags.length > 0) {
-    await replaceMomentTags(db, id, mergedTags, now);
-  }
-
-  await rebuildMomentFts(db, id);
-  const moment = (await getMoment(db, id))!;
-  return { moment, linksToEnrich, deduplicated: false };
+  },
+  findTombstonedByClientEventId: findTombstonedMomentByClientEventId,
+  getMoment,
+  resolveOrCreateThreadId,
+  async insertMoment(
+    db: SqliteExecutor,
+    record: {
+      id: string;
+      content: string;
+      happenedAt: number;
+      pinned: 0 | 1;
+      threadId: string | null;
+      clientEventId: string | null;
+      now: number;
+    },
+  ): Promise<void> {
+    await db.run(
+      `INSERT INTO moments
+          (id, content, happened_at, pinned, thread_id, client_event_id, deleted_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+      record.id,
+      record.content,
+      record.happenedAt,
+      record.pinned,
+      record.threadId,
+      record.clientEventId,
+      record.now,
+      record.now,
+    );
+  },
+  async touchThread(db: SqliteExecutor, threadId: string, now: number): Promise<void> {
+    await db.run(`UPDATE threads SET updated_at = ? WHERE id = ?`, now, threadId);
+  },
+  insertAttachments: insertMomentAttachments,
+  consumePendingUploads: consumePendingMomentUploads,
+  replaceTags: replaceMomentTags,
+  rebuildFts: rebuildMomentFts,
 };
 
 export const updateMoment = async (

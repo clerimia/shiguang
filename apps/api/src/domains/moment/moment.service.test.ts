@@ -25,34 +25,72 @@ const sampleMoment = (overrides: Partial<Moment> = {}): Moment => ({
 });
 
 const createSetup = (overrides: Partial<MomentCreateRepo> = {}) => {
+  const order: string[] = [];
   const repo: MomentCreateRepo = {
-    createMoment: vi.fn(async () => ({
-      moment: sampleMoment(),
-      linksToEnrich: [{ id: "att_1", url: "https://example.com" }],
-      deduplicated: false,
-    })),
+    findByClientEventId: vi.fn(async () => null),
+    findTombstonedByClientEventId: vi.fn(async () => null),
+    getMoment: vi.fn(async (_tx, id) => {
+      order.push(`getMoment:${id}`);
+      return sampleMoment({ id });
+    }),
+    resolveOrCreateThreadId: vi.fn(async () => {
+      order.push("resolveOrCreateThreadId");
+      return "thr_1";
+    }),
+    insertMoment: vi.fn(async () => {
+      order.push("insertMoment");
+    }),
+    touchThread: vi.fn(async () => {
+      order.push("touchThread");
+    }),
+    insertAttachments: vi.fn(async () => {
+      order.push("insertAttachments");
+      return [{ id: "att_1", url: "https://example.com/post" }];
+    }),
+    consumePendingUploads: vi.fn(async () => {
+      order.push("consumePendingUploads");
+    }),
+    replaceTags: vi.fn(async () => {
+      order.push("replaceTags");
+    }),
+    rebuildFts: vi.fn(async () => {
+      order.push("rebuildFts");
+    }),
     ...overrides,
   };
   const isValidMediaKey = vi.fn((key: string) => key === VALID_KEY);
+  const extractDomain = vi.fn((url: string) => {
+    try {
+      return new URL(url).hostname;
+    } catch {
+      return null;
+    }
+  });
   const now = vi.fn(() => FIXED_NOW);
   const tx = {} as SqliteExecutor;
-  const service = new MomentService({ repo, now, isValidMediaKey });
-  return { service, repo, isValidMediaKey, now, tx };
+  const service = new MomentService({ repo, now, isValidMediaKey, extractDomain });
+  return { service, repo, isValidMediaKey, extractDomain, now, tx, order };
 };
 
 describe("MomentService.create", () => {
   it("rejects empty content and attachments before touching the repository", async () => {
     const { service, repo, tx } = createSetup();
+    const invalidInputs: CreateMomentRequest[] = [
+      {},
+      { content: "   " },
+      { content: "  ", attachments: [] },
+    ];
 
-    for (const input of [{}, { content: "   " }, { content: "  ", attachments: [] }]) {
-      await expect(service.create(tx, input as CreateMomentRequest)).rejects.toMatchObject({
+    for (const input of invalidInputs) {
+      await expect(service.create(tx, input)).rejects.toMatchObject({
         status: 400,
         code: "BAD_REQUEST",
         message: "内容或附件不能为空",
       } satisfies Partial<ApiError>);
     }
 
-    expect(repo.createMoment).not.toHaveBeenCalled();
+    expect(repo.findByClientEventId).not.toHaveBeenCalled();
+    expect(repo.insertMoment).not.toHaveBeenCalled();
   });
 
   it("rejects invalid non-link media keys and skips key validation for links", async () => {
@@ -68,44 +106,100 @@ describe("MomentService.create", () => {
       message: "附件引用不合法",
     } satisfies Partial<ApiError>);
     expect(isValidMediaKey).toHaveBeenCalledWith("moments/other/evil.png");
-    expect(repo.createMoment).not.toHaveBeenCalled();
+    expect(repo.insertMoment).not.toHaveBeenCalled();
 
     isValidMediaKey.mockClear();
     await service.create(tx, {
       attachments: [{ kind: "link", url: "https://example.com/post" }],
     });
     expect(isValidMediaKey).not.toHaveBeenCalled();
-    expect(repo.createMoment).toHaveBeenCalledTimes(1);
+    expect(repo.insertMoment).toHaveBeenCalledTimes(1);
   });
 
-  it("delegates normal create with tx, input, and injected clock timestamp", async () => {
-    const { service, repo, isValidMediaKey, now, tx } = createSetup();
-    const input: CreateMomentRequest = {
-      content: "今天的思考",
-      attachments: [{ kind: "image", r2_key: VALID_KEY }],
+  it("extracts inline tags and bare URLs, deduplicates attachments, and writes in order", async () => {
+    const { service, repo, isValidMediaKey, now, tx, order } = createSetup();
+    const happenedAt = "2026-11-10T08:00:00.000Z";
+    const result = await service.create(tx, {
+      content:
+        "  阅读 https://example.com/post#anchor-only #思考，以及 https://example.com/post。  ",
+      attachments: [
+        { kind: "image", r2_key: VALID_KEY },
+        { kind: "image", r2_key: VALID_KEY },
+        { kind: "link", url: "https://example.com/explicit", title: " Explicit " },
+      ],
+      tags: ["阅读"],
+      happened_at: happenedAt,
+      pinned: true,
+      thread_title: "阅读记录",
       client_event_id: "evt_normal_01",
-    };
-
-    const result = await service.create(tx, input);
+    });
 
     expect(isValidMediaKey).toHaveBeenCalledWith(VALID_KEY);
     expect(now).toHaveBeenCalledTimes(1);
-    expect(repo.createMoment).toHaveBeenCalledWith(tx, input, FIXED_NOW);
-    expect(result).toEqual({
-      moment: sampleMoment(),
-      linksToEnrich: [{ id: "att_1", url: "https://example.com" }],
-      deduplicated: false,
-    });
+    expect(repo.insertMoment).toHaveBeenCalledWith(
+      tx,
+      expect.objectContaining({
+        id: expect.stringMatching(/^mom_/),
+        content: "阅读 https://example.com/post#anchor-only #思考，以及 https://example.com/post。",
+        happenedAt: Date.parse(happenedAt),
+        pinned: 1,
+        threadId: "thr_1",
+        clientEventId: "evt_normal_01",
+        now: FIXED_NOW,
+      }),
+    );
+    expect(repo.insertAttachments).toHaveBeenCalledWith(
+      tx,
+      expect.stringMatching(/^mom_/),
+      [
+        expect.objectContaining({ kind: "image", r2_key: VALID_KEY }),
+        expect.objectContaining({
+          kind: "link",
+          url: "https://example.com/explicit",
+          title: "Explicit",
+          domain: "example.com",
+        }),
+        expect.objectContaining({
+          kind: "link",
+          url: "https://example.com/post#anchor-only",
+          title: null,
+          domain: "example.com",
+        }),
+        expect.objectContaining({
+          kind: "link",
+          url: "https://example.com/post",
+          title: null,
+          domain: "example.com",
+        }),
+      ],
+      FIXED_NOW,
+    );
+    expect(repo.consumePendingUploads).toHaveBeenCalledWith(tx, [VALID_KEY, "", "", ""]);
+    expect(repo.replaceTags).toHaveBeenCalledWith(
+      tx,
+      expect.stringMatching(/^mom_/),
+      ["阅读", "思考"],
+      FIXED_NOW,
+    );
+    expect(order).toEqual([
+      "resolveOrCreateThreadId",
+      "insertMoment",
+      "touchThread",
+      "insertAttachments",
+      "consumePendingUploads",
+      "replaceTags",
+      "rebuildFts",
+      expect.stringMatching(/^getMoment:mom_/),
+    ]);
+    expect(result.deduplicated).toBe(false);
+    expect(result.linksToEnrich).toEqual([{ id: "att_1", url: "https://example.com/post" }]);
   });
 
-  it("returns deduplicated existing moment verbatim", async () => {
+  it("deduplicates live client_event_id without writing or checking tombstones", async () => {
     const existing = sampleMoment({ id: "mom_existing", client_event_id: "evt_dup_001" });
-    const { service, repo, tx } = createSetup({
-      createMoment: vi.fn(async () => ({
-        moment: existing,
-        linksToEnrich: [],
-        deduplicated: true,
-      })),
+    const { service, repo, now, tx } = createSetup({
+      findByClientEventId: vi.fn(async () => ({ id: "mom_existing", deleted_at: null })),
+      getMoment: vi.fn(async () => existing),
     });
 
     const result = await service.create(tx, {
@@ -113,7 +207,10 @@ describe("MomentService.create", () => {
       client_event_id: "evt_dup_001",
     });
 
-    expect(repo.createMoment).toHaveBeenCalledTimes(1);
+    expect(repo.findByClientEventId).toHaveBeenCalledWith(tx, "evt_dup_001");
+    expect(repo.findTombstonedByClientEventId).not.toHaveBeenCalled();
+    expect(repo.insertMoment).not.toHaveBeenCalled();
+    expect(now).not.toHaveBeenCalled();
     expect(result).toEqual({
       moment: existing,
       linksToEnrich: [],
@@ -121,24 +218,43 @@ describe("MomentService.create", () => {
     });
   });
 
-  it("returns tombstoned result verbatim so callers can map 410 or 200", async () => {
-    const { service, repo, tx } = createSetup({
-      createMoment: vi.fn<MomentCreateRepo["createMoment"]>(async () => ({
-        moment: null,
-        linksToEnrich: [],
-        deduplicated: true,
-        deleted: true,
-        deletedId: "mom_gone",
-        purged: true,
-      })),
+  it("rejects soft-deleted client_event_id as non-purged tombstone without writing", async () => {
+    const { service, repo, now, tx } = createSetup({
+      findByClientEventId: vi.fn(async () => ({ id: "mom_soft", deleted_at: FIXED_NOW - 1000 })),
     });
 
     const result = await service.create(tx, {
-      content: "已删除重试",
-      client_event_id: "evt_deleted_01",
+      content: "软删重试",
+      client_event_id: "evt_soft_01",
     });
 
-    expect(repo.createMoment).toHaveBeenCalledTimes(1);
+    expect(repo.findTombstonedByClientEventId).not.toHaveBeenCalled();
+    expect(repo.insertMoment).not.toHaveBeenCalled();
+    expect(now).not.toHaveBeenCalled();
+    expect(result).toEqual({
+      moment: null,
+      linksToEnrich: [],
+      deduplicated: true,
+      deleted: true,
+      deletedId: "mom_soft",
+      purged: false,
+    });
+  });
+
+  it("rejects purged tombstone client_event_id without writing", async () => {
+    const { service, repo, now, tx } = createSetup({
+      findTombstonedByClientEventId: vi.fn(async () => ({ id: "mom_gone", purged: true })),
+    });
+
+    const result = await service.create(tx, {
+      content: "已清除重试",
+      client_event_id: "evt_purged_01",
+    });
+
+    expect(repo.findByClientEventId).toHaveBeenCalledWith(tx, "evt_purged_01");
+    expect(repo.findTombstonedByClientEventId).toHaveBeenCalledWith(tx, "evt_purged_01");
+    expect(repo.insertMoment).not.toHaveBeenCalled();
+    expect(now).not.toHaveBeenCalled();
     expect(result).toEqual({
       moment: null,
       linksToEnrich: [],

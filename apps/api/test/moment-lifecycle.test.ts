@@ -12,6 +12,7 @@ import {
   restoreMomentWithLifecycle,
   runMomentMediaGc,
 } from "../src/durable/moment-lifecycle";
+import { UserHub } from "../src/durable/user-hub";
 import type { Env } from "../src/env";
 import { app } from "../src/http/app";
 
@@ -506,25 +507,39 @@ describe("Moment deletion, restore, and media lifecycle (#28)", () => {
       });
     };
 
-    await verifyDualRetry("soft-deleted");
+    const broadcastSpy = vi.spyOn(
+      UserHub.prototype as unknown as { broadcast: (frame: { type: string }) => Promise<boolean> },
+      "broadcast",
+    );
+    try {
+      await verifyDualRetry("soft-deleted");
 
-    // 超过保留窗口触发 GC 后仅保留永久墓碑，multipart 重试仍返回 200 且不复活。
-    const hub = bindings.USER_HUB.get(bindings.USER_HUB.idFromName("owner"));
-    await runInDurableObject(hub, async (_instance, state) => {
-      const db = new DurableObjectSqliteDatabase(state.storage);
-      await runMomentMediaGc(
-        db,
-        { delete: (key) => bindings.MEDIA.delete(key) },
-        Date.now() + 2 * MOMENT_RETENTION_MS,
+      // 超过保留窗口触发 GC 后仅保留永久墓碑，multipart 重试仍返回 200 且不复活。
+      const hub = bindings.USER_HUB.get(bindings.USER_HUB.idFromName("owner"));
+      await runInDurableObject(hub, async (_instance, state) => {
+        const db = new DurableObjectSqliteDatabase(state.storage);
+        await runMomentMediaGc(
+          db,
+          { delete: (key) => bindings.MEDIA.delete(key) },
+          Date.now() + 2 * MOMENT_RETENTION_MS,
+        );
+        expect(state.storage.sql.exec(`SELECT COUNT(*) AS c FROM moments`).one().c).toBe(0);
+      });
+
+      await verifyDualRetry("purged");
+
+      // 墓碑拒绝重试全程不应广播 moments.updated。
+      const momentBroadcasts = broadcastSpy.mock.calls.filter(
+        ([frame]) => frame?.type === "moments.updated",
       );
-      expect(state.storage.sql.exec(`SELECT COUNT(*) AS c FROM moments`).one().c).toBe(0);
-    });
+      expect(momentBroadcasts).toHaveLength(0);
 
-    await verifyDualRetry("purged");
-
-    // 确认捕获、删除与双入口墓碑重试全程零 AI 运行。
-    await runInDurableObject(hub, async (_instance, state) => {
-      expect(state.storage.sql.exec(`SELECT COUNT(*) AS c FROM run_traces`).one().c).toBe(0);
-    });
+      // 确认捕获、删除与双入口墓碑重试全程零 AI 运行。
+      await runInDurableObject(hub, async (_instance, state) => {
+        expect(state.storage.sql.exec(`SELECT COUNT(*) AS c FROM run_traces`).one().c).toBe(0);
+      });
+    } finally {
+      broadcastSpy.mockRestore();
+    }
   });
 });
