@@ -450,4 +450,100 @@ describe("Moment deletion, restore, and media lifecycle (#28)", () => {
       }
     });
   });
+
+  it("handles multipart /api/moments/capture tombstone retry (soft-deleted & purged) with 200 and cleans up temporary R2 upload", async () => {
+    const cookie = await login();
+    const rotateRes = await api(cookie, "/api/settings/moment-capture/rotate", {
+      method: "POST",
+    });
+    expect(rotateRes.status).toBe(200);
+    const { token } = (await rotateRes.json()) as { token: string };
+
+    // Create and soft-delete a Moment carrying evt_mp_tomb_001.
+    const createRes = await api(cookie, "/api/moments", {
+      method: "POST",
+      body: { content: "将被软删的记录", client_event_id: "evt_mp_tomb_001" },
+    });
+    expect(createRes.status).toBe(201);
+    const created = momentSchema.parse(await createRes.json());
+    expect((await api(cookie, `/api/moments/${created.id}`, { method: "DELETE" })).status).toBe(
+      200,
+    );
+
+    const beforeKeys = (await bindings.MEDIA.list()).objects.map((obj) => obj.key);
+
+    // Soft-deleted tombstone retry via multipart/form-data with PNG file returns 200 and leaves no orphan upload.
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9]);
+    const formSoft = new FormData();
+    formSoft.append("content", "multipart soft tombstone retry");
+    formSoft.append("client_event_id", "evt_mp_tomb_001");
+    formSoft.append("files", new File([pngBytes], "retry-soft.png", { type: "image/png" }));
+
+    const softRes = await app.request(
+      "/api/moments/capture",
+      {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+        body: formSoft,
+      },
+      bindings,
+    );
+    expect(softRes.status).toBe(200);
+    expect(await softRes.json()).toMatchObject({
+      id: created.id,
+      created: false,
+      deleted: true,
+    });
+    expect((await bindings.MEDIA.list()).objects.map((obj) => obj.key)).toEqual(beforeKeys);
+    expect(
+      (
+        await api(cookie, "/api/moments", {
+          method: "POST",
+          body: { content: "normal retry", client_event_id: "evt_mp_tomb_001" },
+        })
+      ).status,
+    ).toBe(410);
+
+    // Purge past retention window so only the permanent tombstone row remains, then retry via multipart again.
+    const hub = bindings.USER_HUB.get(bindings.USER_HUB.idFromName("owner"));
+    await runInDurableObject(hub, async (_instance, state) => {
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      await runMomentMediaGc(
+        db,
+        { delete: (key) => bindings.MEDIA.delete(key) },
+        Date.now() + 2 * MOMENT_RETENTION_MS,
+      );
+      expect(state.storage.sql.exec(`SELECT COUNT(*) AS c FROM moments`).one().c).toBe(0);
+    });
+
+    const formPurged = new FormData();
+    formPurged.append("content", "multipart purged tombstone retry");
+    formPurged.append("client_event_id", "evt_mp_tomb_001");
+    formPurged.append("files", new File([pngBytes], "retry-purged.png", { type: "image/png" }));
+
+    const purgedRes = await app.request(
+      "/api/moments/capture",
+      {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+        body: formPurged,
+      },
+      bindings,
+    );
+    expect(purgedRes.status).toBe(200);
+    expect(await purgedRes.json()).toMatchObject({
+      id: created.id,
+      created: false,
+      deleted: true,
+    });
+    expect((await bindings.MEDIA.list()).objects.map((obj) => obj.key)).toEqual(beforeKeys);
+    expect(
+      (
+        await api(cookie, "/api/moments", {
+          method: "POST",
+          body: { content: "normal retry after purge", client_event_id: "evt_mp_tomb_001" },
+        })
+      ).status,
+    ).toBe(410);
+  });
 });
