@@ -11,13 +11,6 @@
     },
     {
       "ruleId": "SIZE_PRIORITY_GT_1000",
-      "object": "packages/shared/src/contracts.ts",
-      "domain": "Shared",
-      "reason": "多个领域的 Zod 契约共用一个入口，需随消费者逐域迁移",
-      "retire": "P4-01"
-    },
-    {
-      "ruleId": "SIZE_PRIORITY_GT_1000",
       "object": "apps/api/src/agent/pi-providers.ts",
       "domain": "Agent",
       "reason": "多种模型提供方适配及故障处理集中在同一模块",

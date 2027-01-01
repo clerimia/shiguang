@@ -6,7 +6,17 @@
   "description": "Shared API contracts, domain types and validation schemas for ShiGuang",
   "exports": {
     ".": "./src/index.ts",
-    "./moments": "./src/moments.ts"
+    "./moments": "./src/moments.ts",
+    "./artifacts": "./src/artifacts.ts",
+    "./chat": "./src/chat.ts",
+    "./tasks": "./src/tasks.ts",
+    "./memory": "./src/memory.ts",
+    "./daily": "./src/daily.ts",
+    "./settings": "./src/settings.ts",
+    "./bot": "./src/bot.ts",
+    "./machine": "./src/machine.ts",
+    "./notifications": "./src/notifications.ts",
+    "./profile": "./src/profile.ts"
   },
   "types": "./src/index.ts",
   "scripts": {
