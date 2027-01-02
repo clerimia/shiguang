@@ -1,11 +1,13 @@
+import { queryKeys } from "@/lib/query-keys";
+import { approvalsApi } from "@/features/approvals";
 import type { MessagePart } from "@shiguang/shared";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft } from "lucide-react";
 import { Link, useParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
-import { ApprovalPart } from "../components/MessageView";
+import { ApprovalPart } from "@/features/chat";
 import { Spinner } from "../components/ui";
-import { api } from "../lib/api";
+
 import { authErrorStatus } from "../lib/auth";
 import { formatDateTime } from "../lib/utils";
 
@@ -13,8 +15,8 @@ export const ApprovalPage = () => {
   const { approvalId = "" } = useParams();
 
   const query = useQuery({
-    queryKey: ["approval", approvalId],
-    queryFn: () => api.getApproval(approvalId),
+    queryKey: queryKeys.approval(approvalId),
+    queryFn: () => approvalsApi.getApproval(approvalId),
     enabled: Boolean(approvalId),
     retry: false,
   });

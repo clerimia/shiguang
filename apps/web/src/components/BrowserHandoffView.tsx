@@ -1,8 +1,10 @@
+import { queryKeys } from "@/lib/query-keys";
+import { machinesApi } from "@/features/machines";
 import type { BrowserHandoffPart } from "@shiguang/shared";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { api } from "@/lib/api";
+
 import { cn } from "@/lib/utils";
 import { MachineViewDialog } from "@/components/MachineViewDialog";
 import { useToast } from "./toast";
@@ -28,13 +30,13 @@ export function BrowserHandoffView({ part }: { part: BrowserHandoffPart }) {
   const space = part.space_id === 2 ? "2" : "1";
 
   const release = useMutation({
-    mutationFn: () => api.machineRelease(part.node_id, { handoff_id: part.handoff_id }),
+    mutationFn: () => machinesApi.machineRelease(part.node_id, { handoff_id: part.handoff_id }),
     onSuccess: () => {
       toast("已交还控制权", "success");
-      void queryClient.invalidateQueries({ queryKey: ["chat"] });
-      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.chat });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tasks });
       if (part.task_id) {
-        void queryClient.invalidateQueries({ queryKey: ["task", part.task_id] });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.task(part.task_id) });
       }
     },
     onError: (error) => toast(error instanceof Error ? error.message : "交还失败", "error"),

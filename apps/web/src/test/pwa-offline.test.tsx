@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
-import { App } from "../App";
+import { App } from "@/app/App";
 import { ToastProvider } from "../components/toast";
 import { ApiRequestError } from "../lib/api";
 import {

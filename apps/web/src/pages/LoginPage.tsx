@@ -1,3 +1,5 @@
+import { queryKeys } from "@/lib/query-keys";
+import { authApi } from "@/features/auth";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Navigate, useNavigate, useSearchParams } from "react-router-dom";
@@ -9,9 +11,9 @@ import {
   PasswordInputToggle,
 } from "@/components/ui/password-input";
 import { Spinner, Wordmark } from "../components/ui";
-import { api } from "../lib/api";
+
 import { safeNextPath, useBootstrap } from "../lib/auth";
-import { clearPendingHandoff } from "../lib/handoff";
+import { clearPendingHandoff } from "@/features/chat/handoff";
 
 export const LoginPage = () => {
   const [passcode, setPasscode] = useState("");
@@ -21,8 +23,8 @@ export const LoginPage = () => {
   const queryClient = useQueryClient();
 
   const authConfig = useQuery({
-    queryKey: ["auth-config"],
-    queryFn: api.authConfig,
+    queryKey: queryKeys.authConfig,
+    queryFn: authApi.authConfig,
     retry: 1,
     staleTime: 60_000,
   });
@@ -31,14 +33,14 @@ export const LoginPage = () => {
   );
 
   const passcodeLogin = useMutation({
-    mutationFn: () => api.login(passcode),
+    mutationFn: () => authApi.login(passcode),
     onSuccess: async () => {
       clearPendingHandoff();
       queryClient.clear();
       try {
         await queryClient.fetchQuery({
-          queryKey: ["bootstrap"],
-          queryFn: () => api.bootstrap(),
+          queryKey: queryKeys.bootstrap,
+          queryFn: () => authApi.bootstrap(),
         });
       } catch {
         // Proceed where AppLayout handles bootstrap state.

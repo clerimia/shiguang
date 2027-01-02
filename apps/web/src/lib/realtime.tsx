@@ -1,8 +1,9 @@
+import { notificationsApi } from "@/features/notifications";
 import type { NotificationPreferences } from "@shiguang/shared";
 import { wsFrameSchema } from "@shiguang/shared";
 import { useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { api } from "./api";
+
 import { canNotify } from "./notifications";
 import { queryKeys } from "./query-keys";
 import { routeWsFrame } from "./ws-frame-router";
@@ -30,7 +31,7 @@ export const RealtimeProvider = ({ children }: { children: ReactNode }) => {
       void queryClient
         .fetchQuery({
           queryKey: queryKeys.push,
-          queryFn: api.pushConfig,
+          queryFn: notificationsApi.pushConfig,
           staleTime: 0,
           retry: false,
         })

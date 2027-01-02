@@ -1,3 +1,4 @@
+import { notificationsApi } from "@/features/notifications";
 import {
   notificationFor,
   notificationForBriefing,
@@ -8,7 +9,6 @@ import {
   type OutboxMessage,
   type PushConfig,
 } from "@shiguang/shared";
-import { api } from "./api";
 
 export function notificationStatus() {
   const ios =
@@ -113,7 +113,7 @@ export async function subscribePush(config: PushConfig) {
     const previous = subscription?.options?.applicationServerKey;
     const previousKey = previous && new Uint8Array(previous);
     if (subscription && previousKey && !key.every((byte, i) => byte === previousKey[i])) {
-      await api.unsubscribePush(subscription.endpoint);
+      await notificationsApi.unsubscribePush(subscription.endpoint);
       await subscription.unsubscribe();
       subscription = null;
     }
@@ -125,7 +125,7 @@ export async function subscribePush(config: PushConfig) {
       created = true;
     }
     const input = pushSubscribeSchema.parse(subscription.toJSON());
-    await api.subscribePush(input);
+    await notificationsApi.subscribePush(input);
     return true;
   } catch {
     if (created) await subscription?.unsubscribe().catch(() => false);
@@ -138,7 +138,7 @@ export async function unsubscribePush() {
     const registration = await navigator.serviceWorker?.getRegistration("/");
     const subscription = await registration?.pushManager.getSubscription();
     if (!subscription) return true;
-    await api.unsubscribePush(subscription.endpoint);
+    await notificationsApi.unsubscribePush(subscription.endpoint);
     return await subscription.unsubscribe();
   } catch {
     return false;

@@ -1,3 +1,4 @@
+import { queryKeys } from "@/lib/query-keys";
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
@@ -7,7 +8,7 @@ export function useArtifactSource<T>(initial: T) {
   const { key, pathname } = useLocation();
   const client = useQueryClient();
   const [saved] = useState(() =>
-    client.getQueryData<{ draft: T; top: number }>(["artifact-source", pathname, key]),
+    client.getQueryData<{ draft: T; top: number }>(queryKeys.artifactSource(pathname, key)),
   );
   const [draft, setDraft] = useState(saved?.draft ?? initial);
   const latest = useRef(draft);
@@ -19,7 +20,7 @@ export function useArtifactSource<T>(initial: T) {
       if (!element) return;
       element.scrollTop = saved?.top ?? 0;
       return () => {
-        client.setQueryData(["artifact-source", pathname, key], {
+        client.setQueryData(queryKeys.artifactSource(pathname, key), {
           draft: latest.current,
           top: element.scrollTop,
         });

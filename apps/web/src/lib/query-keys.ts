@@ -1,6 +1,15 @@
 import type { QueryClient } from "@tanstack/react-query";
 
 export const queryKeys = {
+  authConfig: ["auth-config"] as const,
+  diaries: ["diaries"] as const,
+  diary: (date: string) => ["diary", date] as const,
+  approval: (id: string) => ["approval", id] as const,
+  artifactSource: (path: string, key: string) => ["artifact-source", path, key] as const,
+  machineInstallation: (id: string | undefined, atExpiry: boolean) =>
+    ["machine-installation", id, atExpiry] as const,
+  machineTest: (nodeId: string) => ["machine-installation-test", nodeId] as const,
+  momentCapture: ["settings", "moment-capture"] as const,
   bootstrap: ["bootstrap"] as const,
   chat: ["chat"] as const,
   tasks: ["tasks"] as const,
@@ -16,6 +25,7 @@ export const queryKeys = {
   streamThread: (id?: string) =>
     id === undefined ? (["stream-thread"] as const) : (["stream-thread", id] as const),
   artifacts: ["artifacts"] as const,
+  artifactList: (filter: string, search: string) => ["artifacts", filter, search] as const,
   artifact: (id: string) => ["artifact", id] as const,
   artifactVersion: (id: string, version: number | null) =>
     ["artifact", id, "version", version] as const,
@@ -23,6 +33,9 @@ export const queryKeys = {
   settingsOverview: ["settings", "overview"] as const,
   settingsModel: ["settings", "model"] as const,
   settingsMachine: ["settings", "machine"] as const,
+  streamMoment: (id?: string) => ["stream", "moment", id] as const,
+  welcomeProfile: ["welcome-profile"] as const,
+  welcomeMemoryTree: ["welcome-memory-tree"] as const,
   welcomeMachines: ["welcome-machines"] as const,
   push: ["push"] as const,
 };

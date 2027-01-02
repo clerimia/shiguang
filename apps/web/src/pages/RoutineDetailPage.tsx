@@ -1,3 +1,5 @@
+import { queryKeys } from "@/lib/query-keys";
+import { tasksApi } from "@/features/tasks";
 import type { ArtifactRef, Channel, Task, TaskEffort } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronLeft, ChevronRight, Clock, PenLine, Play } from "lucide-react";
@@ -10,9 +12,9 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "../components/toast";
 import { ConfirmDialog, Field, Modal, Spinner, StatusPill } from "../components/ui";
-import { api } from "../lib/api";
-import { artifactPath } from "../lib/artifact-api";
-import { dedupeArtifactRefs } from "../lib/chat-timeline";
+
+import { artifactPath } from "@/features/artifacts";
+import { dedupeArtifactRefs } from "@/features/chat";
 import { cn, formatDateTime } from "../lib/utils";
 
 const CRON_PRESETS = [
@@ -58,8 +60,8 @@ export const RoutineDetailPage = () => {
   const [deleteOpen, setDeleteOpen] = useState(false);
 
   const detail = useQuery({
-    queryKey: ["task", id],
-    queryFn: () => api.taskDetail(id),
+    queryKey: queryKeys.task(id),
+    queryFn: () => tasksApi.taskDetail(id),
     enabled: Boolean(id),
   });
 
@@ -83,29 +85,29 @@ export const RoutineDetailPage = () => {
       crons?: string[];
       target_channel?: Channel;
       effort?: TaskEffort;
-    }) => api.updateTask(id, payload),
+    }) => tasksApi.updateTask(id, payload),
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["task", id] });
-      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.task(id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tasks });
     },
     onError: (error) => toast(error instanceof Error ? error.message : "更新失败", "error"),
   });
 
   const runNow = useMutation({
-    mutationFn: () => api.runTask(id),
+    mutationFn: () => tasksApi.runTask(id),
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["task", id] });
-      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.task(id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tasks });
       toast("已触发运行", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "运行失败", "error"),
   });
 
   const remove = useMutation({
-    mutationFn: () => api.deleteTask(id),
+    mutationFn: () => tasksApi.deleteTask(id),
     onSuccess: async () => {
       setDeleteOpen(false);
-      await queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.tasks });
       toast("定时任务已删除", "success");
       navigate("/tasks?tab=routines", { replace: true });
     },

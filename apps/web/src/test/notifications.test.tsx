@@ -1,9 +1,10 @@
+import { notificationsApi } from "@/features/notifications";
 import { defaultNotificationPreferences, type OutboxMessage } from "@shiguang/shared";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { api } from "../lib/api";
+
 import {
   currentPushSubscription,
   notificationStatus,
@@ -92,7 +93,7 @@ async function mountRealtime() {
       socket.onmessage!(new MessageEvent("message", { data: JSON.stringify(frame) }));
     });
   };
-  const load = vi.spyOn(api, "pushConfig").mockResolvedValue(config);
+  const load = vi.spyOn(notificationsApi, "pushConfig").mockResolvedValue(config);
   await act(async () => {
     root.render(
       <QueryClientProvider client={client}>
@@ -316,8 +317,12 @@ it("registers on opt-in, syncs device keys and unwinds failed registration", asy
   };
   vi.stubGlobal("navigator", { serviceWorker });
   vi.stubGlobal("PushManager", class {});
-  const post = vi.spyOn(api, "subscribePush").mockResolvedValue({ subscription_count: 1 });
-  const remove = vi.spyOn(api, "unsubscribePush").mockResolvedValue({ subscription_count: 0 });
+  const post = vi
+    .spyOn(notificationsApi, "subscribePush")
+    .mockResolvedValue({ subscription_count: 1 });
+  const remove = vi
+    .spyOn(notificationsApi, "unsubscribePush")
+    .mockResolvedValue({ subscription_count: 0 });
   expect(await subscribePush({ ...config, vapid_configured: false })).toBe(false);
   expect(await subscribePush(config)).toBe(true);
   expect(post).toHaveBeenCalledWith(input);

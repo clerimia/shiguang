@@ -1,6 +1,6 @@
+import { machinesApi } from "@/features/machines";
 import { machineViewInputSchema, type MachineView } from "@shiguang/shared";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
-import { api } from "./api";
 
 export const CONTROL_KEYS = [
   "Backspace",
@@ -131,7 +131,7 @@ export function useMachineViewSession({
   mode,
   imageRef,
   registry = defaultClosingRegistry,
-  openSocket = api.machineView,
+  openSocket = machinesApi.machineView,
 }: UseMachineViewSessionOptions) {
   const connection = useRef<WebSocket | null>(null);
   const [status, setStatus] = useState<MachineViewStatus>("waiting");

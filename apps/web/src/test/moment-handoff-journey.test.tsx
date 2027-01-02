@@ -5,15 +5,15 @@ import { createRoot } from "react-dom/client";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastProvider } from "../components/toast";
-import { clearPendingHandoff, readPendingHandoff } from "../lib/handoff";
+import { clearPendingHandoff, readPendingHandoff } from "@/features/chat/handoff";
 import {
   createInMemoryOfflineStorage,
   createInMemoryShareTargetStorage,
   createMomentStreamStore,
   momentStreamStore,
 } from "../lib/moment-stream-store";
-import { ChatPane } from "../pages/ChatPage";
-import { MomentStreamPage } from "../pages/MomentStreamPage";
+import { ChatPane } from "@/features/chat";
+import { MomentStreamPage } from "@/features/moment-stream";
 
 vi.mock("../lib/auth", () => ({
   useBootstrap: () => ({

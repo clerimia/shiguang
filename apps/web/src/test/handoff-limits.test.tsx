@@ -12,9 +12,9 @@ import {
   subscribePendingHandoff,
   writePendingHandoff,
   type PendingHandoffItem,
-} from "../lib/handoff";
-import { ArtifactDetailPage } from "../pages/ArtifactDetailPage";
-import { MomentStreamPage } from "../pages/MomentStreamPage";
+} from "@/features/chat/handoff";
+import { loadArtifactDetail } from "@/features/artifacts";
+import { MomentStreamPage } from "@/features/moment-stream";
 
 const now = "2026-12-25T10:30:00.000Z";
 
@@ -115,6 +115,8 @@ const jsonResponse = (body: unknown, status = 200) =>
     status,
     headers: { "content-type": "application/json" },
   });
+
+const { ArtifactDetailPage } = await loadArtifactDetail();
 
 const waitFor = async (predicate: () => boolean, timeoutMs = 2000) => {
   const start = Date.now();

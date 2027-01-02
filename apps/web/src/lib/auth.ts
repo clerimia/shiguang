@@ -1,5 +1,6 @@
+import { queryKeys } from "@/lib/query-keys";
+import { authApi } from "@/features/auth";
 import { useQuery } from "@tanstack/react-query";
-import { api } from "./api";
 
 export const safeNextPath = (raw: string | null | undefined): string => {
   if (!raw) return "/";
@@ -14,8 +15,8 @@ export const safeNextPath = (raw: string | null | undefined): string => {
 export const useBootstrap = (enabled = true) =>
   useQuery({
     enabled,
-    queryKey: ["bootstrap"],
-    queryFn: () => api.bootstrap(),
+    queryKey: queryKeys.bootstrap,
+    queryFn: () => authApi.bootstrap(),
     retry: false,
     staleTime: 30_000,
   });

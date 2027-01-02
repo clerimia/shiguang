@@ -1,3 +1,5 @@
+import { queryKeys } from "@/lib/query-keys";
+import { tasksApi } from "@/features/tasks";
 import type {
   ArtifactRef,
   OutboxMessage,
@@ -22,12 +24,12 @@ import { Link, useParams } from "react-router-dom";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { Textarea } from "@/components/ui/textarea";
-import { MessageView } from "../components/MessageView";
+import { MessageView } from "@/features/chat";
 import { useToast } from "../components/toast";
 import { ConfirmDialog, Spinner, StatusPill } from "../components/ui";
-import { api } from "../lib/api";
-import { artifactPath } from "../lib/artifact-api";
-import { dedupeArtifactRefs } from "../lib/chat-timeline";
+
+import { artifactPath } from "@/features/artifacts";
+import { dedupeArtifactRefs } from "@/features/chat";
 import {
   artifactTypeDotClass,
   cn,
@@ -60,8 +62,8 @@ export const TaskDetailPage = () => {
   const { toast } = useToast();
 
   const detail = useQuery({
-    queryKey: ["task", id],
-    queryFn: () => api.taskDetail(id),
+    queryKey: queryKeys.task(id),
+    queryFn: () => tasksApi.taskDetail(id),
     enabled: Boolean(id),
     refetchInterval: 6_000,
   });
@@ -76,7 +78,7 @@ export const TaskDetailPage = () => {
 
   const sendReply = useMutation({
     mutationFn: () =>
-      api.replyTask(id, {
+      tasksApi.replyTask(id, {
         text: reply.trim(),
         strategy,
         ...(priorArtifactRefs.length > 0 ? { source_artifact_refs: priorArtifactRefs } : {}),
@@ -84,18 +86,18 @@ export const TaskDetailPage = () => {
       }),
     onSuccess: async () => {
       setReply("");
-      await queryClient.invalidateQueries({ queryKey: ["task", id] });
-      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.task(id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tasks });
     },
     onError: (error) => toast(error instanceof Error ? error.message : "发送失败", "error"),
   });
 
   const cancel = useMutation({
-    mutationFn: () => api.cancelTask(id),
+    mutationFn: () => tasksApi.cancelTask(id),
     onSuccess: async ({ ok }) => {
       setCancelOpen(false);
-      await queryClient.invalidateQueries({ queryKey: ["task", id] });
-      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.task(id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tasks });
       if (ok) toast("任务已中止", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "操作失败", "error"),

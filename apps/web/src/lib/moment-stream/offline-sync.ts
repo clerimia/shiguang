@@ -1,3 +1,4 @@
+import { momentsApi } from "@/features/moments";
 import type {
   CreateMomentRequest,
   Moment,
@@ -5,7 +6,7 @@ import type {
   MomentMediaUploadResponse,
   ThreadSummary,
 } from "@shiguang/shared/moments";
-import { api } from "../api";
+
 import { attachmentToInput, compressImageIfNeeded, isImageFile } from "../stream-helpers";
 import {
   createIndexedDbOfflineStorage,
@@ -106,7 +107,7 @@ export const uploadMomentAttachment = async (
   durationMs?: number,
 ): Promise<UploadedMomentAttachment> => {
   const file = isImageFile(raw) ? await compressImageIfNeeded(raw) : raw;
-  const result = await api.uploadMomentMedia(
+  const result = await momentsApi.uploadMomentMedia(
     file,
     durationMs === undefined ? undefined : { duration_ms: durationMs },
   );
@@ -141,7 +142,7 @@ export function createMomentStreamStore(options: MomentStreamStoreOptions = {}):
   const shareTargetStorage = options.shareTargetStorage ?? createIndexedDbShareTargetStorage();
   const isOnline =
     options.isOnline ?? (() => typeof navigator === "undefined" || navigator.onLine !== false);
-  const defaultSend: MomentSendFn = options.send ?? ((input) => api.createMoment(input));
+  const defaultSend: MomentSendFn = options.send ?? ((input) => momentsApi.createMoment(input));
   const createId = options.createId ?? (() => crypto.randomUUID());
   const now = options.now ?? (() => new Date().toISOString());
 
