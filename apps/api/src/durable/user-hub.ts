@@ -592,6 +592,14 @@ interface OperatingFence {
   epoch: number;
 }
 
+/** 内部哨兵错误：用于在 `storage.transaction` 内触发整体回滚并由 `runIfFenceActive` 转为 `{ ok: false }`。 */
+class FenceAbortError extends Error {
+  constructor() {
+    super("operating fence aborted");
+    this.name = "FenceAbortError";
+  }
+}
+
 const isOperatingFence = (value: unknown): value is OperatingFence =>
   typeof value === "object" &&
   value !== null &&
@@ -634,6 +642,7 @@ export class UserHub extends DurableObject<Env> {
   private operatingFrozen = false;
   private runtimeFence = 0;
   private harnessFrozen = false;
+  private harnessGeneration = 0;
 
   private get appVersion(): string {
     return resolveAppVersion(this.env as unknown as Parameters<typeof resolveAppVersion>[0]);
@@ -1032,6 +1041,7 @@ export class UserHub extends DurableObject<Env> {
   }
 
   private async openHarness() {
+    const harnessGeneration = ++this.harnessGeneration;
     const piStorage = await SqliteStorage.open(this.db, { prefix: "pi_" });
     this.extension = createShiguangExtension(this.createHost());
     const registry = createRegistry();
@@ -1049,6 +1059,7 @@ export class UserHub extends DurableObject<Env> {
         }),
         now: this.now,
         onWake: (wake) => {
+          if (this.harnessGeneration !== harnessGeneration) return;
           if (!wake.active) this.notifyQuiescent();
           if (!this.harness) return;
           void this.syncAlarm(undefined, wake).catch((error) => {
@@ -1206,16 +1217,47 @@ export class UserHub extends DurableObject<Env> {
     return this.captureOperatingFenceOrNull();
   }
 
+  private assertFenceSync(fence: OperatingFence): void {
+    if (this.operatingFrozen || this.runtimeFence !== fence.runtimeFence) {
+      throw new FenceAbortError();
+    }
+  }
+
   private async runIfFenceActive<T>(
     fence: OperatingFence,
     fn: (tx: SqliteExecutor) => Promise<T>,
   ): Promise<{ ok: true; value: T } | { ok: false }> {
-    return this.queueRecovery(() =>
-      this.db.transaction(async (tx) => {
-        if (!(await this.isFenceActiveInTx(tx, fence))) return { ok: false as const };
-        return { ok: true as const, value: await fn(tx) };
-      }),
-    );
+    return this.queueRecovery(async () => {
+      try {
+        return await this.db.transaction(async (tx) => {
+          if (!(await this.isFenceActiveInTx(tx, fence))) return { ok: false as const };
+          this.assertFenceSync(fence);
+          // 每次业务写入前与事务提交前同步校验冻结标记与代际；失效时抛哨兵错误触发 SQLite 整体回滚。
+          const guardedTx: SqliteExecutor = {
+            exec: (sql) => {
+              this.assertFenceSync(fence);
+              return tx.exec(sql);
+            },
+            run: (sql, ...params) => {
+              this.assertFenceSync(fence);
+              return tx.run(sql, ...params);
+            },
+            runCounted: (sql, ...params) => {
+              this.assertFenceSync(fence);
+              return tx.runCounted(sql, ...params);
+            },
+            get: (sql, ...params) => tx.get(sql, ...params),
+            all: (sql, ...params) => tx.all(sql, ...params),
+          };
+          const value = await fn(guardedTx);
+          this.assertFenceSync(fence);
+          return { ok: true as const, value };
+        });
+      } catch (error) {
+        if (error instanceof FenceAbortError) return { ok: false as const };
+        throw error;
+      }
+    });
   }
 
   private createSchedulerGuard(): SchedulerGuard {
@@ -1358,6 +1400,7 @@ export class UserHub extends DurableObject<Env> {
     const next = this.alarmQueue
       .catch(() => undefined)
       .then(async () => {
+        const startFence = this.runtimeFence;
         if (this.operatingFrozen) {
           await this.ctx.storage.deleteAlarm();
           return;
@@ -1379,6 +1422,11 @@ export class UserHub extends DurableObject<Env> {
           clockOffsetMs: this.clockOffsetMs,
           wallNow: Date.now(),
         });
+        // 最终写闹钟前同步复核冻结标记与代际：冻结或代际切换时只删不设。
+        if (this.operatingFrozen || this.runtimeFence !== startFence) {
+          await this.ctx.storage.deleteAlarm();
+          return;
+        }
         if (wallTarget === null) await this.ctx.storage.deleteAlarm();
         else await this.ctx.storage.setAlarm(wallTarget);
       });

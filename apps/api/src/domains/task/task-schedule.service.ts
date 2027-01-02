@@ -88,6 +88,10 @@ export class TaskScheduleService<TFence = unknown> {
     return result.value;
   }
 
+  private async syncAlarmIfActive(fence: TFence): Promise<void> {
+    if (await this.deps.isFenceActive(fence)) await this.deps.syncAlarm();
+  }
+
   /** HTTP PATCH 任务定义更新：保持任务、触发器与调度摘要同事务原子更新，并与恢复冻结有序。 */
   async updateTask(id: string, input: UpdateTaskRequest): Promise<Task | null> {
     await this.deps.ensureReady();
@@ -202,7 +206,7 @@ export class TaskScheduleService<TFence = unknown> {
     });
     if (!updated) return null;
 
-    if (await this.deps.isFenceActive(fence)) await this.deps.syncAlarm();
+    await this.syncAlarmIfActive(fence);
     return getTask(this.deps.getDb(), id);
   }
 
@@ -218,7 +222,7 @@ export class TaskScheduleService<TFence = unknown> {
       }
       return deleteTaskRow(tx, id, now);
     });
-    if (await this.deps.isFenceActive(fence)) await this.deps.syncAlarm();
+    await this.syncAlarmIfActive(fence);
     return ok;
   }
 
@@ -331,7 +335,7 @@ export class TaskScheduleService<TFence = unknown> {
       ),
     );
     await this.runGuarded(fence, (tx) => syncTaskScheduleSummary(tx, taskRow.id, now));
-    if (await this.deps.isFenceActive(fence)) await this.deps.syncAlarm();
+    await this.syncAlarmIfActive(fence);
 
     const nextRuns: string[] = [];
     if (input.triggerKind === "once" && trgRow.fire_at !== null) {
@@ -427,7 +431,7 @@ export class TaskScheduleService<TFence = unknown> {
         );
       }
     }
-    if (await this.deps.isFenceActive(fence)) await this.deps.syncAlarm();
+    await this.syncAlarmIfActive(fence);
     return {
       trigger: mapTaskTrigger(updatedTrg),
       task: (await getTask(db, taskRow.id))!,
@@ -449,7 +453,7 @@ export class TaskScheduleService<TFence = unknown> {
       if (!taskRow) return { ok: false, reason: "not_found" };
       if (taskRow.is_system === 1) return { ok: false, reason: "is_system" };
       const deleted = await this.runGuarded(fence, (tx) => deleteTaskRow(tx, taskRow!.id, now));
-      if (await this.deps.isFenceActive(fence)) await this.deps.syncAlarm();
+      await this.syncAlarmIfActive(fence);
       return { ok: deleted, ...(deleted ? {} : { reason: "not_found" as const }) };
     }
     if (taskRow?.is_system === 1) {
@@ -464,7 +468,7 @@ export class TaskScheduleService<TFence = unknown> {
         await this.runGuarded(fence, (tx) => syncTaskScheduleSummary(tx, taskRow!.id, now));
       }
     }
-    if (await this.deps.isFenceActive(fence)) await this.deps.syncAlarm();
+    await this.syncAlarmIfActive(fence);
     return { ok: deleted, ...(deleted ? {} : { reason: "not_found" as const }) };
   }
 }
