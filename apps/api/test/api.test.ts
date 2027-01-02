@@ -18,7 +18,7 @@ import {
 import { getHub } from "../src/durable/user-hub";
 import type { Env } from "../src/env";
 import { app } from "../src/http/app";
-import { buildProfileMarkdown } from "../src/services/profile";
+import { buildProfileMarkdown } from "@shiguang/shared/profile";
 
 const bindings = env as unknown as Env;
 

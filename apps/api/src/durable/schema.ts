@@ -1,5 +1,5 @@
 import { cronForTime, nextRunAt } from "../lib/cron";
-import { DEFAULT_MEMORY_MD, DEFAULT_PROFILE_MD, DEFAULT_SOUL_MD } from "../services/profile";
+import { DEFAULT_MEMORY_MD, DEFAULT_PROFILE_MD, DEFAULT_SOUL_MD } from "@shiguang/shared/profile";
 import {
   applyBusinessMigrations,
   BUSINESS_SCHEMA_TABLE,

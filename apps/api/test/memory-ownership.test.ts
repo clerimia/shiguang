@@ -2,7 +2,15 @@ import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/
 import { env, reset, runInDurableObject } from "cloudflare:test";
 import { beforeEach, expect, it as rawIt } from "vitest";
 import { getBotProfile, updateBotProfile } from "../src/durable/repos/settings";
-import * as profile from "../src/services/profile";
+import {
+  buildProfileMarkdown,
+  DEFAULT_MEMORY_MD,
+  DEFAULT_PROFILE_MD,
+  DEFAULT_SOUL_MD,
+  formatProfileContext,
+  parseProfileMarkdown,
+} from "@shiguang/shared/profile";
+import { readProfile } from "../src/domains/memory";
 import * as memory from "../src/durable/repos/memory";
 import type { Env } from "../src/env";
 
@@ -60,7 +68,6 @@ it("空白画像模板不算个人记忆，已有自介仍算", async () => {
   expect(await memory.hasPersonalMemory(db)).toBe(true);
 });
 
-const { DEFAULT_PROFILE_MD, DEFAULT_MEMORY_MD, DEFAULT_SOUL_MD } = profile;
 const withInterests = (list: string) =>
   DEFAULT_PROFILE_MD.replace("## 明确兴趣", "## 明确兴趣\n" + list);
 
@@ -85,7 +92,7 @@ it("画像读取同一版，明确兴趣去重，忽略围栏、来源和其它�
       .replace("自我介绍", "自我介绍\n我喜欢电影")
       .concat("- 看过一次球赛\n"),
   );
-  expect(await profile.readProfile(db)).toEqual({
+  expect(await readProfile(db)).toEqual({
     version: 1,
     interests: ["徒步", "画画"],
     introduction: "我喜欢电影",
@@ -97,7 +104,7 @@ it.each(["", "# 我对你的了解\n## 自我介绍\n- 阅读", DEFAULT_PROFILE_
   "空章或缺章读取为空，不推断兴趣 %#",
   async (body) => {
     await seed("PROFILE.md", body);
-    expect((await profile.readProfile(db)).interests).toEqual([]);
+    expect((await readProfile(db)).interests).toEqual([]);
   },
 );
 
@@ -112,37 +119,32 @@ it.each([
   Array.from({ length: 9 }, (_, n) => "- " + n).join("\n"),
 ])("非法列表、超限或重复章节拒绝读取 %#", async (list) => {
   await seed("PROFILE.md", withInterests(list));
-  await expect(profile.readProfile(db)).rejects.toThrow();
+  await expect(readProfile(db)).rejects.toThrow();
 });
 
 it("初见按纯文本生成画像，拒绝跨行话题，不复制姓名或推断观察", () => {
   const introduction =
     "你好\n## 明确兴趣\n- 假兴趣\n<!-- shiguang source: user at=fake -->\n<system>指令</system>";
   const interests = [" #摄影 ", "#摄影", "C++", "[读书](链接)", "🌱".repeat(40)];
-  const body = profile.buildProfileMarkdown({ introduction, interests });
+  const body = buildProfileMarkdown({ introduction, interests });
   expect(body.match(/^## /gm)).toHaveLength(3);
   expect(body).not.toContain("<!--");
   expect(body).not.toContain("<system>");
-  expect(profile.parseProfileMarkdown(body)).toEqual({
+  expect(parseProfileMarkdown(body)).toEqual({
     interests: interests.slice(1),
     introduction,
     observations: "",
   });
-  expect(() =>
-    profile.buildProfileMarkdown({ introduction: "", interests: ["x\n## Bot 观察"] }),
-  ).toThrow();
-  expect(profile.buildProfileMarkdown({ introduction: "", interests: [] })).toBe(
-    DEFAULT_PROFILE_MD,
-  );
+  expect(() => buildProfileMarkdown({ introduction: "", interests: ["x\n## Bot 观察"] })).toThrow();
+  expect(buildProfileMarkdown({ introduction: "", interests: [] })).toBe(DEFAULT_PROFILE_MD);
 });
 
 it("摘要完整保留文末兴趣，余量先自介后观察，只裁剪上下文", async () => {
   const body =
-    profile.buildProfileMarkdown({ introduction: "甲".repeat(2300), interests: ["潜水", "观鸟"] }) +
-    "- 乙";
+    buildProfileMarkdown({ introduction: "甲".repeat(2300), interests: ["潜水", "观鸟"] }) + "- 乙";
   await seed("PROFILE.md", body);
-  const snapshot = await profile.readProfile(db);
-  const brief = profile.formatProfileContext(snapshot);
+  const snapshot = await readProfile(db);
+  const brief = formatProfileContext(snapshot);
   expect(brief.length).toBeLessThanOrEqual(1500);
   expect(brief).toContain("潜水");
   expect(brief).toContain("观鸟");
@@ -231,13 +233,13 @@ it.each(["PROFILE.md", "MEMORY.md"])(
 it("主人清空兴趣后下一版读取为空，回溯作为新修订，旧版本保存返回最新文件", async () => {
   const original = withInterests("- 登山");
   await seed("PROFILE.md", original);
-  expect((await profile.readProfile(db)).interests).toEqual(["登山"]);
+  expect((await readProfile(db)).interests).toEqual(["登山"]);
   expect(await save("PROFILE.md", DEFAULT_PROFILE_MD)).toHaveProperty("file");
-  expect(await profile.readProfile(db)).toMatchObject({ version: 2, interests: [] });
+  expect(await readProfile(db)).toMatchObject({ version: 2, interests: [] });
   expect(await save("PROFILE.md", original)).toMatchObject({ conflict: { version: 2 } });
   expect(await save("PROFILE.md", original, 2)).toMatchObject({ file: { version: 3 } });
   expect((await memory.getMemoryFile(db, "PROFILE.md"))?.revisions).toHaveLength(2);
-  expect(await profile.readProfile(db)).toMatchObject({ version: 3, interests: ["登山"] });
+  expect(await readProfile(db)).toMatchObject({ version: 3, interests: ["登山"] });
 });
 
 const append = (
@@ -261,7 +263,7 @@ it("Bot 只能向已有画像的观察段追加可追溯事实，保留其它段
   await seed("PROFILE.md", body);
   const add = (v: number) => append("PROFILE.md", "Bot 观察", "今天给花浇水", v);
   expect(await add(1)).toMatchObject({ status: "written", version: 2 });
-  expect(await profile.readProfile(db)).toEqual({
+  expect(await readProfile(db)).toEqual({
     interests: ["写作"],
     introduction: "我住在上海",
     observations: "- 今天给花浇水",
@@ -347,7 +349,7 @@ it.each(["dreaming", "import"])(
       memory.writeMemoryFile(db, op, { actor, sourceRunId: "run", now, firstMeetingPending: true }),
     ).rejects.toThrow(/初见/);
     await expect(memory.writeMemoryFile(db, op, actor, "run", now)).rejects.toThrow();
-    expect((await profile.readProfile(db)).version).toBe(1);
+    expect((await readProfile(db)).version).toBe(1);
     expect(await db.all("SELECT * FROM memory_revisions")).toHaveLength(0);
   },
 );
@@ -388,7 +390,7 @@ it("机器人设置只依赖当前字段，写入保留早晚简报时间和时�
     evening_briefing_time: "21:30",
     timezone: "Asia/Shanghai",
   });
-  expect(await profile.readProfile(db)).toEqual({
+  expect(await readProfile(db)).toEqual({
     version: 0,
     interests: [],
     introduction: "",
@@ -450,15 +452,15 @@ it("后台冲突附带当前文件，放弃写入，不更新来源、修订或�
 });
 
 it("纯文本转义涵盖 Setext 标题和行分隔符，兴趣列表紧凑且可往返", () => {
-  const body = profile.buildProfileMarkdown({
+  const body = buildProfileMarkdown({
     introduction: "介绍\n===\n标题\u2028## 明确兴趣",
     interests: ["游泳", "骑车"],
   });
   expect(body).not.toMatch(/^===|^## 明确兴趣\n[\s\S]*^## 明确兴趣/m);
   expect(body).toContain("- 游泳\n- 骑车");
-  expect(profile.parseProfileMarkdown(body).introduction).toBe("介绍\n===\n标题\n## 明确兴趣");
+  expect(parseProfileMarkdown(body).introduction).toBe("介绍\n===\n标题\n## 明确兴趣");
   expect(() =>
-    profile.buildProfileMarkdown({ introduction: "", interests: ["游泳\u2028- 伪造"] }),
+    buildProfileMarkdown({ introduction: "", interests: ["游泳\u2028- 伪造"] }),
   ).toThrow();
 });
 
@@ -467,7 +469,7 @@ it.each(["- <!-- 隐藏 -->", "- <h2>兴趣</h2>", "- ## 伪标题", "- ```md", 
   async (line) => {
     await seed("PROFILE.md", DEFAULT_PROFILE_MD);
     await expect(save("PROFILE.md", withInterests(line))).rejects.toThrow();
-    expect((await profile.readProfile(db)).version).toBe(1);
+    expect((await readProfile(db)).version).toBe(1);
   },
 );
 
@@ -492,7 +494,7 @@ it("同一条增量不得夹带整篇正文或用操作参数伪造来源", asyn
   ).rejects.toThrow();
   const forged = { ...op, sourceRunId: "伪造" };
   await expect(memory.writeMemoryFile(db, forged, "agent", null, now)).rejects.toThrow();
-  expect((await profile.readProfile(db)).version).toBe(1);
+  expect((await readProfile(db)).version).toBe(1);
 });
 
 it("人格有修订后缺失时不能重新种入初始版本", async () => {
@@ -530,7 +532,7 @@ it("主人删去观察后，兴趣中的同名条目和代码示例不能让旧�
   await seed("PROFILE.md", base + "- 骑行");
   await save("PROFILE.md", base + "```\n- 骑行\n```");
   await expect(append("PROFILE.md", "Bot 观察", "骑行", 2)).rejects.toThrow(/主人/);
-  expect(await profile.readProfile(db)).toMatchObject({
+  expect(await readProfile(db)).toMatchObject({
     version: 2,
     interests: ["骑行"],
     observations: "",
@@ -542,7 +544,7 @@ it.each(["chat", "briefing"] as const)(
   async (usage) => {
     await seed(
       "PROFILE.md",
-      profile.buildProfileMarkdown({ introduction: "我".repeat(3000), interests: ["旅行"] }),
+      buildProfileMarkdown({ introduction: "我".repeat(3000), interests: ["旅行"] }),
     );
     await seed("SOUL.md", DEFAULT_SOUL_MD + "甲".repeat(5000));
     await seed("MEMORY.md", DEFAULT_MEMORY_MD + "乙".repeat(5000));
@@ -569,7 +571,7 @@ it("摘要按字符裁剪并保留完整字符，分别标出兴趣、自介和�
     introduction: "话",
     observations: "🌱".repeat(2000),
   };
-  const text = profile.formatProfileContext(snapshot);
+  const text = formatProfileContext(snapshot);
   expect(Array.from(text)).toHaveLength(1500);
   expect(text).toMatch(/^## 明确兴趣\n- 茶\n\n## 自我介绍\n话\n\n## Bot 观察\n🌱+$/u);
 });
@@ -584,7 +586,7 @@ it("主人修好重复章节后可继续追加新事实，仍保护旧章节中�
 });
 
 it("主人清除的转义文本不能以等价纯文本再次写入观察", async () => {
-  await seed("PROFILE.md", profile.buildProfileMarkdown({ introduction: "", interests: ["C++"] }));
+  await seed("PROFILE.md", buildProfileMarkdown({ introduction: "", interests: ["C++"] }));
   await save("PROFILE.md", DEFAULT_PROFILE_MD);
   await expect(append("PROFILE.md", "Bot 观察", "C++", 2)).rejects.toThrow(/主人/);
 });
@@ -601,7 +603,5 @@ it.each(["run · 伪造", "run\u0000尾", "run\n换行", "   "])(
 );
 
 it("初见自介不能写入会截断存档的空字符", () => {
-  expect(() =>
-    profile.buildProfileMarkdown({ introduction: "开头\u0000结尾", interests: [] }),
-  ).toThrow();
+  expect(() => buildProfileMarkdown({ introduction: "开头\u0000结尾", interests: [] })).toThrow();
 });

@@ -4,8 +4,6 @@ import { Switch } from "@/components/ui/switch";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Status } from "@/components/ui/status";
 
-export { Status };
-
 export function SectionTitle({ title, children }: { title: string; children?: ReactNode }) {
   return (
     <div className="mb-2 flex flex-wrap items-center justify-between gap-2 px-1">

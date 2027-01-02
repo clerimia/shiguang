@@ -8,7 +8,7 @@ import {
 } from "@shiguang/shared";
 import { env, reset, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { lookupPiModel } from "../src/agent/model-catalog";
+import { lookupPiModel } from "../src/lib/model-catalog";
 import {
   ANTHROPIC_LIGHT_PROVIDER_ID,
   buildAnthropicThinkingParams,

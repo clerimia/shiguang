@@ -6,9 +6,10 @@ import {
   PasswordInputControl,
   PasswordInputToggle,
 } from "@/components/ui/password-input";
+import { Status } from "@/components/ui/status";
 import { Spinner } from "@/components/ui";
 import { safeFailure } from "./safeFailure";
-import { FormRow, Status } from "./SettingsUi";
+import { FormRow } from "./SettingsUi";
 
 type KeyInfo = Pick<ModelConfig, "source" | "masked_key"> & { error?: "SECRET_DECRYPT_FAILED" };
 export function KeyStatus({ config, enabled }: { config: KeyInfo; enabled?: boolean }) {
