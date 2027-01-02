@@ -6,14 +6,18 @@ import {
   dispatchOutboundMessage,
   reconcileOutboundDelivery,
   type OutboundCoordinatorDeps,
+  type OutboundStore,
 } from "../src/channels/outbound";
 import {
   appendOutboxMessage,
+  findOutboxById,
+  markOutboxSent,
   getOutboundDelivery,
   listDueOutboundOutbox,
   nextOutboundRetryAt,
   upsertOutboundDeliveryState,
 } from "../src/durable/repos/outbox";
+import { getLastInboundChannelTarget } from "../src/durable/repos/channels";
 import { createApprovalIfAbsent, settleApproval } from "../src/durable/repos/approvals";
 import {
   buildApprovalJumpUrl,
@@ -26,6 +30,15 @@ import { app } from "../src/http/app";
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 
 const bindings = env as unknown as Env;
+
+const outboundStore: OutboundStore = {
+  getLastInboundChannelTarget,
+  findOutboxById,
+  getOutboundDelivery,
+  listDueOutboundOutbox,
+  markOutboxSent,
+  upsertOutboundDeliveryState,
+};
 
 const makeFeishuMessage = (
   id = "msg_out_1",
@@ -232,6 +245,7 @@ describe("Reliable outbound delivery state machine", () => {
           clock,
         );
         const deps: OutboundCoordinatorDeps = {
+          store: outboundStore,
           db,
           now: () => clock,
           feishuSecrets: {
@@ -328,6 +342,7 @@ describe("Reliable outbound delivery state machine", () => {
           clock,
         );
         const deps: OutboundCoordinatorDeps = {
+          store: outboundStore,
           db,
           now: () => clock,
           feishuSecrets: {
@@ -396,6 +411,7 @@ describe("Reliable outbound delivery state machine", () => {
           clock,
         );
         const deps: OutboundCoordinatorDeps = {
+          store: outboundStore,
           db,
           now: () => clock,
           feishuSecrets: {
@@ -435,6 +451,7 @@ describe("Reliable outbound delivery state machine", () => {
       await runInDurableObject(hub, async (_inst, state) => {
         const db = new DurableObjectSqliteDatabase(state.storage);
         const deps: OutboundCoordinatorDeps = {
+          store: outboundStore,
           db,
           now: () => clock + 60_000,
           feishuSecrets: undefined,
@@ -492,6 +509,7 @@ describe("Reliable outbound delivery state machine", () => {
           clock,
         );
         const deps: OutboundCoordinatorDeps = {
+          store: outboundStore,
           db,
           now: () => clock,
           feishuSecrets: {
@@ -615,6 +633,7 @@ describe("Reliable outbound delivery state machine", () => {
           now + 1,
         );
         const deps: OutboundCoordinatorDeps = {
+          store: outboundStore,
           db,
           now: () => now,
           publicBaseUrl: "https://bot.example.com",

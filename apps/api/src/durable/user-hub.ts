@@ -195,7 +195,7 @@ import { discoverModels } from "../services/model-discovery";
 import {
   dispatchDueOutbound,
   dispatchOutboundMessage,
-  enqueueOutboundDelivery,
+  enqueueOutboundDelivery as enqueueWithStore,
   feishuChannelAdapter,
   getChannelAdapter,
   getChannelRootSpec,
@@ -205,6 +205,10 @@ import {
   type ChannelWebhookRequest,
   type FeishuWebhookEnvelope,
   type OutboundCoordinatorDeps,
+  type OutboundDeliveryRecord,
+  type OutboundDeliveryStatus,
+  type OutboundReconcileAction,
+  type OutboundStore,
 } from "../channels";
 import { buildTaskTerminalParts } from "../agent/extensions/messaging";
 import { callMcpTool, listMcpTools, testMcpServer } from "../services/mcp";
@@ -317,7 +321,11 @@ import {
   setSkillEnabled,
   updateMcpServerRow,
 } from "./repos/capabilities";
-import { claimInboundChannelEvent, updateChannelEventStatus } from "./repos/channels";
+import {
+  claimInboundChannelEvent,
+  getLastInboundChannelTarget,
+  updateChannelEventStatus,
+} from "./repos/channels";
 import {
   claimBriefingReminderMarker,
   getDiary,
@@ -373,6 +381,9 @@ import {
 import {
   appendOutboxMessageIdempotent,
   countPendingOutbox,
+  findOutboxById,
+  getOutboundDelivery,
+  listDueOutboundOutbox,
   listOutbox,
   listOutboundDeliveries as listOutboundDeliveryRows,
   listRecentOutbox,
@@ -381,9 +392,7 @@ import {
   nextOutboundRetryAt,
   searchOutboxMessages,
   updateTaskStatusParts,
-  type OutboundDeliveryRecord,
-  type OutboundDeliveryStatus,
-  type OutboundReconcileAction,
+  upsertOutboundDeliveryState,
 } from "./repos/outbox";
 import {
   deletePushSubscription,
@@ -489,6 +498,16 @@ import { cleanupAvatarUpload, isAvatarOwnedBy } from "../services/avatar";
 import { limitContext, formatProfileContext, parseProfileMarkdown } from "@shiguang/shared/profile";
 import { TaskCoordinator } from "./task-coordinator";
 import { TaskScheduler, type SchedulerGuard } from "./task-scheduler";
+
+const outboundStore: OutboundStore = {
+  getLastInboundChannelTarget,
+  findOutboxById,
+  getOutboundDelivery,
+  listDueOutboundOutbox,
+  markOutboxSent,
+  upsertOutboundDeliveryState,
+};
+const enqueueOutboundDelivery = enqueueWithStore.bind(null, outboundStore);
 
 const DREAMING_TASK_ID = "sys_dreaming";
 const MORNING_BRIEFING_TASK_ID = "sys_morning_briefing";
@@ -2101,6 +2120,7 @@ export class UserHub extends DurableObject<Env> {
     const isStopped = async () => !(await this.isFenceActive(fence));
     return {
       db: this.db,
+      store: outboundStore,
       now: this.now,
       shouldStop: isStopped,
       runGuarded: (fn) => this.runIfFenceActive(fence, fn),

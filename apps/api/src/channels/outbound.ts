@@ -1,15 +1,4 @@
 import type { Channel, OutboxMessage, WsFrame } from "@shiguang/shared";
-import { getLastInboundChannelTarget } from "../durable/repos/channels";
-import {
-  findOutboxById,
-  getOutboundDelivery,
-  listDueOutboundOutbox,
-  markOutboxSent,
-  upsertOutboundDeliveryState,
-  type OutboundDeliveryRecord,
-  type OutboundDeliveryStatus,
-  type OutboundReconcileAction,
-} from "../durable/repos/outbox";
 import { operatingModeError } from "../durable/recovery-mode";
 import type { SqliteExecutor } from "../durable/sqlite";
 import { ApiError, notFound } from "../lib/errors";
@@ -22,7 +11,76 @@ export const DEFAULT_OUTBOUND_BASE_BACKOFF_MS = 1_000;
 export const DEFAULT_OUTBOUND_MAX_BACKOFF_MS = 60_000;
 const MAX_RETRY_AFTER_MS = 5 * 60_000;
 
+export type OutboundDeliveryStatus =
+  "queued" | "delivered" | "retryable_failed" | "unknown_outcome";
+
+export type OutboundReconcileAction = "confirm_delivered" | "retry" | "skip";
+
+export interface OutboundDeliveryRecord {
+  id: string;
+  channel: Channel;
+  outbox_id: string;
+  target_id: string | null;
+  delivery_status: OutboundDeliveryStatus;
+  attempt_count: number;
+  next_retry_at: number | null;
+  supports_dedupe: boolean;
+  dedupe_key: string | null;
+  last_http_status: number | null;
+  last_error_code: string | null;
+  last_error: string | null;
+  external_message_id: string | null;
+  reconciled_at: number | null;
+  reconcile_note: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface UpsertOutboundDeliveryInput {
+  channel: Channel;
+  outboxId: string;
+  targetId: string | null;
+  deliveryStatus: OutboundDeliveryStatus;
+  attemptCount: number;
+  nextRetryAt: number | null;
+  supportsDedupe: boolean;
+  dedupeKey: string | null;
+  lastHttpStatus?: number | null;
+  lastErrorCode?: string | null;
+  lastError?: string | null;
+  externalMessageId?: string | null;
+  reconciledAt?: number | null;
+  reconcileNote?: string | null;
+}
+
+/** 组合根注入仓储方法，写入使用当前围栏事务传入的执行器。 */
+export interface OutboundStore {
+  getLastInboundChannelTarget(
+    db: SqliteExecutor,
+    channel: Channel,
+  ): Promise<{ chat_id: string | null; sender_id: string | null } | null>;
+  findOutboxById(db: SqliteExecutor, id: string): Promise<OutboxMessage | null>;
+  getOutboundDelivery(
+    db: SqliteExecutor,
+    channel: Channel,
+    outboxId: string,
+  ): Promise<OutboundDeliveryRecord | null>;
+  listDueOutboundOutbox(
+    db: SqliteExecutor,
+    channel: Channel,
+    now: number,
+    limit: number,
+  ): Promise<OutboxMessage[]>;
+  markOutboxSent(tx: SqliteExecutor, ids: string[]): Promise<void>;
+  upsertOutboundDeliveryState(
+    tx: SqliteExecutor,
+    input: UpsertOutboundDeliveryInput,
+    now: number,
+  ): Promise<OutboundDeliveryRecord>;
+}
+
 export interface OutboundCoordinatorDeps {
+  store: OutboundStore;
   db: SqliteExecutor;
   now: () => number;
   feishuSecrets?: ResolvedFeishuSecrets;
@@ -120,22 +178,20 @@ export const classifyOutboundFailure = (
     : { status: "unknown_outcome", errorCode: "UNKNOWN_FAILURE" };
 };
 
-/**
- * Enqueues an outbound message in the persistent delivery state table before dispatch
- * so a hard DO restart right after outbox insertion retains a traceable `queued` record.
- */
+/** 与出站消息共用调用方的围栏事务，确保重启后仍有可追踪的排队记录。 */
 export const enqueueOutboundDelivery = async (
+  store: Pick<OutboundStore, "getOutboundDelivery" | "upsertOutboundDeliveryState">,
   db: SqliteExecutor,
   channel: Channel,
   outboxId: string,
   now: number,
   options?: { supportsDedupe?: boolean; dedupeKey?: string },
 ): Promise<OutboundDeliveryRecord> => {
-  const existing = await getOutboundDelivery(db, channel, outboxId);
+  const existing = await store.getOutboundDelivery(db, channel, outboxId);
   if (existing) return existing;
   const supportsDedupe = Boolean(options?.supportsDedupe);
   const dedupeKey = supportsDedupe ? (options?.dedupeKey ?? outboxId).slice(0, 50) : null;
-  return upsertOutboundDeliveryState(
+  return store.upsertOutboundDeliveryState(
     db,
     {
       channel,
@@ -195,11 +251,11 @@ export const dispatchOutboundMessage = async (
   const delivery = {
     broadcast: deps.broadcast,
     markOutboxSent: async (ids: string[]) => {
-      await runOutboundDb(deps, (tx) => markOutboxSent(tx, ids));
+      await runOutboundDb(deps, (tx) => deps.store.markOutboxSent(tx, ids));
     },
     pushOffline: deps.pushOffline,
     shouldStop: deps.shouldStop,
-    getLastInboundTarget: (ch: Channel) => getLastInboundChannelTarget(deps.db, ch),
+    getLastInboundTarget: (ch: Channel) => deps.store.getLastInboundChannelTarget(deps.db, ch),
     // 投递结果统一由本协调器持久化，适配器不重复记录。
     recordOutboundEvent: async () => undefined,
   };
@@ -226,7 +282,7 @@ export const dispatchOutboundMessage = async (
     };
   }
 
-  const existing = await getOutboundDelivery(deps.db, channel, message.id);
+  const existing = await deps.store.getOutboundDelivery(deps.db, channel, message.id);
   if (existing?.delivery_status === "delivered") {
     return existing;
   }
@@ -242,12 +298,12 @@ export const dispatchOutboundMessage = async (
   const attemptCount = (existing?.attempt_count ?? 0) + 1;
   const secrets = await resolveSecretsForChannel(deps, channel);
   if (await isStopped(deps)) throw operatingModeError();
-  const lastTarget = await getLastInboundChannelTarget(deps.db, channel);
+  const lastTarget = await deps.store.getLastInboundChannelTarget(deps.db, channel);
   const targetId = lastTarget?.chat_id ?? secrets?.allowedOpenId ?? existing?.target_id ?? null;
 
   // 发送前在原代际内记录检查点。接收方不支持去重时预记结果未知，防止崩溃后盲目重发。
   await runOutboundDb(deps, (tx) =>
-    upsertOutboundDeliveryState(
+    deps.store.upsertOutboundDeliveryState(
       tx,
       {
         channel,
@@ -281,8 +337,8 @@ export const dispatchOutboundMessage = async (
   const finishedAt = deps.now();
   if (result.status === "sent") {
     return runOutboundDb(deps, async (tx) => {
-      await markOutboxSent(tx, [message.id]);
-      return upsertOutboundDeliveryState(
+      await deps.store.markOutboxSent(tx, [message.id]);
+      return deps.store.upsertOutboundDeliveryState(
         tx,
         {
           channel,
@@ -307,9 +363,9 @@ export const dispatchOutboundMessage = async (
 
   if (result.status === "skipped") {
     return (
-      (await getOutboundDelivery(deps.db, channel, message.id)) ??
+      (await deps.store.getOutboundDelivery(deps.db, channel, message.id)) ??
       (await runOutboundDb(deps, (tx) =>
-        upsertOutboundDeliveryState(
+        deps.store.upsertOutboundDeliveryState(
           tx,
           {
             channel,
@@ -343,7 +399,7 @@ export const dispatchOutboundMessage = async (
         deps.maxBackoffMs ?? DEFAULT_OUTBOUND_MAX_BACKOFF_MS,
       );
     return runOutboundDb(deps, (tx) =>
-      upsertOutboundDeliveryState(
+      deps.store.upsertOutboundDeliveryState(
         tx,
         {
           channel,
@@ -367,7 +423,7 @@ export const dispatchOutboundMessage = async (
   }
 
   return runOutboundDb(deps, (tx) =>
-    upsertOutboundDeliveryState(
+    deps.store.upsertOutboundDeliveryState(
       tx,
       {
         channel,
@@ -402,7 +458,7 @@ export const dispatchDueOutbound = async (
   limit = 20,
 ): Promise<OutboundDeliveryRecord[]> => {
   if (channel === "web") return [];
-  const dueMessages = await listDueOutboundOutbox(deps.db, channel, now, limit);
+  const dueMessages = await deps.store.listDueOutboundOutbox(deps.db, channel, now, limit);
   const results: OutboundDeliveryRecord[] = [];
   for (const message of dueMessages) {
     if (await isStopped(deps)) break;
@@ -431,54 +487,58 @@ export const reconcileOutboundDelivery = async (
   },
 ): Promise<OutboundDeliveryRecord> => {
   const now = deps.now();
-  const message = await findOutboxById(deps.db, input.outboxId);
+  const message = await deps.store.findOutboxById(deps.db, input.outboxId);
   if (!message) throw notFound("出站消息不存在");
-  const existing = await getOutboundDelivery(deps.db, input.channel, input.outboxId);
+  const existing = await deps.store.getOutboundDelivery(deps.db, input.channel, input.outboxId);
 
   if (input.action === "confirm_delivered") {
-    await markOutboxSent(deps.db, [input.outboxId]);
-    return upsertOutboundDeliveryState(
-      deps.db,
-      {
-        channel: input.channel,
-        outboxId: input.outboxId,
-        targetId: existing?.target_id ?? null,
-        deliveryStatus: "delivered",
-        attemptCount: existing?.attempt_count ?? 1,
-        nextRetryAt: null,
-        supportsDedupe: existing?.supports_dedupe ?? false,
-        dedupeKey: existing?.dedupe_key ?? null,
-        lastHttpStatus: existing?.last_http_status ?? null,
-        lastErrorCode: "CONFIRMED_BY_OWNER",
-        lastError: null,
-        externalMessageId: existing?.external_message_id ?? null,
-        reconciledAt: now,
-        reconcileNote: input.note ?? null,
-      },
-      now,
-    );
+    return runOutboundDb(deps, async (tx) => {
+      await deps.store.markOutboxSent(tx, [input.outboxId]);
+      return deps.store.upsertOutboundDeliveryState(
+        tx,
+        {
+          channel: input.channel,
+          outboxId: input.outboxId,
+          targetId: existing?.target_id ?? null,
+          deliveryStatus: "delivered",
+          attemptCount: existing?.attempt_count ?? 1,
+          nextRetryAt: null,
+          supportsDedupe: existing?.supports_dedupe ?? false,
+          dedupeKey: existing?.dedupe_key ?? null,
+          lastHttpStatus: existing?.last_http_status ?? null,
+          lastErrorCode: "CONFIRMED_BY_OWNER",
+          lastError: null,
+          externalMessageId: existing?.external_message_id ?? null,
+          reconciledAt: now,
+          reconcileNote: input.note ?? null,
+        },
+        now,
+      );
+    });
   }
 
   if (input.action === "skip") {
-    return upsertOutboundDeliveryState(
-      deps.db,
-      {
-        channel: input.channel,
-        outboxId: input.outboxId,
-        targetId: existing?.target_id ?? null,
-        deliveryStatus: "unknown_outcome",
-        attemptCount: existing?.attempt_count ?? 0,
-        nextRetryAt: null,
-        supportsDedupe: existing?.supports_dedupe ?? false,
-        dedupeKey: existing?.dedupe_key ?? null,
-        lastHttpStatus: existing?.last_http_status ?? null,
-        lastErrorCode: "SKIPPED_BY_OWNER",
-        lastError: existing?.last_error ?? null,
-        externalMessageId: null,
-        reconciledAt: now,
-        reconcileNote: input.note ?? null,
-      },
-      now,
+    return runOutboundDb(deps, (tx) =>
+      deps.store.upsertOutboundDeliveryState(
+        tx,
+        {
+          channel: input.channel,
+          outboxId: input.outboxId,
+          targetId: existing?.target_id ?? null,
+          deliveryStatus: "unknown_outcome",
+          attemptCount: existing?.attempt_count ?? 0,
+          nextRetryAt: null,
+          supportsDedupe: existing?.supports_dedupe ?? false,
+          dedupeKey: existing?.dedupe_key ?? null,
+          lastHttpStatus: existing?.last_http_status ?? null,
+          lastErrorCode: "SKIPPED_BY_OWNER",
+          lastError: existing?.last_error ?? null,
+          externalMessageId: null,
+          reconciledAt: now,
+          reconcileNote: input.note ?? null,
+        },
+        now,
+      ),
     );
   }
 
@@ -487,7 +547,7 @@ export const reconcileOutboundDelivery = async (
   const supportsDedupe = input.supportsDedupe ?? existing?.supports_dedupe ?? false;
   const dedupeKey = supportsDedupe ? (existing?.dedupe_key ?? input.outboxId).slice(0, 50) : null;
   await runOutboundDb(deps, (tx) =>
-    upsertOutboundDeliveryState(
+    deps.store.upsertOutboundDeliveryState(
       tx,
       {
         channel: input.channel,

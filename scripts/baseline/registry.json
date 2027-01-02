@@ -111,32 +111,6 @@
     {
       "ruleId": "API_PRIVATE_REPO",
       "object": {
-        "source": "apps/api/src/channels/outbound.ts",
-        "target": "apps/api/src/durable/repos/channels.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Channel",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P6-01"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
-        "source": "apps/api/src/channels/outbound.ts",
-        "target": "apps/api/src/durable/repos/outbox.ts",
-        "scope": "production",
-        "kind": "mixed",
-        "syntax": "import"
-      },
-      "domain": "Channel",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P6-01"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
         "source": "apps/api/src/durable/backup-coordinator.ts",
         "target": "apps/api/src/durable/repos/settings.ts",
         "scope": "production",
