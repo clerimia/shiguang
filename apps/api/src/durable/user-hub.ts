@@ -121,7 +121,6 @@ import {
   type TaskStatus,
   type TaskStep,
   type TaskUpdateStrategy,
-  type TriggerKind,
   type UpdateMomentRequest,
   type UpdateTaskRequest,
   type UserMessage,
@@ -160,7 +159,6 @@ import { maxTurnsFor, profileFor } from "../agent/profile";
 import { resolveMachineRelease } from "../services/machine-installer";
 import { MACHINE_BUNDLE_SHA256 } from "../generated/machine-bundle";
 import type { Env } from "../env";
-import { isValidCron, nextRunAt } from "../lib/cron";
 import { ApiError, badRequest, conflict, notFound } from "../lib/errors";
 import {
   categorizeError,
@@ -267,7 +265,7 @@ import {
 } from "../domains/diagnostics";
 import { SettingsReadService } from "../domains/settings";
 import { ArtifactService } from "../domains/artifact";
-import { TaskCreationService } from "../domains/task";
+import { TaskCreationService, TaskScheduleService } from "../domains/task";
 import * as shares from "./artifact-shares";
 import type { ArtifactRef } from "@shiguang/shared";
 import {
@@ -459,7 +457,6 @@ import {
   countActiveTasks,
   createTaskRow,
   createTaskRunRow,
-  deleteTaskRow,
   enqueueTaskRunIdempotent,
   ensureSystemTaskRow,
   getTaskRow,
@@ -487,16 +484,9 @@ import {
 } from "./repos/tasks";
 import { accrueUsage, recordRunTrace, tokensInRange } from "./repos/usage";
 import {
-  createTriggerRow,
-  deleteTriggerRow,
   getChannelRoot,
-  getTriggerRow,
   listAllTriggers,
-  listTriggersForTask,
-  mapTaskTrigger,
   syncSystemRhythmTriggers,
-  syncTaskScheduleSummary,
-  updateTriggerRow,
   upsertChannelRoot,
 } from "./repos/triggers";
 import { readUsage } from "./repos/usage";
@@ -624,6 +614,7 @@ export class UserHub extends DurableObject<Env> {
   private readonly diagnosticsService: DiagnosticsService;
   private readonly inspectorService: InspectorService;
   private readonly taskCreationService: TaskCreationService<OperatingFence>;
+  private readonly taskScheduleService: TaskScheduleService;
   private readonly settingsReadService: SettingsReadService;
   private artifactService!: ArtifactService;
   private scheduler!: TaskScheduler;
@@ -773,6 +764,23 @@ export class UserHub extends DurableObject<Env> {
       drainTasks: () => this.drainTasks(),
       syncTaskParts: (taskId, fence) => this.syncTaskParts(taskId, fence),
       syncAlarm: () => this.syncAlarm(),
+    });
+    this.taskScheduleService = new TaskScheduleService({
+      getDb: () => this.db,
+      runInTransaction: (fn) => this.db.transaction(fn),
+      ensureReady: () => this.ready,
+      assertOperating: () => this.assertOperating(),
+      now: () => this.now(),
+      syncAlarm: () => this.syncAlarm(),
+      listArtifactRefsForRun: (runId) => listArtifactRefsForRun(this.db, runId),
+      morningBriefingTaskId: MORNING_BRIEFING_TASK_ID,
+      eveningBriefingTaskId: EVENING_BRIEFING_TASK_ID,
+      updateBriefingTime: (period, timeStr, now) =>
+        updateBotProfile(
+          this.db,
+          period === "morning" ? { briefing_time: timeStr } : { evening_briefing_time: timeStr },
+          now,
+        ),
     });
     this.inspectorService = new InspectorService({
       ensureReady: () => this.ready,
@@ -2772,132 +2780,11 @@ export class UserHub extends DurableObject<Env> {
   }
 
   async updateTask(id: string, input: UpdateTaskRequest): Promise<Task | null> {
-    await this.ready;
-    this.assertOperating();
-    const now = this.now();
-    const updated = await this.db.transaction(async (tx) => {
-      const existing = await getTaskRow(tx, id);
-      if (!existing) return false;
-
-      await updateTaskRow(
-        tx,
-        id,
-        {
-          ...(input.title !== undefined ? { title: input.title } : {}),
-          ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
-          ...(input.effort !== undefined ? { effort: input.effort } : {}),
-          ...(input.target_channel !== undefined ? { target_channel: input.target_channel } : {}),
-          ...(input.crons !== undefined ? { crons: input.crons } : {}),
-          ...(input.times !== undefined ? { times: input.times } : {}),
-          ...(input.timezone !== undefined ? { timezone: input.timezone } : {}),
-          ...(input.schedule_status !== undefined
-            ? { schedule_status: input.schedule_status }
-            : {}),
-          ...(input.once !== undefined ? { once: input.once } : {}),
-          ...(input.authorized_machine_id !== undefined
-            ? { authorized_machine_id: input.authorized_machine_id }
-            : {}),
-          ...(input.source_artifact_refs
-            ? {
-                source_artifact_refs: [
-                  ...new Map(
-                    input.source_artifact_refs.map((ref) => [
-                      `${ref.artifact_id}:${ref.version}`,
-                      ref,
-                    ]),
-                  ).values(),
-                ],
-              }
-            : {}),
-        },
-        now,
-      );
-
-      // Keep triggers in sync with task-level PATCH updates.
-      if (existing.kind === "routine") {
-        const triggers = await listTriggersForTask(tx, id);
-        const nextTimezone = input.timezone ?? existing.timezone;
-        const nextTarget = input.target_channel ?? existing.target_channel;
-        const nextEnabled =
-          input.schedule_status !== undefined ? input.schedule_status === "active" : undefined;
-        const fireAtMs =
-          input.fire_at === undefined
-            ? undefined
-            : input.fire_at === null
-              ? null
-              : Date.parse(input.fire_at);
-
-        if (input.crons !== undefined) {
-          const primary = triggers[0];
-          if (input.crons.length === 1 && primary && triggers.length === 1) {
-            await updateTriggerRow(
-              tx,
-              primary.id,
-              {
-                triggerKind: (input.once ?? existing.once === 1) ? "once" : "cron",
-                cronExpr: input.crons[0]!,
-                ...(fireAtMs !== undefined ? { fireAt: fireAtMs } : {}),
-                timezone: nextTimezone,
-                targetChannel: nextTarget,
-                ...(nextEnabled !== undefined ? { enabled: nextEnabled } : {}),
-              },
-              now,
-            );
-          } else {
-            for (const t of triggers) await deleteTriggerRow(tx, t.id);
-            for (const expr of input.crons) {
-              await createTriggerRow(
-                tx,
-                {
-                  taskId: id,
-                  triggerKind: (input.once ?? existing.once === 1) ? "once" : "cron",
-                  cronExpr: expr,
-                  fireAt: fireAtMs ?? null,
-                  timezone: nextTimezone,
-                  targetChannel: nextTarget,
-                  enabled: nextEnabled ?? existing.schedule_status === "active",
-                },
-                now,
-              );
-            }
-          }
-        } else {
-          for (const t of triggers) {
-            await updateTriggerRow(
-              tx,
-              t.id,
-              {
-                ...(input.timezone !== undefined ? { timezone: input.timezone } : {}),
-                ...(input.target_channel !== undefined
-                  ? { targetChannel: input.target_channel }
-                  : {}),
-                ...(nextEnabled !== undefined ? { enabled: nextEnabled } : {}),
-                ...(fireAtMs !== undefined ? { fireAt: fireAtMs, triggerKind: "once" } : {}),
-              },
-              now,
-            );
-          }
-        }
-        await syncTaskScheduleSummary(tx, id, now);
-      }
-      return true;
-    });
-    if (!updated) return null;
-
-    await this.syncAlarm();
-    return getTask(this.db, id);
+    return this.taskScheduleService.updateTask(id, input);
   }
 
   async deleteTask(id: string): Promise<boolean> {
-    await this.ready;
-    this.assertOperating();
-    const existing = await getTaskRow(this.db, id);
-    if (existing?.is_system === 1) {
-      throw new ApiError(403, "SYSTEM_TASK_PROTECTED", "系统内置定时任务不能删除");
-    }
-    const ok = await deleteTaskRow(this.db, id, this.now());
-    await this.syncAlarm();
-    return ok;
+    return this.taskScheduleService.deleteTask(id);
   }
 
   async runTaskNow(id: string): Promise<TaskRun> {
@@ -5504,223 +5391,12 @@ export class UserHub extends DurableObject<Env> {
       },
 
       /* Schedule 5-tool suite (shared by channel_root and task workers) */
-      listSchedules: async (filter) => {
-        const triggers = await listAllTriggers(this.db, {
-          ...(filter.enabled !== undefined ? { enabled: filter.enabled } : {}),
-          ...(filter.kind ? { kind: filter.kind } : {}),
-          limit: filter.limit ?? 50,
-        });
-        const items: Array<{
-          id: string;
-          task_id: string;
-          title: string;
-          trigger_kind: TriggerKind;
-          cron_expr: string | null;
-          fire_at: number | null;
-          timezone: string;
-          target_channel: Channel;
-          effort: TaskEffort;
-          enabled: boolean;
-          is_system: boolean;
-          next_fire_at: number | null;
-          last_fired_at: number | null;
-        }> = [];
-        for (const trg of triggers) {
-          const task = await getTaskRow(this.db, trg.task_id);
-          if (!task) continue;
-          items.push({
-            id: trg.id,
-            task_id: trg.task_id,
-            title: task.title,
-            trigger_kind: trg.trigger_kind,
-            cron_expr: trg.cron_expr,
-            fire_at: trg.fire_at,
-            timezone: trg.timezone,
-            target_channel: trg.target_channel,
-            effort: task.effort,
-            enabled: trg.enabled === 1,
-            is_system: task.is_system === 1,
-            next_fire_at: trg.next_fire_at,
-            last_fired_at: trg.last_fired_at,
-          });
-        }
-        return items;
-      },
-      getScheduleDetail: async (scheduleId) => {
-        let trg = await getTriggerRow(this.db, scheduleId);
-        if (!trg) {
-          const byTask = await listTriggersForTask(this.db, scheduleId);
-          trg = byTask[0] ?? null;
-        }
-        if (!trg) return null;
-        const task = await getTask(this.db, trg.task_id);
-        if (!task) return null;
-        const runRows = await listTaskRunRows(this.db, trg.task_id);
-        const recentRuns = await Promise.all(
-          runRows
-            .slice(0, 10)
-            .map(async (r) => mapTaskRun(r, await listArtifactRefsForRun(this.db, r.id))),
-        );
-        return { trigger: mapTaskTrigger(trg), task, recent_runs: recentRuns };
-      },
-      createSchedule: async (input) => {
-        const now = this.now();
-        if (input.triggerKind === "cron") {
-          if (!input.cronExpr?.trim() || !isValidCron(input.cronExpr.trim())) {
-            throw badRequest("cron 表达式无效");
-          }
-        }
-        const taskRow = await createTaskRow(
-          this.db,
-          {
-            kind: input.triggerKind === "once" ? "one_off" : "routine",
-            title: input.title,
-            prompt: input.prompt,
-            status: "scheduled",
-            source: input.triggerKind === "once" ? "follow_up_timer" : "routine_schedule",
-            sourceChannel: input.targetChannel,
-            originChannel: input.targetChannel,
-            targetChannel: input.targetChannel,
-            effort: input.effort ?? "medium",
-            crons: input.cronExpr ? [input.cronExpr.trim()] : [],
-            timezone: input.timezone,
-            scheduleStatus: "active",
-            once: input.triggerKind === "once",
-          },
-          now,
-        );
-        const trgRow = await createTriggerRow(
-          this.db,
-          {
-            taskId: taskRow.id,
-            triggerKind: input.triggerKind,
-            cronExpr: input.cronExpr ?? null,
-            fireAt: input.fireAt ?? null,
-            timezone: input.timezone,
-            targetChannel: input.targetChannel,
-            enabled: true,
-          },
-          now,
-        );
-        await syncTaskScheduleSummary(this.db, taskRow.id, now);
-        await this.syncAlarm();
-
-        const nextRuns: string[] = [];
-        if (input.triggerKind === "once" && trgRow.fire_at !== null) {
-          nextRuns.push(new Date(trgRow.fire_at).toISOString());
-        } else if (trgRow.cron_expr) {
-          let cursor = now;
-          for (let i = 0; i < 3; i++) {
-            const next = nextRunAt(trgRow.cron_expr, new Date(cursor), trgRow.timezone);
-            if (!next) break;
-            nextRuns.push(new Date(next).toISOString());
-            cursor = next;
-          }
-        }
-        return {
-          trigger: mapTaskTrigger(trgRow),
-          task: (await getTask(this.db, taskRow.id))!,
-          nextRuns,
-        };
-      },
-      updateSchedule: async (scheduleId, patch) => {
-        const now = this.now();
-        let trg = await getTriggerRow(this.db, scheduleId);
-        if (!trg) {
-          const byTask = await listTriggersForTask(this.db, scheduleId);
-          trg = byTask[0] ?? null;
-        }
-        if (!trg) return null;
-        if (
-          patch.cronExpr !== undefined &&
-          patch.cronExpr !== null &&
-          !isValidCron(patch.cronExpr)
-        ) {
-          throw badRequest("cron 表达式无效");
-        }
-        const taskRow = await getTaskRow(this.db, trg.task_id);
-        if (!taskRow) return null;
-
-        const updatedTrg = await updateTriggerRow(
-          this.db,
-          trg.id,
-          {
-            ...(patch.triggerKind !== undefined ? { triggerKind: patch.triggerKind } : {}),
-            ...(patch.cronExpr !== undefined ? { cronExpr: patch.cronExpr } : {}),
-            ...(patch.fireAt !== undefined ? { fireAt: patch.fireAt } : {}),
-            ...(patch.timezone !== undefined ? { timezone: patch.timezone } : {}),
-            ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
-            ...(patch.targetChannel !== undefined ? { targetChannel: patch.targetChannel } : {}),
-          },
-          now,
-        );
-        if (!updatedTrg) return null;
-
-        await updateTaskRow(
-          this.db,
-          taskRow.id,
-          {
-            ...(patch.title !== undefined ? { title: patch.title } : {}),
-            ...(patch.prompt !== undefined ? { prompt: patch.prompt } : {}),
-            ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
-            ...(patch.targetChannel !== undefined ? { target_channel: patch.targetChannel } : {}),
-            ...(patch.timezone !== undefined ? { timezone: patch.timezone } : {}),
-          },
-          now,
-        );
-        await syncTaskScheduleSummary(this.db, taskRow.id, now);
-        // Keep bot_profile briefing times aligned when user adjusts system briefing triggers.
-        if (
-          updatedTrg.cron_expr &&
-          (taskRow.id === MORNING_BRIEFING_TASK_ID || taskRow.id === EVENING_BRIEFING_TASK_ID)
-        ) {
-          const parts = updatedTrg.cron_expr.trim().split(/\s+/);
-          if (parts.length === 5 && /^\d+$/.test(parts[0]!) && /^\d+$/.test(parts[1]!)) {
-            const hh = parts[1]!.padStart(2, "0");
-            const mm = parts[0]!.padStart(2, "0");
-            const timeStr = `${hh}:${mm}`;
-            await updateBotProfile(
-              this.db,
-              taskRow.id === MORNING_BRIEFING_TASK_ID
-                ? { briefing_time: timeStr }
-                : { evening_briefing_time: timeStr },
-              now,
-            );
-          }
-        }
-        await this.syncAlarm();
-        return {
-          trigger: mapTaskTrigger(updatedTrg),
-          task: (await getTask(this.db, taskRow.id))!,
-        };
-      },
-      removeSchedule: async (scheduleId) => {
-        const now = this.now();
-        const trg = await getTriggerRow(this.db, scheduleId);
-        let taskRow = trg ? await getTaskRow(this.db, trg.task_id) : null;
-        if (!trg) {
-          taskRow = await getTaskRow(this.db, scheduleId);
-          if (!taskRow) return { ok: false, reason: "not_found" };
-          if (taskRow.is_system === 1) return { ok: false, reason: "is_system" };
-          const deleted = await deleteTaskRow(this.db, taskRow.id, now);
-          await this.syncAlarm();
-          return { ok: deleted, ...(deleted ? {} : { reason: "not_found" as const }) };
-        }
-        if (taskRow?.is_system === 1) {
-          return { ok: false, reason: "is_system" };
-        }
-        const deleted = await deleteTriggerRow(this.db, trg.id);
-        if (taskRow) {
-          const remaining = await listTriggersForTask(this.db, taskRow.id);
-          if (remaining.length === 0 && taskRow.kind === "routine") {
-            await deleteTaskRow(this.db, taskRow.id, now);
-          } else {
-            await syncTaskScheduleSummary(this.db, taskRow.id, now);
-          }
-        }
-        await this.syncAlarm();
-        return { ok: deleted, ...(deleted ? {} : { reason: "not_found" as const }) };
-      },
+      listSchedules: (filter) => this.taskScheduleService.listSchedules(filter),
+      getScheduleDetail: (scheduleId) => this.taskScheduleService.getScheduleDetail(scheduleId),
+      createSchedule: (input) => this.taskScheduleService.createSchedule(input),
+      updateSchedule: (scheduleId, patch) =>
+        this.taskScheduleService.updateSchedule(scheduleId, patch),
+      removeSchedule: (scheduleId) => this.taskScheduleService.removeSchedule(scheduleId),
 
       /* Mixed-tier 3-state callback + scheduler queue drain */
       onTaskRunFinished: (payload) => {

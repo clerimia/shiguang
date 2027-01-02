@@ -4,6 +4,7 @@ export {
   type StartTaskToolInput,
   type TaskCreationServiceDeps,
 } from "./task-creation.service";
+export { TaskScheduleService, type TaskScheduleServiceDeps } from "./task-schedule.service";
 export { getTask, listTasks } from "./task-queries";
 export {
   cancelActiveTaskRuns,
