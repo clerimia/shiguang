@@ -1,5 +1,4 @@
 import {
-  defaultNotificationPreferences,
   notificationForBriefing,
   type BriefingUpdatedEvent,
   type NotificationPayload,
@@ -139,8 +138,7 @@ export interface BriefingPushInput {
   db: SqliteDatabase;
   env: Env;
   event: BriefingUpdatedEvent;
-  preferences?: NotificationPreferences;
-  readPreferences?: () => Promise<NotificationPreferences>;
+  readPreferences: () => Promise<NotificationPreferences>;
   shouldStop?: () => boolean | Promise<boolean>;
 }
 
@@ -154,17 +152,13 @@ export async function sendBriefingPush({
   db,
   env,
   event,
-  preferences: inputPreferences,
   readPreferences,
   shouldStop,
 }: BriefingPushInput): Promise<BriefingPushResult> {
   if (isOutboundDeliveryDisabled(env)) return { sent: 0, skipped: true };
   if (shouldStop && (await shouldStop())) return { sent: 0, skipped: true };
   try {
-    const preferences =
-      readPreferences !== undefined
-        ? await readPreferences()
-        : (inputPreferences ?? defaultNotificationPreferences);
+    const preferences = await readPreferences();
     if (shouldStop && (await shouldStop())) return { sent: 0, skipped: true };
     const payload = notificationForBriefing(event, preferences);
     if (!payload) return { sent: 0, skipped: true };

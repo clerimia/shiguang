@@ -64,6 +64,10 @@ describe("staging safety guards", () => {
         VAPID_SUBJECT: "mailto:staging@example.invalid",
         DISABLE_OUTBOUND_DELIVERY: "true",
       };
+      const readPreferences = vi.fn(async () => ({
+        enabled: true,
+        categories: { approval: true, briefing: true, proactive: true },
+      }));
       const result = await sendBriefingPush({
         db,
         env: stagedEnv,
@@ -72,8 +76,10 @@ describe("staging safety guards", () => {
           period: "morning",
           notify: true,
         },
+        readPreferences,
       });
       expect(result).toEqual({ sent: 0, skipped: true });
+      expect(readPreferences).not.toHaveBeenCalled();
       expect(fetchSpy).not.toHaveBeenCalled();
       fetchSpy.mockRestore();
     });

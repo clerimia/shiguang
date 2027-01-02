@@ -96,6 +96,14 @@ describe("daily domain rules", () => {
       tasks: { at: 9, ids: ["t2"] },
     });
   });
+
+  it("throws SyntaxError for corrupt empty-string dreaming progress while defaulting null", () => {
+    expect(parseDreamingProgress(null)).toEqual({
+      moments: { at: 0, ids: [] },
+      tasks: { at: 0, ids: [] },
+    });
+    expect(() => parseDreamingProgress("")).toThrow(SyntaxError);
+  });
 });
 
 describe("publishBriefing orchestration ports", () => {

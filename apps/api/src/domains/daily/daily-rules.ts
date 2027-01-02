@@ -58,7 +58,7 @@ export const emptyDreamingProgress = (): DreamingProgress => ({
 });
 
 export const parseDreamingProgress = (raw: string | null): DreamingProgress => {
-  if (!raw) return emptyDreamingProgress();
+  if (raw === null) return emptyDreamingProgress();
   return JSON.parse(raw) as DreamingProgress;
 };
 
