@@ -638,6 +638,7 @@ export class UserHub extends DurableObject<Env> {
         this.db,
         this.now,
         (frame) => this.broadcast(frame),
+        () => getSessionVersion(this.db),
         (level, event, opts) => this.logHubEvent(level, event, { ...opts, recordDiagnostic: true }),
       );
       const now = this.now();
@@ -648,7 +649,10 @@ export class UserHub extends DurableObject<Env> {
       this.operatingFrozen = (await getRecoveryStatus(this.env, this.db)).frozen;
       if (!this.operatingFrozen) {
         await seedDatabase(this.db, now);
-        await bootstrapMachines(this.db, this.env.MACHINE_TOKEN, now);
+        await bootstrapMachines(this.db, this.env.MACHINE_TOKEN, now, {
+          isInitialized: async (db) => Boolean(await getSetting(db, "machines_initialized")),
+          markInitialized: (tx, ts) => setSetting(tx, "machines_initialized", true, ts),
+        });
       }
       this.momentFtsVirtual = await isMomentFtsVirtual(this.db);
       this.memoryFtsVirtual = await isMemoryFtsVirtual(this.db);
@@ -1011,7 +1015,10 @@ export class UserHub extends DurableObject<Env> {
       const status = await unfreezeRecoveryMode(this.env, this.db, input, this.now());
       try {
         await seedDatabase(this.db, this.now());
-        await bootstrapMachines(this.db, this.env.MACHINE_TOKEN, this.now());
+        await bootstrapMachines(this.db, this.env.MACHINE_TOKEN, this.now(), {
+          isInitialized: async (db) => Boolean(await getSetting(db, "machines_initialized")),
+          markInitialized: (tx, ts) => setSetting(tx, "machines_initialized", true, ts),
+        });
         this.operatingFrozen = false;
         this.harnessFrozen = false;
         this.runtimeFence++;

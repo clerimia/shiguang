@@ -16,7 +16,6 @@ import {
 import { badRequest, conflict, notFound } from "../../lib/errors";
 import { sha256Hex } from "../../lib/secrets";
 import type { SqliteDatabase, SqliteExecutor } from "../sqlite";
-import { getSetting, setSetting } from "./settings";
 
 export const DEFAULT_MACHINE_NODE_ID = "vps-primary";
 
@@ -169,18 +168,24 @@ const insertNode = async (
   );
 };
 
+export interface MachineBootstrapState {
+  isInitialized: (db: SqliteExecutor) => Promise<boolean>;
+  markInitialized: (tx: SqliteExecutor, now: number) => Promise<void>;
+}
+
 /** Seed the environment token only once so revocation survives cold starts. */
 export const bootstrapMachines = async (
   db: SqliteDatabase,
   envToken: string | undefined,
   now: number,
+  state: MachineBootstrapState,
 ) => {
-  if (await getSetting(db, "machines_initialized")) return;
+  if (await state.isInitialized(db)) return;
   const hash = envToken?.trim() ? await sha256Hex(envToken.trim()) : null;
   await db.transaction(async (tx) => {
     if (hash && !(await tx.get("SELECT id FROM machine_nodes LIMIT 1")))
       await insertNode(tx, DEFAULT_MACHINE_NODE_ID, "My VPS", hash, now, "primary");
-    await setSetting(tx, "machines_initialized", true, now);
+    await state.markInitialized(tx, now);
   });
 };
 

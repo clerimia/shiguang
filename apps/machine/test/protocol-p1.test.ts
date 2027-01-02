@@ -4,7 +4,7 @@ import {
   machineHelloSchema,
   machineRpcRequestSchema,
   machineRpcSuccessResponseSchema,
-} from "../../../packages/shared/src/machine.js";
+} from "@shiguang/shared/machine";
 import samples from "../go/testdata/protocol_p1.json" with { type: "json" };
 
 it("validates the Go P1 hello and all five successful RPC exchanges against the shared schemas", () => {

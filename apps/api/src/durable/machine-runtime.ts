@@ -17,7 +17,6 @@ import type { ErrorCategory, LogLevel } from "../lib/logger";
 import type { SessionPayload } from "../lib/session";
 import { MachineVisualRelay, type ViewAttachment } from "./machine-visual-relay";
 import { listMachines, updateMachineTelemetry } from "./repos/machines";
-import { getSessionVersion } from "./repos/settings";
 import type { SqliteDatabase } from "./sqlite";
 
 export { selectMachine };
@@ -75,6 +74,7 @@ export class MachineRuntime {
     private readonly db: SqliteDatabase,
     private readonly now: () => number,
     private readonly broadcast: (frame: WsFrame) => Promise<boolean>,
+    private readonly getSessionVersion: () => Promise<number>,
     private readonly onEvent?: MachineRuntimeLogger,
   ) {
     this.visualRelay = new MachineVisualRelay(ctx, {
@@ -259,7 +259,7 @@ export class MachineRuntime {
 
   async receive(ws: WebSocket, data: MachineAttachment, raw: string | ArrayBuffer) {
     if (data.kind === "desktop") {
-      if (data.sessionVersion !== (await getSessionVersion(this.db))) {
+      if (data.sessionVersion !== (await this.getSessionVersion())) {
         this.visualRelay.closeView(data.viewId);
         return;
       }

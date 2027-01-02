@@ -31,20 +31,6 @@
       "retire": "P6-04"
     },
     {
-      "ruleId": "SIZE_BLOCK_NEW_801_1000",
-      "object": "apps/api/src/durable/migrations.ts",
-      "domain": "Storage",
-      "reason": "冻结迁移声明与执行逻辑共存，拆分需保持版本和校验和",
-      "retire": "P7-01"
-    },
-    {
-      "ruleId": "SIZE_BLOCK_NEW_801_1000",
-      "object": "apps/machine/src/installer.ts",
-      "domain": "Machine",
-      "reason": "安装脚本与平台校验集中生成，需保留安装行为",
-      "retire": "P7-01"
-    },
-    {
       "ruleId": "API_PRIVATE_REPO",
       "object": {
         "source": "apps/api/src/agent/extensions/capabilities.ts",
@@ -164,19 +150,6 @@
     {
       "ruleId": "API_PRIVATE_REPO",
       "object": {
-        "source": "apps/api/src/durable/machine-runtime.ts",
-        "target": "apps/api/src/durable/repos/settings.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Machine",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P7-01"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
         "source": "apps/api/src/durable/model-guard.ts",
         "target": "apps/api/src/durable/repos/usage.ts",
         "scope": "production",
@@ -277,19 +250,6 @@
       "domain": "Capabilities",
       "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
       "retire": "P6-05"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
-        "source": "apps/api/src/durable/repos/machines.ts",
-        "target": "apps/api/src/durable/repos/settings.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Machine",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P7-01"
     },
     {
       "ruleId": "API_PRIVATE_REPO",
@@ -524,45 +484,6 @@
       "domain": "恢复",
       "reason": "恢复服务直接装配持久化层内部模块",
       "retire": "P6-07"
-    },
-    {
-      "ruleId": "PACKAGE_PRIVATE",
-      "object": {
-        "source": "apps/machine/test/bundle-and-installer.test.ts",
-        "target": "apps/api/src/generated/machine-bundle.ts",
-        "scope": "test",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Machine",
-      "reason": "Machine 测试仍依赖其他包的内部文件路径",
-      "retire": "P7-01"
-    },
-    {
-      "ruleId": "APP_TO_APP",
-      "object": {
-        "source": "apps/machine/test/bundle-and-installer.test.ts",
-        "target": "apps/api/src/generated/machine-bundle.ts",
-        "scope": "test",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Machine",
-      "reason": "安装测试跨应用读取 API 生成的安装包",
-      "retire": "P7-01"
-    },
-    {
-      "ruleId": "PACKAGE_PRIVATE",
-      "object": {
-        "source": "apps/machine/test/protocol-p1.test.ts",
-        "target": "packages/shared/src/machine.ts",
-        "scope": "test",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Machine",
-      "reason": "Machine 测试仍依赖其他包的内部文件路径",
-      "retire": "P7-01"
     },
     {
       "ruleId": "CYCLE_RUNTIME",
