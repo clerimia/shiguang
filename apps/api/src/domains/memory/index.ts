@@ -19,4 +19,5 @@ export {
   resolveMemoryImportPath,
   stripSourceAnnotation,
   withSourceAnnotation,
+  type MemoryDeleteOutcome,
 } from "./memory-rules";

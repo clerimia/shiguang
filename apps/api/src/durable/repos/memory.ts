@@ -34,6 +34,7 @@ import {
   SOURCE_PREFIX,
   stripSourceAnnotation,
   withSourceAnnotation,
+  type MemoryDeleteOutcome,
 } from "../../domains/memory/memory-rules";
 import { badRequest, notFound } from "../../lib/errors";
 import { truncate } from "../../lib/text";
@@ -47,6 +48,7 @@ export {
   PROFILE_PATH,
   SOUL_PATH,
   withSourceAnnotation,
+  type MemoryDeleteOutcome,
 };
 
 export interface MemoryRow {
@@ -580,11 +582,6 @@ export const writeMemoryFile = async (
   if (version === null) return writeConflict(db, path, expected);
   return { status: "written", path, version };
 };
-
-export type MemoryDeleteOutcome =
-  | { status: "deleted"; path: string }
-  | { status: "missing"; path: string }
-  | { status: "conflict"; path: string; version: number; expected_version: number };
 
 export const deleteMemoryFile = async (
   db: SqliteExecutor,

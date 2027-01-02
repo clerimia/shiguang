@@ -19,8 +19,7 @@ import type {
   Moment,
   SkillItem,
 } from "@shiguang/shared";
-import type { MemoryDeleteOutcome } from "../../durable/repos/memory";
-import { isProtectedMemory } from "../../durable/repos/memory";
+import { isProtectedMemory, type MemoryDeleteOutcome } from "../../domains/memory";
 import { safeMemoryPath, truncate } from "../../lib/text";
 import { rejectPayload } from "../pi-providers";
 import { MEMORY_IMPORT_TOOL_NAMES, TOOL_SETS } from "../profile";

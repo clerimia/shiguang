@@ -147,6 +147,11 @@ export const resolveMemoryImportAttachmentRef = (input: {
   return { safePath, refs };
 };
 
+export type MemoryDeleteOutcome =
+  | { status: "deleted"; path: string }
+  | { status: "missing"; path: string }
+  | { status: "conflict"; path: string; version: number; expected_version: number };
+
 export const buildMemoryImportOrganizePrompt = (input: {
   path: string;
   imageKey: string | null;

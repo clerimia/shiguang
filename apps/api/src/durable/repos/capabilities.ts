@@ -1,7 +1,10 @@
 import type { McpServer, McpTransport, SkillItem } from "@shiguang/shared";
 import { newId, toIso } from "@shiguang/shared";
+import { isMcpToolAllowed, type SkillLoadResult } from "../../lib/capability-rules";
 import type { SqliteExecutor } from "../sqlite";
 import { getConfigRow, setConfig } from "./settings";
+
+export { isMcpToolAllowed, type SkillLoadResult };
 
 /* ---------------------------------------------------------------- */
 /* MCP Servers                                                       */
@@ -40,15 +43,6 @@ export const mcpPolicy = (row: McpServerRow) => ({
   enabled: row.enabled === 1,
   allowedTools: parseMcpAllowedTools(row.allowed_tools_json),
 });
-
-export const isMcpToolAllowed = (
-  policy: { enabled: boolean; allowedTools: readonly string[] | null },
-  toolName: string,
-): boolean =>
-  policy.enabled &&
-  Boolean(toolName) &&
-  policy.allowedTools !== null &&
-  (policy.allowedTools.length === 0 || policy.allowedTools.includes(toolName));
 
 export const mapMcpServer = (row: McpServerRow): McpServer => ({
   id: row.id,
@@ -215,11 +209,6 @@ const BUILTIN_SKILL_CONTENT: Record<string, string> = {
 2. 用 publish_artifact 发布；修订前读取创作基线和当前版本。遇到版本冲突先核对内容。
 3. 返回交付 ID 和版本。若要公开分享，由主人确认指定版本。`,
 };
-
-export type SkillLoadResult =
-  | { status: "missing" }
-  | { status: "disabled"; skill: SkillItem }
-  | { status: "loaded"; skill: SkillItem; content_md: string };
 
 const SKILLS_STATE_KEY = "skills_enabled_map";
 

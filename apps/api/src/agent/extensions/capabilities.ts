@@ -19,7 +19,7 @@ import {
   type MessagePart,
   type RiskLevel,
 } from "@shiguang/shared";
-import { type SkillLoadResult, isMcpToolAllowed } from "../../durable/repos/capabilities";
+import { type SkillLoadResult, isMcpToolAllowed } from "../../lib/capability-rules";
 import {
   attachApprovalScopeDigest,
   computeApprovalScopeDigest,

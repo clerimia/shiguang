@@ -28,7 +28,7 @@ import type {
   TriggerType,
 } from "@shiguang/shared";
 import { artifactRefsSchema, newId } from "@shiguang/shared";
-import type { DreamingProgress } from "../../durable/repos/dreaming";
+import type { DreamingProgress } from "../../domains/daily";
 import { nextRunAt } from "../../lib/cron";
 import { truncate } from "../../lib/text";
 

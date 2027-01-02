@@ -13,7 +13,7 @@ import { int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { ArtifactDetail, ArtifactSummary, ArtifactType, ToolSet } from "@shiguang/shared";
 import { artifactTypeSchema, publishArtifactInputSchema } from "@shiguang/shared";
 import type { ModelGuard } from "../durable/model-guard";
-import { MEMORY_INDEX_PATH } from "../durable/repos/memory";
+import { MEMORY_INDEX_PATH } from "../domains/memory";
 import { truncate } from "../lib/text";
 import {
   CAPABILITIES_TOOL_NAMES,
