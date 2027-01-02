@@ -264,14 +264,7 @@ import {
   type RotationStateView,
 } from "../services/key-rotation";
 import { fetchPageText, searchWeb, tavilySearch } from "../services/web";
-import {
-  evaluateBackupFact,
-  evaluateMachineDiagnosticFact,
-  evaluateMachineStatusFact,
-  evaluateModelDiagnosticFact,
-  evaluateModelStatusFact,
-  evaluateSchedulerFact,
-} from "../domains/diagnostics";
+import { DiagnosticsService, type HealthDiagnosticsReport } from "../domains/diagnostics";
 import { ArtifactService } from "../domains/artifact";
 import * as shares from "./artifact-shares";
 import type { ArtifactRef } from "@shiguang/shared";
@@ -623,6 +616,7 @@ export class UserHub extends DurableObject<Env> {
   private momentLifecycleQueue = Promise.resolve();
   private artifactLifecycleQueue = Promise.resolve();
   private readonly momentService: MomentService;
+  private readonly diagnosticsService: DiagnosticsService;
   private artifactService!: ArtifactService;
   private scheduler!: TaskScheduler;
   private taskCoordinator!: TaskCoordinator;
@@ -702,6 +696,60 @@ export class UserHub extends DurableObject<Env> {
       now: () => this.now(),
       isValidMediaKey: isValidMomentMediaKey,
       extractDomain,
+    });
+    this.diagnosticsService = new DiagnosticsService({
+      ensureReady: () => this.ready,
+      pingSqlite: async () => {
+        await this.db.get<{ ok: number }>("SELECT 1 AS ok");
+      },
+      getAppVersion: () => this.appVersion,
+      now: () => this.now(),
+      readDiagnosticEvents: () => this.diagnosticEvents,
+      readModelConfig: async (now) => {
+        const { view, verifiedAt } = await resolveRuntimeModel(this.db, this.env, {}, false, now);
+        return {
+          provider: view.provider,
+          availability: view.availability,
+          reason: view.reason ?? null,
+          verifiedAt,
+        };
+      },
+      isModelHeld: () => this.guard.isHeld(),
+      countEnabledTriggers: async () => {
+        const row = await this.db.get<{ count: number }>(
+          "SELECT COUNT(*) AS count FROM task_triggers WHERE enabled = 1",
+        );
+        return Number(row?.count ?? 0);
+      },
+      countRunningRuns: async () => {
+        const row = await this.db.get<{ count: number }>(
+          "SELECT COUNT(*) AS count FROM task_runs WHERE status = 'running'",
+        );
+        return Number(row?.count ?? 0);
+      },
+      isAlarmScheduled: async () => (await this.ctx.storage.getAlarm()) !== null,
+      isFeishuEnabled: async () => (await resolveFeishuConfig(this.db, this.env)).view.enabled,
+      readLastFeishuEventStatus: async () => {
+        const last = await this.db.get<{ status: string }>(
+          "SELECT status FROM channel_events WHERE channel = 'feishu' ORDER BY updated_at DESC LIMIT 1",
+        );
+        return last?.status ?? null;
+      },
+      readMachineNodes: async () =>
+        (await this.listMachineNodes()).map((node) => ({
+          enabled: node.enabled,
+          status: node.status,
+          lastHeartbeatAt: node.last_heartbeat_at ?? null,
+        })),
+      readBackupStatus: async () => {
+        const backup = await getBackupStatus(backupConfig, this.db, this.env);
+        return {
+          configured: backup.configured,
+          latestVerifiedAt: backup.latest_verified?.verified_at ?? null,
+          lastAttemptStatus: backup.last_attempt?.status ?? null,
+        };
+      },
+      isBackupWired: () => isBackupBucketIsolated(this.env),
     });
     const ready = this.ctx.blockConcurrencyWhile(async () => {
       this.db = new DurableObjectSqliteDatabase(this.ctx.storage);
@@ -4649,338 +4697,12 @@ export class UserHub extends DurableObject<Env> {
     };
   }
 
-  async healthDiagnostics() {
-    const sqliteStart = Date.now();
-    let sqlite: { status: HealthState; latency_ms: number; error_category?: string };
-    try {
-      await this.ready;
-      await this.db.get<{ ok: number }>("SELECT 1 AS ok");
-      sqlite = { status: "ok", latency_ms: Math.max(0, Date.now() - sqliteStart) };
-    } catch {
-      return {
-        sqlite: {
-          status: "degraded" as HealthState,
-          latency_ms: Math.max(0, Date.now() - sqliteStart),
-          error_category: "storage_sqlite",
-        },
-        model: { status: "unknown" as HealthState, latency_ms: 0 },
-        scheduler: { status: "unknown" as HealthState, latency_ms: 0 },
-        backup: {
-          status: "unknown" as HealthState,
-          latency_ms: 0,
-          wired: false,
-          detail: "not_wired",
-        },
-        feishu: { status: "unknown" as HealthState, latency_ms: 0, enabled: false },
-        machine: {
-          status: "unknown" as HealthState,
-          latency_ms: 0,
-          online_count: 0,
-          total_count: 0,
-        },
-        recent_events: [...this.diagnosticEvents],
-      };
-    }
-
-    const modelStart = Date.now();
-    let modelCheck: {
-      status: HealthState;
-      latency_ms: number;
-      availability?: "unconfigured" | "unverified" | "ready" | "blocked";
-      reason?:
-        | "not_configured"
-        | "auth_failed"
-        | "invalid_model"
-        | "insufficient_balance"
-        | "daily_limit"
-        | "rate_limited"
-        | "unavailable";
-      circuit_open?: boolean;
-      error_category?: string;
-    };
-    try {
-      const now = this.now();
-      const [resolved, held] = await Promise.all([
-        resolveRuntimeModel(this.db, this.env, {}, false, now),
-        this.guard.isHeld(),
-      ]);
-      const view = resolved.view;
-      // DEF-06：此处保留 healthDiagnostics 对 mock 及未校验 verifiedAt 新鲜度的既有 ok 口径。
-      const fact = evaluateModelDiagnosticFact({
-        provider: view.provider,
-        availability: view.availability,
-        reason: view.reason ?? null,
-        held,
-        verifiedAt: resolved.verifiedAt,
-        now,
-      });
-      modelCheck = {
-        status: fact.status,
-        latency_ms: Math.max(0, Date.now() - modelStart),
-        availability: fact.availability,
-        ...(fact.reason ? { reason: fact.reason } : {}),
-        circuit_open: fact.circuitOpen,
-        ...(fact.errorCategory ? { error_category: fact.errorCategory } : {}),
-      };
-    } catch {
-      modelCheck = {
-        status: "degraded",
-        latency_ms: Math.max(0, Date.now() - modelStart),
-        error_category: "upstream_model",
-      };
-    }
-
-    const schedStart = Date.now();
-    let schedulerCheck: {
-      status: HealthState;
-      latency_ms: number;
-      pending_triggers?: number;
-      running_runs?: number;
-      alarm_scheduled?: boolean;
-      error_category?: string;
-    };
-    try {
-      const [trgRow, runRow, alarm] = await Promise.all([
-        this.db.get<{ count: number }>(
-          "SELECT COUNT(*) AS count FROM task_triggers WHERE enabled = 1",
-        ),
-        this.db.get<{ count: number }>(
-          "SELECT COUNT(*) AS count FROM task_runs WHERE status = 'running'",
-        ),
-        this.ctx.storage.getAlarm(),
-      ]);
-      const fact = evaluateSchedulerFact({
-        pendingTriggers: Number(trgRow?.count ?? 0),
-        runningRuns: Number(runRow?.count ?? 0),
-        alarmScheduled: alarm !== null,
-      });
-      schedulerCheck = {
-        status: fact.status,
-        latency_ms: Math.max(0, Date.now() - schedStart),
-        pending_triggers: fact.pendingTriggers,
-        running_runs: fact.runningRuns,
-        alarm_scheduled: fact.alarmScheduled,
-        ...(fact.errorCategory ? { error_category: fact.errorCategory } : {}),
-      };
-    } catch {
-      schedulerCheck = {
-        status: "degraded",
-        latency_ms: Math.max(0, Date.now() - schedStart),
-        error_category: "storage_sqlite",
-      };
-    }
-
-    const feishuStart = Date.now();
-    let feishuCheck: {
-      status: HealthState;
-      latency_ms: number;
-      enabled: boolean;
-      error_category?: string;
-    };
-    try {
-      const cfg = await resolveFeishuConfig(this.db, this.env);
-      if (cfg.view.enabled) {
-        const last = await this.db.get<{ status: string }>(
-          "SELECT status FROM channel_events WHERE channel = 'feishu' ORDER BY updated_at DESC LIMIT 1",
-        );
-        const status: HealthState =
-          last?.status === "failed" ? "degraded" : last ? "ok" : "unknown";
-        feishuCheck = {
-          status,
-          latency_ms: Math.max(0, Date.now() - feishuStart),
-          enabled: true,
-          ...(status === "degraded" ? { error_category: "upstream_feishu" } : {}),
-        };
-      } else {
-        feishuCheck = {
-          status: "unknown",
-          latency_ms: Math.max(0, Date.now() - feishuStart),
-          enabled: false,
-        };
-      }
-    } catch {
-      feishuCheck = {
-        status: "degraded",
-        latency_ms: Math.max(0, Date.now() - feishuStart),
-        enabled: true,
-        error_category: "upstream_feishu",
-      };
-    }
-
-    const machineStart = Date.now();
-    let machineCheck: {
-      status: HealthState;
-      latency_ms: number;
-      online_count: number;
-      total_count: number;
-      error_category?: string;
-    };
-    try {
-      const nodes = await this.listMachineNodes();
-      const fact = evaluateMachineDiagnosticFact(
-        nodes.map((node) => ({
-          enabled: node.enabled,
-          status: node.status,
-          lastHeartbeatAt: node.last_heartbeat_at ?? null,
-        })),
-        this.now(),
-      );
-      machineCheck = {
-        status: fact.status,
-        latency_ms: Math.max(0, Date.now() - machineStart),
-        online_count: fact.onlineCount,
-        total_count: fact.totalCount,
-        ...(fact.errorCategory ? { error_category: fact.errorCategory } : {}),
-      };
-    } catch {
-      machineCheck = {
-        status: "degraded",
-        latency_ms: Math.max(0, Date.now() - machineStart),
-        online_count: 0,
-        total_count: 0,
-        error_category: "machine",
-      };
-    }
-
-    return {
-      sqlite,
-      model: modelCheck,
-      scheduler: schedulerCheck,
-      backup: await this.evaluateBackupHealth(),
-      feishu: feishuCheck,
-      machine: machineCheck,
-      recent_events: [...this.diagnosticEvents],
-    };
-  }
-
-  private async evaluateBackupHealth(): Promise<{
-    status: HealthState;
-    latency_ms: number;
-    wired: boolean;
-    verified_at: string | null;
-    detail?: string;
-    error_category?: string;
-  }> {
-    const start = Date.now();
-    const now = this.now();
-    try {
-      const backup = await getBackupStatus(backupConfig, this.db, this.env);
-      const fact = evaluateBackupFact({
-        configured: backup.configured,
-        latestVerifiedAt: backup.latest_verified?.verified_at ?? null,
-        lastAttemptStatus: backup.last_attempt?.status ?? null,
-        now,
-      });
-      return {
-        status: fact.status,
-        latency_ms: Math.max(0, Date.now() - start),
-        wired: fact.wired,
-        verified_at: fact.verifiedAt,
-        ...(fact.detail ? { detail: fact.detail } : {}),
-        ...(fact.errorCategory ? { error_category: fact.errorCategory } : {}),
-      };
-    } catch {
-      return {
-        status: "degraded",
-        latency_ms: Math.max(0, Date.now() - start),
-        wired: isBackupBucketIsolated(this.env),
-        verified_at: null,
-        error_category: "backup",
-      };
-    }
+  async healthDiagnostics(): Promise<HealthDiagnosticsReport> {
+    return this.diagnosticsService.healthDiagnostics();
   }
 
   async getSystemStatus(r2: HealthState = "unknown"): Promise<SystemStatus> {
-    const now = this.now();
-    const checked_at = new Date(now).toISOString();
-    const unknown = (): SystemStatus => ({
-      version: this.appVersion,
-      checked_at,
-      backup: { status: "unknown", verified_at: null },
-      model: { status: "unknown", verified_at: null },
-      scheduler: { status: "unknown" },
-      machine: { status: "unknown", online_count: 0, total_count: 0 },
-      storage: { sqlite: "degraded", r2 },
-    });
-
-    try {
-      await this.ready;
-      await this.db.get<{ ok: number }>("SELECT 1 AS ok");
-    } catch {
-      return unknown();
-    }
-
-    const [backup, model, scheduler, machine] = await Promise.all([
-      this.evaluateBackupHealth().then(({ status, verified_at }) => ({ status, verified_at })),
-      (async (): Promise<SystemStatus["model"]> => {
-        try {
-          const [resolved, held] = await Promise.all([
-            resolveRuntimeModel(this.db, this.env, {}, false, now),
-            this.guard.isHeld(),
-          ]);
-          const view = resolved.view;
-          // DEF-06：此处保留 getSystemStatus 对 mock 返回 unknown 且要求 verifiedAt 新鲜的既有口径。
-          const fact = evaluateModelStatusFact({
-            provider: view.provider,
-            availability: view.availability,
-            reason: view.reason ?? null,
-            held,
-            verifiedAt: resolved.verifiedAt,
-            now,
-          });
-          return { status: fact.status, verified_at: fact.verifiedAt };
-        } catch {
-          return { status: "degraded", verified_at: null };
-        }
-      })(),
-      (async (): Promise<SystemStatus["scheduler"]> => {
-        try {
-          const [trgRow, alarm] = await Promise.all([
-            this.db.get<{ count: number }>(
-              "SELECT COUNT(*) AS count FROM task_triggers WHERE enabled = 1",
-            ),
-            this.ctx.storage.getAlarm(),
-          ]);
-          const fact = evaluateSchedulerFact({
-            pendingTriggers: Number(trgRow?.count ?? 0),
-            alarmScheduled: alarm !== null,
-          });
-          return { status: fact.status };
-        } catch {
-          return { status: "degraded" };
-        }
-      })(),
-      (async (): Promise<SystemStatus["machine"]> => {
-        try {
-          const nodes = await this.listMachineNodes();
-          const fact = evaluateMachineStatusFact(
-            nodes.map((node) => ({
-              enabled: node.enabled,
-              status: node.status,
-              lastHeartbeatAt: node.last_heartbeat_at ?? null,
-            })),
-            now,
-          );
-          return {
-            status: fact.status,
-            online_count: fact.onlineCount,
-            total_count: fact.totalCount,
-          };
-        } catch {
-          return { status: "degraded", online_count: 0, total_count: 0 };
-        }
-      })(),
-    ]);
-
-    return {
-      version: this.appVersion,
-      checked_at,
-      backup,
-      model,
-      scheduler,
-      machine,
-      storage: { sqlite: "ok", r2 },
-    };
+    return this.diagnosticsService.getSystemStatus(r2);
   }
 
   /* ---------------------------------------------------------------- */
