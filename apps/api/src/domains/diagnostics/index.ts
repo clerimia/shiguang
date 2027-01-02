@@ -25,3 +25,11 @@ export {
   type SchedulerFact,
   type SchedulerFactInput,
 } from "./health-facts";
+export {
+  DiagnosticsService,
+  type BackupHealthCheck,
+  type BackupHealthSnapshot,
+  type DiagnosticsServiceDeps,
+  type HealthDiagnosticsReport,
+  type ModelHealthConfigSnapshot,
+} from "./diagnostics.service";
