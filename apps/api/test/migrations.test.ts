@@ -655,6 +655,7 @@ describe("business schema Chord migrations", () => {
       expect(joined).not.toContain("fts-simulated-sensitive-value");
       expect(joined).not.toContain("no such module: fts5");
 
+      const loggedCountBeforeFatal = logged.length;
       await withEmptyDatabase(async (db) => {
         const fatalError = new Error("database disk image is malformed");
         const failingDb: typeof db = Object.assign(Object.create(Object.getPrototypeOf(db)), db, {
@@ -664,7 +665,7 @@ describe("business schema Chord migrations", () => {
             db.transaction((tx) =>
               cb({
                 exec: async (sql: string) => {
-                  if (sql === "CREATE TABLE fatal_probe (id TEXT PRIMARY KEY)") throw fatalError;
+                  if (sql === MOMENT_FTS_VIRTUAL) throw fatalError;
                   return tx.exec(sql);
                 },
                 run: tx.run.bind(tx),
@@ -676,11 +677,10 @@ describe("business schema Chord migrations", () => {
         });
 
         await expect(
-          applyBusinessMigrations(failingDb, [
-            { version: 1, statements: ["CREATE TABLE fatal_probe (id TEXT PRIMARY KEY)"] },
-          ]),
-        ).rejects.toThrow("database disk image is malformed");
+          applyBusinessMigrations(failingDb, [{ version: 1, statements: [MOMENT_FTS_VIRTUAL] }]),
+        ).rejects.toBe(fatalError);
         expect(await readBusinessSchemaVersion(db)).toBe(0);
+        expect(logged.slice(loggedCountBeforeFatal)).toEqual([]);
       });
     } finally {
       for (const spy of spies) spy.mockRestore();
