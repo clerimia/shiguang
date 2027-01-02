@@ -6,6 +6,7 @@ import type {
   DiaryUpdateRequest,
 } from "@shiguang/shared";
 import { toIso } from "@shiguang/shared";
+import { briefingContentFingerprint, type BriefingContent } from "../../domains/daily";
 import type { SqliteExecutor } from "../sqlite";
 
 interface BriefingRow {
@@ -69,17 +70,23 @@ export interface UpsertBriefingInput {
   pending_reminders: Array<{ title: string; suggested_prompt: string }>;
 }
 
-export type BriefingContent = Omit<UpsertBriefingInput, "date" | "period">;
+export { briefingContentFingerprint, type BriefingContent };
 
-/** A deterministic, inspectable marker used by briefing publication. */
-export const briefingContentFingerprint = (content: BriefingContent): string =>
-  JSON.stringify({
-    title: content.title,
-    summary: content.summary,
-    sections: content.sections,
-    highlights: content.highlights,
-    pending_reminders: content.pending_reminders,
-  });
+export const claimBriefingReminderMarker = async (
+  db: SqliteExecutor,
+  key: string,
+  now: number,
+): Promise<boolean> => {
+  return (
+    (await db.runCounted(
+      `INSERT OR IGNORE INTO app_config (key, value_json, encrypted, updated_at)
+       VALUES (?, ?, 0, ?)`,
+      key,
+      JSON.stringify({ notified: true }),
+      now,
+    )) > 0
+  );
+};
 
 const rowContentFingerprint = (row: BriefingRow): string =>
   briefingContentFingerprint({

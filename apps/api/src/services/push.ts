@@ -1,17 +1,15 @@
 import {
+  defaultNotificationPreferences,
   notificationForBriefing,
   type BriefingUpdatedEvent,
   type NotificationPayload,
+  type NotificationPreferences,
   type PushSubscribeRequest,
 } from "@shiguang/shared";
 import type { Env } from "../env";
 import { base64UrlDecode, base64UrlEncode } from "../lib/crypto";
 import { isOutboundDeliveryDisabled } from "../lib/staging-safety";
-import {
-  deletePushSubscription,
-  getNotificationPreferences,
-  getPushSubscriptions,
-} from "../durable/repos/push";
+import { deletePushSubscription, getPushSubscriptions } from "../durable/repos/push";
 import type { SqliteDatabase } from "../durable/sqlite";
 
 const encoder = new TextEncoder();
@@ -141,6 +139,8 @@ export interface BriefingPushInput {
   db: SqliteDatabase;
   env: Env;
   event: BriefingUpdatedEvent;
+  preferences?: NotificationPreferences;
+  readPreferences?: () => Promise<NotificationPreferences>;
   shouldStop?: () => boolean | Promise<boolean>;
 }
 
@@ -154,12 +154,17 @@ export async function sendBriefingPush({
   db,
   env,
   event,
+  preferences: inputPreferences,
+  readPreferences,
   shouldStop,
 }: BriefingPushInput): Promise<BriefingPushResult> {
   if (isOutboundDeliveryDisabled(env)) return { sent: 0, skipped: true };
   if (shouldStop && (await shouldStop())) return { sent: 0, skipped: true };
   try {
-    const preferences = await getNotificationPreferences(db);
+    const preferences =
+      readPreferences !== undefined
+        ? await readPreferences()
+        : (inputPreferences ?? defaultNotificationPreferences);
     if (shouldStop && (await shouldStop())) return { sent: 0, skipped: true };
     const payload = notificationForBriefing(event, preferences);
     if (!payload) return { sent: 0, skipped: true };

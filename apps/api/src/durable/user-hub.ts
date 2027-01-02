@@ -317,10 +317,12 @@ import {
 } from "./repos/capabilities";
 import { claimInboundChannelEvent, updateChannelEventStatus } from "./repos/channels";
 import {
+  claimBriefingReminderMarker,
   getDiary,
   listBriefings as listBriefingRows,
   listDiaries as listDiaryRows,
   updateDiary,
+  upsertBriefingIfChanged,
   upsertDiary,
 } from "./repos/daily";
 import { MachineRuntime, type MachineAttachment } from "./machine-runtime";
@@ -394,9 +396,11 @@ import {
   deleteSetting,
   getConfigRow,
   getBotProfile,
+  getConfigRow,
   getOwnerProfile,
   getSessionVersion,
   getSetting,
+  setConfig,
   setSetting,
   updateBotProfile,
   updateOwnerPreferences,
@@ -478,8 +482,8 @@ import { isMemoryFtsVirtual, isMomentFtsVirtual, initializeSchema, seedDatabase 
 import { FirstMeetingService, readOnboardingStatus } from "./first-meeting";
 import { getMemoryRow } from "./repos/memory";
 import { bindConfigStore } from "../services/config-store";
+import { briefingPreferenceKey, publishBriefing } from "../domains/daily";
 const onboardingStatus = (db: SqliteExecutor) => readOnboardingStatus(db, getSetting);
-import { publishBriefing } from "./briefing-publication";
 import { cleanupAvatarUpload, isAvatarOwnedBy } from "../services/avatar";
 import { limitContext, formatProfileContext, parseProfileMarkdown } from "@shiguang/shared/profile";
 import { TaskCoordinator } from "./task-coordinator";
@@ -3486,7 +3490,10 @@ export class UserHub extends DurableObject<Env> {
     const runId = existingRunId ?? newId("dreaming");
     const turnId = newId("turn");
 
-    const batch = customPrompt === undefined ? await readDreamingBatch(this.db) : null;
+    const batch =
+      customPrompt === undefined
+        ? await readDreamingBatch(this.db, { getConfigRow, setConfig })
+        : null;
     const prompt = batch
       ? buildDreamingUserPrompt({
           newMoments: batch.newMoments,
@@ -3648,7 +3655,7 @@ export class UserHub extends DurableObject<Env> {
   ): Promise<{ preference: string; period: BriefingPeriod }> {
     await this.ready;
     this.assertOperating();
-    const key = period === "evening" ? "evening_briefing_preference" : "briefing_preference";
+    const key = briefingPreferenceKey(period);
     await setSetting(this.db, key, preference, this.now());
     return { preference, period };
   }
@@ -3672,8 +3679,7 @@ export class UserHub extends DurableObject<Env> {
     const fence = passedFence ?? (await this.captureOperatingFence());
     const model = await this.requireModel();
     const bot = await getBotProfile(this.db);
-    const preferenceKey =
-      period === "evening" ? "evening_briefing_preference" : "briefing_preference";
+    const preferenceKey = briefingPreferenceKey(period);
     const preference = (await getSetting(this.db, preferenceKey)) ?? "";
     const recentMoments = (
       await listMoments(this.db, { limit: 25, ftsVirtual: this.momentFtsVirtual })
@@ -3711,6 +3717,8 @@ export class UserHub extends DurableObject<Env> {
         content: generated,
         source,
         now,
+        upsertBriefing: upsertBriefingIfChanged,
+        claimReminderMarker: claimBriefingReminderMarker,
         emitWss: async (frame) => {
           if (!(await this.isFenceActive(fence))) return;
           online = await this.broadcast(frame);
@@ -3721,6 +3729,7 @@ export class UserHub extends DurableObject<Env> {
               db: this.db,
               env: this.env,
               event,
+              readPreferences: () => getNotificationPreferences(this.db, getSetting),
               shouldStop: async () => !(await this.isFenceActive(fence)),
             });
         },
@@ -4412,7 +4421,7 @@ export class UserHub extends DurableObject<Env> {
     const [owner, bot, notifications] = await Promise.all([
       getOwnerProfile(this.db),
       getBotProfile(this.db),
-      getNotificationPreferences(this.db),
+      getNotificationPreferences(this.db, getSetting),
     ]);
     return {
       owner_display_name: owner.display_name,
@@ -4902,7 +4911,7 @@ export class UserHub extends DurableObject<Env> {
   async pushSettings() {
     await this.ready;
     return {
-      preferences: await getNotificationPreferences(this.db),
+      preferences: await getNotificationPreferences(this.db, getSetting),
       subscription_count: (await getPushSubscriptions(this.db)).length,
     };
   }
@@ -4910,7 +4919,7 @@ export class UserHub extends DurableObject<Env> {
   async updateNotificationPreferences(preferences: NotificationPreferences) {
     await this.ready;
     this.assertOperating();
-    await setNotificationPreferences(this.db, preferences, this.now());
+    await setNotificationPreferences(this.db, preferences, this.now(), setSetting);
     return { preferences };
   }
 
@@ -4933,7 +4942,7 @@ export class UserHub extends DurableObject<Env> {
     if (!fence || !(await this.isFenceActive(fence))) return;
     const config = vapidConfig(this.env);
     if (!config) return;
-    const payload = notificationFor(message, await getNotificationPreferences(this.db));
+    const payload = notificationFor(message, await getNotificationPreferences(this.db, getSetting));
     if (!payload) return;
     if (!(await this.isFenceActive(fence))) return;
     const subscriptions = await getPushSubscriptions(this.db);
@@ -6214,7 +6223,7 @@ export class UserHub extends DurableObject<Env> {
         if (!fence) return;
         await this.queueRecovery(async () => {
           if (!(await this.isFenceActiveInTx(this.db, fence))) return;
-          await confirmDreamingBatch(this.db, batch, now);
+          await confirmDreamingBatch(this.db, batch, now, { getConfigRow, setConfig });
         });
       },
       notifyDreamingCompleted: async (runId) => {

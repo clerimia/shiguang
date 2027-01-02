@@ -1,10 +1,14 @@
-import {
-  defaultNotificationPreferences,
-  notificationPreferencesSchema,
-  type PushSubscriptionRecord,
-} from "@shiguang/shared";
+import type { NotificationPreferences, PushSubscriptionRecord } from "@shiguang/shared";
+import { NOTIFICATION_PREFS_KEY, parseNotificationPreferences } from "../../domains/daily";
 import type { SqliteDatabase, SqliteExecutor } from "../sqlite";
-import { getSetting, setSetting } from "./settings";
+
+export type ReadSettingPort = (db: SqliteExecutor, key: string) => Promise<string | null>;
+export type WriteSettingPort = (
+  db: SqliteExecutor,
+  key: string,
+  value: string,
+  now: number,
+) => Promise<void>;
 
 interface PushRow {
   endpoint: string;
@@ -15,14 +19,12 @@ interface PushRow {
   updated_at: number;
 }
 
-export async function getNotificationPreferences(db: SqliteExecutor) {
-  const raw = await getSetting(db, "notification_prefs");
-  if (!raw) return defaultNotificationPreferences;
-  try {
-    return notificationPreferencesSchema.parse(JSON.parse(raw));
-  } catch {
-    return defaultNotificationPreferences;
-  }
+export async function getNotificationPreferences(
+  db: SqliteExecutor,
+  readSetting: ReadSettingPort,
+): Promise<NotificationPreferences> {
+  const raw = await readSetting(db, NOTIFICATION_PREFS_KEY);
+  return parseNotificationPreferences(raw);
 }
 
 export async function getPushSubscriptions(db: SqliteExecutor): Promise<PushSubscriptionRecord[]> {
@@ -85,6 +87,7 @@ export async function setNotificationPreferences(
   db: SqliteExecutor,
   preferences: unknown,
   now: number,
+  writeSetting: WriteSettingPort,
 ) {
-  await setSetting(db, "notification_prefs", JSON.stringify(preferences), now);
+  await writeSetting(db, NOTIFICATION_PREFS_KEY, JSON.stringify(preferences), now);
 }

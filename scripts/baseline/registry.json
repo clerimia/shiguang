@@ -164,19 +164,6 @@
     {
       "ruleId": "API_PRIVATE_REPO",
       "object": {
-        "source": "apps/api/src/durable/briefing-publication.ts",
-        "target": "apps/api/src/durable/repos/daily.ts",
-        "scope": "production",
-        "kind": "mixed",
-        "syntax": "import"
-      },
-      "domain": "简报与日记",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P5-04"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
         "source": "apps/api/src/durable/machine-runtime.ts",
         "target": "apps/api/src/durable/repos/settings.ts",
         "scope": "production",
@@ -294,19 +281,6 @@
     {
       "ruleId": "API_PRIVATE_REPO",
       "object": {
-        "source": "apps/api/src/durable/repos/dreaming.ts",
-        "target": "apps/api/src/durable/repos/settings.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "简报与日记",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P5-04"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
         "source": "apps/api/src/durable/repos/machines.ts",
         "target": "apps/api/src/durable/repos/settings.ts",
         "scope": "production",
@@ -316,19 +290,6 @@
       "domain": "Machine",
       "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
       "retire": "P7-01"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
-        "source": "apps/api/src/durable/repos/push.ts",
-        "target": "apps/api/src/durable/repos/settings.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "简报与日记",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P5-04"
     },
     {
       "ruleId": "API_PRIVATE_REPO",

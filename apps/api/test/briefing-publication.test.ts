@@ -3,8 +3,14 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import { notificationForBriefing } from "@shiguang/shared";
 import type { BriefingContent } from "../src/durable/repos/daily";
-import { getBriefing } from "../src/durable/repos/daily";
-import { publishBriefing } from "../src/durable/briefing-publication";
+import {
+  claimBriefingReminderMarker,
+  getBriefing,
+  upsertBriefingIfChanged,
+} from "../src/durable/repos/daily";
+import { getNotificationPreferences } from "../src/durable/repos/push";
+import { getSetting } from "../src/durable/repos/settings";
+import { publishBriefing } from "../src/domains/daily";
 import { sendBriefingPush } from "../src/services/push";
 import type { Env } from "../src/env";
 
@@ -42,6 +48,8 @@ describe("briefing publication", () => {
         content: content("今天先完成项目收尾"),
         source: "scheduled" as const,
         now: 1000,
+        upsertBriefing: upsertBriefingIfChanged,
+        claimReminderMarker: claimBriefingReminderMarker,
         emitWss,
         sendNotify,
       };
@@ -91,6 +99,8 @@ describe("briefing publication", () => {
         content: content("手动刷新后的晚间内容"),
         source: "manual",
         now: 1000,
+        upsertBriefing: upsertBriefingIfChanged,
+        claimReminderMarker: claimBriefingReminderMarker,
         emitWss,
         sendNotify,
       });
@@ -138,6 +148,7 @@ describe("briefing publication", () => {
           db,
           env: env as unknown as Env,
           event: { date: "2026-12-27", period: "morning", notify: true },
+          readPreferences: () => getNotificationPreferences(db, getSetting),
         }),
       ).resolves.toEqual({ sent: 0, skipped: true });
     });
@@ -152,6 +163,8 @@ describe("briefing publication", () => {
         content: content("旧版本"),
         source: "scheduled",
         now: 1000,
+        upsertBriefing: upsertBriefingIfChanged,
+        claimReminderMarker: claimBriefingReminderMarker,
       });
       const originalTransaction = db.transaction.bind(db);
       vi.spyOn(db, "transaction").mockImplementationOnce(async () => {
@@ -166,6 +179,8 @@ describe("briefing publication", () => {
           content: content("不应覆盖"),
           source: "scheduled",
           now: 2000,
+          upsertBriefing: upsertBriefingIfChanged,
+          claimReminderMarker: claimBriefingReminderMarker,
         }),
       ).rejects.toThrow("model publication failed");
       expect(await getBriefing(db, "2026-12-27", "morning")).toMatchObject({ summary: "旧版本" });
@@ -183,6 +198,8 @@ describe("briefing publication", () => {
         content: content("推送失败也要保留的简报"),
         source: "scheduled",
         now: 1000,
+        upsertBriefing: upsertBriefingIfChanged,
+        claimReminderMarker: claimBriefingReminderMarker,
         emitWss: async () => {
           throw new Error("WSS disconnected");
         },
