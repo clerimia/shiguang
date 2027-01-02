@@ -27,7 +27,7 @@ import {
   systemStatusSchema,
 } from "@shiguang/shared";
 import { z } from "zod";
-import { assertMaintenanceConfirm, assertOwnerBrowserInput } from "../../agent/machine-policy";
+import { assertMaintenanceConfirm, assertOwnerBrowserInput } from "../../lib/machine-policy";
 import { getHub } from "../../durable/user-hub";
 import { badRequest, notFound } from "../../lib/errors";
 import { AVATAR_MAX_REQUEST_BYTES, isAvatarOwnedBy, sanitizeAvatar } from "../../services/avatar";

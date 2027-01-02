@@ -5,28 +5,14 @@ import {
   parseProfileMarkdown,
   DEFAULT_PROFILE_MD,
   type AvatarSelection,
+  type Bot,
+  type MemoryFile,
+  type MessageLineage,
   type OutboxMessage,
+  type OwnerProfile,
 } from "@shiguang/shared";
 import { ApiError, badRequest } from "../lib/errors";
-import {
-  getMemoryRow,
-  getMemoryFile,
-  PROFILE_PATH,
-  SOUL_PATH,
-  saveMemoryFileByUser,
-} from "./repos/memory";
-import {
-  getBotProfile,
-  getOwnerProfile,
-  getSetting,
-  setSetting,
-  updateBotProfile,
-  updateOwnerPreferences,
-} from "./repos/settings";
 import { readModelConfigRevision } from "../services/model-runtime";
-import { appendOutboxMessageIdempotent } from "./repos/outbox";
-import { getChannelRoot } from "./repos/triggers";
-import { getTaskRow } from "./repos/tasks";
 import type { SqliteDatabase, SqliteExecutor } from "./sqlite";
 
 export interface WelcomeGenerationInput {
@@ -38,7 +24,50 @@ export interface WelcomeGenerationInput {
   soul_md: string | null;
   tools: readonly [];
 }
+
+type SettingKey = "onboarding_status" | "welcome_decision";
+type MemorySnapshot = Pick<MemoryFile, "content_md" | "version"> & { updated_by: string };
+
+// 每次调用都传入当前读写器，避免在完成或投递事务中误用外层连接。
+interface FirstMeetingStore {
+  getSetting(db: SqliteExecutor, key: SettingKey): Promise<string | null>;
+  setSetting(db: SqliteExecutor, key: SettingKey, value: string, now: number): Promise<void>;
+  getOwnerProfile(db: SqliteExecutor): Promise<OwnerProfile>;
+  getBotProfile(db: SqliteExecutor): Promise<Bot>;
+  updateOwnerPreferences(
+    db: SqliteExecutor,
+    update: { display_name: string },
+    now: number,
+  ): Promise<OwnerProfile>;
+  updateBotProfile(
+    db: SqliteExecutor,
+    update: { name: string; avatar_url: string | null },
+    now: number,
+  ): Promise<Bot>;
+  readProfile(db: SqliteExecutor): Promise<MemorySnapshot | null>;
+  readSoul(db: SqliteExecutor): Promise<MemorySnapshot | null>;
+  latestProfile(db: SqliteExecutor): Promise<MemoryFile | null>;
+  saveProfile(
+    db: SqliteExecutor,
+    input: { contentMd: string; expectedVersion: number },
+    now: number,
+  ): Promise<{ file: MemoryFile } | { conflict: MemoryFile }>;
+  appendOutboxMessageIdempotent(
+    db: SqliteExecutor,
+    input: {
+      targetChannel: "chat:web";
+      channel: "web";
+      parts: [{ type: "text"; text: string }];
+      notified: true;
+      runAnswerId: "onboarding:welcome";
+      lineage: MessageLineage;
+    },
+    now: number,
+  ): Promise<{ message: OutboxMessage; inserted: boolean }>;
+}
+
 interface FirstMeetingDependencies {
+  store: FirstMeetingStore;
   db: SqliteDatabase;
   now: () => number;
   resolveAvatar(avatar: AvatarSelection): Promise<string>;
@@ -46,24 +75,22 @@ interface FirstMeetingDependencies {
     isAvailable(): Promise<boolean>;
     generateWelcome(input: WelcomeGenerationInput): Promise<string>;
   };
-  hasStartedSession?(db: SqliteExecutor): Promise<boolean>;
+  hasStartedSession(db: SqliteExecutor): Promise<boolean>;
   onWelcomeInserted?(message: OutboxMessage): Promise<void>;
   waitUntil?(work: Promise<void>): void;
 }
-export const onboardingStatus = async (db: SqliteExecutor) =>
-  onboardingStatusSchema.parse((await getSetting(db, "onboarding_status")) ?? "pending");
 
-const startedChat = async (db: SqliteExecutor) => {
-  const root = await getChannelRoot(db, "web");
-  return Boolean(root && (await getTaskRow(db, root.task_id))?.origin_message_id);
-};
+export const readOnboardingStatus = async (
+  db: SqliteExecutor,
+  getSetting: FirstMeetingStore["getSetting"],
+) => onboardingStatusSchema.parse((await getSetting(db, "onboarding_status")) ?? "pending");
 
-const readState = async (db: SqliteExecutor) => {
+const readState = async (db: SqliteExecutor, store: FirstMeetingStore) => {
   const [owner, bot, status, decision] = await Promise.all([
-    getOwnerProfile(db),
-    getBotProfile(db),
-    onboardingStatus(db),
-    getSetting(db, "welcome_decision"),
+    store.getOwnerProfile(db),
+    store.getBotProfile(db),
+    readOnboardingStatus(db, store.getSetting),
+    store.getSetting(db, "welcome_decision"),
   ]);
   return {
     owner,
@@ -77,28 +104,29 @@ const readState = async (db: SqliteExecutor) => {
 export class FirstMeetingService {
   constructor(private readonly deps: FirstMeetingDependencies) {}
   readState() {
-    return readState(this.deps.db);
+    return readState(this.deps.db, this.deps.store);
   }
 
   async complete(raw: unknown) {
     const request = onboardingCompleteSchema.safeParse(raw);
     if (!request.success) throw new ApiError(400, "INVALID_REQUEST", "初见请求格式不正确");
     const input = request.data;
-    const { db, model, resolveAvatar, now, hasStartedSession = startedChat } = this.deps;
-    if ((await onboardingStatus(db)) !== "pending") return this.readState();
+    const { db, model, resolveAvatar, now, hasStartedSession, store } = this.deps;
+    if ((await readOnboardingStatus(db, store.getSetting)) !== "pending") return this.readState();
     const config = await readModelConfigRevision(db);
     const available = input.action === "complete" && (await model.isAvailable().catch(() => false));
     const avatar = input.action === "complete" ? await resolveAvatar(input.avatar) : null;
     const result = await db.transaction(async (tx) => {
-      if ((await onboardingStatus(tx)) !== "pending") return { state: await readState(tx) };
+      if ((await readOnboardingStatus(tx, store.getSetting)) !== "pending")
+        return { state: await readState(tx, store) };
       const time = now();
       if (input.action === "skip") {
-        await setSetting(tx, "onboarding_status", "skipped", time);
-        await setSetting(tx, "welcome_decision", "suppressed", time);
-        return { state: await readState(tx) };
+        await store.setSetting(tx, "onboarding_status", "skipped", time);
+        await store.setSetting(tx, "welcome_decision", "suppressed", time);
+        return { state: await readState(tx, store) };
       }
       if (input.profile.mode === "initialize") {
-        const file = await getMemoryRow(tx, PROFILE_PATH);
+        const file = await store.readProfile(tx);
         if (
           !file ||
           file.updated_by !== "system" ||
@@ -106,15 +134,14 @@ export class FirstMeetingService {
           file.version !== input.profile.expected_version
         ) {
           throw Object.assign(new ApiError(409, "VERSION_CONFLICT", "画像已被修改"), {
-            latest_profile: await getMemoryFile(tx, PROFILE_PATH),
+            latest_profile: await store.latestProfile(tx),
           });
         }
         if (parseProfileMarkdown(input.profile.content_md).observations)
           throw badRequest("初见不能代写 Bot 观察");
-        const saved = await saveMemoryFileByUser(
+        const saved = await store.saveProfile(
           tx,
           {
-            path: PROFILE_PATH,
             contentMd: input.profile.content_md,
             expectedVersion: file.version,
           },
@@ -125,22 +152,22 @@ export class FirstMeetingService {
             latest_profile: saved.conflict,
           });
       }
-      await updateOwnerPreferences(tx, { display_name: input.user_display_name }, time);
-      await updateBotProfile(tx, { name: input.bot_name, avatar_url: avatar }, time);
+      await store.updateOwnerPreferences(tx, { display_name: input.user_display_name }, time);
+      await store.updateBotProfile(tx, { name: input.bot_name, avatar_url: avatar }, time);
       const claim =
         available &&
         !(await hasStartedSession(tx)) &&
         (await readModelConfigRevision(tx)) === config;
-      await setSetting(tx, "onboarding_status", "completed", time);
-      await setSetting(tx, "welcome_decision", claim ? "claimed" : "suppressed", time);
-      const state = await readState(tx);
+      await store.setSetting(tx, "onboarding_status", "completed", time);
+      await store.setSetting(tx, "welcome_decision", claim ? "claimed" : "suppressed", time);
+      const state = await readState(tx, store);
       if (!claim) return { state };
-      const profile = await getMemoryRow(tx, PROFILE_PATH);
-      const soul = await getMemoryRow(tx, SOUL_PATH);
+      const profile = await store.readProfile(tx);
+      const soul = await store.readSoul(tx);
       const current = async (reader: SqliteExecutor) =>
-        (await getMemoryRow(reader, PROFILE_PATH))?.version === profile?.version &&
-        (await getMemoryRow(reader, SOUL_PATH))?.version === soul?.version &&
-        (await getBotProfile(reader)).updated_at === state.bot.updated_at &&
+        (await store.readProfile(reader))?.version === profile?.version &&
+        (await store.readSoul(reader))?.version === soul?.version &&
+        (await store.getBotProfile(reader)).updated_at === state.bot.updated_at &&
         (await readModelConfigRevision(reader)) === config &&
         !(await hasStartedSession(reader));
       const welcome = async () => {
@@ -159,7 +186,7 @@ export class FirstMeetingService {
         if (!text || now() - time > 15000) return;
         const out = await db.transaction(async (writer) => {
           if (!(await current(writer))) return;
-          return appendOutboxMessageIdempotent(
+          return store.appendOutboxMessageIdempotent(
             writer,
             {
               targetChannel: "chat:web",

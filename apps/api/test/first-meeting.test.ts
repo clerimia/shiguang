@@ -2,6 +2,22 @@ import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/
 import { env, reset, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it as rawIt, vi } from "vitest";
 import { FirstMeetingService, type WelcomeGenerationInput } from "../src/durable/first-meeting";
+import {
+  getMemoryRow,
+  getMemoryFile,
+  saveMemoryFileByUser,
+  PROFILE_PATH,
+  SOUL_PATH,
+} from "../src/durable/repos/memory";
+import { appendOutboxMessageIdempotent } from "../src/durable/repos/outbox";
+import {
+  getSetting,
+  setSetting,
+  getOwnerProfile,
+  getBotProfile,
+  updateOwnerPreferences,
+  updateBotProfile,
+} from "../src/durable/repos/settings";
 import type { Env } from "../src/env";
 
 const { USER_HUB } = env as unknown as Env;
@@ -68,6 +84,20 @@ const fixture = async (modelAvailable = true) => {
   );
   const service = new FirstMeetingService({
     db,
+    store: {
+      getSetting,
+      setSetting,
+      getOwnerProfile,
+      getBotProfile,
+      updateOwnerPreferences,
+      updateBotProfile,
+      readProfile: (tx) => getMemoryRow(tx, PROFILE_PATH),
+      readSoul: (tx) => getMemoryRow(tx, SOUL_PATH),
+      latestProfile: (tx) => getMemoryFile(tx, PROFILE_PATH),
+      saveProfile: (tx, input, now) =>
+        saveMemoryFileByUser(tx, { ...input, path: PROFILE_PATH }, now),
+      appendOutboxMessageIdempotent,
+    },
     now: () => NOW,
     hasStartedSession: async (tx) =>
       Boolean(await tx.get("SELECT 1 FROM sessions WHERE started_at IS NOT NULL")),

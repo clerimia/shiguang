@@ -1,7 +1,5 @@
 import {
   machineBrowserSchema,
-  type MachineBrowserInput,
-  type MachineMaintenance,
   type MachineNode,
   type MachineRpcMethod,
   type MachineRpcParamsMap,
@@ -14,7 +12,9 @@ import {
 } from "../lib/approval-policy";
 import { ApiError, badRequest, conflict, notFound } from "../lib/errors";
 import { classifyCommandRisk, classifyWriteRisk } from "../lib/machine-risk";
-import { isSafeExternalUrl } from "../services/link-preview";
+import { isSafeExternalUrl } from "../lib/url";
+
+export { assertMaintenanceConfirm, assertOwnerBrowserInput } from "../lib/machine-policy";
 
 export const MEMORY_IMPORT_TOOL_NAMES = [
   "memory_read",
@@ -47,20 +47,6 @@ export const isMachineOnlineForTask = (
       node.id === authorizedMachineId &&
       isEligibleMachineRole(node.role),
   );
-
-export function assertMaintenanceConfirm(id: string, input: MachineMaintenance): void {
-  if (input.action === "uninstall" && input.confirm !== id) {
-    throw badRequest("请确认卸载目标设备");
-  }
-}
-
-export function assertOwnerBrowserInput(input: MachineBrowserInput): void {
-  if (input.action === "resume") throw badRequest("请显式交还控制权");
-  if (input.url !== undefined && !isSafeExternalUrl(input.url)) {
-    throw badRequest("需要有效的公开网页地址");
-  }
-  if (input.spaceId !== undefined && input.spaceId > 2) throw badRequest("无效的浏览器空间");
-}
 
 /**
  * Single source of truth for Machine authorization and target resolution.

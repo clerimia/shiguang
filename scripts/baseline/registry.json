@@ -177,71 +177,6 @@
     {
       "ruleId": "API_PRIVATE_REPO",
       "object": {
-        "source": "apps/api/src/durable/first-meeting.ts",
-        "target": "apps/api/src/durable/repos/memory.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Bot",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P5-02"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
-        "source": "apps/api/src/durable/first-meeting.ts",
-        "target": "apps/api/src/durable/repos/settings.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Bot",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P5-02"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
-        "source": "apps/api/src/durable/first-meeting.ts",
-        "target": "apps/api/src/durable/repos/outbox.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Bot",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P5-02"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
-        "source": "apps/api/src/durable/first-meeting.ts",
-        "target": "apps/api/src/durable/repos/triggers.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Bot",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P5-02"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
-        "source": "apps/api/src/durable/first-meeting.ts",
-        "target": "apps/api/src/durable/repos/tasks.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Bot",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P5-02"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
         "source": "apps/api/src/durable/machine-runtime.ts",
         "target": "apps/api/src/durable/repos/settings.ts",
         "scope": "production",
@@ -485,32 +420,6 @@
       "domain": "Memory",
       "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
       "retire": "P5-03"
-    },
-    {
-      "ruleId": "API_HTTP_AGENT",
-      "object": {
-        "source": "apps/api/src/http/routes/settings.ts",
-        "target": "apps/api/src/agent/machine-policy.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Bot",
-      "reason": "设置路由直接引用 Agent 设备策略",
-      "retire": "P5-02"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
-        "source": "apps/api/src/services/config-store.ts",
-        "target": "apps/api/src/durable/repos/settings.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Bot",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P5-02"
     },
     {
       "ruleId": "API_SERVICE_AGENT",

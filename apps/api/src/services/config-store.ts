@@ -1,11 +1,34 @@
-import { compareAndSetConfig, getConfigRow } from "../durable/repos/settings";
 import type { SqliteExecutor } from "../durable/sqlite";
 import type { Env } from "../env";
 import { ApiError, conflict } from "../lib/errors";
 import { decryptSecret, encryptSecret, maskSecret } from "../lib/secrets";
 
+interface ConfigPersistence {
+  getConfigRow(db: SqliteExecutor, key: string): Promise<{ value_json: string } | null>;
+  compareAndSetConfig(
+    db: SqliteExecutor,
+    key: string,
+    expectedRaw: string | null,
+    nextRaw: string,
+    encrypted: boolean,
+    now: number,
+  ): Promise<boolean>;
+}
+
+// 模型与连接器沿用传入 db/tx 的接口。组合根只绑定无状态函数，不保留实例连接或密钥。
+let persistence: Readonly<ConfigPersistence> | undefined;
+export function bindConfigStore(port: ConfigPersistence) {
+  if (persistence) throw new Error("配置存储已绑定");
+  persistence = Object.freeze({ ...port });
+}
+
+function configStore() {
+  if (!persistence) throw new Error("配置存储尚未绑定");
+  return persistence;
+}
+
 export async function readJsonConfig<T>(db: SqliteExecutor, key: string) {
-  const row = await getConfigRow(db, key);
+  const row = await configStore().getConfigRow(db, key);
   const raw = row?.value_json ?? null;
   let stored: T;
   try {
@@ -24,7 +47,14 @@ export async function saveJsonConfig(
   encrypted: boolean,
   now: number,
 ) {
-  const ok = await compareAndSetConfig(db, key, expectedRaw, JSON.stringify(value), encrypted, now);
+  const ok = await configStore().compareAndSetConfig(
+    db,
+    key,
+    expectedRaw,
+    JSON.stringify(value),
+    encrypted,
+    now,
+  );
   if (!ok) throw conflict("配置已更新，请刷新后重试");
 }
 

@@ -382,7 +382,9 @@ import {
 } from "./repos/push";
 import {
   bumpSessionVersion,
+  compareAndSetConfig,
   deleteSetting,
+  getConfigRow,
   getBotProfile,
   getOwnerProfile,
   getSessionVersion,
@@ -465,7 +467,10 @@ import {
 import { readUsage } from "./repos/usage";
 import type { SqliteExecutor } from "./sqlite";
 import { isMemoryFtsVirtual, isMomentFtsVirtual, initializeSchema, seedDatabase } from "./schema";
-import { FirstMeetingService, onboardingStatus } from "./first-meeting";
+import { FirstMeetingService, readOnboardingStatus } from "./first-meeting";
+import { getMemoryRow } from "./repos/memory";
+import { bindConfigStore } from "../services/config-store";
+const onboardingStatus = (db: SqliteExecutor) => readOnboardingStatus(db, getSetting);
 import { publishBriefing } from "./briefing-publication";
 import { cleanupAvatarUpload, isAvatarOwnedBy } from "../services/avatar";
 import { limitContext, formatProfileContext, parseProfileMarkdown } from "../services/profile";
@@ -1213,6 +1218,10 @@ export class UserHub extends DurableObject<Env> {
     return version;
   }
 
+  static {
+    bindConfigStore({ getConfigRow, compareAndSetConfig });
+  }
+
   async bootstrap(): Promise<Bootstrap> {
     await this.ready;
     return this.db.transaction(async (tx) => {
@@ -1264,6 +1273,24 @@ export class UserHub extends DurableObject<Env> {
     return this.withAvatarLock(async () => {
       const service = new FirstMeetingService({
         db: this.db,
+        store: {
+          getSetting,
+          setSetting,
+          getOwnerProfile,
+          getBotProfile,
+          updateOwnerPreferences,
+          updateBotProfile,
+          readProfile: (tx) => getMemoryRow(tx, PROFILE_PATH),
+          readSoul: (tx) => getMemoryRow(tx, SOUL_PATH),
+          latestProfile: (tx) => getMemoryFile(tx, PROFILE_PATH),
+          saveProfile: (tx, input, now) =>
+            saveMemoryFileByUser(tx, { ...input, path: PROFILE_PATH }, now),
+          appendOutboxMessageIdempotent,
+        },
+        hasStartedSession: async (tx) => {
+          const root = await getChannelRoot(tx, "web");
+          return Boolean(root && (await getTaskRow(tx, root.task_id))?.origin_message_id);
+        },
         now: this.now,
         resolveAvatar: ({ kind, id }) =>
           this.validatedAvatar(
