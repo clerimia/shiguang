@@ -737,7 +737,14 @@ const wrapExecutorWithFtsFallback = (executor: SqliteExecutor): SqliteExecutor =
       return await executor.exec(sql);
     } catch (error) {
       if (!isFtsUnavailableError(error)) throw error;
-      console.warn("[shiguang] FTS5 unavailable, falling back to plain table", error);
+      const { createLogger } = await import("../lib/logger");
+      createLogger({ correlationId: `fts_${crypto.randomUUID()}` }).warn(
+        "migrations.fts_fallback",
+        {
+          errorCategory: "storage_sqlite",
+          detail: "FTS5 unavailable, falling back to plain table",
+        },
+      );
       return executor.exec(plainFallback);
     }
   },
