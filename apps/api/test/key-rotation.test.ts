@@ -1,8 +1,8 @@
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { env, reset, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { getMcpServerRow } from "../src/durable/repos/capabilities";
-import { getConfigRow } from "../src/durable/repos/settings";
+import { getMcpServerRow, listMcpServerRows } from "../src/durable/repos/capabilities";
+import { getConfigRow, setConfig, compareAndSetConfig } from "../src/durable/repos/settings";
 import { getHub } from "../src/durable/user-hub";
 import type { Env } from "../src/env";
 import { app } from "../src/http/app";
@@ -16,6 +16,13 @@ import {
 } from "../src/services/key-rotation";
 import { resolveRuntimeModel } from "../src/services/model-runtime";
 
+const rotationStore = {
+  getMcpServerRow,
+  listMcpServerRows,
+  getConfigRow,
+  setConfig,
+  compareAndSetConfig,
+};
 const baseBindings = env as unknown as Env;
 
 const login = async (bindings: Env): Promise<string> => {
@@ -160,7 +167,7 @@ describe("Ticket #27: Key rotation interrupt/resume, re-encryption verification,
       const db = new DurableObjectSqliteDatabase(state.storage);
       let seen = 0;
       await expect(
-        rotateDataEncryptionKeys(db, envK2, {
+        rotateDataEncryptionKeys(rotationStore, db, envK2, {
           onBeforeSlotCommit: () => {
             seen += 1;
             if (seen === 3) throw new Error("SIMULATED_WORKER_CRASH");
@@ -169,7 +176,7 @@ describe("Ticket #27: Key rotation interrupt/resume, re-encryption verification,
       ).rejects.toThrow("SIMULATED_WORKER_CRASH");
 
       // Mid-rotation state is persisted as failed/in_progress; 2 slots are on k2, rest remain on k1
-      const midStatus = await getEncryptionKeyStatus(db, envK2);
+      const midStatus = await getEncryptionKeyStatus(rotationStore, db, envK2);
       expect(midStatus.rotation?.status).toBe("failed");
       expect(midStatus.rotation?.rotated_count).toBe(2);
       expect(midStatus.old_keys_retirable).toBe(false);
@@ -178,7 +185,7 @@ describe("Ticket #27: Key rotation interrupt/resume, re-encryption verification,
       expect(JSON.stringify(midStatus)).not.toContain("data-key-k2");
 
       // Resume rotation without error injection
-      const completed = await rotateDataEncryptionKeys(db, envK2);
+      const completed = await rotateDataEncryptionKeys(rotationStore, db, envK2);
       expect(completed.status).toBe("completed");
       expect(completed.target_key_id).toBe("k2");
       expect(completed.already_current_count).toBe(2);
@@ -205,7 +212,7 @@ describe("Ticket #27: Key rotation interrupt/resume, re-encryption verification,
       const mcpAfter = await getMcpServerRow(db, mcp.id);
       expect(parseCiphertextEnvelope(mcpAfter!.auth_header_enc!)?.keyId).toBe("k2");
 
-      const postStatus = await getEncryptionKeyStatus(db, envK2Only);
+      const postStatus = await getEncryptionKeyStatus(rotationStore, db, envK2Only);
       expect(postStatus.old_keys_retirable).toBe(true);
       expect(postStatus.remaining_key_ids).toEqual([]);
 

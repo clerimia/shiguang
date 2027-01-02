@@ -18,8 +18,24 @@ import worker from "../src/index";
 import { encryptSecret } from "../src/lib/secrets";
 import { issueSessionToken, SESSION_COOKIE } from "../src/lib/session";
 import { UserHub } from "../src/durable/user-hub";
-import { getOutboundDelivery } from "../src/durable/repos/outbox";
+import { getConfigRow, setConfig } from "../src/durable/repos/settings";
+import {
+  getOutboundDelivery,
+  markOutboxSent,
+  updateApprovalPart,
+  updateBrowserHandoffPart,
+  upsertOutboundDeliveryState,
+} from "../src/durable/repos/outbox";
 
+const recoveryPorts = {
+  getConfigRow,
+  setConfig,
+  getOutboundDelivery,
+  markOutboxSent,
+  updateApprovalPart,
+  updateBrowserHandoffPart,
+  upsertOutboundDeliveryState,
+};
 const bindings = env as unknown as Env;
 const origin = "https://localhost";
 
@@ -49,6 +65,26 @@ beforeEach(async () => {
 });
 
 describe("Recovery Mode and disaster recovery drill (#32)", () => {
+  it("登出后拒绝旧会话访问恢复状态，并在普通 Web 连接收发时校验版本", async () => {
+    const { api } = await makeOwner();
+    const upgrade = await api("/ws", "GET", undefined, { Upgrade: "websocket" });
+    expect(upgrade.status).toBe(101);
+    const socket = upgrade.webSocket!;
+    socket.accept();
+    const closed = new Promise<number>((resolve) => {
+      socket.addEventListener("close", (event) => resolve(event.code), { once: true });
+    });
+    try {
+      expect((await api("/api/auth/logout", "POST")).status).toBe(200);
+      expect((await api("/api/settings/security/recovery")).status).toBe(401);
+      // 原始 ping 由 DO 自动应答，JSON 帧才进入会话版本校验。
+      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "ping" }));
+      expect(await closed).toBe(4003);
+    } finally {
+      socket.close();
+    }
+  });
+
   it("freezes writes, scheduler, approval execution, public shares, outbound delivery, and machine RPCs via out-of-snapshot RECOVERY_MODE across restarts and alarms", async () => {
     expect(isEnvMaintenanceMode({ ...bindings, MAINTENANCE_MODE: "true" })).toBe(true);
     expect(isEnvRecoveryMode({ ...bindings, RECOVERY_MODE: "true" })).toBe(true);
@@ -272,7 +308,13 @@ describe("Recovery Mode and disaster recovery drill (#32)", () => {
         completed_external_ops: [{ outbox_id: "out_done", channel: "feishu" as const }],
         unknown_outcome_ops: [{ outbox_id: "out_unknown" }],
       };
-      const summary = await reconcileRecoverySnapshot(db, bindings, evidence, now + 1000);
+      const summary = await reconcileRecoverySnapshot(
+        recoveryPorts,
+        db,
+        bindings,
+        evidence,
+        now + 1000,
+      );
 
       expect(summary.reapplied_deleted_moments).toBe(1);
       expect(summary.reapplied_revoked_shares).toBe(1);
@@ -306,6 +348,7 @@ describe("Recovery Mode and disaster recovery drill (#32)", () => {
       // Cannot unfreeze while out-of-snapshot RECOVERY_MODE=true is still set.
       await expect(
         unfreezeRecoveryMode(
+          recoveryPorts,
           { ...bindings, RECOVERY_MODE: "true" },
           db,
           { confirm_verified: true, reconciliation_id: summary.reconciliation_id },
@@ -316,6 +359,7 @@ describe("Recovery Mode and disaster recovery drill (#32)", () => {
       // Missing objects must be restored and checked again before release.
       await expect(
         unfreezeRecoveryMode(
+          recoveryPorts,
           bindings,
           db,
           { confirm_verified: true, reconciliation_id: summary.reconciliation_id },
@@ -334,6 +378,7 @@ describe("Recovery Mode and disaster recovery drill (#32)", () => {
       ).rejects.toThrow();
       await expect(
         unfreezeRecoveryMode(
+          recoveryPorts,
           { ...bindings, DATA_ENCRYPTION_KEY: "wrong-drill-key" },
           db,
           { confirm_verified: true, reconciliation_id: verified.reconciliation_id },

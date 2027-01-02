@@ -1,6 +1,4 @@
 import { newId, toIso } from "@shiguang/shared";
-import { getMcpServerRow, listMcpServerRows } from "../durable/repos/capabilities";
-import { compareAndSetConfig, getConfigRow, setConfig } from "../durable/repos/settings";
 import type { SqliteDatabase, SqliteExecutor } from "../durable/sqlite";
 import type { Env } from "../env";
 import { constantTimeEqual } from "../lib/crypto";
@@ -12,6 +10,35 @@ import {
   resolveDataKeyring,
   type DataKeyring,
 } from "../lib/secrets";
+
+interface McpSecretRow {
+  id: string;
+  auth_header_enc: string | null;
+}
+
+export interface KeyRotationStore {
+  getMcpServerRow(db: SqliteExecutor, id: string): Promise<McpSecretRow | null>;
+  listMcpServerRows(db: SqliteExecutor): Promise<McpSecretRow[]>;
+  getConfigRow(
+    db: SqliteExecutor,
+    key: string,
+  ): Promise<{ value_json: string; updated_at: number } | null>;
+  setConfig(
+    db: SqliteExecutor,
+    key: string,
+    valueJson: string,
+    encrypted: boolean,
+    now: number,
+  ): Promise<void>;
+  compareAndSetConfig(
+    tx: SqliteExecutor,
+    key: string,
+    expectedRaw: string,
+    nextRaw: string,
+    encrypted: boolean,
+    now: number,
+  ): Promise<boolean>;
+}
 
 const ROTATION_STATE_KEY = "data_key_rotation_state";
 
@@ -109,11 +136,14 @@ function remainingKeyIdsFor(slots: EncryptionSlotStatus[], activeKeyId: string |
   return [...remaining].sort();
 }
 
-async function scanLiveSecretSlots(db: SqliteExecutor): Promise<LiveSecretSlot[]> {
+async function scanLiveSecretSlots(
+  store: KeyRotationStore,
+  db: SqliteExecutor,
+): Promise<LiveSecretSlot[]> {
   const slots: LiveSecretSlot[] = [];
 
   for (const spec of APP_CONFIG_SECRET_SPECS) {
-    const row = await getConfigRow(db, spec.key);
+    const row = await store.getConfigRow(db, spec.key);
     if (!row) continue;
     let parsed: Record<string, unknown>;
     try {
@@ -136,7 +166,7 @@ async function scanLiveSecretSlots(db: SqliteExecutor): Promise<LiveSecretSlot[]
     }
   }
 
-  const mcpRows = await listMcpServerRows(db);
+  const mcpRows = await store.listMcpServerRows(db);
   for (const row of mcpRows) {
     if (typeof row.auth_header_enc === "string" && row.auth_header_enc.length > 0) {
       slots.push({
@@ -185,8 +215,11 @@ function toRotationView(state: StoredRotationState): RotationStateView {
   };
 }
 
-async function readRotationState(db: SqliteExecutor): Promise<StoredRotationState | null> {
-  const row = await getConfigRow(db, ROTATION_STATE_KEY);
+async function readRotationState(
+  store: KeyRotationStore,
+  db: SqliteExecutor,
+): Promise<StoredRotationState | null> {
+  const row = await store.getConfigRow(db, ROTATION_STATE_KEY);
   if (!row) return null;
   try {
     const parsed = JSON.parse(row.value_json) as Partial<StoredRotationState>;
@@ -222,8 +255,12 @@ async function readRotationState(db: SqliteExecutor): Promise<StoredRotationStat
   }
 }
 
-async function persistRotationState(db: SqliteExecutor, state: StoredRotationState): Promise<void> {
-  await setConfig(db, ROTATION_STATE_KEY, JSON.stringify(state), false, state.updated_at);
+async function persistRotationState(
+  store: KeyRotationStore,
+  db: SqliteExecutor,
+  state: StoredRotationState,
+): Promise<void> {
+  await store.setConfig(db, ROTATION_STATE_KEY, JSON.stringify(state), false, state.updated_at);
 }
 
 function safeRotationErrorCode(error: unknown): string {
@@ -232,6 +269,7 @@ function safeRotationErrorCode(error: unknown): string {
 }
 
 export async function getEncryptionKeyStatus(
+  store: KeyRotationStore,
   db: SqliteExecutor,
   env: Env,
 ): Promise<EncryptionKeyStatus> {
@@ -241,11 +279,11 @@ export async function getEncryptionKeyStatus(
   } catch {
     keyring = null;
   }
-  const liveSlots = await scanLiveSecretSlots(db);
+  const liveSlots = await scanLiveSecretSlots(store, db);
   const slots = liveSlots.map((s) => slotMeta(s.slot, s.ciphertext));
   const activeKeyId = keyring?.activeKeyId ?? null;
   const remaining = remainingKeyIdsFor(slots, activeKeyId);
-  const rotation = await readRotationState(db);
+  const rotation = await readRotationState(store, db);
   return {
     configured: keyring !== null,
     active_key_id: activeKeyId,
@@ -268,6 +306,7 @@ export async function getEncryptionKeyStatus(
  * immediate roundtrip verification before commit, and a final single-key post-rotation audit.
  */
 export async function rotateDataEncryptionKeys(
+  store: KeyRotationStore,
   db: SqliteDatabase,
   env: Env,
   options: RotateKeysOptions = {},
@@ -285,8 +324,8 @@ export async function rotateDataEncryptionKeys(
     usingDevFallback: keyring.usingDevFallback,
   };
 
-  const liveSlots = await scanLiveSecretSlots(db);
-  const existing = await readRotationState(db);
+  const liveSlots = await scanLiveSecretSlots(store, db);
+  const existing = await readRotationState(store, db);
   const resuming =
     existing !== null &&
     existing.target_key_id === targetKeyId &&
@@ -318,7 +357,7 @@ export async function rotateDataEncryptionKeys(
     error: null,
   };
 
-  await persistRotationState(db, state);
+  await persistRotationState(store, db, state);
 
   let currentSlot: string | null = null;
   try {
@@ -336,7 +375,7 @@ export async function rotateDataEncryptionKeys(
         state.verified_slots = [...verifiedSet];
         state.processed_slots = [...processedSet];
         state.updated_at = now();
-        await persistRotationState(db, state);
+        await persistRotationState(store, db, state);
         continue;
       }
 
@@ -360,14 +399,14 @@ export async function rotateDataEncryptionKeys(
       const commitTime = now();
       await db.transaction(async (tx) => {
         if (item.kind === "app_config" && item.configKey && item.field) {
-          const row = await getConfigRow(tx, item.configKey);
+          const row = await store.getConfigRow(tx, item.configKey);
           if (!row) throw conflict("配置已被移除，请重试轮换");
           const parsed = JSON.parse(row.value_json) as Record<string, unknown>;
           if (parsed[item.field] !== item.ciphertext) {
             throw conflict("配置在轮换期间已更新，请重试");
           }
           const updated = { ...parsed, [item.field]: reencrypted };
-          const ok = await compareAndSetConfig(
+          const ok = await store.compareAndSetConfig(
             tx,
             item.configKey,
             row.value_json,
@@ -377,7 +416,7 @@ export async function rotateDataEncryptionKeys(
           );
           if (!ok) throw conflict("配置在轮换期间已更新，请重试");
         } else if (item.kind === "mcp_server" && item.rowId) {
-          const row = await getMcpServerRow(tx, item.rowId);
+          const row = await store.getMcpServerRow(tx, item.rowId);
           if (!row || row.auth_header_enc !== item.ciphertext) {
             throw conflict("MCP 凭据在轮换期间已更新，请重试");
           }
@@ -408,13 +447,13 @@ export async function rotateDataEncryptionKeys(
         state.verified_slots = [...verifiedSet];
         state.processed_slots = [...processedSet];
         state.updated_at = commitTime;
-        await persistRotationState(tx, state);
+        await persistRotationState(store, tx, state);
       });
     }
 
     // Final full-database verification pass using ONLY the new active key.
     currentSlot = null;
-    const postSlots = await scanLiveSecretSlots(db);
+    const postSlots = await scanLiveSecretSlots(store, db);
     const postMeta: EncryptionSlotStatus[] = [];
     for (const item of postSlots) {
       currentSlot = item.slot;
@@ -438,11 +477,11 @@ export async function rotateDataEncryptionKeys(
     state.old_keys_retirable = true;
     state.failed_slot = null;
     state.error = null;
-    await persistRotationState(db, state);
+    await persistRotationState(store, db, state);
     return toRotationView(state);
   } catch (error) {
     const failedAt = now();
-    const currentPostSlots = await scanLiveSecretSlots(db);
+    const currentPostSlots = await scanLiveSecretSlots(store, db);
     state.status = "failed";
     state.updated_at = failedAt;
     state.failed_slot = currentSlot;
@@ -452,7 +491,7 @@ export async function rotateDataEncryptionKeys(
       targetKeyId,
     );
     state.old_keys_retirable = false;
-    await persistRotationState(db, state);
+    await persistRotationState(store, db, state);
     throw error;
   }
 }

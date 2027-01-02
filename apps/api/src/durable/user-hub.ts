@@ -238,8 +238,16 @@ import {
   readDailyTokenBudget,
   resolveRuntimeModel,
 } from "../services/model-runtime";
+import { restoreBackupPoint as restoreWithPersistence } from "../services/recovery";
+import {
+  BUSINESS_SCHEMA_TABLE,
+  CURRENT_BUSINESS_SCHEMA_VERSION,
+  RUNTIME_SCHEMA_TABLE,
+} from "./migrations";
+import { rebuildMomentFts } from "./repos/moment-index";
 import { isBackupBucketIsolated } from "../services/backup";
 import {
+  decryptBackupPoint,
   getBackupStatus,
   runBackup,
   verifyBackupPoint,
@@ -515,6 +523,33 @@ const { settleApproval, getBrowserHandoff, acknowledgeBrowserResume, settleBrows
     syncBrowserHandoffPart: updateBrowserHandoffPart,
   });
 const skillsConfig = { getConfigRow, setConfig };
+const backupConfig = { getConfigRow, setConfig };
+const recoveryPorts = {
+  getConfigRow,
+  setConfig,
+  getOutboundDelivery,
+  markOutboxSent,
+  updateApprovalPart,
+  updateBrowserHandoffPart,
+  upsertOutboundDeliveryState,
+};
+const rotationStore = {
+  getMcpServerRow,
+  listMcpServerRows,
+  getConfigRow,
+  setConfig,
+  compareAndSetConfig,
+};
+
+// 离线还原必须先于 DO 初始化，避免冷启动建表占用空白目标。此入口不暴露为 RPC。
+export const restoreBackupPoint = restoreWithPersistence.bind(null, {
+  decryptBackupPoint,
+  businessSchemaTable: BUSINESS_SCHEMA_TABLE,
+  currentBusinessSchemaVersion: CURRENT_BUSINESS_SCHEMA_VERSION,
+  runtimeSchemaTable: RUNTIME_SCHEMA_TABLE,
+  initializeSchema,
+  rebuildMomentFts,
+});
 
 const outboundStore: OutboundStore = {
   getLastInboundChannelTarget,
@@ -739,9 +774,9 @@ export class UserHub extends DurableObject<Env> {
       const now = this.now();
       await initializeSchema(this.db);
       if (isEnvRecoveryMode(this.env)) {
-        await freezeRecoveryMode(this.env, this.db, "external_recovery", now);
+        await freezeRecoveryMode(recoveryPorts, this.env, this.db, "external_recovery", now);
       }
-      this.operatingFrozen = (await getRecoveryStatus(this.env, this.db)).frozen;
+      this.operatingFrozen = (await getRecoveryStatus(recoveryPorts, this.env, this.db)).frozen;
       if (!this.operatingFrozen) {
         await seedDatabase(this.db, now);
         await bootstrapMachines(this.db, this.env.MACHINE_TOKEN, now, {
@@ -985,8 +1020,8 @@ export class UserHub extends DurableObject<Env> {
   ): Promise<boolean> {
     if (this.operatingFrozen || this.runtimeFence !== fence.runtimeFence) return false;
     const [status, persistedEpoch] = await Promise.all([
-      getRecoveryStatus(this.env, executor),
-      getRecoveryEpoch(executor),
+      getRecoveryStatus(recoveryPorts, this.env, executor),
+      getRecoveryEpoch(recoveryPorts, executor),
     ]);
     if (status.frozen) {
       this.operatingFrozen = true;
@@ -1009,8 +1044,8 @@ export class UserHub extends DurableObject<Env> {
     if (this.operatingFrozen) return null;
     const runtimeFence = this.runtimeFence;
     const [status, epoch] = await Promise.all([
-      getRecoveryStatus(this.env, this.db),
-      getRecoveryEpoch(this.db),
+      getRecoveryStatus(recoveryPorts, this.env, this.db),
+      getRecoveryEpoch(recoveryPorts, this.db),
     ]);
     if (status.frozen) {
       this.operatingFrozen = true;
@@ -1077,7 +1112,7 @@ export class UserHub extends DurableObject<Env> {
 
   async getRecoveryStatus() {
     await this.ready;
-    const status = await getRecoveryStatus(this.env, this.db);
+    const status = await getRecoveryStatus(recoveryPorts, this.env, this.db);
     if (this.operatingFrozen && !status.frozen)
       return { ...status, mode: "recovery" as const, frozen: true };
     return status;
@@ -1092,7 +1127,7 @@ export class UserHub extends DurableObject<Env> {
     this.machineRuntime.disconnectAll();
     return this.queueRecovery(async () => {
       this.operatingFrozen = true;
-      const status = await freezeRecoveryMode(this.env, this.db, reason, this.now());
+      const status = await freezeRecoveryMode(recoveryPorts, this.env, this.db, reason, this.now());
       this.machineRuntime.disconnectAll();
       if (!this.harnessFrozen) {
         await this.harness.close(BACKGROUND_CONTEXT);
@@ -1104,24 +1139,30 @@ export class UserHub extends DurableObject<Env> {
     });
   }
 
-  async reconcileRecovery(evidence: Parameters<typeof reconcileRecoverySnapshot>[2]) {
+  async reconcileRecovery(evidence: Parameters<typeof reconcileRecoverySnapshot>[3]) {
     await this.ready;
     return this.queueRecovery(async () => {
-      const state = await getRecoveryStatus(this.env, this.db);
+      const state = await getRecoveryStatus(recoveryPorts, this.env, this.db);
       if (state.mode !== "recovery") throw operatingModeError();
       const { tasks, submissions } = await this.harness.inspect(BACKGROUND_CONTEXT);
       for (const submission of submissions) {
         await this.harness.abortSubmission(submission.id, BACKGROUND_CONTEXT);
       }
       for (const task of tasks) await this.harness.abortTask(task.record.id, BACKGROUND_CONTEXT);
-      return reconcileRecoverySnapshot(this.db, this.env, evidence, this.now());
+      return reconcileRecoverySnapshot(recoveryPorts, this.db, this.env, evidence, this.now());
     });
   }
 
-  async unfreezeRecovery(input: Parameters<typeof unfreezeRecoveryMode>[2]) {
+  async unfreezeRecovery(input: Parameters<typeof unfreezeRecoveryMode>[3]) {
     await this.ready;
     return this.queueRecovery(async () => {
-      const status = await unfreezeRecoveryMode(this.env, this.db, input, this.now());
+      const status = await unfreezeRecoveryMode(
+        recoveryPorts,
+        this.env,
+        this.db,
+        input,
+        this.now(),
+      );
       try {
         await seedDatabase(this.db, this.now());
         await bootstrapMachines(this.db, this.env.MACHINE_TOKEN, this.now(), {
@@ -1135,7 +1176,13 @@ export class UserHub extends DurableObject<Env> {
       } catch (error) {
         this.operatingFrozen = true;
         this.runtimeFence++;
-        await freezeRecoveryMode(this.env, this.db, "runtime_resume_failed", this.now());
+        await freezeRecoveryMode(
+          recoveryPorts,
+          this.env,
+          this.db,
+          "runtime_resume_failed",
+          this.now(),
+        );
         await this.harness.close(BACKGROUND_CONTEXT);
         await this.openHarness();
         this.harnessFrozen = true;
@@ -4375,18 +4422,18 @@ export class UserHub extends DurableObject<Env> {
 
   async getEncryptionKeyStatus(): Promise<EncryptionKeyStatus> {
     await this.ready;
-    return getEncryptionKeyStatus(this.db, this.env);
+    return getEncryptionKeyStatus(rotationStore, this.db, this.env);
   }
 
   async rotateDataEncryptionKeys(): Promise<RotationStateView> {
     await this.ready;
     this.assertOperating();
-    return rotateDataEncryptionKeys(this.db, this.env, { now: this.now });
+    return rotateDataEncryptionKeys(rotationStore, this.db, this.env, { now: this.now });
   }
 
   async getBackupStatus(): Promise<BackupStatusResponse> {
     await this.ready;
-    return getBackupStatus(this.db, this.env);
+    return getBackupStatus(backupConfig, this.db, this.env);
   }
 
   async evaluateSystemAlerts(): Promise<SystemAlertNotice[]> {
@@ -4394,7 +4441,7 @@ export class UserHub extends DurableObject<Env> {
     if (this.operatingFrozen) return [];
     const now = this.now();
     const [backup, model, machines, blockedRows] = await Promise.all([
-      getBackupStatus(this.db, this.env),
+      getBackupStatus(backupConfig, this.db, this.env),
       resolveRuntimeModel(this.db, this.env, {}, false, now),
       listMachines(this.db),
       this.db.all<{ machine_id: string; count: number }>(
@@ -4463,12 +4510,12 @@ export class UserHub extends DurableObject<Env> {
   ): Promise<BackupPointSummary> {
     await this.ready;
     this.assertOperating();
-    return runBackup(this.db, this.env, { ...options, now: this.now });
+    return runBackup(backupConfig, this.db, this.env, { ...options, now: this.now });
   }
 
   async verifyBackupPoint(backupId: string): Promise<BackupVerifyResponse> {
     await this.ready;
-    return verifyBackupPoint(this.db, this.env, backupId, this.now);
+    return verifyBackupPoint(backupConfig, this.db, this.env, backupId, this.now);
   }
 
   async getGeneralSettings(): Promise<GeneralSettings> {
@@ -4817,7 +4864,7 @@ export class UserHub extends DurableObject<Env> {
     const start = Date.now();
     const now = this.now();
     try {
-      const backup = await getBackupStatus(this.db, this.env);
+      const backup = await getBackupStatus(backupConfig, this.db, this.env);
       const fact = evaluateBackupFact({
         configured: backup.configured,
         latestVerifiedAt: backup.latest_verified?.verified_at ?? null,
