@@ -17,13 +17,6 @@
       "retire": "P6-04"
     },
     {
-      "ruleId": "SIZE_PRIORITY_GT_1000",
-      "object": "apps/api/src/durable/repos/tasks.ts",
-      "domain": "Task",
-      "reason": "任务持久化与触发器协作尚未分离",
-      "retire": "P6-02"
-    },
-    {
       "ruleId": "SIZE_BLOCK_NEW_801_1000",
       "object": "apps/api/src/agent/extensions/tasks.ts",
       "domain": "Agent",
@@ -228,32 +221,6 @@
     {
       "ruleId": "API_PRIVATE_REPO",
       "object": {
-        "source": "apps/api/src/durable/repos/tasks.ts",
-        "target": "apps/api/src/durable/repos/usage.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "export"
-      },
-      "domain": "Task",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P6-02"
-    },
-    {
-      "ruleId": "API_REPO_UPWARD",
-      "object": {
-        "source": "apps/api/src/durable/repos/triggers.ts",
-        "target": "apps/api/src/durable/schema.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Task",
-      "reason": "仓储依赖上层实现，存储与业务决策尚未分离",
-      "retire": "P6-02"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
         "source": "apps/api/src/durable/system-alerts.ts",
         "target": "apps/api/src/durable/repos/settings.ts",
         "scope": "production",
@@ -263,32 +230,6 @@
       "domain": "运行诊断",
       "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
       "retire": "P6-06"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
-        "source": "apps/api/src/durable/task-coordinator.ts",
-        "target": "apps/api/src/durable/repos/approvals.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Task",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P6-02"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
-        "source": "apps/api/src/durable/task-coordinator.ts",
-        "target": "apps/api/src/durable/repos/browser-handoffs.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Task",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P6-02"
     },
     {
       "ruleId": "API_SERVICE_AGENT",
@@ -458,30 +399,6 @@
       "domain": "恢复",
       "reason": "恢复服务直接装配持久化层内部模块",
       "retire": "P6-07"
-    },
-    {
-      "ruleId": "CYCLE_RUNTIME",
-      "object": {
-        "edges": [
-          {
-            "source": "apps/api/src/durable/repos/tasks.ts",
-            "target": "apps/api/src/durable/repos/triggers.ts",
-            "scope": "production",
-            "kind": "runtime",
-            "syntax": "import"
-          },
-          {
-            "source": "apps/api/src/durable/repos/triggers.ts",
-            "target": "apps/api/src/durable/repos/tasks.ts",
-            "scope": "production",
-            "kind": "runtime",
-            "syntax": "import"
-          }
-        ]
-      },
-      "domain": "Task",
-      "reason": "分量内模块在运行时相互引用，需拆出单向依赖",
-      "retire": "P6-02"
     }
   ],
   "exceptions": []

@@ -1,16 +1,17 @@
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { getTask } from "../src/domains/task";
 import {
   cancelActiveTaskRuns,
   countActiveTasks,
   createTaskRow,
   createTaskRunRow,
   enqueueTaskRunIdempotent,
-  getTask,
   getTaskRow,
   getTaskRunRow,
   listTaskRunRows,
+  mapTask,
   mapTaskRun,
   updateTaskRow,
   markTaskRunSkipped,
@@ -70,10 +71,8 @@ describe("Task projection from the latest Run (RFC-0004)", () => {
       const artifactId = first.artifact.id;
       const append = { ...input, artifactId, baseVersion: 1, expectedCurrentVersion: 1 };
       const prior = [{ artifact_id: artifactId, version: 1 }];
-      expect(
-        (await updateTaskRow(db, taskId, { source_artifact_refs: prior }, NOW))
-          ?.source_artifact_refs,
-      ).toEqual(prior);
+      const updated = await updateTaskRow(db, taskId, { source_artifact_refs: prior }, NOW);
+      expect(updated ? mapTask(updated).source_artifact_refs : undefined).toEqual(prior);
       const { run } = await enqueueTaskRunIdempotent(db, { taskId, dedupeKey: "pinned" }, NOW);
       await updateTaskRow(db, taskId, { source_artifact_refs: [] }, NOW + 1);
       const repeated = await enqueueTaskRunIdempotent(db, { taskId, dedupeKey: "pinned" }, NOW + 1);

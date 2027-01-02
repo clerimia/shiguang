@@ -22,16 +22,11 @@ import {
 import type { TaskExtensionHost } from "../agent/extensions/tasks";
 import type { profileFor } from "../agent/profile";
 import { getChannelRootSpec } from "../channels";
-import { listPendingApprovalsForSession } from "./repos/approvals";
-import {
-  listWaitingBrowserHandoffsForSession,
-  settleBrowserHandoff,
-} from "./repos/browser-handoffs";
 import { cancelActiveTaskRuns, getTaskRow, markTaskRunCallbackDelivered } from "./repos/tasks";
 import type { SqliteDatabase } from "./sqlite";
 import type { SchedulerGuard } from "./task-scheduler";
 
-interface TaskCoordinatorDeps {
+export interface TaskCoordinatorDeps {
   db: SqliteDatabase;
   harness: Harness;
   now(): number;
@@ -47,7 +42,10 @@ interface TaskCoordinatorDeps {
   syncAlarm(force?: boolean): Promise<void>;
   syncAlarmAfterRun(): void;
   drainTasks(): Promise<unknown>;
+  listPendingApprovalsForSession(sessionId: string): Promise<Array<{ id: string }>>;
   rejectApproval(id: string, now: number): Promise<unknown>;
+  listWaitingBrowserHandoffsForSession(sessionId: string): Promise<Array<{ id: string }>>;
+  settleBrowserHandoff(id: string, status: "cancelled", now: number): Promise<unknown>;
   syncTaskParts(id: string): Promise<void>;
 }
 
@@ -70,11 +68,11 @@ export class TaskCoordinator {
         await conv?.abort(BACKGROUND_CONTEXT);
       }
     }
-    for (const approval of await listPendingApprovalsForSession(this.deps.db, id)) {
+    for (const approval of await this.deps.listPendingApprovalsForSession(id)) {
       await this.deps.rejectApproval(approval.id, now);
     }
-    for (const handoff of await listWaitingBrowserHandoffsForSession(this.deps.db, id)) {
-      await settleBrowserHandoff(this.deps.db, handoff.id, "cancelled", now);
+    for (const handoff of await this.deps.listWaitingBrowserHandoffsForSession(id)) {
+      await this.deps.settleBrowserHandoff(handoff.id, "cancelled", now);
     }
     await this.deps.syncTaskParts(id);
     const updated = await getTaskRow(this.deps.db, id);

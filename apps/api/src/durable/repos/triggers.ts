@@ -1,9 +1,8 @@
 import type { Bot, Channel, OverlapPolicy, TaskTrigger, TriggerKind } from "@shiguang/shared";
 import { newId, toIso } from "@shiguang/shared";
-import { nextRunAt } from "../../lib/cron";
-import { cronForTime } from "../schema";
+import { cronForTime, nextRunAt } from "../../lib/cron";
+import { markTaskRunSkipped } from "../../domains/task/task-runs.repo";
 import type { SqliteExecutor, SqliteValue } from "../sqlite";
-import { markTaskRunSkipped } from "./tasks";
 
 export interface ChannelRootRow {
   channel: Channel;

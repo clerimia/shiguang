@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { emptyUsage } from "../src/agent/pi-providers";
 import { ModelGuard } from "../src/durable/model-guard";
 import { setSetting } from "../src/durable/repos/settings";
-import { accrueUsage, tokensInRange } from "../src/durable/repos/tasks";
+import { accrueUsage, tokensInRange } from "../src/durable/repos/usage";
 import type { SqliteDatabase } from "../src/durable/sqlite";
 import type { Env } from "../src/env";
 

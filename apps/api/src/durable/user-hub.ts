@@ -272,6 +272,7 @@ import {
   getApprovalRow,
   listApprovals as listApprovalRows,
   listPendingApprovals,
+  listPendingApprovalsForSession,
   mapApproval,
   nextPendingApprovalExpiryAt,
   recordApprovalExecution,
@@ -285,6 +286,7 @@ import {
   pendingBrowserResumes,
   getBrowserHandoff,
   listWaitingBrowserHandoffsForNode,
+  listWaitingBrowserHandoffsForSession,
   nextBrowserHandoffExpiryAt,
   settleBrowserHandoff,
 } from "./repos/browser-handoffs";
@@ -446,7 +448,6 @@ import {
   deleteTaskRow,
   enqueueTaskRunIdempotent,
   ensureSystemTaskRow,
-  getTask,
   getTaskRow,
   getTaskRunByConversationId,
   getTaskRunRow,
@@ -454,7 +455,6 @@ import {
   listRunIdByConversationMap,
   listRunTraces,
   listTaskRunRows,
-  listTasks,
   listUnacknowledgedCompletedTasks,
   mapTaskRun,
   markTaskSeen,
@@ -493,6 +493,7 @@ import { FirstMeetingService, readOnboardingStatus } from "./first-meeting";
 import { getMemoryRow } from "./repos/memory";
 import { bindConfigStore } from "../services/config-store";
 import { briefingPreferenceKey, publishBriefing } from "../domains/daily";
+import { getTask, listTasks } from "../domains/task";
 const onboardingStatus = (db: SqliteExecutor) => readOnboardingStatus(db, getSetting);
 import { cleanupAvatarUpload, isAvatarOwnedBy } from "../services/avatar";
 import { limitContext, formatProfileContext, parseProfileMarkdown } from "@shiguang/shared/profile";
@@ -900,7 +901,12 @@ export class UserHub extends DurableObject<Env> {
       syncAlarmAfterRun: () =>
         this.ctx.waitUntil(this.waitUntilQuiescent().then(() => this.syncAlarm())),
       drainTasks: () => this.drainTasks(),
+      listPendingApprovalsForSession: (sessionId) =>
+        listPendingApprovalsForSession(this.db, sessionId),
       rejectApproval: (id, now) => this.finalizeApproval(id, "rejected", now),
+      listWaitingBrowserHandoffsForSession: (sessionId) =>
+        listWaitingBrowserHandoffsForSession(this.db, sessionId),
+      settleBrowserHandoff: (id, status, now) => settleBrowserHandoff(this.db, id, status, now),
       syncTaskParts: (id) => this.syncTaskParts(id),
     });
 

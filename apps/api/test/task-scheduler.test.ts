@@ -1,6 +1,7 @@
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { env, reset, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
+import { listTasks } from "../src/domains/task";
 import {
   countRunningTaskRuns,
   createTaskRow,
@@ -8,7 +9,6 @@ import {
   deleteTaskRow,
   getTaskRunRow,
   listTaskRunRows,
-  listTasks,
   updateTaskRunStatus,
 } from "../src/durable/repos/tasks";
 import {

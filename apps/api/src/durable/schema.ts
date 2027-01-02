@@ -1,4 +1,4 @@
-import { nextRunAt } from "../lib/cron";
+import { cronForTime, nextRunAt } from "../lib/cron";
 import { DEFAULT_MEMORY_MD, DEFAULT_PROFILE_MD, DEFAULT_SOUL_MD } from "../services/profile";
 import {
   applyBusinessMigrations,
@@ -11,6 +11,7 @@ import type { SqliteDatabase, SqliteExecutor } from "./sqlite";
 
 export {
   BUSINESS_SCHEMA_TABLE,
+  cronForTime,
   CURRENT_BUSINESS_SCHEMA_VERSION,
   DEFAULT_MEMORY_MD,
   DEFAULT_PROFILE_MD,
@@ -57,13 +58,6 @@ export const SYSTEM_RHYTHM_SPECS = [
     misfireGraceMs: 6 * 60 * 60_000,
   },
 ] as const;
-
-export const cronForTime = (time: string, fallbackHour = 7, fallbackMinute = 30): string => {
-  const match = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(time.trim());
-  const hour = match ? Number(match[1]) : fallbackHour;
-  const minute = match ? Number(match[2]) : fallbackMinute;
-  return `${minute} ${hour} * * *`;
-};
 
 export const initializeSchema = async (db: SqliteDatabase): Promise<void> => {
   await applyBusinessMigrations(db, SHIGUANG_MIGRATIONS, { table: BUSINESS_SCHEMA_TABLE });
