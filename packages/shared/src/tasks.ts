@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { artifactRefsSchema, artifactRevisionSummarySchema } from "./artifacts";
+import { inputArtifactRefsSchema } from "./artifact-refs-input";
 import { outboxMessageSchema, userMessageSchema } from "./chat";
 import {
   channelSchema,
@@ -30,9 +31,6 @@ export {
   type TriggerSource,
   type TriggerType,
 };
-
-// A send has a bounded input. A run can publish more versions than it received.
-const inputArtifactRefsSchema = artifactRefsSchema.max(20);
 
 /* ------------------------------------------------------------------ */
 /* Unified Tasks & TaskRuns (one-off + scheduled Routine)              */

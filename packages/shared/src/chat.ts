@@ -5,6 +5,7 @@ import {
   artifactTypeSchema,
   artifactVersionSchema,
 } from "./artifacts";
+import { inputArtifactRefsSchema } from "./artifact-refs-input";
 import { machineRiskLevelSchema } from "./machine";
 import {
   approvalStatusSchema,
@@ -39,9 +40,6 @@ export {
 
 export const riskLevelSchema = machineRiskLevelSchema;
 export type RiskLevel = z.infer<typeof riskLevelSchema>;
-
-// A send has a bounded input. A run can publish more versions than it received.
-const inputArtifactRefsSchema = artifactRefsSchema.max(20);
 
 /* ------------------------------------------------------------------ */
 /* Message parts                                                       */
