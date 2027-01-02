@@ -50,7 +50,6 @@ import {
   type ChatSendRequest,
   type CompanionDiary,
   type ConnectionTestResponse,
-  type CostTier,
   type CreateMomentRequest,
   type CreateTaskRequest,
   type DailyBriefing,
@@ -90,7 +89,6 @@ import {
   type ModelDiscoverRequest,
   type ModelDiscoverResponse,
   type ModelTestResponse,
-  type ModelTier,
   type NotificationPreferences,
   type OnboardingCompleteRequest,
   type OutboxMessage,
@@ -267,6 +265,7 @@ import {
   InspectorService,
   type HealthDiagnosticsReport,
 } from "../domains/diagnostics";
+import { SettingsReadService } from "../domains/settings";
 import { ArtifactService } from "../domains/artifact";
 import { TaskCreationService } from "../domains/task";
 import * as shares from "./artifact-shares";
@@ -625,6 +624,7 @@ export class UserHub extends DurableObject<Env> {
   private readonly diagnosticsService: DiagnosticsService;
   private readonly inspectorService: InspectorService;
   private readonly taskCreationService: TaskCreationService<OperatingFence>;
+  private readonly settingsReadService: SettingsReadService;
   private artifactService!: ArtifactService;
   private scheduler!: TaskScheduler;
   private taskCoordinator!: TaskCoordinator;
@@ -800,6 +800,21 @@ export class UserHub extends DurableObject<Env> {
       countActiveTasks: () => countActiveTasks(this.db),
       countArtifacts: () => countArtifacts(this.db),
       countMemoryFiles: async () => (await listMemoryFiles(this.db)).length,
+    });
+    this.settingsReadService = new SettingsReadService({
+      ensureReady: () => this.ready,
+      readSetting: (key) => getSetting(this.db, key),
+      readSessionVersion: () => getSessionVersion(this.db),
+      readOwnerProfile: () => getOwnerProfile(this.db),
+      readBotProfile: () => getBotProfile(this.db),
+      readNotificationPreferences: () => getNotificationPreferences(this.db, getSetting),
+      readModelConfig: () => this.readModelConfigInternal(),
+      readSettingsUsage: () => this.readSettingsUsageInternal(),
+      readSearchCapability: () => this.readSearchCapabilityInternal(),
+      readFeishuConfig: () => this.readFeishuConfigInternal(),
+      listMcpServers: () => this.readMcpServersInternal(),
+      listSkills: () => this.readSkillItemsInternal(),
+      listMachines: () => this.readMachineNodesInternal(),
     });
     const ready = this.ctx.blockConcurrencyWhile(async () => {
       this.db = new DurableObjectSqliteDatabase(this.ctx.storage);
@@ -1368,7 +1383,7 @@ export class UserHub extends DurableObject<Env> {
     authorizedMachineId?: string | null,
   ) {
     const [settings, modelConfig] = await Promise.all([
-      this.readProfileSettingsInternal(),
+      this.settingsReadService.readProfileSettings(),
       resolveRuntimeModel(this.db, this.env).catch(() => null),
     ]);
     const thinkingLevel = modelConfig?.view.thinking_level ?? undefined;
@@ -3905,18 +3920,9 @@ export class UserHub extends DurableObject<Env> {
   /* Settings (4 groups: account / model / capabilities / general)     */
   /* ---------------------------------------------------------------- */
 
-  private async readProfileSettingsInternal(): Promise<ProfileSettingsResponse> {
-    const modelTier = await getSetting(this.db, "profile_model_tier");
-    const costTier = await getSetting(this.db, "profile_cost_tier");
-    return {
-      model_tier: (modelTier as ModelTier | null) ?? null,
-      cost_tier: (costTier as CostTier | null) ?? null,
-    };
-  }
-
   async readProfileSettings(): Promise<ProfileSettingsResponse> {
     await this.ready;
-    return this.readProfileSettingsInternal();
+    return this.settingsReadService.readProfileSettings();
   }
 
   async saveProfileSettings(update: ProfileSettings): Promise<ProfileSettingsResponse> {
@@ -3931,18 +3937,26 @@ export class UserHub extends DurableObject<Env> {
       if (update.cost_tier === null) await deleteSetting(this.db, "profile_cost_tier");
       else await setSetting(this.db, "profile_cost_tier", update.cost_tier, now);
     }
-    return this.readProfileSettingsInternal();
+    return this.settingsReadService.readProfileSettings();
   }
 
-  async settingsUsage(): Promise<SettingsUsage> {
-    await this.ready;
+  private async readSettingsUsageInternal(): Promise<SettingsUsage> {
     const limit = await readDailyTokenBudget(this.db, this.env);
     return readUsage(this.db, this.timezone, this.now(), limit, await this.guard.isHeld());
   }
 
+  async settingsUsage(): Promise<SettingsUsage> {
+    await this.ready;
+    return this.readSettingsUsageInternal();
+  }
+
+  private async readModelConfigInternal(): Promise<ModelConfig> {
+    return (await resolveRuntimeModel(this.db, this.env, {}, false, this.now())).view;
+  }
+
   async getModelConfig(): Promise<ModelConfig> {
     await this.ready;
-    return (await resolveRuntimeModel(this.db, this.env, {}, false, this.now())).view;
+    return this.readModelConfigInternal();
   }
 
   async saveModelConfig(input: ModelConfigUpdate): Promise<ModelConfig> {
@@ -3990,9 +4004,13 @@ export class UserHub extends DurableObject<Env> {
     return { status };
   }
 
+  private async readSearchCapabilityInternal(): Promise<SearchCapability> {
+    return (await resolveSearchConfig(this.db, this.env)).view;
+  }
+
   async getSearchCapability(): Promise<SearchCapability> {
     await this.ready;
-    return (await resolveSearchConfig(this.db, this.env)).view;
+    return this.readSearchCapabilityInternal();
   }
 
   async saveSearchCapability(input: SearchCapabilityUpdate): Promise<SearchCapability> {
@@ -4001,9 +4019,13 @@ export class UserHub extends DurableObject<Env> {
     return (await resolveSearchConfig(this.db, this.env, input, true, this.now())).view;
   }
 
+  private async readFeishuConfigInternal(): Promise<FeishuConfig> {
+    return (await resolveFeishuConfig(this.db, this.env)).view;
+  }
+
   async getFeishuConfig(): Promise<FeishuConfig> {
     await this.ready;
-    return (await resolveFeishuConfig(this.db, this.env)).view;
+    return this.readFeishuConfigInternal();
   }
 
   async saveFeishuConfig(input: FeishuConfigUpdate): Promise<FeishuConfig> {
@@ -4012,9 +4034,13 @@ export class UserHub extends DurableObject<Env> {
     return (await resolveFeishuConfig(this.db, this.env, input, true, this.now())).view;
   }
 
+  private async readMcpServersInternal(): Promise<McpServer[]> {
+    return (await listMcpServerRows(this.db)).map(mapMcpServer);
+  }
+
   async listMcpServers(): Promise<McpServer[]> {
     await this.ready;
-    return (await listMcpServerRows(this.db)).map(mapMcpServer);
+    return this.readMcpServersInternal();
   }
 
   async createMcpServer(input: McpServerCreateRequest): Promise<McpServer> {
@@ -4069,9 +4095,13 @@ export class UserHub extends DurableObject<Env> {
     return deleteMcpServerRow(this.db, id);
   }
 
+  private readSkillItemsInternal(): Promise<SkillItem[]> {
+    return listSkills(this.db, skillsConfig, this.now());
+  }
+
   async listSkillItems(): Promise<SkillItem[]> {
     await this.ready;
-    return listSkills(this.db, skillsConfig, this.now());
+    return this.readSkillItemsInternal();
   }
 
   async updateSkillEnabled(id: string, enabled: boolean): Promise<SkillItem | null> {
@@ -4085,9 +4115,13 @@ export class UserHub extends DurableObject<Env> {
     return ensureSoulFile(this.db, this.now());
   }
 
+  private readMachineNodesInternal(): Promise<MachineNode[]> {
+    return this.machineRuntime.list();
+  }
+
   async listMachineNodes(): Promise<MachineNode[]> {
     await this.ready;
-    return this.machineRuntime.list();
+    return this.readMachineNodesInternal();
   }
 
   private get machineInstallPath(): MachineInstallation["install_sh_path"] {
@@ -4278,16 +4312,7 @@ export class UserHub extends DurableObject<Env> {
   }
 
   async getCapabilitiesConfig(): Promise<CapabilitiesConfig> {
-    await this.ready;
-    const [search, feishu, mcpServers, skills, machines] = await Promise.all([
-      this.getSearchCapability(),
-      this.getFeishuConfig(),
-      this.listMcpServers(),
-      this.listSkillItems(),
-      this.listMachineNodes(),
-    ]);
-    const machine = machines.find((node) => node.role === "primary") ?? null;
-    return { search, feishu, mcp_servers: mcpServers, skills, machine, machines };
+    return this.settingsReadService.getCapabilitiesConfig();
   }
 
   async testCapability(input: CapabilityTestRequest): Promise<ConnectionTestResponse> {
@@ -4448,40 +4473,11 @@ export class UserHub extends DurableObject<Env> {
   }
 
   async getGeneralSettings(): Promise<GeneralSettings> {
-    await this.ready;
-    const [owner, bot, notifications] = await Promise.all([
-      getOwnerProfile(this.db),
-      getBotProfile(this.db),
-      getNotificationPreferences(this.db, getSetting),
-    ]);
-    return {
-      owner_display_name: owner.display_name,
-      bot_name: bot.name,
-      avatar_url: bot.avatar_url,
-      briefing_time: bot.briefing_time,
-      evening_briefing_time: bot.evening_briefing_time,
-      timezone: bot.timezone,
-      font_scale: owner.font_scale,
-      notifications,
-    };
+    return this.settingsReadService.getGeneralSettings();
   }
 
   async getSettingsOverview(): Promise<SettingsOverview> {
-    await this.ready;
-    const [sessionVersion, modelConfig, profile, usage, capabilities, general] = await Promise.all([
-      getSessionVersion(this.db),
-      this.getModelConfig(),
-      this.readProfileSettingsInternal(),
-      this.settingsUsage(),
-      this.getCapabilitiesConfig(),
-      this.getGeneralSettings(),
-    ]);
-    return {
-      account: { auth_mode: "passcode", session_version: sessionVersion },
-      model: { config: modelConfig, profile, usage },
-      capabilities,
-      general,
-    };
+    return this.settingsReadService.getSettingsOverview();
   }
 
   /* ---------------------------------------------------------------- */

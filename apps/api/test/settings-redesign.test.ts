@@ -5,6 +5,7 @@ import {
   machineNodeSchema,
   machinePairingSchema,
   modelConfigSchema,
+  settingsOverviewSchema,
 } from "@shiguang/shared";
 import { env, reset, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -398,5 +399,157 @@ describe("Settings redesign backend", () => {
     // Authenticated routes remain strictly protected.
     const unauthRes = await app.request("/api/settings/overview", {}, bindings);
     expect(unauthRes.status).toBe(401);
+  });
+
+  it("aggregates settings overview via real HTTP route with secret redaction, primary machine selection, profile tiers, and zero writes", async () => {
+    const cookie = await login();
+    const request = (path: string, init: RequestInit = {}) =>
+      app.request(
+        path,
+        {
+          ...init,
+          headers: {
+            cookie,
+            ...(init.body ? { "content-type": "application/json" } : {}),
+            ...(init.headers ?? {}),
+          },
+        },
+        bindings,
+      );
+
+    expect(
+      (
+        await request("/api/settings/general", {
+          method: "PUT",
+          body: JSON.stringify({
+            owner_display_name: "拾光测试员",
+            bot_name: "阿光",
+            briefing_time: "07:45",
+            evening_briefing_time: "21:15",
+            timezone: "Asia/Shanghai",
+            font_scale: "large",
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    expect(
+      (
+        await request("/api/settings/capabilities/search", {
+          method: "PUT",
+          body: JSON.stringify({
+            api_key: "tvly-overview-secret-key",
+            enabled: true,
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    expect(
+      (
+        await request("/api/settings/capabilities/feishu", {
+          method: "PUT",
+          body: JSON.stringify({
+            enabled: true,
+            app_id: "cli_overview",
+            app_secret: "fs-overview-app-secret",
+            verification_token: "fs-overview-verify-token",
+            encrypt_key: "fs-overview-encrypt-key",
+            allowed_open_id: "ou_overview",
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    expect(
+      (
+        await request("/api/settings/capabilities/mcp", {
+          method: "POST",
+          body: JSON.stringify({
+            name: "Overview MCP",
+            url: "https://mcp.example.com/rpc",
+            transport: "streamable_http",
+            enabled: true,
+            require_approval: true,
+            auth_header: "Bearer sk-mcp-overview-secret",
+          }),
+        })
+      ).status,
+    ).toBe(201);
+
+    await runInDurableObject(getHub(bindings), async (instance, state) => {
+      await instance.saveProfileSettings({ model_tier: "deep", cost_tier: "standard" });
+      const sql = state.storage.sql;
+      const now = Date.parse("2027-01-02T10:00:00.000Z");
+      sql.exec(
+        `INSERT INTO machine_nodes
+          (id, name, role, token_hash, enabled, status, created_at, updated_at)
+         VALUES
+          ('node_sec', 'secondary-box', 'server', 'hash_sec', 1, 'offline', ?, ?),
+          ('node_pri', 'primary-box', 'primary', 'hash_pri', 1, 'offline', ?, ?)`,
+        now,
+        now,
+        now,
+        now,
+      );
+    });
+
+    const res = await request("/api/settings/overview");
+    expect(res.status).toBe(200);
+    const raw = await res.text();
+    for (const secret of [
+      "sk-mcp-overview-secret",
+      "tvly-overview-secret-key",
+      "fs-overview-app-secret",
+      "fs-overview-verify-token",
+      "fs-overview-encrypt-key",
+      "hash_pri",
+      "hash_sec",
+    ]) {
+      expect(raw).not.toContain(secret);
+    }
+
+    const overview = settingsOverviewSchema.parse(JSON.parse(raw));
+    expect(overview.account).toEqual({ auth_mode: "passcode", session_version: 1 });
+    expect(overview.model.profile).toEqual({ model_tier: "deep", cost_tier: "standard" });
+    expect(overview.capabilities.mcp_servers).toHaveLength(1);
+    expect(overview.capabilities.mcp_servers[0]?.has_auth_header).toBe(true);
+    expect(overview.capabilities.machines).toHaveLength(2);
+    expect(overview.capabilities.machine?.id).toBe("node_pri");
+    expect(overview.general).toMatchObject({
+      owner_display_name: "拾光测试员",
+      bot_name: "阿光",
+      briefing_time: "07:45",
+      evening_briefing_time: "21:15",
+      timezone: "Asia/Shanghai",
+      font_scale: "large",
+    });
+
+    await runInDurableObject(getHub(bindings), async (instance, state) => {
+      const sql = state.storage.sql;
+      const totalChanges = () => Number(sql.exec("SELECT total_changes() AS c").one().c);
+      const nowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2027-01-02T10:00:00.000Z"));
+      try {
+        const before = totalChanges();
+        const general = await instance.getGeneralSettings();
+        const capabilities = await instance.getCapabilitiesConfig();
+        const modelConfig = await instance.getModelConfig();
+        const usage = await instance.settingsUsage();
+        const profile = await instance.readProfileSettings();
+        const full = await instance.getSettingsOverview();
+        expect(totalChanges() - before).toBe(0);
+        expect(full.general).toEqual(general);
+        expect(full.capabilities).toEqual(capabilities);
+        expect(full.model.config).toEqual(modelConfig);
+        expect(full.model.usage).toEqual(usage);
+        expect(full.model.profile).toEqual(profile);
+
+        // 正对照：原地 UPDATE 不改行数，total_changes() 必须检出写入。
+        sql.exec("UPDATE bot_profile SET name = name WHERE id = 1");
+        expect(totalChanges() - before).toBe(1);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
   });
 });
