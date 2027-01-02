@@ -28,9 +28,10 @@ Thumbs.db
 !.vscode/extensions.json
 !.vscode/settings.json
 
-# local agent settings (machine-specific permissions)
+# local agent settings (machine-specific permissions & sync markers)
 .claude/settings.local.json
 .eta/
+**/.magpie-library
 
 # Playwright E2E
 test-results/
