@@ -218,12 +218,11 @@ export const listMoments = async (
         rows = await run(`e.id IN (SELECT moment_id FROM moment_fts WHERE moment_fts MATCH ?)`, [
           ftsPhrase(query),
         ]);
-      } catch (error) {
-        const { createLogger, redactValue } = await import("../../lib/logger");
+      } catch {
+        const { createLogger } = await import("../../lib/logger");
         createLogger({ correlationId: `fts_${crypto.randomUUID()}` }).warn("moments.fts_fallback", {
           errorCategory: "storage_sqlite",
           detail: "stream FTS query failed, falling back to LIKE",
-          meta: { error: redactValue(error) },
         });
       }
     }

@@ -218,12 +218,11 @@ export const searchMemoryFiles = async (
       sql += ` ORDER BY m.updated_at DESC LIMIT ?`;
       params.push(limit);
       rows = await db.all<MemoryRow>(sql, ...params);
-    } catch (error) {
-      const { createLogger, redactValue } = await import("../../lib/logger");
+    } catch {
+      const { createLogger } = await import("../../lib/logger");
       createLogger({ correlationId: `fts_${crypto.randomUUID()}` }).warn("memory.fts_fallback", {
         errorCategory: "storage_sqlite",
         detail: "memory FTS search failed, falling back to LIKE",
-        meta: { error: redactValue(error) },
       });
     }
   }
