@@ -603,6 +603,126 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
     expect(overview.stats.memory_files).toBeGreaterThanOrEqual(4);
   });
 
+  it("validates inspector overview limit bounds, caps dreaming diffs at 5, redacts approval outbox, and writes nothing", async () => {
+    const cookie = await login();
+
+    for (const invalidLimit of ["0", "101", "-1", "1.5", "abc"]) {
+      const badRes = await api(cookie, `/api/inspector/overview?limit=${invalidLimit}`);
+      expect(badRes.status, `limit=${invalidLimit}`).toBe(400);
+    }
+
+    const baseTime = Date.parse("2027-01-02T08:00:00.000Z");
+    await runInDurableObject(getHub(bindings), async (_instance, state) => {
+      const sql = state.storage.sql;
+      for (let i = 1; i <= 6; i += 1) {
+        const runId = `dream_run_${i}`;
+        const at = baseTime + i * 60_000;
+        sql.exec(
+          `INSERT INTO memory_revisions (id, file_path, prev_md, next_md, source_run_id, created_at)
+           VALUES (?, ?, NULL, ?, ?, ?)`,
+          `rev_${i}`,
+          `notes/d${i}.md`,
+          `content ${i}`,
+          runId,
+          at,
+        );
+      }
+      sql.exec(
+        `INSERT INTO tasks (id, kind, title, prompt, status, created_at, updated_at)
+         VALUES ('t_once', 'one_off', 'Once', 'p', 'queued', ?, ?)`,
+        baseTime,
+        baseTime,
+      );
+      sql.exec(
+        `INSERT INTO task_runs (id, task_id, session_kind, status, started_at, updated_at)
+         VALUES ('run_once_1', 't_once', 'task', 'running', ?, ?)`,
+        baseTime,
+        baseTime,
+      );
+      sql.exec(
+        `INSERT INTO task_triggers
+          (id, task_id, trigger_kind, cron_expr, fire_at, timezone, target_channel, enabled, overlap_policy, misfire_grace_ms, next_fire_at, created_at, updated_at)
+         VALUES ('trg_once_1', 't_once', 'once', NULL, ?, 'Asia/Shanghai', 'web', 1, 'skip', 1800000, NULL, ?, ?)`,
+        baseTime + 3_600_000,
+        baseTime,
+        baseTime,
+      );
+      sql.exec(
+        `INSERT INTO outbox
+          (id, target_channel, channel, parts_json, turn_id, trigger_type, trigger_source, origin_message_id, is_final, notified, dispatch_status, created_at)
+         VALUES (?, 'chat', 'web', ?, 'turn_apr', 'user_message', 'chat', NULL, 0, 1, 'sent', ?)`,
+        "out_apr_redact",
+        JSON.stringify([
+          {
+            type: "approval_request",
+            approval_id: "apr_redact",
+            tool_name: "mcp_call",
+            action_summary: "Sensitive call",
+            risk_level: "high",
+            status: "pending",
+            expires_at: new Date(baseTime + 3_600_000).toISOString(),
+            payload: { server_id: "srv_x", tool_name: "op", api_key: "sk-inspector-secret" },
+            editable_fields: [
+              { key: "arg", label: "Arg", type: "text", value: "sk-inspector-secret" },
+            ],
+          },
+        ]),
+        baseTime + 10_000,
+      );
+    });
+
+    const snapshotCounts = async () =>
+      runInDurableObject(getHub(bindings), async (_instance, state) => {
+        const sql = state.storage.sql;
+        const countOf = (table: string) =>
+          Number(sql.exec(`SELECT COUNT(*) AS c FROM ${table}`).one().c);
+        return {
+          tasks: countOf("tasks"),
+          triggers: countOf("task_triggers"),
+          outbox: countOf("outbox"),
+          revisions: countOf("memory_revisions"),
+        };
+      });
+    const before = await snapshotCounts();
+
+    const minRes = await api(cookie, "/api/inspector/overview?limit=1");
+    expect(minRes.status).toBe(200);
+    const minOverview = inspectorOverviewSchema.parse(await minRes.json());
+    expect(minOverview.active_timers).toHaveLength(1);
+    expect(minOverview.outbox_recent).toHaveLength(1);
+    expect(minOverview.latest_dreaming_diffs).toHaveLength(5);
+
+    const maxRes = await api(cookie, "/api/inspector/overview?limit=100");
+    expect(maxRes.status).toBe(200);
+    const maxRaw = await maxRes.text();
+    expect(maxRaw).not.toContain("sk-inspector-secret");
+    const maxOverview = inspectorOverviewSchema.parse(JSON.parse(maxRaw));
+    expect(maxOverview.latest_dreaming_diffs.map((d) => d.run_id)).toEqual([
+      "dream_run_6",
+      "dream_run_5",
+      "dream_run_4",
+      "dream_run_3",
+      "dream_run_2",
+    ]);
+    expect(maxOverview.active_timers).toContainEqual(
+      expect.objectContaining({
+        id: "trg_once_1",
+        kind: "follow_up",
+        due_at: new Date(baseTime + 3_600_000).toISOString(),
+        status: "pending",
+      }),
+    );
+    const aprPart = maxOverview.outbox_recent
+      .find((item) => item.id === "out_apr_redact")
+      ?.parts.find((part) => part.type === "approval_request");
+    expect(aprPart?.type).toBe("approval_request");
+    if (aprPart?.type === "approval_request") {
+      expect(aprPart.editable_fields).toEqual([]);
+    }
+    expect(maxOverview.stats.active_tasks).toBeGreaterThanOrEqual(1);
+    expect(await snapshotCounts()).toEqual(before);
+  });
+
   it("keeps a parked Run cancellable when pausing a Routine and resolves its card once", async () => {
     const cookie = await login();
     const server = await api(cookie, "/api/settings/capabilities/mcp", {
