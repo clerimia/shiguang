@@ -8,6 +8,7 @@ import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/
 import { Input } from "@/components/ui/input";
 import { RadioChipGroup } from "@/components/ui/radio-group";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { Status } from "@/components/ui/status";
 import {
   deriveTicketCommand,
   formatCountdown,
@@ -19,7 +20,7 @@ import {
 } from "@/lib/machine-onboarding-session";
 import type { InstallUser } from "@/lib/machine-commands";
 import { safeFailure } from "./safeFailure";
-import { Status, SwitchRow } from "./SettingsUi";
+import { SwitchRow } from "./SettingsUi";
 
 type DialogProps = {
   title: string;

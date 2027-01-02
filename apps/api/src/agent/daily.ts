@@ -11,7 +11,8 @@ import { truncate } from "../lib/text";
 import { localDateKey } from "../lib/time";
 import type { ModelGuard } from "../durable/model-guard";
 import type { SqliteExecutor } from "../durable/sqlite";
-import { formatProfileContext, readProfile, type ProfileSnapshot } from "../services/profile";
+import { formatProfileContext, type ProfileSnapshot } from "@shiguang/shared/profile";
+import { readProfile } from "../domains/memory";
 import type { Env } from "../env";
 import { ModelError } from "./pi-providers";
 

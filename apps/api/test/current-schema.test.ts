@@ -3,7 +3,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { initializeSchema, seedDatabase } from "../src/durable/schema";
 import type { Env } from "../src/env";
-import { DEFAULT_MEMORY_MD, DEFAULT_PROFILE_MD, DEFAULT_SOUL_MD } from "../src/services/profile";
+import { DEFAULT_MEMORY_MD, DEFAULT_PROFILE_MD, DEFAULT_SOUL_MD } from "@shiguang/shared/profile";
 
 const { USER_HUB } = env as unknown as Env;
 

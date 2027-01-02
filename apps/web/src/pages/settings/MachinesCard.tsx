@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { Status } from "@/components/ui/status";
 import { api } from "@/lib/api";
 import { useMachineTicketLauncher } from "@/lib/machine-onboarding-session";
 import { resolveActiveView } from "@/lib/machine-view-session";
@@ -15,7 +16,7 @@ import { invalidateMachineQueries } from "@/lib/query-keys";
 import { MachineViewDialog } from "@/components/MachineViewDialog";
 import { MachineInstallationDialog } from "./MachineInstallationDialog";
 import { safeFailure } from "./safeFailure";
-import { Status, SwitchRow } from "./SettingsUi";
+import { SwitchRow } from "./SettingsUi";
 
 const groups = [
   { role: "primary", title: "专属电脑", add: "添加专属电脑", icon: Monitor },

@@ -3,10 +3,11 @@ import { LogOut } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useToast } from "@/components/toast";
 import { Button } from "@/components/ui/button";
+import { Status } from "@/components/ui/status";
 import { api } from "@/lib/api";
 import { clearPendingHandoff } from "@/lib/handoff";
 import { settingsKeys } from "./sections";
-import { Card, SectionTitle, Status } from "./SettingsUi";
+import { Card, SectionTitle } from "./SettingsUi";
 
 export function AccountSettings() {
   const navigate = useNavigate();

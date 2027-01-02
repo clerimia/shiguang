@@ -21,3 +21,4 @@ export {
   withSourceAnnotation,
   type MemoryDeleteOutcome,
 } from "./memory-rules";
+export { readProfile } from "../../durable/repos/memory";

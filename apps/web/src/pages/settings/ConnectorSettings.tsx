@@ -42,13 +42,14 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
+import { Status } from "@/components/ui/status";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { ApiKeyField, ConnectionActions, KeyStatus } from "./ConnectionFields";
 import { MachinesCard } from "./MachinesCard";
 import { safeFailure } from "./safeFailure";
 import { settingsKeys } from "./sections";
-import { Card, FormRow, LoadingRows, Retry, Status } from "./SettingsUi";
+import { Card, FormRow, LoadingRows, Retry } from "./SettingsUi";
 
 function FeishuCard({ config }: { config: FeishuConfig }) {
   const { toast } = useToast();

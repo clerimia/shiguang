@@ -26,12 +26,13 @@ import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { RadioChipGroup } from "@/components/ui/radio-group";
+import { Status } from "@/components/ui/status";
 import { api, ApiRequestError } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { ApiKeyField, ConnectionActions, KeyStatus } from "./ConnectionFields";
 import { safeFailure } from "./safeFailure";
 import { settingsKeys } from "./sections";
-import { Card, FormRow, LoadingRows, Retry, SectionTitle, Status } from "./SettingsUi";
+import { Card, FormRow, LoadingRows, Retry, SectionTitle } from "./SettingsUi";
 import { UsageSettings } from "./UsageSettings";
 
 const THINKING_ORDER: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];

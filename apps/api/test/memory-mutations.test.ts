@@ -17,7 +17,8 @@ import type { Env } from "../src/env";
 import { app } from "../src/http/app";
 import { issueSessionToken } from "../src/lib/session";
 import { generateDailyBriefing } from "../src/agent/daily";
-import { buildProfileMarkdown, formatProfileContext, readProfile } from "../src/services/profile";
+import { buildProfileMarkdown, formatProfileContext } from "@shiguang/shared/profile";
+import { readProfile } from "../src/domains/memory";
 
 const bindings = env as unknown as Env;
 const path = "topics/note.md";

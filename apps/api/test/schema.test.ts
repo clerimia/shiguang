@@ -17,7 +17,7 @@ import {
   seedDatabase,
 } from "../src/durable/schema";
 import type { Env } from "../src/env";
-import { DEFAULT_SOUL_MD } from "../src/services/profile";
+import { DEFAULT_SOUL_MD } from "@shiguang/shared/profile";
 
 const { USER_HUB } = env as unknown as Env;
 

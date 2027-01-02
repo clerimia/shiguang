@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { RadioChipGroup } from "@/components/ui/radio-group";
+import { Status } from "@/components/ui/status";
 import { Textarea } from "@/components/ui/textarea";
 import { api, ApiRequestError } from "@/lib/api";
 import {
@@ -22,7 +23,7 @@ import {
 import { timeAgo } from "@/lib/utils";
 import { FONT_SCALE_OPTIONS, usePreferences } from "./preferences";
 import { settingsKeys } from "./sections";
-import { Card, LoadingRows, Retry, SectionTitle, Status, SwitchRow } from "./SettingsUi";
+import { Card, LoadingRows, Retry, SectionTitle, SwitchRow } from "./SettingsUi";
 
 const categories = { approval: "需要审批", briefing: "每日简报", proactive: "主动提醒" };
 type Category = keyof typeof categories;

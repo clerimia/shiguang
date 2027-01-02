@@ -3,10 +3,11 @@ import type { HealthState } from "@shiguang/shared";
 import { useShortcutHint } from "@ui-sdk/react/shortcuts";
 import { useToast } from "@/components/toast";
 import { Button } from "@/components/ui/button";
+import { Status } from "@/components/ui/status";
 import { api } from "@/lib/api";
 import { formatDateTime } from "@/lib/utils";
 import { settingsKeys } from "./sections";
-import { Card, LoadingRows, Retry, SectionTitle, Status } from "./SettingsUi";
+import { Card, LoadingRows, Retry, SectionTitle } from "./SettingsUi";
 
 const healthMeta: Record<HealthState, { label: string; tone: "success" | "error" | "muted" }> = {
   ok: { label: "正常", tone: "success" },
