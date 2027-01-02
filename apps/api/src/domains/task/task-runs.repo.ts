@@ -200,6 +200,22 @@ export const claimQueuedTaskRun = async (
   return changed > 0;
 };
 
+/** 只撤回尚未建立会话的认领，调用方在恢复保护事务中执行。 */
+export const requeueClaimedTaskRun = async (
+  db: SqliteExecutor,
+  runId: string,
+  now: number,
+): Promise<boolean> => {
+  const changed = await db.runCounted(
+    `UPDATE task_runs SET status = 'queued', updated_at = MAX(updated_at, ?)
+      WHERE id = ? AND status = 'running' AND conversation_id IS NULL`,
+    now,
+    runId,
+  );
+  if (changed > 0) await projectTaskRun(db, runId);
+  return changed > 0;
+};
+
 export const createTaskRunRow = async (
   db: SqliteExecutor,
   input: {

@@ -3,6 +3,8 @@ export {
   formatMomentHandoff,
   prepareChatHandoff,
   validateArtifactRefs,
+  dedupeArtifactRefs,
+  observedArtifactHeads,
   type ChatHandoffDeps,
   type ChatHandoffMoment,
   type PreparedChatHandoff,

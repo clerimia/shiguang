@@ -31,6 +31,7 @@ import { Status } from "@/components/ui/status";
 import { ApiRequestError } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { ApiKeyField, ConnectionActions, KeyStatus } from "./ConnectionFields";
+import { modelStatusText } from "./modelStatus";
 import { safeFailure } from "./safeFailure";
 import { settingsKeys } from "./sections";
 import { Card, FormRow, LoadingRows, Retry, SectionTitle } from "./SettingsUi";
@@ -228,6 +229,8 @@ function EndpointCard({
   const { toast } = useToast();
   const [draft, setDraft] = useState<ModelConfigUpdate>({});
   const [revision, setRevision] = useState(0);
+  const [testResult, setTestResult] = useState<{ revision: number; message: string | null }>();
+  const notice = testResult?.revision === revision ? testResult.message : modelStatusText(config);
   const [discoverSource, setDiscoverSource] = useState<"endpoint" | "catalog" | "mock" | null>(
     null,
   );
@@ -340,6 +343,11 @@ function EndpointCard({
       disabled={save.isPending}
       inert={save.isPending}
     >
+      {notice && (
+        <p aria-live="polite" className="px-4 py-3 text-sm text-heading">
+          {notice}
+        </p>
+      )}
       {config && (
         <FormRow label="提供商">
           <RadioChipGroup
@@ -456,13 +464,25 @@ function EndpointCard({
         onSave={() => save.mutate()}
         onTest={
           provider !== "mock" && !clear
-            ? () =>
-                settingsApi.testModel({
+            ? async () => {
+                const result = await settingsApi.testModel({
                   ...draft,
                   ...(effectiveThinking !== savedThinking
                     ? { thinking_level: effectiveThinking }
                     : {}),
-                })
+                });
+                setTestResult({
+                  revision,
+                  message: result.ok
+                    ? null
+                    : modelStatusText({
+                        availability: "blocked",
+                        reason: result.reason,
+                        retry_after: result.retry_after,
+                      }),
+                });
+                return result;
+              }
             : undefined
         }
       />

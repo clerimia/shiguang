@@ -222,6 +222,7 @@ describe("prepareChatHandoff", () => {
       triggerType: "moment_handoff",
       momentIds: ["mom_1"],
       artifactRefs: [],
+      observedArtifactHeads: {},
     });
     if (result.kind === "ready") {
       expect(result.modelContent).toContain(
@@ -285,6 +286,7 @@ describe("prepareChatHandoff", () => {
       triggerType: "user_message",
       momentIds: [],
       artifactRefs: [{ artifact_id: "art_9", version: 2 }],
+      observedArtifactHeads: { art_9: 2 },
     });
     if (result.kind === "ready") {
       expect(result.modelContent).toContain("以下是用户本次引用的交付：");

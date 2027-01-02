@@ -164,6 +164,72 @@ describe("model availability at the timer and claim boundaries", () => {
     expect(f.executeTaskRun.mock.calls.map(([run]) => run.planned_at)).toEqual([f.state.now]);
   });
 
+  it("does not requeue a claim across a recovery freeze", async () => {
+    const f = await fixture(ready);
+    await f.manual("frozen");
+    let active = true;
+    const scheduler = new TaskScheduler({
+      ...f.deps,
+      guard: {
+        capture: () => 1,
+        isActive: () => active,
+        runIfActive: async (_, work) => {
+          if (!active) return { ok: false };
+          return { ok: true, value: await f.db.transaction(work) };
+        },
+      },
+      getModelAvailability: async () => {
+        if ((await f.runs())[0]?.status !== "running") return ready;
+        active = false;
+        return temporary;
+      },
+    });
+    await scheduler.drainQueue();
+    expect(active).toBe(false);
+    expect(await f.runs()).toMatchObject([{ id: "frozen", status: "running" }]);
+    expect(f.executeTaskRun).not.toHaveBeenCalled();
+  });
+
+  it.each(["misfire", "overlap", "resume"])(
+    "rechecks %s after a post-claim model deferral",
+    async (action) => {
+      const f = await fixture(ready);
+      await f.schedule("once", "once", action === "misfire" ? minute : 30 * minute);
+      await f.scheduler.tickTriggers();
+      const [run] = await f.runs();
+      f.getModelAvailability.mockImplementation(async () => {
+        if ((await f.runs())[0]?.status !== "running") return ready;
+        f.getModelAvailability.mockResolvedValue(ready);
+        return temporary;
+      });
+      expect(await f.scheduler.drainQueue()).toMatchObject({
+        started: 0,
+        blocked: true,
+        retryAt: temporary.retryAt,
+        modelReason: "rate_limited",
+      });
+      expect(f.executeTaskRun).not.toHaveBeenCalled();
+      expect(await f.runs()).toMatchObject([
+        { id: run!.id, status: "queued", conversation_id: null },
+      ]);
+      f.state.now = temporary.retryAt;
+      if (action === "overlap") {
+        await f.manual("approval");
+        await f.db.run("UPDATE task_runs SET status = 'waiting' WHERE id = 'approval'");
+      }
+      await f.scheduler.drainQueue();
+      if (action === "resume") {
+        expect(f.executeTaskRun.mock.calls.map(([row]) => row.id)).toEqual([run!.id]);
+      } else {
+        expect(f.executeTaskRun).not.toHaveBeenCalled();
+        expect((await f.runs()).find((row) => row.id === run!.id)).toMatchObject({
+          status: "skipped",
+          skip_reason: action,
+        });
+      }
+    },
+  );
+
   it("does not cancel an active run if a snapshot changes before cancel_previous", async () => {
     const f = await fixture(ready);
     await f.schedule("cron");

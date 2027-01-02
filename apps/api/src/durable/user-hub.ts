@@ -361,7 +361,8 @@ import {
 import {
   buildMemoryImportContent,
   buildMemoryImportOrganizePrompt,
-  extractMemoryImportMediaRefs,
+  importSourceKey,
+  recoverUnsubmittedMemoryImports,
   MEMORY_INDEX_PATH,
   memoryImportStem,
   PROFILE_PATH,
@@ -429,6 +430,8 @@ import {
 import {
   formatArtifactHandoff,
   prepareChatHandoff,
+  dedupeArtifactRefs,
+  observedArtifactHeads,
   validateArtifactRefs as validateArtifactRefList,
 } from "../domains/chat";
 import { MomentService } from "../domains/moment";
@@ -1054,6 +1057,20 @@ export class UserHub extends DurableObject<Env> {
   private async resumeOperatingRuntime() {
     await this.ensureChannelRoot("web");
     await this.resumeReleasedHandoffs();
+    const fence = await this.captureOperatingFenceOrNull();
+    if (!fence) return;
+    await recoverUnsubmittedMemoryImports(
+      this.db,
+      async (id, requestId) =>
+        Boolean(
+          await this.harness.commit(
+            (tx) => tx.submissionByRequest(id as ConversationId, requestId),
+            BACKGROUND_CONTEXT,
+          ),
+        ),
+      (tx) => this.isFenceActiveInTx(tx, fence),
+      this.now(),
+    );
     await this.syncAlarm();
     this.harness.resume();
   }
@@ -2134,6 +2151,7 @@ export class UserHub extends DurableObject<Env> {
       meta.originMessageId = userMessageId;
       meta.sourceMomentIds = momentIds;
       meta.sourceArtifactRefs = artifactRefs;
+      meta.observedArtifactHeads = handoff.observedArtifactHeads;
       meta.profileModelTier = profile.model_tier;
       meta.profileCostTier = profile.cost_tier;
       meta.toolSet = profile.tool_set;
@@ -2649,6 +2667,7 @@ export class UserHub extends DurableObject<Env> {
             meta.triggerSource = runRow.trigger_source;
             meta.originMessageId = runRow.origin_message_id;
             meta.sourceArtifactRefs = priorRefs;
+            meta.observedArtifactHeads = observedArtifactHeads(prior);
             meta.routineTaskId = options.isScheduled ? taskRow.id : null;
             meta.profileModelTier = profile.model_tier;
             meta.profileCostTier = profile.cost_tier;
@@ -3299,6 +3318,16 @@ export class UserHub extends DurableObject<Env> {
       const meta = await tx.doc(ShiguangSessionMetaDoc, conv.id);
       meta.targetChannel = input.callerChannel;
       meta.sourceChannel = input.callerChannel;
+      if (prior.length) {
+        meta.sourceArtifactRefs = dedupeArtifactRefs([
+          ...(meta.sourceArtifactRefs ?? []),
+          ...(input.priorArtifactRefs ?? []),
+        ]);
+        meta.observedArtifactHeads = {
+          ...observedArtifactHeads(prior),
+          ...meta.observedArtifactHeads,
+        };
+      }
       return { inserted: true as const, submissionId: Number(idNum) };
     }, BACKGROUND_CONTEXT);
 
@@ -3414,6 +3443,7 @@ export class UserHub extends DurableObject<Env> {
         null,
         this.now(),
       );
+      await setSetting(tx, importSourceKey(path), input.key, this.now());
       return (await getMemoryFile(tx, path))!;
     });
     if (!committed.ok) throw operatingModeError();
@@ -3432,7 +3462,8 @@ export class UserHub extends DurableObject<Env> {
     await this.requireModel();
     const path = safeMemoryPath(input.path);
     const note = await getMemoryFile(this.db, path);
-    const refs = extractMemoryImportMediaRefs(note?.content_md ?? "", IMPORT_KEY_PATTERN);
+    const original = await getSetting(this.db, importSourceKey(path));
+    const refs = original && IMPORT_KEY_PATTERN.test(original) ? [original] : [];
     const originalPresent = await Promise.all(
       refs.map(async (ref) => Boolean(await this.env.MEDIA.head(ref))),
     );
@@ -3456,6 +3487,12 @@ export class UserHub extends DurableObject<Env> {
     const committed = await this.queueRecovery(() =>
       this.db.transaction(async (tx) => {
         await this.assertOperatingFence(tx, fence);
+        if (
+          (await getSetting(tx, importSourceKey(path))) !== original ||
+          (await getMemoryFile(tx, path))?.version !== note?.version
+        ) {
+          throw badRequest("导入原件与笔记不匹配，无法创建整理任务");
+        }
         const now = this.now();
         const taskRow = await createTaskRow(
           tx,

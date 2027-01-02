@@ -1,7 +1,13 @@
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { createExecutionContext, env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { ShiguangSessionMetaDoc, UserInputEntry } from "../src/agent/pi-extension";
+import {
+  createShiguangExtension,
+  ShiguangRunBufferDoc,
+  ShiguangSessionMetaDoc,
+  type ShiguangHost,
+  UserInputEntry,
+} from "../src/agent/pi-extension";
 import { publishArtifact } from "../src/durable/artifact-publication";
 import {
   getArtifactDetail,
@@ -43,6 +49,63 @@ const withPublisher = async (
 };
 
 describe("artifact publication", () => {
+  it("requires a task revision to use a referenced base while checking the live head separately", async () => {
+    const hub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
+    await runInDurableObject(hub, async (instance) => {
+      await instance.bootstrap();
+      const input = { title: "draft", type: "document" } as const;
+      const first = await instance.publishArtifact({ ...input, content_text: "v1" });
+      const id = first.artifact.id;
+      const revision = { ...input, artifact_id: id, base_version: 1 };
+      await instance.publishArtifact({
+        ...revision,
+        expected_current_version: 1,
+        content_text: "v2",
+      });
+      const host = (instance as unknown as { createHost(): ShiguangHost }).createHost();
+      const publish = vi.spyOn(host, "publishArtifact");
+      const tool = createShiguangExtension(host).tools!.find(
+        ({ name }) => name === "publish_artifact",
+      )!;
+      const meta = {
+        ...ShiguangSessionMetaDoc.definition.initial(),
+        kind: "task",
+        sourceArtifactRefs: [{ artifact_id: id, version: 1 }],
+      };
+      const buffer = ShiguangRunBufferDoc.definition.initial();
+      const api = {
+        snapshot: async (doc: unknown) => (doc === ShiguangSessionMetaDoc ? meta : null),
+        commit: async (write: (tx: { doc: () => unknown }) => Promise<void>) =>
+          write({ doc: () => buffer }),
+        now: () => 0,
+      } as unknown as Parameters<typeof tool.execute>[1];
+      const revise = (base_version: number, expected_current_version: number) =>
+        tool.execute(
+          { ...revision, base_version, expected_current_version, content_text: "v3" },
+          api,
+          {} as never,
+        );
+      expect(await revise(2, 2)).toMatchObject({
+        isError: true,
+        output: [{ text: expect.stringContaining("基线") }],
+      });
+      expect(await revise(1, 1)).toMatchObject({
+        isError: true,
+        output: [{ text: expect.stringContaining("已更新") }],
+      });
+      expect(publish).not.toHaveBeenCalled();
+      meta.observedArtifactHeads = { [id]: 2 };
+      await revise(1, 2);
+      expect(publish).toHaveBeenCalledTimes(1);
+      expect((await host.readArtifact(id, 3))?.current_revision.base_version).toBe(1);
+      expect(await revise(1, 3)).toMatchObject({
+        isError: true,
+        output: [{ text: expect.stringContaining("禁止自动重试") }],
+      });
+      expect(publish).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("retains a referenced upload if the transaction acknowledgement is lost", async () => {
     await withPublisher(async (deps) => {
       const commit = deps.db.transaction.bind(deps.db);

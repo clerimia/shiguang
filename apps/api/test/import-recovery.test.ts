@@ -21,6 +21,7 @@ import {
   isMemoryImportBindingValid,
 } from "../src/durable/repos/tasks";
 import { createTriggerRow, getTriggerRow } from "../src/durable/repos/triggers";
+import { recoverUnsubmittedMemoryImports } from "../src/domains/memory";
 import { UserHub } from "../src/durable/user-hub";
 import * as pushService from "../src/services/push";
 import type { Env } from "../src/env";
@@ -319,6 +320,77 @@ const newDb = async () => {
 };
 
 describe("memory import recovery bindings", () => {
+  rawIt("rejects a note edited to point to a different valid original", async () => {
+    const stub = USER_HUB.get(USER_HUB.idFromName("import-source-replaced"));
+    const original = "media/owner/imports/" + crypto.randomUUID() + ".md";
+    const other = "media/owner/imports/" + crypto.randomUUID() + ".md";
+    await MEDIA.put(original, "first");
+    await MEDIA.put(other, "second");
+    await runInDurableObject(stub, async (hub, state) => {
+      const note = await hub.importMemory({
+        name: "original.md",
+        folder: "资料",
+        text: "first",
+        key: original,
+        warning: undefined,
+      });
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      await db.run(
+        "UPDATE memory_files SET content_md = REPLACE(content_md, ?, ?) WHERE path = ?",
+        original,
+        other,
+        note.path,
+      );
+      await expect(
+        hub.organizeImport({
+          name: "original.md",
+          path: note.path,
+          imageKey: null,
+          automatic: true,
+        }),
+      ).rejects.toThrow(/不匹配/);
+    });
+  });
+
+  it("requeues only unsubmitted imports while the operating fence is active", async () => {
+    const db = await newDb();
+    const runs: string[] = [];
+    for (const conversation of [null, 998, 999]) {
+      const task = await createTaskRow(
+        db,
+        {
+          kind: "one_off",
+          title: "整理",
+          prompt: "整理",
+          source: "memory_import",
+          status: "running",
+        },
+        100,
+      );
+      const { run } = await enqueueTaskRunIdempotent(
+        db,
+        { taskId: task.id, triggerSource: "memory_import", triggerType: "background_task" },
+        101,
+      );
+      await db.run(
+        "UPDATE task_runs SET status = 'running', conversation_id = ? WHERE id = ?",
+        conversation,
+        run.id,
+      );
+      runs.push(run.id);
+    }
+    const submitted = async (id: number, requestId: string) =>
+      id === 999 && requestId === "task-run:" + runs[2];
+    const states = () => Promise.all(runs.map((id) => getTaskRunRow(db, id)));
+    await recoverUnsubmittedMemoryImports(db, submitted, async () => false, 102);
+    expect((await states()).map((row) => row?.status)).toEqual(["running", "running", "running"]);
+    await recoverUnsubmittedMemoryImports(db, submitted, async () => true, 103);
+    expect(await states()).toMatchObject([
+      { status: "queued", conversation_id: null },
+      { status: "queued", conversation_id: null },
+      { status: "running", conversation_id: 999 },
+    ]);
+  });
   it("persists the source note and original reference into the task and run", async () => {
     const db = await newDb();
     const key = "media/owner/imports/00000000-0000-4000-8000-000000000000.md";

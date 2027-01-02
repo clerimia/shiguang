@@ -81,6 +81,7 @@ export interface ShiguangSessionMeta extends JsonObject {
   originMessageId: string | null;
   sourceMomentIds: string[];
   sourceArtifactRefs: ArtifactRef[];
+  observedArtifactHeads: Record<string, number>;
   dreamingProgress: DreamingProgress | null;
   routineTaskId: string | null;
   importPath: string | null;
@@ -119,6 +120,7 @@ export const ShiguangSessionMetaDoc = defineDoc<ShiguangSessionMeta>({
     originMessageId: null,
     sourceMomentIds: [],
     sourceArtifactRefs: [],
+    observedArtifactHeads: {},
     dreamingProgress: null,
     routineTaskId: null,
     importPath: null,

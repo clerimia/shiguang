@@ -167,9 +167,9 @@ describe("artifact sharing over HTTP", () => {
         expect(denied.status).toBe(401);
         expectPrivate(denied);
       }
-      if (method === "GET") continue;
       const csrfCopies: HeadersInit[] = [
-        { cookie },
+        ...(method === "GET" ? [] : [{ cookie }]),
+        { cookie, "sec-fetch-site": "cross-site" },
         { cookie, origin: "https://other.invalid" },
         { cookie, origin, "sec-fetch-site": "same-site" },
       ];

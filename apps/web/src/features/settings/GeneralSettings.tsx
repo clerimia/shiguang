@@ -148,6 +148,21 @@ function Notifications() {
   );
 }
 
+const avatarOptions = [
+  "小狐",
+  "黑猫",
+  "白兔",
+  "小犬",
+  "小熊",
+  "小鸟",
+  "山间",
+  "海湾",
+  "云霞",
+  "林间",
+  "暮色",
+  "初阳",
+].map((label, id) => ({ label, value: `avatar://preset/${id}` }));
+
 function Profile({ bootstrap }: { bootstrap: Bootstrap }) {
   const { owner, bot } = bootstrap;
   const client = useQueryClient();
@@ -158,16 +173,20 @@ function Profile({ bootstrap }: { bootstrap: Bootstrap }) {
   const assistant = (name ?? bot.name).trim();
   const changeDisplay = displayName !== owner.display_name;
   const changeName = assistant !== bot.name;
-  const dirty = changeDisplay || changeName;
+  const [avatar, setAvatar] = useState<string | null>(null);
+  const changeAvatar = avatar !== null && avatar !== bot.avatar_url;
+  const dirty = changeDisplay || changeName || changeAvatar;
   const save = useMutation({
     mutationFn: () =>
       settingsApi.updateGeneralSettings({
         ...(changeDisplay ? { owner_display_name: displayName } : {}),
         ...(changeName ? { bot_name: assistant } : {}),
+        ...(changeAvatar ? { avatar_url: avatar } : {}),
       }),
     onSuccess: () => {
       setDisplay(undefined);
       setName(undefined);
+      setAvatar(null);
       toast("已保存", "success");
     },
     onError: () => toast("资料保存失败", "error"),
@@ -198,6 +217,15 @@ function Profile({ bootstrap }: { bootstrap: Bootstrap }) {
           onChange={(e) => setName(e.target.value)}
         />
       </label>
+      <div className="space-y-2 px-4 py-3 text-sm text-heading">
+        <span>助手头像</span>
+        <RadioChipGroup
+          aria-label="助手头像"
+          options={avatarOptions}
+          value={avatar ?? bot.avatar_url}
+          onChange={setAvatar}
+        />
+      </div>
       <div className="flex justify-end px-4 py-3">
         <a
           className="inline-flex h-7 items-center rounded-full px-2.5 text-xs font-medium text-foreground/75 transition-colors hover:bg-secondary hover:text-foreground"

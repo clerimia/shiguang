@@ -157,6 +157,22 @@ const createRemainingShiguangExtension = (host: ShiguangHost): Extension => {
         }
       }
       if (args.artifact_id && args.base_version !== undefined) {
+        // 任务引用固定创作基线，当前版本只用于检测并发修改。
+        if (meta.kind === "task") {
+          const bases = meta.sourceArtifactRefs.filter(
+            (ref) => ref.artifact_id === args.artifact_id,
+          );
+          if (bases.length > 0 && !bases.some((ref) => ref.version === args.base_version)) {
+            return textResult("发布交付冲突：基线必须匹配本次任务引用的交付版本。", true);
+          }
+        }
+        const observed = meta.observedArtifactHeads?.[args.artifact_id];
+        if (typeof observed === "number" && observed !== args.expected_current_version) {
+          return textResult(
+            `发布交付冲突：本次运行看到的当前版本为 v${observed}，请重新核对，禁止自动重试。`,
+            true,
+          );
+        }
         const base = await host.readArtifact(args.artifact_id, args.base_version);
         if (
           !base ||

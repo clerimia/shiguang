@@ -173,6 +173,8 @@ export const artifactTypeLabel = (type: string): string => {
 
 export const artifactTypeDotClass = (type: string): string => {
   switch (type) {
+    case "web":
+      return "bg-info";
     case "document":
       return "bg-brand";
     case "code":

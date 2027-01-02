@@ -47,9 +47,13 @@ export type PreparedChatHandoff =
       triggerType: "moment_handoff" | "user_message";
       momentIds: string[];
       artifactRefs: ArtifactRef[];
+      observedArtifactHeads: Record<string, number>;
     };
 
-const dedupeArtifactRefs = (refs: ArtifactRef[]): ArtifactRef[] => [
+export const observedArtifactHeads = (refs: ResolvedArtifactRef[]): Record<string, number> =>
+  Object.fromEntries(refs.map(({ artifact }) => [artifact.id, artifact.current_version]));
+
+export const dedupeArtifactRefs = (refs: ArtifactRef[]): ArtifactRef[] => [
   ...new Map(refs.map((ref) => [`${ref.artifact_id}:${ref.version}`, ref])).values(),
 ];
 
@@ -155,5 +159,6 @@ export const prepareChatHandoff = async (
     triggerType: moments.length > 0 ? "moment_handoff" : "user_message",
     momentIds,
     artifactRefs,
+    observedArtifactHeads: observedArtifactHeads(selectedArtifacts),
   };
 };

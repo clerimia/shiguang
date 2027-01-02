@@ -13,6 +13,7 @@ import { notifyManager, QueryClient, QueryClientProvider } from "@tanstack/react
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
+import { createAgent } from "@ui-sdk/react/agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastProvider } from "@/components/toast";
 import { ShellActionsContext } from "@/lib/shell-actions";
@@ -333,6 +334,16 @@ describe("Single-user 5-group SettingsPage", () => {
     const botNameInput = container.querySelector<HTMLInputElement>('input[aria-label="助手名称"]')!;
     await setInputValue(displayInput, "阿明");
     await setInputValue(botNameInput, "小光");
+    const agent = createAgent();
+    expect(agent.snapshot().some((entry) => entry.label === "助手头像")).toBe(true);
+    let selection!: ReturnType<typeof agent.act>;
+    await act(async () => {
+      selection = agent.act({
+        steps: [{ ref: "助手头像", action: "setValue", args: ["黑猫"] }],
+      });
+    });
+    const result = await selection;
+    expect(result.ok, result.error?.message).toBe(true);
     const saveProfileBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
       (btn) => btn.textContent?.trim() === "保存",
     )!;
@@ -345,6 +356,7 @@ describe("Single-user 5-group SettingsPage", () => {
     ).toEqual({
       owner_display_name: "阿明",
       bot_name: "小光",
+      avatar_url: "avatar://preset/1",
     });
 
     const textarea = container.querySelector<HTMLTextAreaElement>(
@@ -452,7 +464,9 @@ describe("Single-user 5-group SettingsPage", () => {
   it("replaces tier/cost selectors with dynamic thinking_level and default-collapsed advanced routing", async () => {
     const modelConfigFixture: ModelConfig = {
       configured: true,
-      availability: "ready",
+      availability: "blocked",
+      reason: "rate_limited",
+      retry_after: 45,
       source: "ui",
       masked_key: "sk-***1234",
       provider: "anthropic",
@@ -534,6 +548,7 @@ describe("Single-user 5-group SettingsPage", () => {
 
     await vi.waitFor(() => expect(container.textContent).toContain("思考强度"));
     expect(container.textContent).toContain("端点与密钥");
+    expect(container.textContent).toContain("请求过于频繁，请在 45 秒后重试");
     expect(container.textContent).not.toContain("模型档");
     expect(container.textContent).not.toContain("成本档");
     expect(container.textContent).not.toContain("服务状态");

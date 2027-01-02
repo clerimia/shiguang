@@ -21,4 +21,5 @@ export {
   withSourceAnnotation,
   type MemoryDeleteOutcome,
 } from "./memory-rules";
+export { importSourceKey, recoverUnsubmittedMemoryImports } from "./import-recovery";
 export { readProfile } from "../../durable/repos/memory";

@@ -3,6 +3,7 @@ export { getTask, listTasks } from "./task-queries";
 export {
   cancelActiveTaskRuns,
   claimQueuedTaskRun,
+  requeueClaimedTaskRun,
   countActiveTasks,
   countRunningTaskRuns,
   createTaskRunRow,

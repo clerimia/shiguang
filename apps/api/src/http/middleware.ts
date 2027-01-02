@@ -62,7 +62,7 @@ export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
     path.startsWith("/api/settings/security/recovery/");
   const recoveryWrite = recoveryControl && method !== "GET" && method !== "HEAD";
   if (
-    shareWrite ||
+    shareManagement ||
     path.startsWith("/api/settings/capabilities/machine") ||
     path.startsWith("/api/settings/security") ||
     path === "/api/settings/capabilities/test"
@@ -72,7 +72,7 @@ export const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
     const target = new URL(c.req.url);
     // Vite rewrites the Host header on loopback, not the browser's Fetch Metadata.
     const devProxy =
-      (!shareWrite || c.env.APP_ENV === "development") &&
+      (!shareManagement || c.env.APP_ENV === "development") &&
       site === "same-origin" &&
       ["127.0.0.1", "localhost", "[::1]"].includes(target.hostname) &&
       /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(origin ?? "");

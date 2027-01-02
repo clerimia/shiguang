@@ -1,6 +1,6 @@
 import { Cron } from "croner";
 import { ModelError } from "../agent/pi-providers";
-import { earliestAlarmAt } from "../domains/task";
+import { earliestAlarmAt, requeueClaimedTaskRun } from "../domains/task";
 import { ApiError } from "../lib/errors";
 import { modelFailureMessages, type ModelFailureReason } from "../services/model-availability";
 import type { SqliteDatabase, SqliteExecutor } from "./sqlite";
@@ -431,7 +431,21 @@ export class TaskScheduler {
         result.started++;
         if (!(await this.isGuardActive(token))) return result;
         const claimedRun: TaskRunRow = { ...run, status: "running", updated_at: now };
+        let releasedClaim = false;
         try {
+          // 认领事务期间模型状态可能变化。下次唤醒仍需重新检查错过时间与重叠策略。
+          const launchGate = await this.gate("claim");
+          if (launchGate.action !== "allow") {
+            const released = await this.runGuarded(token, (tx) =>
+              requeueClaimedTaskRun(tx, run.id, this.deps.now()),
+            );
+            if (!released.ok || !released.value) return result;
+            releasedClaim = true;
+            result.started--;
+            await this.stopIfBlocked(result, launchGate, token);
+            return result;
+          }
+          if (!(await this.isGuardActive(token))) return result;
           const late =
             run.trigger_id && run.planned_at !== null && run.planned_at < now
               ? `Late: scheduled=${new Date(run.planned_at).toISOString()} actual=${new Date(now).toISOString()}`
@@ -442,6 +456,7 @@ export class TaskScheduler {
             token,
           );
         } catch (error) {
+          if (releasedClaim) throw error;
           const isFreeze = error instanceof ApiError && error.code === "RECOVERY_MODE";
           if (isFreeze || !(await this.isGuardActive(token))) return result;
           const reason = error instanceof ModelError ? error.reason : "launch_failed";
