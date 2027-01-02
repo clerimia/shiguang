@@ -12,7 +12,9 @@ import {
   verifyBackupPoint,
   type BackupPointMeta,
 } from "../src/durable/backup-coordinator";
+import { getConfigRow, setConfig } from "../src/durable/repos/settings";
 
+const backupConfig = { getConfigRow, setConfig };
 const baseBindings = env as unknown as Env;
 
 /** Minimal deterministic in-memory R2Bucket test double with optional fault injection. */
@@ -205,7 +207,7 @@ describe("Ticket #31: Automated encrypted backup & isolated R2 backup bucket", (
       );
 
       // Run first daily backup
-      const first = await runBackup(db, testEnv, {
+      const first = await runBackup(backupConfig, db, testEnv, {
         kind: "daily",
         now: () => Date.parse("2026-12-28T02:00:00Z"),
       });
@@ -237,7 +239,7 @@ describe("Ticket #31: Automated encrypted backup & isolated R2 backup bucket", (
       }
 
       // Redacted status never echoes sensitive contents or keys
-      const status = await getBackupStatus(db, testEnv);
+      const status = await getBackupStatus(backupConfig, db, testEnv);
       const statusJson = JSON.stringify(status);
       expect(status.configured).toBe(true);
       expect(status.latest_verified?.id).toBe(first.id);
@@ -246,14 +248,14 @@ describe("Ticket #31: Automated encrypted backup & isolated R2 backup bucket", (
       expect(statusJson).not.toContain(momentKey);
 
       // Idempotent retry on same daily key returns the SAME verified recovery point
-      const retry = await runBackup(db, testEnv, {
+      const retry = await runBackup(backupConfig, db, testEnv, {
         kind: "daily",
         now: () => Date.parse("2026-12-28T03:00:00Z"),
       });
       expect(retry.id).toBe(first.id);
 
       // Pre-release recovery point reuses identical media objects incrementally
-      const preRelease = await runBackup(db, testEnv, {
+      const preRelease = await runBackup(backupConfig, db, testEnv, {
         kind: "pre_release",
         idempotencyKey: "release-v1.2.4",
         now: () => Date.parse("2026-12-28T04:00:00Z"),
@@ -278,7 +280,7 @@ describe("Ticket #31: Automated encrypted backup & isolated R2 backup bucket", (
 
       // Wrong key cannot verify or decrypt
       const wrongEnv: Env = { ...testEnv, DATA_ENCRYPTION_KEY: "wrong-dek-000000000000000000" };
-      const badVerify = await verifyBackupPoint(db, wrongEnv, first.id);
+      const badVerify = await verifyBackupPoint(backupConfig, db, wrongEnv, first.id);
       expect(badVerify.ok).toBe(false);
       expect(badVerify.error_code).toBe("SECRET_DECRYPT_FAILED");
     });
@@ -322,7 +324,7 @@ describe("Ticket #31: Automated encrypted backup & isolated R2 backup bucket", (
       );
 
       // Baseline valid recovery point
-      const valid = await runBackup(db, testEnv, {
+      const valid = await runBackup(backupConfig, db, testEnv, {
         kind: "daily",
         now: () => Date.parse("2026-12-27T02:00:00Z"),
       });
@@ -331,20 +333,20 @@ describe("Ticket #31: Automated encrypted backup & isolated R2 backup bucket", (
       // 1. Interrupted upload MUST fail and NOT replace latest_verified
       failOnSnapshot = true;
       await expect(
-        runBackup(db, testEnv, {
+        runBackup(backupConfig, db, testEnv, {
           kind: "daily",
           now: () => Date.parse("2026-12-28T02:00:00Z"),
         }),
       ).rejects.toMatchObject({ code: "UPLOAD_FAILED" });
       failOnSnapshot = false;
 
-      let status = await getBackupStatus(db, testEnv);
+      let status = await getBackupStatus(backupConfig, db, testEnv);
       expect(status.latest_verified?.id).toBe(valid.id);
       expect(status.last_attempt?.status).toBe("failed");
       expect(status.last_attempt?.error_code).toBe("UPLOAD_FAILED");
 
       // 2. Retry same day after transient outage succeeds idempotently
-      const recovered = await runBackup(db, testEnv, {
+      const recovered = await runBackup(backupConfig, db, testEnv, {
         kind: "daily",
         now: () => Date.parse("2026-12-28T02:10:00Z"),
       });
@@ -353,27 +355,27 @@ describe("Ticket #31: Automated encrypted backup & isolated R2 backup bucket", (
       // 3. Missing referenced source object MUST fail and keep recovered point as latest_verified
       await media.delete(momentKey);
       await expect(
-        runBackup(db, testEnv, {
+        runBackup(backupConfig, db, testEnv, {
           kind: "pre_release",
           idempotencyKey: "bad-release",
           now: () => Date.parse("2026-12-28T03:00:00Z"),
         }),
       ).rejects.toMatchObject({ code: "MISSING_SOURCE_OBJECT" });
 
-      status = await getBackupStatus(db, testEnv);
+      status = await getBackupStatus(backupConfig, db, testEnv);
       expect(status.latest_verified?.id).toBe(recovered.id);
       expect(status.last_attempt?.error_code).toBe("MISSING_SOURCE_OBJECT");
 
       // Latest valid recovery point remains fully decryptable & readable!
-      const verified = await verifyBackupPoint(db, testEnv, recovered.id);
+      const verified = await verifyBackupPoint(backupConfig, db, testEnv, recovered.id);
       expect(verified.ok).toBe(true);
 
       // 4. Rejects missing BACKUP_BUCKET or aliasing MEDIA as BACKUP_BUCKET
       await expect(
-        runBackup(db, { ...testEnv, BACKUP_BUCKET: undefined }, { kind: "manual" }),
+        runBackup(backupConfig, db, { ...testEnv, BACKUP_BUCKET: undefined }, { kind: "manual" }),
       ).rejects.toMatchObject({ code: "BACKUP_BUCKET_NOT_CONFIGURED" });
       await expect(
-        runBackup(db, { ...testEnv, BACKUP_BUCKET: media }, { kind: "manual" }),
+        runBackup(backupConfig, db, { ...testEnv, BACKUP_BUCKET: media }, { kind: "manual" }),
       ).rejects.toMatchObject({ code: "BACKUP_BUCKET_NOT_ISOLATED" });
     });
   });
@@ -453,7 +455,7 @@ describe("Ticket #31: Automated encrypted backup & isolated R2 backup bucket", (
       );
 
       // Day 1 (old month — will expire once 3 newer months exist)
-      const oldPoint = await runBackup(db, testEnv, {
+      const oldPoint = await runBackup(backupConfig, db, testEnv, {
         kind: "daily",
         now: () => Date.parse("2026-01-01T02:00:00Z"),
       });
@@ -480,7 +482,7 @@ describe("Ticket #31: Automated encrypted backup & isolated R2 backup bucket", (
         "2026-12-27T02:00:00Z",
         "2026-12-28T02:00:00Z",
       ]) {
-        await runBackup(db, testEnv, {
+        await runBackup(backupConfig, db, testEnv, {
           kind: "daily",
           now: () => Date.parse(iso),
         });

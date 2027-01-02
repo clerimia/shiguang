@@ -13,6 +13,7 @@ import {
   type BackupManifest,
   type BackupManifestObject,
 } from "../src/durable/backup-coordinator";
+import { getConfigRow, setConfig } from "../src/durable/repos/settings";
 import {
   CURRENT_BUSINESS_SCHEMA_VERSION,
   readBusinessSchemaVersion,
@@ -24,7 +25,7 @@ import {
   enqueueTaskRunIdempotent,
 } from "../src/durable/repos/tasks";
 import { initializeSchema } from "../src/durable/schema";
-import { getHub, UserHub } from "../src/durable/user-hub";
+import { getHub, restoreBackupPoint, UserHub } from "../src/durable/user-hub";
 import type { Env } from "../src/env";
 import worker from "../src/index";
 import { base64UrlEncode } from "../src/lib/crypto";
@@ -36,8 +37,8 @@ import {
   encryptBackupBytes,
   exportConsistentSqliteSnapshot,
 } from "../src/services/backup";
-import { restoreBackupPoint } from "../src/services/recovery";
 
+const backupConfig = { getConfigRow, setConfig };
 const bindings = env as unknown as Env;
 const key = "moments/drill/sample.txt";
 
@@ -89,6 +90,7 @@ async function makePoint() {
     await db.run(`INSERT INTO outbox(id,target_channel,channel,turn_id,created_at) VALUES
       ('done','chat:feishu','feishu','turn1',1), ('unknown','chat:feishu','web','turn2',1)`);
     return runBackup(
+      backupConfig,
       db,
       { ...bindings, MEDIA: sourceMedia, BACKUP_BUCKET: archive },
       { kind: "manual" },
@@ -305,7 +307,7 @@ it("keeps both concurrent backup points readable when the first object upload st
         if (path.startsWith("objects/")) {
           writes++;
           if (!second) {
-            second = runBackup(db, source, {
+            second = runBackup(backupConfig, db, source, {
               kind: "daily",
               now: () => Date.parse("2026-12-29T02:00:00Z"),
             });
@@ -317,13 +319,13 @@ it("keeps both concurrent backup points readable when the first object upload st
       },
     } as unknown as R2Bucket;
     const source = { ...bindings, MEDIA: sourceMedia, BACKUP_BUCKET: archive };
-    const first = await runBackup(db, source, {
+    const first = await runBackup(backupConfig, db, source, {
       kind: "daily",
       now: () => Date.parse("2026-12-28T02:00:00Z"),
     });
     const next = await second!;
     expect(first.id).not.toEqual(next.id);
-    const retained = (await getBackupStatus(db, source)).points;
+    const retained = (await getBackupStatus(backupConfig, db, source)).points;
     for (const point of [first, next]) {
       expect(retained.map((p) => p.id)).toContain(point.id);
       const restored = await decryptBackupPoint(archive, source, point.id);
@@ -346,10 +348,13 @@ it("allows the next queued backup to proceed after an earlier upload fails", asy
         },
       } as unknown as R2Bucket,
     };
-    const results = await Promise.allSettled([runBackup(db, failing), runBackup(db, source)]);
+    const results = await Promise.allSettled([
+      runBackup(backupConfig, db, failing),
+      runBackup(backupConfig, db, source),
+    ]);
     expect(results[0]).toMatchObject({ status: "rejected", reason: { code: "UPLOAD_FAILED" } });
     expect(results[1]).toMatchObject({ status: "fulfilled", value: { status: "verified" } });
-    const status = await getBackupStatus(db, source);
+    const status = await getBackupStatus(backupConfig, db, source);
     expect(status.last_attempt?.status).toBe("verified");
     expect(
       await decryptBackupPoint(source.BACKUP_BUCKET!, source, status.latest_verified!.id),
@@ -526,14 +531,14 @@ it.each([
       const snapshot = await exportConsistentSqliteSnapshot(db, 200);
       expect(snapshot.referenced_media_keys).toEqual([importKey]);
 
-      const first = await runBackup(db, sourceEnv, {
+      const first = await runBackup(backupConfig, db, sourceEnv, {
         kind: "daily",
         now: () => Date.parse("2026-12-28T02:00:00Z"),
       });
       expect(first.object_count).toBe(1);
       expect(first.deduplicated_count).toBe(0);
 
-      const verified = await verifyBackupPoint(db, sourceEnv, first.id, () =>
+      const verified = await verifyBackupPoint(backupConfig, db, sourceEnv, first.id, () =>
         Date.parse("2026-12-28T02:10:00Z"),
       );
       expect(verified).toMatchObject({
@@ -549,7 +554,7 @@ it.each([
       expect(decrypted.manifest.objects.map((o) => o.source_key)).toEqual([importKey]);
 
       // Second backup (pre_release) retains the daily point and deduplicates identical content.
-      const second = await runBackup(db, sourceEnv, {
+      const second = await runBackup(backupConfig, db, sourceEnv, {
         kind: "pre_release",
         idempotencyKey: `v03-dedupe-${uuid}`,
         now: () => Date.parse("2026-12-28T02:20:00Z"),
@@ -620,9 +625,9 @@ it("redacts missing memory import attachment errors during backup and blocks unf
       100,
     );
     await expect(
-      runBackup(db, sourceEnv, { kind: "manual", now: () => 200 }),
+      runBackup(backupConfig, db, sourceEnv, { kind: "manual", now: () => 200 }),
     ).rejects.toMatchObject({ code: "MISSING_SOURCE_OBJECT", status: 409 });
-    const status = await getBackupStatus(db, sourceEnv);
+    const status = await getBackupStatus(backupConfig, db, sourceEnv);
     const statusJson = JSON.stringify(status);
     expect(status.last_attempt).toMatchObject({
       status: "failed",
@@ -923,7 +928,7 @@ describe("DEF-08 (#70): unified memory import attachment backup and recovery int
       const snapshot = await exportConsistentSqliteSnapshot(db, 200);
       expect(snapshot.referenced_media_keys).toEqual([runOnlyKey]);
 
-      const first = await runBackup(db, sourceEnv, {
+      const first = await runBackup(backupConfig, db, sourceEnv, {
         kind: "daily",
         now: () => Date.parse("2026-12-28T02:00:00Z"),
       });
@@ -931,7 +936,7 @@ describe("DEF-08 (#70): unified memory import attachment backup and recovery int
       expect(first.object_count).toBe(1);
       expect(first.deduplicated_count).toBe(0);
 
-      const verified = await verifyBackupPoint(db, sourceEnv, first.id, () =>
+      const verified = await verifyBackupPoint(backupConfig, db, sourceEnv, first.id, () =>
         Date.parse("2026-12-28T02:10:00Z"),
       );
       expect(verified).toMatchObject({
@@ -946,7 +951,7 @@ describe("DEF-08 (#70): unified memory import attachment backup and recovery int
       expect(decrypted.manifest.format).toBe("shiguang-backup-v1");
       expect(decrypted.manifest.objects.map((o) => o.source_key)).toEqual([runOnlyKey]);
 
-      const second = await runBackup(db, sourceEnv, {
+      const second = await runBackup(backupConfig, db, sourceEnv, {
         kind: "pre_release",
         idempotencyKey: "def08-runonly-dedupe",
         now: () => Date.parse("2026-12-28T02:20:00Z"),
@@ -1112,7 +1117,7 @@ describe("DEF-08 (#70): unified memory import attachment backup and recovery int
       const snapshot = await exportConsistentSqliteSnapshot(db, 200);
       expect(snapshot.referenced_media_keys).toEqual(expectedKeys);
 
-      const backup = await runBackup(db, sourceEnv, {
+      const backup = await runBackup(backupConfig, db, sourceEnv, {
         kind: "manual",
         now: () => Date.parse("2026-12-28T03:00:00Z"),
       });
@@ -1205,10 +1210,10 @@ describe("DEF-08 (#70): unified memory import attachment backup and recovery int
       );
 
       await expect(
-        runBackup(db, sourceEnv, { kind: "manual", now: () => 200 }),
+        runBackup(backupConfig, db, sourceEnv, { kind: "manual", now: () => 200 }),
       ).rejects.toMatchObject({ code: "MISSING_SOURCE_OBJECT", status: 409 });
 
-      const status = await getBackupStatus(db, sourceEnv);
+      const status = await getBackupStatus(backupConfig, db, sourceEnv);
       expect(status.latest_verified).toBeNull();
       expect(status.last_attempt).toMatchObject({
         status: "failed",
@@ -1288,10 +1293,10 @@ describe("DEF-08 (#70): unified memory import attachment backup and recovery int
         );
 
         await expect(
-          runBackup(db, sourceEnv, { kind: "manual", now: () => 200 }),
+          runBackup(backupConfig, db, sourceEnv, { kind: "manual", now: () => 200 }),
         ).rejects.toMatchObject({ code: "INVALID_MEDIA_REFERENCE", status: 409 });
 
-        const status = await getBackupStatus(db, sourceEnv);
+        const status = await getBackupStatus(backupConfig, db, sourceEnv);
         expect(status.latest_verified).toBeNull();
         expect(status.last_attempt).toMatchObject({
           status: "failed",
@@ -1659,7 +1664,7 @@ describe("DEF-08 (#70): unified memory import attachment backup and recovery int
         101,
       );
 
-      const backup = await runBackup(db, sourceEnv, {
+      const backup = await runBackup(backupConfig, db, sourceEnv, {
         kind: "manual",
         now: () => Date.parse("2026-12-28T04:00:00Z"),
       });
@@ -1812,7 +1817,7 @@ describe("DEF-08 (#70): unified memory import attachment backup and recovery int
       await freshTarget(async (db, state) => {
         const hub = new UserHub(state, sourceEnv);
         await hub.bootstrap();
-        const priorValid = await runBackup(db, sourceEnv, {
+        const priorValid = await runBackup(backupConfig, db, sourceEnv, {
           kind: "daily",
           now: () => Date.parse("2026-12-27T02:00:00Z"),
         });
@@ -1820,7 +1825,7 @@ describe("DEF-08 (#70): unified memory import attachment backup and recovery int
 
         let backupError: unknown;
         try {
-          await runBackup(db, sourceEnv, {
+          await runBackup(backupConfig, db, sourceEnv, {
             kind: "manual",
             now: () => Date.parse("2026-12-28T05:00:00Z"),
           });
@@ -1837,7 +1842,7 @@ describe("DEF-08 (#70): unified memory import attachment backup and recovery int
         expect(backupErrText).not.toContain("att_blank");
         expect(backupErrText).not.toContain("arev_blank");
 
-        const status = await getBackupStatus(db, sourceEnv);
+        const status = await getBackupStatus(backupConfig, db, sourceEnv);
         expect(status.latest_verified?.id).toBe(priorValid.id);
         expect(status.last_attempt).toMatchObject({
           status: "failed",

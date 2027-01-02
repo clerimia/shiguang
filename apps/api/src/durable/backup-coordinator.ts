@@ -1,6 +1,5 @@
 import { newId } from "@shiguang/shared";
 import { readBusinessSchemaVersion, readRuntimeSchemaVersion } from "./migrations";
-import { getConfigRow, setConfig } from "./repos/settings";
 import type { SqliteDatabase, SqliteExecutor } from "./sqlite";
 import type { Env } from "../env";
 import { ApiError } from "../lib/errors";
@@ -15,6 +14,17 @@ import {
   parseBackupEnvelope,
   type SerializedSqliteSnapshot,
 } from "../services/backup";
+
+export interface BackupConfigPort {
+  getConfigRow(db: SqliteExecutor, key: string): Promise<{ value_json: string } | null>;
+  setConfig(
+    db: SqliteExecutor,
+    key: string,
+    valueJson: string,
+    encrypted: boolean,
+    now: number,
+  ): Promise<void>;
+}
 
 export const BACKUP_REGISTRY_KEY = "backup_registry_state";
 
@@ -240,8 +250,11 @@ export function selectRetainedBackupIds(
   return { keep, expire };
 }
 
-async function readRegistry(db: SqliteExecutor): Promise<BackupRegistryState> {
-  const row = await getConfigRow(db, BACKUP_REGISTRY_KEY);
+async function readRegistry(
+  config: BackupConfigPort,
+  db: SqliteExecutor,
+): Promise<BackupRegistryState> {
+  const row = await config.getConfigRow(db, BACKUP_REGISTRY_KEY);
   if (!row) return { latest_verified_id: null, last_attempt: null, points: [] };
   try {
     const parsed = JSON.parse(row.value_json) as Partial<BackupRegistryState>;
@@ -257,11 +270,12 @@ async function readRegistry(db: SqliteExecutor): Promise<BackupRegistryState> {
 }
 
 async function writeRegistry(
+  config: BackupConfigPort,
   db: SqliteExecutor,
   state: BackupRegistryState,
   nowMs: number,
 ): Promise<void> {
-  await setConfig(db, BACKUP_REGISTRY_KEY, JSON.stringify(state), false, nowMs);
+  await config.setConfig(db, BACKUP_REGISTRY_KEY, JSON.stringify(state), false, nowMs);
 }
 
 function safeBackupErrorCode(error: unknown): string {
@@ -331,8 +345,12 @@ async function runBackupGc(
   }
 }
 
-export async function getBackupStatus(db: SqliteExecutor, env: Env): Promise<BackupStatusResponse> {
-  const registry = await readRegistry(db);
+export async function getBackupStatus(
+  config: BackupConfigPort,
+  db: SqliteExecutor,
+  env: Env,
+): Promise<BackupStatusResponse> {
+  const registry = await readRegistry(config, db);
   const latest =
     (registry.latest_verified_id
       ? registry.points.find((p) => p.id === registry.latest_verified_id)
@@ -405,6 +423,7 @@ export async function decryptBackupPoint(
 }
 
 export async function verifyBackupPoint(
+  config: BackupConfigPort,
   db: SqliteExecutor,
   env: Env,
   backupId: string,
@@ -414,11 +433,11 @@ export async function verifyBackupPoint(
     const backupBucket = assertBackupBucket(env);
     const decrypted = await decryptBackupPoint(backupBucket, env, backupId);
     const verifiedAt = new Date(now()).toISOString();
-    const registry = await readRegistry(db);
+    const registry = await readRegistry(config, db);
     const target = registry.points.find((p) => p.id === backupId);
     if (target) {
       target.verified_at = verifiedAt;
-      await writeRegistry(db, registry, now());
+      await writeRegistry(config, db, registry, now());
     }
     return {
       ok: true,
@@ -445,6 +464,7 @@ export async function verifyBackupPoint(
 const backupQueues = new WeakMap<SqliteDatabase, Promise<void>>();
 
 export async function runBackup(
+  config: BackupConfigPort,
   db: SqliteDatabase,
   env: Env,
   options: RunBackupOptions = {},
@@ -457,7 +477,7 @@ export async function runBackup(
   backupQueues.set(db, tail);
   try {
     if (previous) await previous;
-    return await createBackupPoint(db, env, options);
+    return await createBackupPoint(config, db, env, options);
   } finally {
     release();
     if (backupQueues.get(db) === tail) backupQueues.delete(db);
@@ -465,6 +485,7 @@ export async function runBackup(
 }
 
 async function createBackupPoint(
+  config: BackupConfigPort,
   db: SqliteDatabase,
   env: Env,
   options: RunBackupOptions,
@@ -479,7 +500,7 @@ async function createBackupPoint(
     options.idempotencyKey?.trim() ||
     (kind === "daily" ? `daily:${localDateKey(tz, startedAtMs)}` : null);
 
-  const registry = await readRegistry(db);
+  const registry = await readRegistry(config, db);
   if (idempotencyKey) {
     const existing = registry.points.find(
       (p) => p.idempotency_key === idempotencyKey && p.status === "verified",
@@ -488,7 +509,7 @@ async function createBackupPoint(
   }
 
   const recordFailure = async (code: string) => {
-    const current = await readRegistry(db);
+    const current = await readRegistry(config, db);
     current.last_attempt = {
       id: backupId,
       kind,
@@ -497,7 +518,7 @@ async function createBackupPoint(
       finished_at: new Date(now()).toISOString(),
       error_code: code,
     };
-    await writeRegistry(db, current, now());
+    await writeRegistry(config, db, current, now());
   };
 
   let backupBucket: R2Bucket;
@@ -516,7 +537,7 @@ async function createBackupPoint(
     finished_at: null,
     error_code: null,
   };
-  await writeRegistry(db, registry, startedAtMs);
+  await writeRegistry(config, db, registry, startedAtMs);
 
   try {
     // 1. Consistent SQLite snapshot + schema versions
@@ -714,7 +735,7 @@ async function createBackupPoint(
       manifest_checksum: manifestChecksum,
     };
 
-    const freshRegistry = await readRegistry(db);
+    const freshRegistry = await readRegistry(config, db);
     const allPoints = [...freshRegistry.points, meta];
     const { keep, expire } = selectRetainedBackupIds(allPoints, meta.id);
     const retainedPoints = allPoints.filter((p) => keep.has(p.id));
@@ -731,7 +752,7 @@ async function createBackupPoint(
       finished_at: verifiedAtIso,
       error_code: null,
     };
-    await writeRegistry(db, freshRegistry, verifiedAtMs);
+    await writeRegistry(config, db, freshRegistry, verifiedAtMs);
 
     // 6. Reference-counted GC deletes ONLY unreferenced expired backup copies
     await runBackupGc(backupBucket, retainedPoints, expire);
