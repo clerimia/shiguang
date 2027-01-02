@@ -4,11 +4,12 @@ import {
   SqliteStorage,
 } from "@earendil-works/pi-durable/storage/sqlite";
 import { env, reset, runInDurableObject } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   BUSINESS_SCHEMA_TABLE,
   CURRENT_BUSINESS_SCHEMA_VERSION,
   FROZEN_MIGRATION_CHECKSUMS,
+  MOMENT_FTS_VIRTUAL,
   RUNTIME_SCHEMA_TABLE,
   SHIGUANG_MIGRATIONS,
   applyBusinessMigrations,
@@ -594,5 +595,95 @@ describe("business schema Chord migrations", () => {
     expect(doClassChange.layers.doClass).toBe("requires_do_migration_or_maintenance");
     expect(doClassChange.layers.runtimeTable).toBe("compatible");
     expect(doClassChange.layers.businessSchema).toBe("compatible");
+  });
+
+  it("redacts FTS fallback errors, still falls back to plain tables, and rethrows other failures", async () => {
+    const simulatedSecret = "token=fts-simulated-sensitive-value";
+    const ftsUnavailableError = new Error(
+      `no such module: fts5 (upstream detail: ${simulatedSecret})`,
+    );
+    const logged: string[] = [];
+    const capture = (...args: unknown[]) => {
+      logged.push(args.map((arg) => String(arg)).join(" "));
+    };
+    const spies = [
+      vi.spyOn(console, "log").mockImplementation(capture),
+      vi.spyOn(console, "warn").mockImplementation(capture),
+      vi.spyOn(console, "error").mockImplementation(capture),
+    ];
+    try {
+      await withEmptyDatabase(async (db) => {
+        const ftsBlockedDb: typeof db = Object.assign(
+          Object.create(Object.getPrototypeOf(db)),
+          db,
+          {
+            transaction: <T>(
+              cb: (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => Promise<T>,
+            ) =>
+              db.transaction((tx) =>
+                cb({
+                  exec: async (sql: string) => {
+                    if (sql.includes("USING fts5")) throw ftsUnavailableError;
+                    return tx.exec(sql);
+                  },
+                  run: tx.run.bind(tx),
+                  runCounted: tx.runCounted.bind(tx),
+                  get: tx.get.bind(tx),
+                  all: tx.all.bind(tx),
+                }),
+              ),
+          },
+        );
+
+        await applyBusinessMigrations(ftsBlockedDb, [
+          {
+            version: 1,
+            statements: ["CREATE TABLE plain_probe (id TEXT PRIMARY KEY)", MOMENT_FTS_VIRTUAL],
+          },
+        ]);
+
+        expect(await readBusinessSchemaVersion(db)).toBe(1);
+        expect(await isMomentFtsVirtual(db)).toBe(false);
+        expect(
+          (await db.all<{ name: string }>(`PRAGMA table_info(moment_fts)`)).map((c) => c.name),
+        ).toEqual(["moment_id", "content"]);
+      });
+
+      const joined = logged.join("\n");
+      expect(joined).toContain("migrations.fts_fallback");
+      expect(joined).not.toContain(simulatedSecret);
+      expect(joined).not.toContain("fts-simulated-sensitive-value");
+      expect(joined).not.toContain("no such module: fts5");
+
+      await withEmptyDatabase(async (db) => {
+        const fatalError = new Error("database disk image is malformed");
+        const failingDb: typeof db = Object.assign(Object.create(Object.getPrototypeOf(db)), db, {
+          transaction: <T>(
+            cb: (tx: Parameters<Parameters<typeof db.transaction>[0]>[0]) => Promise<T>,
+          ) =>
+            db.transaction((tx) =>
+              cb({
+                exec: async (sql: string) => {
+                  if (sql === "CREATE TABLE fatal_probe (id TEXT PRIMARY KEY)") throw fatalError;
+                  return tx.exec(sql);
+                },
+                run: tx.run.bind(tx),
+                runCounted: tx.runCounted.bind(tx),
+                get: tx.get.bind(tx),
+                all: tx.all.bind(tx),
+              }),
+            ),
+        });
+
+        await expect(
+          applyBusinessMigrations(failingDb, [
+            { version: 1, statements: ["CREATE TABLE fatal_probe (id TEXT PRIMARY KEY)"] },
+          ]),
+        ).rejects.toThrow("database disk image is malformed");
+        expect(await readBusinessSchemaVersion(db)).toBe(0);
+      });
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
   });
 });
