@@ -5023,11 +5023,19 @@ export class UserHub extends DurableObject<Env> {
     await this.drainTasks();
     if (!(await this.isFenceActive(fence))) return;
     await this.runMomentMediaGc().catch((error) => {
-      console.warn("[shiguang] moment media GC failed", error);
+      this.logHubEvent("warn", "moment_media_gc.failed", {
+        errorCategory: categorizeError(error, "storage_r2"),
+        detail: "moment media GC failed",
+        recordDiagnostic: true,
+      });
     });
     if (!(await this.isFenceActive(fence))) return;
     await this.runArtifactMediaGc().catch((error) => {
-      console.warn("[shiguang] artifact media GC failed", error);
+      this.logHubEvent("warn", "artifact_media_gc.failed", {
+        errorCategory: categorizeError(error, "storage_r2"),
+        detail: "artifact media GC failed",
+        recordDiagnostic: true,
+      });
     });
     if (!(await this.isFenceActive(fence))) return;
     await dispatchDueOutbound(this.outboundDeps(fence), "feishu", now);
