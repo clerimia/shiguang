@@ -50,7 +50,6 @@ import {
   type ChatSendRequest,
   type CompanionDiary,
   type ConnectionTestResponse,
-  type CostTier,
   type CreateMomentRequest,
   type CreateTaskRequest,
   type DailyBriefing,
@@ -90,7 +89,6 @@ import {
   type ModelDiscoverRequest,
   type ModelDiscoverResponse,
   type ModelTestResponse,
-  type ModelTier,
   type NotificationPreferences,
   type OnboardingCompleteRequest,
   type OutboxMessage,
@@ -267,6 +265,7 @@ import {
   InspectorService,
   type HealthDiagnosticsReport,
 } from "../domains/diagnostics";
+import { SettingsReadService } from "../domains/settings";
 import { ArtifactService } from "../domains/artifact";
 import { TaskCreationService } from "../domains/task";
 import * as shares from "./artifact-shares";
@@ -625,6 +624,7 @@ export class UserHub extends DurableObject<Env> {
   private readonly diagnosticsService: DiagnosticsService;
   private readonly inspectorService: InspectorService;
   private readonly taskCreationService: TaskCreationService<OperatingFence>;
+  private readonly settingsReadService: SettingsReadService;
   private artifactService!: ArtifactService;
   private scheduler!: TaskScheduler;
   private taskCoordinator!: TaskCoordinator;
@@ -800,6 +800,31 @@ export class UserHub extends DurableObject<Env> {
       countActiveTasks: () => countActiveTasks(this.db),
       countArtifacts: () => countArtifacts(this.db),
       countMemoryFiles: async () => (await listMemoryFiles(this.db)).length,
+    });
+    this.settingsReadService = new SettingsReadService({
+      ensureReady: () => this.ready,
+      readSetting: (key) => getSetting(this.db, key),
+      readSessionVersion: () => getSessionVersion(this.db),
+      readOwnerProfile: () => getOwnerProfile(this.db),
+      readBotProfile: () => getBotProfile(this.db),
+      readNotificationPreferences: () => getNotificationPreferences(this.db, getSetting),
+      readModelConfig: async () =>
+        (await resolveRuntimeModel(this.db, this.env, {}, false, this.now())).view,
+      readSettingsUsage: async () => {
+        const limit = await readDailyTokenBudget(this.db, this.env);
+        return readUsage(this.db, this.timezone, this.now(), limit, await this.guard.isHeld());
+      },
+      readCapabilities: async () => {
+        const [search, feishu, mcpServers, skills, machines] = await Promise.all([
+          resolveSearchConfig(this.db, this.env).then((result) => result.view),
+          resolveFeishuConfig(this.db, this.env).then((result) => result.view),
+          listMcpServerRows(this.db).then((rows) => rows.map(mapMcpServer)),
+          listSkills(this.db, skillsConfig, this.now()),
+          this.machineRuntime.list(),
+        ]);
+        const machine = machines.find((node) => node.role === "primary") ?? null;
+        return { search, feishu, mcp_servers: mcpServers, skills, machine, machines };
+      },
     });
     const ready = this.ctx.blockConcurrencyWhile(async () => {
       this.db = new DurableObjectSqliteDatabase(this.ctx.storage);
@@ -1368,7 +1393,7 @@ export class UserHub extends DurableObject<Env> {
     authorizedMachineId?: string | null,
   ) {
     const [settings, modelConfig] = await Promise.all([
-      this.readProfileSettingsInternal(),
+      this.settingsReadService.readProfileSettings(),
       resolveRuntimeModel(this.db, this.env).catch(() => null),
     ]);
     const thinkingLevel = modelConfig?.view.thinking_level ?? undefined;
@@ -3905,18 +3930,9 @@ export class UserHub extends DurableObject<Env> {
   /* Settings (4 groups: account / model / capabilities / general)     */
   /* ---------------------------------------------------------------- */
 
-  private async readProfileSettingsInternal(): Promise<ProfileSettingsResponse> {
-    const modelTier = await getSetting(this.db, "profile_model_tier");
-    const costTier = await getSetting(this.db, "profile_cost_tier");
-    return {
-      model_tier: (modelTier as ModelTier | null) ?? null,
-      cost_tier: (costTier as CostTier | null) ?? null,
-    };
-  }
-
   async readProfileSettings(): Promise<ProfileSettingsResponse> {
     await this.ready;
-    return this.readProfileSettingsInternal();
+    return this.settingsReadService.readProfileSettings();
   }
 
   async saveProfileSettings(update: ProfileSettings): Promise<ProfileSettingsResponse> {
@@ -3931,7 +3947,7 @@ export class UserHub extends DurableObject<Env> {
       if (update.cost_tier === null) await deleteSetting(this.db, "profile_cost_tier");
       else await setSetting(this.db, "profile_cost_tier", update.cost_tier, now);
     }
-    return this.readProfileSettingsInternal();
+    return this.settingsReadService.readProfileSettings();
   }
 
   async settingsUsage(): Promise<SettingsUsage> {
@@ -4448,40 +4464,11 @@ export class UserHub extends DurableObject<Env> {
   }
 
   async getGeneralSettings(): Promise<GeneralSettings> {
-    await this.ready;
-    const [owner, bot, notifications] = await Promise.all([
-      getOwnerProfile(this.db),
-      getBotProfile(this.db),
-      getNotificationPreferences(this.db, getSetting),
-    ]);
-    return {
-      owner_display_name: owner.display_name,
-      bot_name: bot.name,
-      avatar_url: bot.avatar_url,
-      briefing_time: bot.briefing_time,
-      evening_briefing_time: bot.evening_briefing_time,
-      timezone: bot.timezone,
-      font_scale: owner.font_scale,
-      notifications,
-    };
+    return this.settingsReadService.getGeneralSettings();
   }
 
   async getSettingsOverview(): Promise<SettingsOverview> {
-    await this.ready;
-    const [sessionVersion, modelConfig, profile, usage, capabilities, general] = await Promise.all([
-      getSessionVersion(this.db),
-      this.getModelConfig(),
-      this.readProfileSettingsInternal(),
-      this.settingsUsage(),
-      this.getCapabilitiesConfig(),
-      this.getGeneralSettings(),
-    ]);
-    return {
-      account: { auth_mode: "passcode", session_version: sessionVersion },
-      model: { config: modelConfig, profile, usage },
-      capabilities,
-      general,
-    };
+    return this.settingsReadService.getSettingsOverview();
   }
 
   /* ---------------------------------------------------------------- */
