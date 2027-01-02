@@ -1,4 +1,4 @@
-import type { MomentAttachment, MomentAttachmentInput } from "@shiguang/shared";
+import type { MomentAttachment, MomentAttachmentInput } from "@shiguang/shared/moments";
 import { dayKey } from "./utils";
 
 const HASHTAG_REGEX =
@@ -198,9 +198,6 @@ export const fileExtensionBadge = (filename: string | null | undefined): string 
   return (parts.at(-1) ?? "FILE").toUpperCase().slice(0, 4);
 };
 
-const TRAILING_TAG_LINE_RE =
-  /(?:^|[\s\u3000]+)#([^\s#\u3000,，。!！?？;；:：()（）[\]【】]{1,40})/g;
-
 export interface MomentDisplayParts {
   title: string | null;
   body: string;
@@ -232,8 +229,6 @@ export const formatMomentDisplay = (content: string, tags: string[]): MomentDisp
       strippedLines.pop();
     }
     cleaned = strippedLines.join("\n").trim();
-    // Unused regex guard kept minimal via inline pattern above.
-    void TRAILING_TAG_LINE_RE;
   } else {
     cleaned = cleaned.trim();
   }

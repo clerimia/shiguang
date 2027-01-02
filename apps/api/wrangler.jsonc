@@ -5,9 +5,15 @@
   "compatibility_date": "2026-11-01",
   "compatibility_flags": ["nodejs_compat"],
   "observability": {
-    "enabled": false,
+    // Share tokens are in the path, so query-string redaction is insufficient.
+    "enabled": true,
+    "logs": { "enabled": true, "invocation_logs": false },
+    "traces": { "enabled": false },
   },
+  "triggers": { "crons": ["15 18 * * *"] },
   "vars": {
+    "APP_ENV": "production",
+    "PUBLIC_SHARE_ENABLED": "false",
     "AGENT_MODEL": "claude-sonnet-5-5",
     "BOT_NAME": "拾光",
     "TIMEZONE": "Asia/Shanghai",
@@ -31,11 +37,49 @@
       "binding": "MEDIA",
       "bucket_name": "shiguang-media",
     },
+    { "binding": "BACKUP_BUCKET", "bucket_name": "shiguang-backup" },
   ],
   "assets": {
+    "run_worker_first": ["/health", "/health/live", "/api/*", "/ws", "/share", "/share/*"],
     "directory": "../web/dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/ws", "/share", "/share/*"],
+  },
+  "env": {
+    "staging": {
+      "name": "shiguang-api-staging",
+      "workers_dev": true,
+      "triggers": { "crons": [] },
+      "observability": {
+        "enabled": true,
+        "logs": { "enabled": true, "invocation_logs": false },
+        "traces": { "enabled": false },
+      },
+      "vars": {
+        "APP_ENV": "production",
+        "PUBLIC_SHARE_ENABLED": "false",
+        "AGENT_MODEL": "claude-sonnet-5-5",
+        "BOT_NAME": "拾光 (Staging)",
+        "TIMEZONE": "Asia/Shanghai",
+        "DISABLE_OUTBOUND_DELIVERY": "true",
+        "DISABLE_PAID_MODELS": "true",
+        "DISABLE_AUTO_RHYTHM": "true",
+      },
+      "durable_objects": {
+        "bindings": [
+          {
+            "name": "USER_HUB",
+            "class_name": "UserHub",
+          },
+        ],
+      },
+      "r2_buckets": [
+        {
+          "binding": "MEDIA",
+          "bucket_name": "shiguang-media-staging",
+        },
+        { "binding": "BACKUP_BUCKET", "bucket_name": "shiguang-backup-staging" },
+      ],
+    },
   },
 }

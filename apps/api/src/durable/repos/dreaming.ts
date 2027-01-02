@@ -1,37 +1,37 @@
 import { toIso } from "@shiguang/shared";
+import {
+  DREAMING_PROGRESS_KEY,
+  coveredDreamingCursor,
+  mergeDreamingProgress,
+  parseDreamingProgress,
+  type DreamingProgress,
+} from "../../domains/daily";
 import { truncate } from "../../lib/text";
 import type { SqliteDatabase, SqliteExecutor } from "../sqlite";
-import { getConfigRow, setConfig } from "./settings";
 
-// IDs need not be monotonic: another record may arrive in the last millisecond
-// of a full batch. Remember only the IDs already covered at that timestamp.
-type Cursor = { at: number; ids: string[] };
-export type DreamingProgress = { moments: Cursor; tasks: Cursor };
-const KEY = "dreaming_progress";
+export type { DreamingProgress };
 
-const progressFor = async (db: SqliteExecutor): Promise<DreamingProgress> => {
-  const row = await getConfigRow(db, KEY);
-  if (row) return JSON.parse(row.value_json) as DreamingProgress;
-  const at = 0;
-  return { moments: { at, ids: [] }, tasks: { at, ids: [] } };
+export interface DreamingConfigPort {
+  getConfigRow(db: SqliteExecutor, key: string): Promise<{ value_json: string } | null>;
+  setConfig(
+    db: SqliteExecutor,
+    key: string,
+    valueJson: string,
+    encrypted: boolean,
+    now: number,
+  ): Promise<void>;
+}
+
+const progressFor = async (
+  db: SqliteExecutor,
+  config: DreamingConfigPort,
+): Promise<DreamingProgress> => {
+  const row = await config.getConfigRow(db, DREAMING_PROGRESS_KEY);
+  return parseDreamingProgress(row?.value_json ?? null);
 };
 
-const merge = (current: Cursor, next: Cursor): Cursor => {
-  if (current.at !== next.at) return current.at > next.at ? current : next;
-  return { at: current.at, ids: [...new Set([...current.ids, ...next.ids])] };
-};
-
-const covered = (cursor: Cursor, rows: { id: string; at: number }[]): Cursor => {
-  const last = rows.at(-1);
-  if (!last) return cursor;
-  return merge(cursor, {
-    at: last.at,
-    ids: rows.filter((row) => row.at === last.at).map((row) => row.id),
-  });
-};
-
-export const readDreamingBatch = async (db: SqliteExecutor) => {
-  const { moments, tasks } = await progressFor(db);
+export const readDreamingBatch = async (db: SqliteExecutor, config: DreamingConfigPort) => {
+  const { moments, tasks } = await progressFor(db, config);
   const entries = await db.all<{
     id: string;
     at: number;
@@ -127,17 +127,22 @@ export const readDreamingBatch = async (db: SqliteExecutor) => {
       title: row.title,
       text: truncate(row.summary, 400),
     })),
-    progress: { moments: covered(moments, entries), tasks: covered(tasks, runs) },
+    progress: {
+      moments: coveredDreamingCursor(moments, entries),
+      tasks: coveredDreamingCursor(tasks, runs),
+    },
   };
 };
 
 // Overlapping manual and scheduled runs may finish in either order.
-export const confirmDreamingBatch = (db: SqliteDatabase, batch: DreamingProgress, now: number) =>
+export const confirmDreamingBatch = (
+  db: SqliteDatabase,
+  batch: DreamingProgress,
+  now: number,
+  config: DreamingConfigPort,
+) =>
   db.transaction(async (tx) => {
-    const current = await progressFor(tx);
-    const next = {
-      moments: merge(current.moments, batch.moments),
-      tasks: merge(current.tasks, batch.tasks),
-    };
-    await setConfig(tx, KEY, JSON.stringify(next), false, now);
+    const current = await progressFor(tx, config);
+    const next = mergeDreamingProgress(current, batch);
+    await config.setConfig(tx, DREAMING_PROGRESS_KEY, JSON.stringify(next), false, now);
   });

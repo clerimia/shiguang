@@ -1,10 +1,11 @@
-import {
-  dedupeArtifactRefs,
-  type ArtifactRef,
-  type OutboxMessage,
-  type TaskRunStatus,
-  type TaskUpdateStrategy,
-  type UserMessage,
+import { queryKeys } from "@/lib/query-keys";
+import { tasksApi } from "@/features/tasks";
+import type {
+  ArtifactRef,
+  OutboxMessage,
+  TaskRunStatus,
+  TaskUpdateStrategy,
+  UserMessage,
 } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -17,24 +18,18 @@ import {
   Loader2,
   Repeat,
   Settings,
-  X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import { Link, useLocation, useParams } from "react-router-dom";
+import { useMemo, useState } from "react";
+import { Link, useParams } from "react-router-dom";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { Textarea } from "@/components/ui/textarea";
-import { MessageView } from "../components/MessageView";
+import { MessageView } from "@/features/chat";
 import { useToast } from "../components/toast";
 import { ConfirmDialog, Spinner, StatusPill } from "../components/ui";
-import { api, ApiRequestError } from "../lib/api";
-import {
-  handoffItemKey,
-  readPendingHandoff,
-  subscribePendingHandoff,
-  writePendingHandoff,
-  type PendingHandoffItem,
-} from "../lib/handoff";
+
+import { artifactPath } from "@/features/artifacts";
+import { dedupeArtifactRefs } from "@/features/chat";
 import {
   artifactTypeDotClass,
   cn,
@@ -58,87 +53,51 @@ const PRODUCTION_LABEL: Record<string, string> = {
   failed: "失败",
 };
 
-const isModelUnavailableError = (error: unknown): boolean =>
-  error instanceof ApiRequestError && (error.code === "MODEL_UNAVAILABLE" || error.status === 503);
-
-const isValidArtifactHandoff = (item: PendingHandoffItem): boolean =>
-  item.kind === "artifact" &&
-  typeof item.version === "number" &&
-  Number.isSafeInteger(item.version) &&
-  item.version >= 1;
-
 export const TaskDetailPage = () => {
   const { id = "" } = useParams();
-  const location = useLocation();
-  const currentLocation = `${location.pathname}${location.search}`;
   const [reply, setReply] = useState("");
   const [strategy, setStrategy] = useState<TaskUpdateStrategy>("steer");
   const [cancelOpen, setCancelOpen] = useState(false);
-  const [handoffArtifacts, setHandoffArtifacts] = useState<PendingHandoffItem[]>(() =>
-    readPendingHandoff().filter(isValidArtifactHandoff),
-  );
-  const [replyError, setReplyError] = useState<{
-    message: string;
-    isModelUnavailable: boolean;
-  } | null>(null);
   const queryClient = useQueryClient();
   const { toast } = useToast();
 
-  useEffect(() => {
-    const sync = () => {
-      setHandoffArtifacts(readPendingHandoff().filter(isValidArtifactHandoff));
-    };
-    return subscribePendingHandoff(sync);
-  }, []);
-
   const detail = useQuery({
-    queryKey: ["task", id],
-    queryFn: () => api.taskDetail(id),
+    queryKey: queryKeys.task(id),
+    queryFn: () => tasksApi.taskDetail(id),
     enabled: Boolean(id),
     refetchInterval: 6_000,
   });
 
+  const priorArtifactRefs = useMemo<ArtifactRef[]>(
+    () =>
+      dedupeArtifactRefs(
+        (detail.data?.runs ?? []).flatMap((run) => [...(run.artifact_refs ?? [])]),
+      ),
+    [detail.data?.runs],
+  );
+
   const sendReply = useMutation({
-    mutationFn: (payload: { text: string; sourceArtifactRefs: ArtifactRef[] }) =>
-      api.replyTask(id, {
-        text: payload.text,
+    mutationFn: () =>
+      tasksApi.replyTask(id, {
+        text: reply.trim(),
         strategy,
-        ...(payload.sourceArtifactRefs.length > 0
-          ? { source_artifact_refs: payload.sourceArtifactRefs }
-          : {}),
+        ...(priorArtifactRefs.length > 0 ? { source_artifact_refs: priorArtifactRefs } : {}),
         client_event_id: crypto.randomUUID(),
       }),
-    onMutate: () => {
-      setReplyError(null);
-    },
-    onSuccess: async (_res, payload) => {
+    onSuccess: async () => {
       setReply("");
-      setReplyError(null);
-      if (payload.sourceArtifactRefs.length > 0) {
-        const sentKeys = new Set(
-          payload.sourceArtifactRefs.map((ref) => `artifact:${ref.artifact_id}@${ref.version}`),
-        );
-        const remaining = readPendingHandoff().filter(
-          (item) => !sentKeys.has(handoffItemKey(item)),
-        );
-        writePendingHandoff(remaining);
-      }
-      await queryClient.invalidateQueries({ queryKey: ["task", id] });
-      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.task(id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tasks });
     },
-    onError: (error) => {
-      const message = error instanceof Error ? error.message : "发送失败";
-      setReplyError({ message, isModelUnavailable: isModelUnavailableError(error) });
-      toast(message, "error");
-    },
+    onError: (error) => toast(error instanceof Error ? error.message : "发送失败", "error"),
   });
 
   const cancel = useMutation({
-    mutationFn: () => api.cancelTask(id),
+    mutationFn: () => tasksApi.cancelTask(id),
     onSuccess: async ({ ok }) => {
       setCancelOpen(false);
-      await queryClient.invalidateQueries({ queryKey: ["task", id] });
-      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.task(id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tasks });
       if (ok) toast("任务已中止", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "操作失败", "error"),
@@ -165,6 +124,22 @@ export const TaskDetailPage = () => {
   }, [detail.data]);
 
   const groups = useMemo(() => groupByDay(entries), [entries]);
+  const outputArtifacts = useMemo(() => {
+    const artifacts = detail.data?.artifacts ?? [];
+    if (priorArtifactRefs.length === 0) {
+      return artifacts.map((artifact) => ({
+        artifact,
+        ref: { artifact_id: artifact.artifact_id, version: artifact.version } satisfies ArtifactRef,
+      }));
+    }
+    const summaries = new Map(
+      artifacts.map((artifact) => [`${artifact.artifact_id}:${artifact.version}`, artifact]),
+    );
+    return priorArtifactRefs.flatMap((ref) => {
+      const artifact = summaries.get(`${ref.artifact_id}:${ref.version}`);
+      return artifact ? [{ artifact, ref }] : [];
+    });
+  }, [detail.data?.artifacts, priorArtifactRefs]);
 
   if (detail.isPending) {
     return (
@@ -194,21 +169,6 @@ export const TaskDetailPage = () => {
     task.status === "running" || detail.data.runs.some((run) => run.status === "running");
   const cancelled = task.status === "cancelled";
   const canSend = Boolean(reply.trim()) && !sendReply.isPending;
-
-  const submitReply = () => {
-    if (!canSend) return;
-    const sourceArtifactRefs = dedupeArtifactRefs(
-      handoffArtifacts.flatMap((item) =>
-        typeof item.version === "number" ? [{ artifact_id: item.id, version: item.version }] : [],
-      ),
-    );
-    sendReply.mutate({ text: reply.trim(), sourceArtifactRefs });
-  };
-
-  const removeArtifactRef = (target: PendingHandoffItem) => {
-    const key = handoffItemKey(target);
-    writePendingHandoff(readPendingHandoff().filter((item) => handoffItemKey(item) !== key));
-  };
 
   return (
     <div className="relative flex h-full min-h-0 flex-col">
@@ -279,11 +239,10 @@ export const TaskDetailPage = () => {
             <section className="mb-6">
               <h2 className="mb-2.5 pl-1 text-[13px] font-medium text-heading">交付</h2>
               <div className="divide-y divide-border overflow-hidden rounded-[20px] bg-white/85 shadow-lg">
-                {artifacts.map((artifact) => (
+                {outputArtifacts.map(({ artifact, ref }) => (
                   <Link
-                    key={artifact.id}
-                    to={`/artifacts/${encodeURIComponent(artifact.artifact_id)}?v=${artifact.version}`}
-                    state={{ from: currentLocation }}
+                    key={`${ref.artifact_id}:${ref.version}`}
+                    to={artifactPath(ref.artifact_id, ref.version)}
                     className="group flex items-center gap-3 px-4 py-3 transition-colors hover:bg-white"
                   >
                     <span
@@ -297,7 +256,7 @@ export const TaskDetailPage = () => {
                       {artifact.title}
                     </span>
                     <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
-                      v{artifact.version}
+                      v{ref.version}
                     </span>
                     <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
                       {timeAgo(artifact.created_at)}
@@ -419,68 +378,15 @@ export const TaskDetailPage = () => {
                 </SegmentedControl>
               </div>
             )}
-
-            {replyError && (
-              <div
-                role="alert"
-                className="floating-island pointer-events-auto flex items-center gap-2 rounded-2xl px-3 py-2 text-[12px] text-destructive"
-              >
-                <span
-                  aria-hidden="true"
-                  className="size-1.5 shrink-0 rounded-full bg-destructive"
-                />
-                <span className="min-w-0 flex-1 truncate">{replyError.message}</span>
-                {replyError.isModelUnavailable && (
-                  <Link
-                    to="/settings?section=model"
-                    className="shrink-0 font-medium text-info hover:underline"
-                  >
-                    前往模型设置
-                  </Link>
-                )}
-                <button
-                  type="button"
-                  aria-label="关闭错误提示"
-                  onClick={() => setReplyError(null)}
-                  className="flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-secondary hover:text-heading"
-                >
-                  <X size={11} />
-                </button>
-              </div>
-            )}
-
-            {handoffArtifacts.length > 0 && (
-              <div className="floating-island pointer-events-auto flex flex-wrap items-center gap-1.5 rounded-2xl px-3 py-2">
-                <span className="h-4 w-0.5 shrink-0 rounded-full bg-warm" aria-hidden="true" />
-                {handoffArtifacts.map((item) => {
-                  const label = `${item.preview || "交付"} v${item.version}`;
-                  return (
-                    <span
-                      key={handoffItemKey(item)}
-                      className="inline-flex max-w-[220px] items-center gap-1 rounded-full bg-secondary/80 px-2.5 py-1 text-xs text-heading"
-                    >
-                      <span className="truncate">{label}</span>
-                      <button
-                        type="button"
-                        aria-label={`移除引用：${label}`}
-                        onClick={() => removeArtifactRef(item)}
-                        className="flex size-4 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-black/10 hover:text-heading"
-                      >
-                        <X size={10} />
-                      </button>
-                    </span>
-                  );
-                })}
-              </div>
-            )}
-
             <div className="floating-island pointer-events-auto flex items-end gap-2 rounded-[26px] p-1.5">
               <Textarea
                 value={reply}
                 rows={1}
                 autoResize
                 submitShortcut="mod+enter"
-                onSubmit={submitReply}
+                onSubmit={() => {
+                  if (canSend) sendReply.mutate();
+                }}
                 placeholder="继续追问"
                 className="max-h-32 min-h-9 flex-1 resize-none border-0 bg-transparent px-2.5 py-2 text-[14px] leading-5 shadow-none focus-visible:bg-transparent focus-visible:ring-0"
                 onChange={(event) => setReply(event.target.value)}
@@ -489,7 +395,7 @@ export const TaskDetailPage = () => {
                 type="button"
                 aria-label="发送"
                 disabled={!canSend}
-                onClick={submitReply}
+                onClick={() => sendReply.mutate()}
                 className={cn(
                   "flex size-9 shrink-0 items-center justify-center rounded-full transition-all",
                   canSend

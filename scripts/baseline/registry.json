@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "source": "7b98d10d287a69533c9528ef3b93e4ecbf0576e1",
+  "entries": [
+    {
+      "ruleId": "SIZE_PRIORITY_GT_1000",
+      "object": "apps/api/src/durable/user-hub.ts",
+      "domain": "UserHub",
+      "reason": "DO 入口仍集中 RPC、调度、恢复和跨域业务编排",
+      "retire": "P6-07"
+    }
+  ],
+  "exceptions": []
+}

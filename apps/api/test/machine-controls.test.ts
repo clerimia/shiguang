@@ -105,6 +105,45 @@ describe("Owner-only machine controls", () => {
       baseUrl: "https://release.example/v1.2.3",
     });
   });
+
+  it("accepts an upgraded client hello and ignores unknown future capabilities on a rolled-back server", async () => {
+    const session = machineInstallationSchema.parse(
+      await (await post(`${base}/installations`, { role: "server" })).json(),
+    );
+    const { node_id, token, ws_path } = await (
+      await post("/api/machine/pair", { pairing_code: session.pairing_code })
+    ).json<{ node_id: string; token: string; ws_path: string }>();
+    const ctrl = accept(
+      await app.request(
+        origin + ws_path,
+        { headers: { authorization: `Bearer ${token}`, upgrade: "websocket" } },
+        bindings,
+      ),
+    );
+    ctrl.send(
+      JSON.stringify({
+        type: "hello",
+        hostname: "upgraded-host",
+        platform: "linux",
+        nodeVersion: "v0.3.0",
+        workspace: "/w",
+        protocolVersion: 2,
+        capabilities: ["stat", "maintenance", "future.method"],
+        autoUpdate: true,
+        futureClientFlag: true,
+      }),
+    );
+    const current = async () =>
+      (await getHub(bindings).listMachineNodes()).find((n) => n.id === node_id);
+    await expect.poll(current).toMatchObject({
+      status: "online",
+      node_version: "v0.3.0",
+      protocol_version: 2,
+      capabilities: ["stat", "maintenance"],
+      auto_update: true,
+    });
+    ctrl.close();
+  });
   it("requires matching confirmation and an authenticated acknowledgement to retire the exact node", async () => {
     const { path, current, node_id, reply, rpc, attach } = await fixture();
     const request = (action: string, confirm?: string) =>

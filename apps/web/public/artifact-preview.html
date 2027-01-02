@@ -6,7 +6,7 @@
     <meta name="referrer" content="no-referrer" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src about:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"
+      content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'"
     />
     <title>Preview</title>
     <style>
@@ -20,9 +20,9 @@
         background: transparent;
       }
       iframe {
+        border: 0;
         width: 100%;
         height: 100%;
-        border: 0;
         display: block;
       }
     </style>
@@ -30,60 +30,41 @@
   <body>
     <script>
       (function () {
-        var CSP_META =
-          "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; media-src 'none'\">";
-        var expectedNonce = window.location.hash ? window.location.hash.slice(1) : "";
-        var expectedOrigin = "";
-        try {
-          expectedOrigin = new URL(window.location.href).origin;
-        } catch (_err) {
-          return;
-        }
-        if (
-          !expectedNonce ||
-          expectedNonce.length < 16 ||
-          !expectedOrigin ||
-          expectedOrigin === "null"
-        ) {
-          return;
-        }
+        var INNER_CSP =
+          "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'\">";
         var loaded = false;
-        function onMessage(event) {
+
+        function injectCsp(html) {
+          if (/<head[^>]*>/i.test(html)) {
+            return html.replace(/<head([^>]*)>/i, "<head$1>" + INNER_CSP);
+          }
+          if (/<!doctype[^>]*>/i.test(html)) {
+            return html.replace(/<!doctype[^>]*>/i, "$&" + INNER_CSP);
+          }
+          return INNER_CSP + html;
+        }
+
+        window.addEventListener("message", function (event) {
           if (loaded) return;
           if (event.source !== window.parent) return;
-          if (event.origin !== expectedOrigin) return;
           var data = event.data;
-          if (!data || typeof data !== "object") return;
-          if (data.type !== "shiguang:artifact-preview") return;
-          if (
-            typeof data.nonce !== "string" ||
-            data.nonce.length < 16 ||
-            data.nonce !== expectedNonce
-          ) {
-            return;
-          }
+          if (!data || data.type !== "shiguang:artifact-preview") return;
           if (typeof data.html !== "string") return;
           loaded = true;
-          window.removeEventListener("message", onMessage);
-          var inner = document.createElement("iframe");
-          inner.setAttribute("sandbox", "allow-scripts");
-          inner.setAttribute("referrerpolicy", "no-referrer");
-          inner.style.width = "100%";
-          inner.style.height = "100%";
-          inner.style.border = "0";
-          inner.style.display = "block";
-          var doctypeMatch = /^\s*(<!doctype\s+html[^>]*>)/i.exec(data.html);
-          inner.srcdoc = doctypeMatch
-            ? doctypeMatch[1] + CSP_META + data.html.slice(doctypeMatch[0].length)
-            : "<!doctype html>" + CSP_META + data.html;
-          document.body.innerHTML = "";
-          document.body.appendChild(inner);
+          var frame = document.createElement("iframe");
+          frame.setAttribute("sandbox", "allow-scripts");
+          frame.setAttribute("referrerpolicy", "no-referrer");
+          frame.setAttribute("title", "Artifact");
+          frame.srcdoc = injectCsp(data.html);
+          document.body.textContent = "";
+          document.body.appendChild(frame);
+        });
+
+        try {
+          window.parent.postMessage({ type: "shiguang:preview-ready" }, "*");
+        } catch (err) {
+          void err;
         }
-        window.addEventListener("message", onMessage);
-        window.parent.postMessage(
-          { type: "shiguang:artifact-preview-ready", nonce: expectedNonce },
-          expectedOrigin,
-        );
       })();
     </script>
   </body>

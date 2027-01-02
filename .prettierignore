@@ -1,4 +1,6 @@
 .claude/worktrees/
+# Externally maintained agent skills (ui-sdk locked by skills-lock.json, engineering skills synced via magpie)
+.agents/skills/
 node_modules
 dist
 coverage

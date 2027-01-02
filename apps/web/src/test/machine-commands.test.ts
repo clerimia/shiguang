@@ -3,7 +3,7 @@ import {
   buildInstallCommand,
   buildSshPushCommand,
   validateSshTarget,
-} from "../pages/settings/machineCommands";
+} from "../lib/machine-commands";
 
 describe("machineCommands", () => {
   it("validates safe SSH targets and rejects injection vectors", () => {

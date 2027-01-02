@@ -5,7 +5,7 @@
 
 ---
 
-**2026-12-27 · 上线目标，非实现声明。** 初见、模型恢复、记忆与简报见 [RFC-0007](arch/FIRST-MEETING.md)；交付与公开分享见 [RFC-0008](arch/ARTIFACTS.md)。[离线交互稿](design/first-meeting.html) 只演示体验，不连接真实服务。
+**产品需求规格（目标定义，非正式上线声明）。** 初见、模型恢复、记忆与简报协议见 [RFC-0007](arch/FIRST-MEETING.md)；交付与公开分享协议见 [RFC-0008](arch/ARTIFACTS.md)。两者核心能力均已部分/基本落地代码（公开分享默认 `PUBLIC_SHARE_ENABLED="false"` 关闭），完整实现状态、已知缺口与待决事项以 [GitHub Issue #66](https://github.com/clerimia/shiguang/issues/66) 及各 RFC 顶部状态为准。[离线交互稿](design/first-meeting.html) 只演示体验，不连接真实服务。
 
 ## 1. 产品定位与核心角色
 

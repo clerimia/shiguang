@@ -131,6 +131,53 @@
 - **并发防覆盖**：`Memory` 使用乐观锁（冲突 `409`）；`Artifacts` 采用不可变版本链与 R2 `If-None-Match: *` 写入保护。
 - **无残留孤儿对象**：R2 写入与 DO SQLite 事务绑定失败清理逻辑，云端 `agent/` 前缀通过 TTL 回收。
 
+### 5.1 数据加密密钥隔离、轮换与桶外离线保管
+
+持久化凭据（模型密钥、搜索密钥、飞书应用凭据、MCP `auth_header` 与拾光外部速记捕获凭据）的加密与用户登录鉴权严格解耦：
+
+1. **三类密钥职责分离**：
+   - `APP_PASSCODE`：单人登录口令校验；
+   - `SESSION_SECRET`：仅用于 Web 会话 Cookie 的 HMAC-SHA256 签名与校验；
+   - `DATA_ENCRYPTION_KEY` / `DATA_ENCRYPTION_KEY_ID` / `DATA_ENCRYPTION_KEYRING`：仅用于 DO SQLite 敏感凭据加密与历史版本/备份解密。更换 `APP_PASSCODE`、`SESSION_SECRET` 或调用 `/api/auth/logout` 撤销全部会话后，已保存的凭据仍可正常解密与使用。
+2. **密文信封与密钥版本**：
+   - 密文统一使用 `v2:<keyId>:<iv_b64u>:<ciphertext_b64u>` 信封格式；
+   - 采用 HKDF-SHA256（`salt = "shiguang:data:v2"`，`info = "shiguang:secret:" + keyId`）派生 AES-256-GCM 密钥，并将 `v2:<keyId>` 作为 GCM AAD 绑定信封头与密文完整性。
+3. **生产环境 Fail-Closed 红线**：
+   - 非 `development` / `test` 环境（包括未显式设置 `APP_ENV`）缺失 `DATA_ENCRYPTION_KEY` 时，加密与读取均明确抛出 `500 CONFIG_ERROR`，**禁止**静默回退到 `SESSION_SECRET` 或 `APP_PASSCODE`；仅 `APP_ENV` 为 `development` / `test` 且显式未配置数据密钥时允许受控开发回退（标记为 `dev-session`）。
+   - 密钥错误、信封篡改或密文损坏统一返回 `409 SECRET_DECRYPT_FAILED`，**禁止**静默清空、覆盖既有密文，或回退环境变量默认值掩盖解密故障。
+   - 日志、错误响应与密钥状态接口（`GET /api/settings/security/keys`、`POST /api/settings/security/keys/rotate`）只暴露 `keyId` 与槽位状态，**禁止**回显明文凭据、密文或密钥材料。
+4. **密钥轮换（中断可恢复与重加密校验）**：
+   - 轮换前通过 `DATA_ENCRYPTION_KEY_ID` + `DATA_ENCRYPTION_KEY` 指定新主密钥，并在 `DATA_ENCRYPTION_KEYRING` 中保留旧版本密钥（例如 `{"k1":"<old-key>"}`）；
+   - 执行 `POST /api/settings/security/keys/rotate`（或 `UserHub.rotateDataEncryptionKeys()`）时，逐槽位以原子事务 + CAS 重加密、立即使用新密钥单独回解校验一致后再提交，并在 `app_config.data_key_rotation_state` 持久化进度；
+   - 若轮换中途进程中断，再次触发轮换会跳过已完成且通过新密钥校验的槽位并续跑剩余槽位；全部槽位提交后执行全库单密钥（仅目标 `keyId`）解密复核，确认 `remaining_key_ids` 为空后才标记 `completed` 与 `old_keys_retirable = true`。
+5. **桶外离线保管（Offline Key Custody）与旧密钥退役条件**：
+   - **桶外离线保管**：`DATA_ENCRYPTION_KEY` 及全部历史 `keyId -> secret` 映射**必须**保存在独立于 R2 媒体/备份存储桶和 DO SQLite 备份之外的离线密钥保管介质（如硬件安全钥匙、离线密码库或受控 KMS），**禁止**与数据库/对象存储备份存放在同一存储桶、同一备份快照或 Git 仓库中。
+   - **历史备份解密**：通过 `DATA_ENCRYPTION_KEYRING` 或离线恢复工具 `decryptBackupSnapshot` / `verifyBackupSnapshotDecryptable` 按信封携带的 `keyId` 定向匹配历史密钥，在不修改线上主密钥的前提下解密历史快照。
+   - **旧密钥退役条件**：某旧版 `keyId` 仅在**同时满足**以下三项条件后，才允许从生产环境 `DATA_ENCRYPTION_KEYRING` 移除并停止活跃使用：
+     1. 线上最近一次轮换状态为 `status === "completed"`、`old_keys_retirable === true`，且 `remaining_key_ids` 不再包含该 `keyId`；
+     2. 已在轮换完成后生成并校验过至少一份新的全量备份；
+     3. 所有由该 `keyId` 加密的历史备份已超出保留期并被销毁，或该 `keyId` 已在桶外离线保管介质中归档至对应历史备份保留期结束。
+
+### 5.2 自动加密备份与独立私有 R2 备份桶
+
+1. **物理隔离与触发独立性**：
+   - 备份写入独立的私有 R2 绑定 `BACKUP_BUCKET`，运行时强校验 `BACKUP_BUCKET` 存在且不得与主媒体桶 `MEDIA` 指向同一绑定（否则直接拒绝并报 `BACKUP_BUCKET_NOT_CONFIGURED` / `BACKUP_BUCKET_NOT_ISOLATED`）。
+   - 生产定时备份通过 Cloudflare Worker `scheduled()` Cron 触发，完全独立于公开 CI 与 GitHub Actions；发布前支持显式触发 `kind: "pre_release"` 恢复点。
+   - Bot 工作区（R2 `agent/` 前缀）、运行日志、`/api/media/*` 与公开 `/share/*` 路由均禁止接触 `BACKUP_BUCKET`。
+2. **一致快照、增量去重与全量加密**：
+   - 每次备份在单次 SQLite 事务内导出现有全部业务/运行时表（跳过 `sqlite_*` 与 FTS5 影子表），并仅采集该快照引用的持久媒体对象（`moment_attachments`、`artifact_revisions`、本地上传头像与导入原件），排除 `agent/` 临时对象。
+   - 数据库快照（`snapshots/<backup_id>.db.enc`）、增量对象（`objects/<keyId>/<plaintext_sha256>.enc`，内容寻址去重）与恢复点清单（`manifests/<backup_id>.json.enc`）均使用 `DATA_ENCRYPTION_KEY` 经 HKDF-SHA256 + AES-256-GCM 独立加密，AAD 绑定 `backup:v1:<keyId>:<objectKey>`。
+   - 加密清单记录 `app_version`、`business_schema_version`、`runtime_schema_version`、所需解密 `key_id` / `object_key_ids`、逐项明密文 SHA-256 校验和与 `manifest_checksum`；所有解密密钥均**严禁**写入备份桶。
+3. **失败保全与幂等重试**：
+   - 上传完成后必须从 `BACKUP_BUCKET` 回读、解密并逐项核验数据库快照、增量对象及清单校验和，全部通过后才记录 `verified_at` 并更新 `latest_verified_id`。
+   - 缺少源对象、密钥不匹配或上传中断均标记为 `failed`（仅记录脱敏错误码），不会覆盖最近有效恢复点；同日 `daily:<YYYY-MM-DD>` 或相同 `idempotency_key` 的重试具备幂等性。
+4. **7/4/3 保留策略与引用计数 GC**：
+   - 仅已校验（`verified`）的恢复点参与保留，保留最近 **7 个日点、4 个周点、3 个月点** 的并集（且始终保留 `latest_verified_id`）。
+   - GC 仅删除没有任何保留恢复点引用的清单、数据库快照与 `objects/*` 副本；仍被其他保留恢复点引用的共享去重副本必须保留。
+5. **同账户丢失风险与操作授权红线**：
+   - **同账户丢失风险（Same-Account Loss Risk）**：若 `BACKUP_BUCKET` 与线上 Worker / DO / `MEDIA` 位于同一 Cloudflare 账户，账户接管、封禁或误删操作可能同时影响主库与备份。运维应定期将已校验的加密备份快照与清单导出至**跨账户或离线存储介质**，并将解密密钥单独保存在桶外离线保管处。
+   - **真实桶与计费授权**：创建真实线上私有 `BACKUP_BUCKET`、启用 Cloudflare Cron Trigger 以及执行可能产生存储/请求费用的真实备份或恢复操作，均需主人明确授权后方可进行。
+
 ---
 
 ## 6. 备选方案与取舍（Alternatives Considered）

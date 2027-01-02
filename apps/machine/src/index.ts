@@ -4,7 +4,6 @@ export { dispatchMachineMethod, startMachineDaemon, type MachineDaemonHandle } f
 export { buildScrubbedEnv, runControlledExec, type ExecRunnerOptions } from "./exec.js";
 export { startHealthServer, type HealthServerHandle } from "./health-server.js";
 export { isInsideRoot, JailError, WorkspaceJail, type WorkspaceJailOptions } from "./jail.js";
-export { classifyCommandRisk, classifyFileOperationRisk } from "./risk.js";
 export { collectHeartbeat, collectHello, getDiskFreeMb } from "./system-info.js";
 export {
   buildAuthHeaders,

@@ -1,20 +1,16 @@
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { env, reset, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
+import { listTasks } from "../src/domains/task";
 import {
   countRunningTaskRuns,
   createTaskRow,
   createTaskRunRow,
   deleteTaskRow,
-  getTaskRow,
   getTaskRunRow,
   listTaskRunRows,
-  listTasks,
-  parseExecutionContext,
-  updateTaskRow,
   updateTaskRunStatus,
 } from "../src/durable/repos/tasks";
-import { publishArtifactRecord } from "../src/durable/repos/artifacts";
 import {
   createTriggerRow,
   getChannelRoot,
@@ -22,7 +18,11 @@ import {
   listTriggersForTask,
 } from "../src/durable/repos/triggers";
 import { initializeSchema, seedDatabase } from "../src/durable/schema";
-import { MAX_CONCURRENT_TASK_RUNS, TaskScheduler } from "../src/durable/task-scheduler";
+import {
+  MAX_CONCURRENT_TASK_RUNS,
+  TaskScheduler,
+  type SchedulerGuard,
+} from "../src/durable/task-scheduler";
 import { getHub } from "../src/durable/user-hub";
 import type { Env } from "../src/env";
 import { app } from "../src/http/app";
@@ -484,257 +484,306 @@ describe("RFC-0004 TaskScheduler (Timer -> Inbox -> Scheduler)", () => {
     });
   });
 
-  it("skips manual_fix without backlog, folds transient_block to latest cycle, and checks grace on recovery", async () => {
+  it("blocks tickTriggers and drainQueue under SchedulerGuard freeze for both normal and scheduled tasks", async () => {
     const stub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
     await runInDurableObject(stub, async (instance, state) => {
       await instance.bootstrap();
       const db = new DurableObjectSqliteDatabase(state.storage);
-      let now = Date.parse("2026-12-24T01:00:00.000Z");
-      let gate:
-        | { status: "ready" }
-        | { status: "manual_fix"; reason: "not_configured" | "auth_failed" }
-        | { status: "transient_block"; reason: "rate_limited" } = {
-        status: "manual_fix",
-        reason: "not_configured",
-      };
-      const started: string[] = [];
+      const now = BASE_NOW + 60_000;
+      let frozen = false;
+      let epoch = 0;
+      const executed: string[] = [];
+      const launchFailures: string[] = [];
 
-      const task = await createTaskRow(
+      const guard: SchedulerGuard = {
+        capture: () => (frozen ? null : epoch),
+        isActive: (token) => !frozen && token === epoch,
+        runIfActive: (token, fn) =>
+          db.transaction(async (tx) => {
+            if (frozen || token !== epoch) return { ok: false as const };
+            return { ok: true as const, value: await fn(tx) };
+          }),
+      };
+
+      const oneOff = await createTaskRow(
         db,
-        { kind: "routine", title: "门控任务", prompt: "g", crons: ["0 * * * *"] },
-        now,
+        { kind: "one_off", title: "普通任务", prompt: "执行", status: "queued" },
+        BASE_NOW,
       );
-      await createTriggerRow(
+      const oneOffRun = await createTaskRunRow(
+        db,
+        { taskId: oneOff.id, sessionKind: "task", status: "queued", plannedAt: BASE_NOW },
+        BASE_NOW,
+      );
+      const routine = await createTaskRow(
+        db,
+        { kind: "routine", title: "定时巡检", prompt: "巡检", crons: ["0 * * * *"] },
+        BASE_NOW,
+      );
+      const trigger = await createTriggerRow(
         db,
         {
-          taskId: task.id,
+          taskId: routine.id,
           triggerKind: "cron",
           cronExpr: "0 * * * *",
           timezone: "UTC",
-          misfireGraceMs: 30 * 60_000,
-          nextFireAt: now,
+          nextFireAt: BASE_NOW,
+          enabled: true,
         },
-        now,
+        BASE_NOW,
       );
 
       const scheduler = new TaskScheduler({
         db,
         now: () => now,
-        getModelGate: async () => gate,
-        executeTaskRun: async (r) => {
-          started.push(r.id);
+        guard,
+        isModelBlocked: async () => false,
+        executeTaskRun: async (run) => {
+          executed.push(run.id);
+        },
+        onLaunchFailed: (runId) => {
+          launchFailures.push(runId);
         },
         cancelActiveRunsForTask: async () => undefined,
       });
 
-      const manualTick = await scheduler.tickTriggers();
-      expect(manualTick.skippedModelUnavailable).toBe(1);
-      expect(manualTick.enqueued).toBe(0);
-
-      gate = { status: "transient_block", reason: "rate_limited" };
-      now += 3_600_000;
-      await scheduler.tickTriggers();
-      const run1 = (await listTaskRunRows(db, task.id)).find((r) => r.status === "queued")!;
-      now += 3_600_000;
-      await scheduler.tickTriggers();
-      expect((await getTaskRunRow(db, run1.id))?.skip_reason).toBe("superseded");
-
-      const run2 = (await listTaskRunRows(db, task.id)).find((r) => r.status === "queued")!;
-      expect(await scheduler.skipQueuedModelRuns("auth_failed")).toBe(1);
-      expect(await getTaskRunRow(db, run2.id)).toMatchObject({
-        status: "skipped",
-        skip_reason: "auth_failed",
+      frozen = true;
+      epoch = 1;
+      expect(await scheduler.tickTriggers()).toEqual({
+        enqueued: 0,
+        skippedMisfire: 0,
+        skippedModel: 0,
+        deduplicated: 0,
       });
-      expect(started).toHaveLength(0);
+      expect(await scheduler.drainQueue()).toMatchObject({ started: 0, skippedOverlap: 0 });
+      expect((await getTriggerRow(db, trigger.id))?.next_fire_at).toBe(BASE_NOW);
+      expect((await getTriggerRow(db, trigger.id))?.last_fired_at).toBeNull();
+      expect((await getTaskRunRow(db, oneOffRun.id))?.status).toBe("queued");
+      expect(await listTaskRunRows(db, routine.id)).toHaveLength(0);
+      expect(executed).toEqual([]);
+      expect(launchFailures).toEqual([]);
+
+      // Normal mode resumes after explicit unfreeze with fresh epoch.
+      frozen = false;
+      epoch = 2;
+      expect(await scheduler.tickTriggers()).toMatchObject({ enqueued: 1 });
+      expect(await scheduler.drainQueue()).toMatchObject({ started: 2 });
+      expect(executed).toHaveLength(2);
     });
   });
 
-  it.each([
-    ["once", []],
-    ["cron", ["node_at_enqueue"]],
-  ] as const)(
-    "freezes %s run authorization without artifact refs and changes it only on explicit reply",
-    async (kind, initialIds) => {
-      const stub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
-      await runInDurableObject(stub, async (instance, state) => {
-        await instance.bootstrap();
-        const db = new DurableObjectSqliteDatabase(state.storage);
-        const task = await createTaskRow(
-          db,
-          {
-            kind: "routine",
-            title: "Scheduled task",
-            prompt: "Initial instruction",
-            authorizedMachineIds: [...initialIds],
-          },
-          BASE_NOW,
-        );
-        await createTriggerRow(
-          db,
-          {
-            taskId: task.id,
-            ...(kind === "once"
-              ? { triggerKind: kind, fireAt: BASE_NOW }
-              : { triggerKind: kind, cronExpr: "0 * * * *", nextFireAt: BASE_NOW }),
-            timezone: "UTC",
-          },
-          BASE_NOW,
-        );
-
-        let gateChecks = 0;
-        const started: Array<{ ids: string[] | undefined; prompt: string }> = [];
-        const scheduler = new TaskScheduler({
-          db,
-          now: () => BASE_NOW,
-          getModelGate: async () => {
-            // tick, drain entry, then immediately after reading the queued run.
-            if (++gateChecks === 3) await beforeClaim();
-            return { status: "ready" };
-          },
-          executeTaskRun: async (run, taskRow) => {
-            started.push({
-              ids: parseExecutionContext(run.execution_context_json).authorized_machine_ids,
-              prompt: taskRow.prompt,
-            });
-          },
-          cancelActiveRunsForTask: async () => undefined,
-        });
-        expect(await scheduler.tickTriggers()).toMatchObject({ enqueued: 1 });
-        const [queued] = await listTaskRunRows(db, task.id);
-        const frozenIds = async () =>
-          parseExecutionContext((await getTaskRunRow(db, queued!.id))!.execution_context_json)
-            .authorized_machine_ids;
-        const taskIds = async () =>
-          JSON.parse((await getTaskRow(db, task.id))!.authorized_machine_ids_json);
-        expect(await frozenIds()).toEqual(initialIds);
-
-        // Changing the rule for future runs must not leak into the already queued run.
-        await updateTaskRow(db, task.id, { authorized_machine_ids: ["node_for_future"] }, BASE_NOW);
-        expect(
-          await instance.replyToTask(task.id, { text: "Continue", strategy: "steer" }),
-        ).toMatchObject({ ok: true });
-        expect(await frozenIds()).toEqual(initialIds);
-        expect(await taskIds()).toEqual(["node_for_future"]);
-
-        expect(
-          await instance.replyToTask(task.id, {
-            text: "Use another node",
-            strategy: "steer",
-            authorized_machine_ids: ["node_from_reply"],
-          }),
-        ).toMatchObject({ ok: true });
-        expect(await frozenIds()).toEqual(["node_from_reply"]);
-        expect(await taskIds()).toEqual(["node_from_reply"]);
-
-        const beforeClaim = async () => {
-          expect(
-            await instance.replyToTask(task.id, {
-              text: "Use no servers",
-              strategy: "steer",
-              authorized_machine_ids: [],
-            }),
-          ).toMatchObject({ ok: true });
-          expect(await frozenIds()).toEqual([]);
-          expect(await taskIds()).toEqual([]);
-          await updateTaskRow(
-            db,
-            task.id,
-            { authorized_machine_ids: ["node_for_future"] },
-            BASE_NOW,
-          );
-        };
-        expect(await scheduler.drainQueue()).toMatchObject({ started: 1 });
-        expect(started).toEqual([{ ids: [], prompt: expect.stringContaining("Use no servers") }]);
-      });
-    },
-  );
-
-  it("freezes observed_heads, source_artifact_refs, and authorized_machine_ids at enqueue for scheduled routines", async () => {
+  it("stops mid-tick, mid-drain, and cross-cycle stale continuations without claiming or advancing triggers", async () => {
     const stub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
     await runInDurableObject(stub, async (instance, state) => {
       await instance.bootstrap();
       const db = new DurableObjectSqliteDatabase(state.storage);
-      let now = BASE_NOW;
+      const now = BASE_NOW + 60_000;
+      let frozen = false;
+      let epoch = 0;
+      const executed: string[] = [];
 
-      const v1 = await publishArtifactRecord(
-        db,
-        {
-          title: "spec",
-          type: "document",
-          contentText: "v1 body",
-          sizeBytes: 7,
-        },
-        now,
-      );
+      const createDeferred = () => {
+        let resolve!: () => void;
+        const promise = new Promise<void>((res) => {
+          resolve = res;
+        });
+        return { promise, resolve };
+      };
 
-      const task = await createTaskRow(
+      const guard: SchedulerGuard = {
+        capture: () => (frozen ? null : epoch),
+        isActive: (token) => !frozen && token === epoch,
+        runIfActive: (token, fn) =>
+          db.transaction(async (tx) => {
+            if (frozen || token !== epoch) return { ok: false as const };
+            return { ok: true as const, value: await fn(tx) };
+          }),
+      };
+
+      const oneOff = await createTaskRow(
         db,
-        {
-          kind: "routine",
-          title: "定期审阅",
-          prompt: "review",
-          crons: ["0 * * * *"],
-          sourceArtifactRefs: [{ artifact_id: v1.artifact.id, version: 1 }],
-          authorizedMachineIds: ["node_alpha"],
-        },
-        now,
+        { kind: "one_off", title: "竞态普通任务", prompt: "执行", status: "queued" },
+        BASE_NOW,
       );
-      await createTriggerRow(
+      const oneOffRun = await createTaskRunRow(
+        db,
+        { taskId: oneOff.id, sessionKind: "task", status: "queued", plannedAt: BASE_NOW },
+        BASE_NOW,
+      );
+      const routine = await createTaskRow(
+        db,
+        { kind: "routine", title: "竞态定时任务", prompt: "巡检", crons: ["0 * * * *"] },
+        BASE_NOW,
+      );
+      const trigger = await createTriggerRow(
         db,
         {
-          taskId: task.id,
+          taskId: routine.id,
           triggerKind: "cron",
           cronExpr: "0 * * * *",
           timezone: "UTC",
-          misfireGraceMs: 30 * 60_000,
-          nextFireAt: now + 60_000,
+          nextFireAt: BASE_NOW,
+          enabled: true,
         },
-        now,
+        BASE_NOW,
       );
 
-      let dequeuedCtx: ReturnType<typeof parseExecutionContext> | null = null;
+      let gateEntered = createDeferred();
+      let releaseGate = createDeferred();
       const scheduler = new TaskScheduler({
         db,
         now: () => now,
-        isModelBlocked: async () => false,
+        guard,
+        getModelAvailability: async () => {
+          gateEntered.resolve();
+          await releaseGate.promise;
+          return { availability: "ready" };
+        },
         executeTaskRun: async (run) => {
-          dequeuedCtx = parseExecutionContext(run.execution_context_json);
+          executed.push(run.id);
         },
         cancelActiveRunsForTask: async () => undefined,
       });
 
-      // Enqueue while artifact head is v1.
-      now += 65_000;
-      expect(await scheduler.tickTriggers()).toMatchObject({ enqueued: 1 });
+      // Mid-tick freeze -> no trigger advancement, no enqueued run.
+      const tickPromise = scheduler.tickTriggers();
+      await gateEntered.promise;
+      frozen = true;
+      epoch = 1;
+      releaseGate.resolve();
+      expect(await tickPromise).toEqual({
+        enqueued: 0,
+        skippedMisfire: 0,
+        skippedModel: 0,
+        deduplicated: 0,
+      });
+      expect((await getTriggerRow(db, trigger.id))?.next_fire_at).toBe(BASE_NOW);
+      expect(await listTaskRunRows(db, routine.id)).toHaveLength(0);
 
-      // Publish v2 BEFORE drainQueue runs.
-      await publishArtifactRecord(
+      // Cross-cycle stale drainQueue (freeze -> unfreeze while awaiting gate) -> must NOT claim!
+      frozen = false;
+      epoch = 2;
+      gateEntered = createDeferred();
+      releaseGate = createDeferred();
+      const staleDrainPromise = scheduler.drainQueue();
+      await gateEntered.promise;
+      frozen = true;
+      epoch = 3;
+      frozen = false;
+      epoch = 4;
+      releaseGate.resolve();
+      expect(await staleDrainPromise).toMatchObject({ started: 0 });
+      expect((await getTaskRunRow(db, oneOffRun.id))?.status).toBe("queued");
+      expect(executed).toEqual([]);
+
+      // Fresh drainQueue after unfreeze claims normally.
+      gateEntered = createDeferred();
+      releaseGate = createDeferred();
+      const freshDrainPromise = scheduler.drainQueue();
+      await gateEntered.promise;
+      releaseGate.resolve();
+      expect(await freshDrainPromise).toMatchObject({ started: 1 });
+      expect(executed).toEqual([oneOffRun.id]);
+    });
+  });
+
+  it("suppresses failure status writes and onLaunchFailed when a delayed executeTaskRun rejects after freeze", async () => {
+    const stub = bindings.USER_HUB.get(bindings.USER_HUB.newUniqueId());
+    await runInDurableObject(stub, async (instance, state) => {
+      await instance.bootstrap();
+      const db = new DurableObjectSqliteDatabase(state.storage);
+      let frozen = false;
+      let epoch = 0;
+      const launchFailures: string[] = [];
+
+      const guard: SchedulerGuard = {
+        capture: () => (frozen ? null : epoch),
+        isActive: (token) => !frozen && token === epoch,
+        runIfActive: (token, fn) =>
+          db.transaction(async (tx) => {
+            if (frozen || token !== epoch) return { ok: false as const };
+            return { ok: true as const, value: await fn(tx) };
+          }),
+      };
+
+      const taskA = await createTaskRow(
         db,
-        {
-          artifactId: v1.artifact.id,
-          baseVersion: 1,
-          expectedCurrentVersion: 1,
-          title: "spec",
-          type: "document",
-          contentText: "v2 body",
-          sizeBytes: 7,
-        },
-        now + 1000,
+        { kind: "one_off", title: "延迟失败-冻结", prompt: "a", status: "queued" },
+        BASE_NOW,
+      );
+      const runA = await createTaskRunRow(
+        db,
+        { taskId: taskA.id, sessionKind: "task", status: "queued", plannedAt: BASE_NOW },
+        BASE_NOW,
       );
 
-      expect(
-        await instance.replyToTask(task.id, {
-          text: "Continue from the same version",
-          strategy: "steer",
-          source_artifact_refs: [{ artifact_id: v1.artifact.id, version: 1 }],
-        }),
-      ).toMatchObject({ ok: true });
-      expect(await scheduler.drainQueue()).toMatchObject({ started: 1 });
-      expect(dequeuedCtx).toEqual({
-        source_artifact_refs: [{ artifact_id: v1.artifact.id, version: 1 }],
-        authorized_machine_ids: ["node_alpha"],
-        observed_heads: { [v1.artifact.id]: 1 },
+      let execEntered!: () => void;
+      const enteredPromise = new Promise<void>((res) => {
+        execEntered = res;
       });
+      let rejectExec!: (err: Error) => void;
+      const execPromise = new Promise<void>((_, rej) => {
+        rejectExec = rej;
+      });
+
+      const scheduler = new TaskScheduler({
+        db,
+        now: () => BASE_NOW,
+        guard,
+        isModelBlocked: async () => false,
+        executeTaskRun: async () => {
+          execEntered();
+          await execPromise;
+        },
+        onLaunchFailed: (runId) => {
+          launchFailures.push(runId);
+        },
+        cancelActiveRunsForTask: async () => undefined,
+      });
+
+      const drainPromise = scheduler.drainQueue();
+      await enteredPromise;
+      frozen = true;
+      epoch = 1;
+      rejectExec(new Error("late failure after freeze"));
+      await drainPromise;
+
+      const afterFreeze = await getTaskRunRow(db, runA.id);
+      expect(afterFreeze?.status).toBe("running");
+      expect(afterFreeze?.conclusion_json).toBeNull();
+      expect(launchFailures).toEqual([]);
+
+      // Positive control: in normal mode, failure conclusion and callback are still recorded.
+      frozen = false;
+      epoch = 2;
+      const taskB = await createTaskRow(
+        db,
+        { kind: "one_off", title: "正常失败对照", prompt: "b", status: "queued" },
+        BASE_NOW + 10,
+      );
+      const runB = await createTaskRunRow(
+        db,
+        { taskId: taskB.id, sessionKind: "task", status: "queued", plannedAt: BASE_NOW + 10 },
+        BASE_NOW + 10,
+      );
+      const controlScheduler = new TaskScheduler({
+        db,
+        now: () => BASE_NOW + 10,
+        guard,
+        isModelBlocked: async () => false,
+        executeTaskRun: async () => {
+          throw new Error("normal launch error");
+        },
+        onLaunchFailed: (runId) => {
+          launchFailures.push(runId);
+        },
+        cancelActiveRunsForTask: async () => undefined,
+      });
+      await controlScheduler.drainQueue();
+      const afterControl = await getTaskRunRow(db, runB.id);
+      expect(afterControl?.status).toBe("failed");
+      expect(afterControl?.conclusion_json).not.toBeNull();
+      expect(launchFailures).toEqual([runB.id]);
     });
   });
 });

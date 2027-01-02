@@ -1,6 +1,8 @@
+import { queryKeys } from "@/lib/query-keys";
+import { authApi } from "@/features/auth";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { Navigate, useNavigate } from "react-router-dom";
+import { Navigate, useNavigate, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import {
@@ -9,58 +11,54 @@ import {
   PasswordInputToggle,
 } from "@/components/ui/password-input";
 import { Spinner, Wordmark } from "../components/ui";
-import { api } from "../lib/api";
-import { authErrorStatus, useBootstrap } from "../lib/auth";
-import { clearPendingHandoff } from "../lib/handoff";
+
+import { safeNextPath, useBootstrap } from "../lib/auth";
+import { clearPendingHandoff } from "@/features/chat/handoff";
 
 export const LoginPage = () => {
   const [passcode, setPasscode] = useState("");
+  const [searchParams] = useSearchParams();
+  const nextPath = safeNextPath(searchParams.get("next"));
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
   const authConfig = useQuery({
-    queryKey: ["auth-config"],
-    queryFn: api.authConfig,
+    queryKey: queryKeys.authConfig,
+    queryFn: authApi.authConfig,
     retry: 1,
     staleTime: 60_000,
   });
-  const hasSessionCookie = Boolean(authConfig.data && authConfig.data.has_session_cookie !== false);
-  const bootstrap = useBootstrap(hasSessionCookie);
+  const bootstrap = useBootstrap(
+    Boolean(authConfig.data && authConfig.data.has_session_cookie !== false),
+  );
 
   const passcodeLogin = useMutation({
-    mutationFn: () => api.login(passcode),
-    onSuccess: async (res) => {
+    mutationFn: () => authApi.login(passcode),
+    onSuccess: async () => {
       clearPendingHandoff();
       queryClient.clear();
       try {
-        const boot = await queryClient.fetchQuery({
-          queryKey: ["bootstrap"],
-          queryFn: () => api.bootstrap(),
+        await queryClient.fetchQuery({
+          queryKey: queryKeys.bootstrap,
+          queryFn: () => authApi.bootstrap(),
         });
-        const pending = boot.needs_onboarding || boot.onboarding_status === "pending";
-        navigate(pending ? "/welcome" : "/chat", { replace: true });
-        return;
       } catch {
-        navigate(res.needs_onboarding ? "/welcome" : "/chat", { replace: true });
+        // Proceed where AppLayout handles bootstrap state.
       }
+      navigate(nextPath, { replace: true });
     },
   });
 
   if (bootstrap.data) {
-    const pending =
-      bootstrap.data.needs_onboarding || bootstrap.data.onboarding_status === "pending";
-    return <Navigate to={pending ? "/welcome" : "/chat"} replace />;
+    return <Navigate to={nextPath} replace />;
   }
-
-  const bootstrapFailed =
-    hasSessionCookie && bootstrap.isError && authErrorStatus(bootstrap.error) !== 401;
 
   return (
     <div className="flex min-h-dvh items-center justify-center px-6">
       <div className="w-full max-w-sm">
         <Wordmark name="拾光" />
 
-        {(authConfig.isPending || (hasSessionCookie && bootstrap.isLoading)) && (
+        {authConfig.isPending && (
           <div className="mt-8 flex justify-center py-8">
             <Spinner className="text-muted-foreground/60" />
           </div>
@@ -82,23 +80,7 @@ export const LoginPage = () => {
           </div>
         )}
 
-        {!authConfig.isPending && !authConfig.isError && bootstrapFailed && (
-          <div className="mt-8 space-y-4">
-            <p role="alert" className="text-xs text-destructive">
-              无法连接服务
-            </p>
-            <Button
-              variant="secondary"
-              size="lg"
-              className="w-full"
-              onClick={() => void bootstrap.refetch()}
-            >
-              重试
-            </Button>
-          </div>
-        )}
-
-        {authConfig.data && !bootstrap.isLoading && !bootstrapFailed && (
+        {authConfig.data && (
           <form
             className="mt-8"
             onSubmit={(event) => {

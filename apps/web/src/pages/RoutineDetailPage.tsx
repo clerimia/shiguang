@@ -1,4 +1,6 @@
-import type { Channel, Task, TaskEffort } from "@shiguang/shared";
+import { queryKeys } from "@/lib/query-keys";
+import { tasksApi } from "@/features/tasks";
+import type { ArtifactRef, Channel, Task, TaskEffort } from "@shiguang/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronLeft, ChevronRight, Clock, PenLine, Play } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -10,7 +12,9 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "../components/toast";
 import { ConfirmDialog, Field, Modal, Spinner, StatusPill } from "../components/ui";
-import { api } from "../lib/api";
+
+import { artifactPath } from "@/features/artifacts";
+import { dedupeArtifactRefs } from "@/features/chat";
 import { cn, formatDateTime } from "../lib/utils";
 
 const CRON_PRESETS = [
@@ -56,13 +60,15 @@ export const RoutineDetailPage = () => {
   const [deleteOpen, setDeleteOpen] = useState(false);
 
   const detail = useQuery({
-    queryKey: ["task", id],
-    queryFn: () => api.taskDetail(id),
+    queryKey: queryKeys.task(id),
+    queryFn: () => tasksApi.taskDetail(id),
     enabled: Boolean(id),
   });
 
   const task = detail.data?.task;
   const runs = detail.data?.runs ?? [];
+  const runArtifactRefs = (run: (typeof runs)[number]): ArtifactRef[] =>
+    dedupeArtifactRefs(run.artifact_refs ?? []);
 
   useEffect(() => {
     if (!task) return;
@@ -79,29 +85,29 @@ export const RoutineDetailPage = () => {
       crons?: string[];
       target_channel?: Channel;
       effort?: TaskEffort;
-    }) => api.updateTask(id, payload),
+    }) => tasksApi.updateTask(id, payload),
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["task", id] });
-      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.task(id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tasks });
     },
     onError: (error) => toast(error instanceof Error ? error.message : "更新失败", "error"),
   });
 
   const runNow = useMutation({
-    mutationFn: () => api.runTask(id),
+    mutationFn: () => tasksApi.runTask(id),
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["task", id] });
-      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.task(id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tasks });
       toast("已触发运行", "success");
     },
     onError: (error) => toast(error instanceof Error ? error.message : "运行失败", "error"),
   });
 
   const remove = useMutation({
-    mutationFn: () => api.deleteTask(id),
+    mutationFn: () => tasksApi.deleteTask(id),
     onSuccess: async () => {
       setDeleteOpen(false);
-      await queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.tasks });
       toast("定时任务已删除", "success");
       navigate("/tasks?tab=routines", { replace: true });
     },
@@ -272,27 +278,40 @@ export const RoutineDetailPage = () => {
             <h2 className="mb-2 pl-1 text-[12px] font-medium text-muted-foreground">最近运行</h2>
             <div className="divide-y divide-border overflow-hidden rounded-[20px] bg-white/85 shadow-lg">
               {runs.slice(0, 10).map((run) => (
-                <Link
-                  key={run.id}
-                  to={`/tasks/${encodeURIComponent(run.task_id)}`}
-                  className="group flex items-center justify-between gap-3 px-4 py-3 text-[13px] transition-colors hover:bg-white"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate font-medium text-heading">
-                      {run.conclusion?.summary || task.title}
+                <div key={run.id}>
+                  <Link
+                    to={`/tasks/${encodeURIComponent(run.task_id)}`}
+                    className="group flex items-center justify-between gap-3 px-4 py-3 text-[13px] transition-colors hover:bg-white"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-medium text-heading">
+                        {run.conclusion?.summary || task.title}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
+                        {formatDateTime(run.started_at)}
+                      </div>
                     </div>
-                    <div className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
-                      {formatDateTime(run.started_at)}
+                    <div className="flex shrink-0 items-center gap-2">
+                      <StatusPill status={run.status} />
+                      <ChevronRight
+                        size={14}
+                        className="text-muted-foreground/60 transition-transform group-hover:translate-x-0.5"
+                      />
                     </div>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <StatusPill status={run.status} />
-                    <ChevronRight
-                      size={14}
-                      className="text-muted-foreground/60 transition-transform group-hover:translate-x-0.5"
-                    />
-                  </div>
-                </Link>
+                  </Link>
+                  {runArtifactRefs(run).length > 0 && (
+                    <div className="flex flex-wrap gap-x-3 gap-y-1 px-4 pb-3 text-[11px] text-info">
+                      {runArtifactRefs(run).map((ref) => (
+                        <Link
+                          key={`${ref.artifact_id}:${ref.version}`}
+                          to={artifactPath(ref.artifact_id, ref.version)}
+                        >
+                          交付 v{ref.version}
+                        </Link>
+                      ))}
+                    </div>
+                  )}
+                </div>
               ))}
             </div>
           </section>

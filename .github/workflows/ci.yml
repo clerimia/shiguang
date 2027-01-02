@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -17,27 +17,456 @@ env:
   WRANGLER_SEND_METRICS: "false"
 
 jobs:
-  machine:
-    name: Machine (Linux)
+  format:
+    name: Format
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: apps/machine/go
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+          run_install: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check formatting
+        run: pnpm format:check
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+          run_install: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run ESLint
+        run: pnpm lint
+
+  typecheck:
+    name: Typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+          run_install: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run workspace typecheck
+        run: pnpm typecheck
+
+  architecture:
+    name: Architecture (size and dependency changes)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+        with:
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select trusted comparison commit
+        id: baseline
+        shell: bash
+        env:
+          TARGET: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BOOTSTRAP: ${{ vars.CI_BASELINE_BOOTSTRAP }}
+        run: |
+          [[ "$TARGET" =~ ^[0-9a-f]{40}$ ]]
+          git -C candidate cat-file -e "$TARGET^{commit}"
+          base="$TARGET"
+          ledger=$(git -C candidate ls-tree "$TARGET" -- scripts/baseline/registry.json)
+          # 首次接入只能使用维护者绑定到本次目标的复核版本，目标前进即失效。
+          if [[ -z "$ledger" ]]; then
+            if [[ ! "$BOOTSTRAP" =~ ^$TARGET:([0-9a-f]{40})$ ]]; then
+              echo 'Target has no registry. A reviewed CI_BASELINE_BOOTSTRAP pair is required.' >&2
+              exit 1
+            fi
+            base="${BASH_REMATCH[1]}"
+          fi
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.baseline.outputs.sha }}
+          path: trusted
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+          package_json_file: trusted/package.json
+          run_install: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: trusted/.nvmrc
+
+      - name: Install only trusted dependencies
+        working-directory: trusted
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Verify candidate against trusted history
+        working-directory: candidate
+        shell: bash
+        env:
+          BASE: ${{ steps.baseline.outputs.sha }}
+          PHASE: ${{ vars.CI_GOVERNANCE_PHASE }}
+        run: |
+          [[ "$(git -C ../trusted rev-parse HEAD)" == "$BASE" ]]
+          args=(--base "$BASE")
+          if [[ -n "$PHASE" ]]; then args+=(--phase "$PHASE"); fi
+          export GIT_DIR="$GITHUB_WORKSPACE/trusted/.git" GIT_WORK_TREE="$PWD"
+          if [[ -f ../trusted/scripts/check-architecture.mjs ]]; then
+            exec node ../trusted/scripts/check-architecture.mjs "${args[@]}"
+          fi
+          # 首次从 P2-04 升级时只有原比较器。直接 spawn 并与 check-architecture.mjs 执行同等完整性校验与脱敏。
+          node -e '
+            const { spawnSync } = require("node:child_process");
+            const fs = require("node:fs");
+            const BASE = process.env.BASE ?? "";
+            const PHASE = process.env.PHASE || undefined;
+            const SHA_PATTERN = /^[a-f0-9]{40}$/;
+            const LAST_STEP = { P1: 4, P2: 6, P3: 7, P4: 3, P5: 4, P6: 7, P7: 3, P8: 1 };
+            const WORKSPACES = ["apps/api", "apps/web", "apps/machine", "packages/shared"];
+            const REPORT_ARRAYS = ["workspaces", "added", "worsened", "retained", "removed", "warnings", "typeCycles", "limitations", "errors", "exceptions", "retiredExceptions"];
+            const APPROVAL_URL_PATTERN = /^https:\/\/github\.com\/clerimia\/shiguang\/(?:issues\/[1-9]\d*#issuecomment-|pull\/[1-9]\d*#(?:issuecomment-|discussion_r|pullrequestreview-))[1-9]\d*$/;
+            const EDGE_FIELDS = ["source", "target", "scope", "kind", "syntax"];
+            const KINDS = new Set(["type", "mixed", "runtime"]);
+            const SYNTAXES = new Set(["import", "export", "side-effect", "import-equals", "import-type", "dynamic"]);
+            const SIZE_OVER_LIMIT = new Set(["SIZE_BLOCK_NEW_801_1000", "SIZE_PRIORITY_GT_1000"]);
+            const BOUNDARY_RULES = new Set(["PACKAGE_PRIVATE", "APP_TO_APP", "SHARED_TO_APP", "MACHINE_SHARED_RUNTIME", "PRODUCTION_TO_TEST", "DOMAIN_PRIVATE", "WEB_TO_PAGE", "WEB_UI_BUSINESS", "WEB_RULE_REACT", "API_PRIVATE_REPO", "API_HTTP_AGENT", "API_REPO_UPWARD", "API_SERVICE_DURABLE", "API_SERVICE_AGENT"]);
+            const ADVICE = {
+              SIZE_WARN_601_800: "提醒：修改该文件时评估按职责拆分的时机",
+              SIZE_BLOCK_NEW_801_1000: "默认拦截新增违规；存量文件仅允许维持或收缩，不得跨档恶化",
+              SIZE_PRIORITY_GT_1000: "重点治理：原则上禁止新增，须按所属领域排期拆分或登记有期限例外",
+              PACKAGE_PRIVATE: "改用目标包 exports 声明的公开入口，禁止跨包直引源码。",
+              APP_TO_APP: "应用之间通过协议通信，共用契约经 Shared 公开。",
+              SHARED_TO_APP: "Shared 保持独立，将应用逻辑留在调用方。",
+              MACHINE_SHARED_RUNTIME: "保持 Machine 独立运行，用本地协议镜像和共享样本对拍。",
+              PRODUCTION_TO_TEST: "把生产能力移回 src，由测试单向消费。",
+              DOMAIN_PRIVATE: "经目标领域声明的公开操作访问，双向流程交给上层协调。",
+              WEB_TO_PAGE: "由页面组装，通用逻辑下沉到 lib 或领域 model。",
+              WEB_UI_BUSINESS: "基础组件通过 props 和回调接收业务行为。",
+              WEB_RULE_REACT: "纯规则保持独立，将 React 和路由编排移回 Hook 或页面。",
+              API_PRIVATE_REPO: "通过公开 Service、Read 或 Host 端口访问，纯规则和类型移出私有仓储。",
+              API_HTTP_AGENT: "通过 UserHub RPC 转发或提取独立校验规则。",
+              API_REPO_UPWARD: "提取底层纯规则，生命周期与跨域事务由上层协调。",
+              API_SERVICE_DURABLE: "由组合根注入最小端口，避免服务反向装配 DO 内部实现。",
+              API_SERVICE_AGENT: "提取模型适配器，由服务和 Agent 单向消费。",
+              CYCLE_RUNTIME: "提取下层能力或由上层协调，切断运行时环。",
+              CYCLE_TYPE: "复核契约归属，考虑将共享类型移到下层。",
+              DYNAMIC_UNKNOWN: "人工核对动态目标，能枚举时改用字面量导入。",
+            };
+            const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+            const hasExactKeys = (value, keys) => isPlainObject(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+            const isNonEmptyString = (value) => typeof value === "string" && value.trim().length > 0;
+            const isNonNegInt = (value) => Number.isInteger(value) && value >= 0;
+            const isPosInt = (value) => Number.isInteger(value) && value >= 1;
+            const isKnownPhase = (value) => typeof value === "string" && /^P[1-8]-\d{2}$/.test(value) && Number(value.split("-")[1]) >= 1 && Number(value.split("-")[1]) <= LAST_STEP[value.split("-")[0]];
+            const isConcrete = (value) => isNonEmptyString(value) && !/[\\*?]/.test(value) && !value.split("/").some((part) => ["", ".", ".."].includes(part));
+            const isValidFile = (value, production) => isConcrete(value) && /\.tsx?$/i.test(value) && (WORKSPACES.some((dir) => value.startsWith(`${dir}/${production ? "src/" : ""}`)) || (!production && value.startsWith("e2e/")));
+            const isValidEdge = (edge, productionRuntimeOnly = false, allowUnresolvedTarget = false) => hasExactKeys(edge, EDGE_FIELDS) && ["test", "production"].includes(edge.scope) && isValidFile(edge.source, edge.scope === "production") && (allowUnresolvedTarget ? isNonEmptyString(edge.target) : isConcrete(edge.target)) && KINDS.has(edge.kind) && SYNTAXES.has(edge.syntax) && (!productionRuntimeOnly || (edge.scope === "production" && edge.kind !== "type" && isValidFile(edge.target, true)));
+            const isValidChainEdge = (edge, allowNullTarget = false) => isPlainObject(edge) && ["test", "production"].includes(edge.scope) && isValidFile(edge.source, edge.scope === "production") && isPosInt(edge.line) && isPosInt(edge.column) && KINDS.has(edge.kind) && SYNTAXES.has(edge.syntax) && (edge.target === null ? allowNullTarget : isConcrete(edge.target)) && (!Object.hasOwn(edge, "specifier") || edge.specifier === undefined || typeof edge.specifier === "string") && (!Object.hasOwn(edge, "resolution") || edge.resolution === undefined || isNonEmptyString(edge.resolution)) && (!Object.hasOwn(edge, "targetWorkspace") || edge.targetWorkspace === undefined || isNonEmptyString(edge.targetWorkspace));
+            const isValidTarget = (ruleId, object, allowUnresolvedTarget = false) => SIZE_OVER_LIMIT.has(ruleId) ? isValidFile(object, true) : BOUNDARY_RULES.has(ruleId) ? isValidEdge(object, false, allowUnresolvedTarget) : ruleId === "CYCLE_RUNTIME" && hasExactKeys(object, ["edges"]) && Array.isArray(object.edges) && object.edges.length > 0 && object.edges.every((edge) => isValidEdge(edge, true, false));
+            const isValidSizeLines = (ruleId, lines) => Number.isInteger(lines) && (ruleId === "SIZE_BLOCK_NEW_801_1000" ? lines >= 801 && lines <= 1000 : ruleId === "SIZE_PRIORITY_GT_1000" && lines >= 1001);
+            const isValidFinding = (row, kind) => {
+              if (!isPlainObject(row) || !isValidTarget(row.ruleId, row.object, true) || row.suggestion !== ADVICE[row.ruleId]) return false;
+              if (SIZE_OVER_LIMIT.has(row.ruleId)) { if (!isValidSizeLines(row.ruleId, row.lines)) return false; }
+              else if (BOUNDARY_RULES.has(row.ruleId)) { if (!isPosInt(row.line) || !isPosInt(row.column)) return false; }
+              else if (row.ruleId === "CYCLE_RUNTIME") { if (!Array.isArray(row.members) || !row.members.length || !row.members.every((member) => isValidFile(member, true)) || !Array.isArray(row.chain) || !row.chain.length || !row.chain.every((edge) => isValidChainEdge(edge))) return false; }
+              else return false;
+              if (kind === "worsened") return row.ruleId === "SIZE_PRIORITY_GT_1000" && row.previous === "SIZE_BLOCK_NEW_801_1000";
+              if (kind === "retained") return row.ruleId === "CYCLE_RUNTIME" ? Array.isArray(row.previousEdges) && row.previousEdges.length > 0 && row.previousEdges.every((edge) => isValidEdge(edge, true, false)) : row.previous === row.ruleId || (row.ruleId === "SIZE_BLOCK_NEW_801_1000" && row.previous === "SIZE_PRIORITY_GT_1000");
+              return kind === "added";
+            };
+            const isValidRegistryItem = (row, isException) => hasExactKeys(row, isException ? ["ruleId", "object", "reason", "domain", "retire", "owner", "approval"] : ["ruleId", "object", "reason", "domain", "retire"]) && isValidTarget(row.ruleId, row.object, false) && isNonEmptyString(row.reason) && isNonEmptyString(row.domain) && isKnownPhase(row.retire) && (!isException || (isNonEmptyString(row.owner) && APPROVAL_URL_PATTERN.test(row.approval)));
+            const isValidWarning = (row) => isPlainObject(row) && row.ruleId === "SIZE_WARN_601_800" && isValidFile(row.object, true) && Number.isInteger(row.lines) && row.lines >= 601 && row.lines <= 800 && row.suggestion === ADVICE.SIZE_WARN_601_800;
+            const isValidTypeCycle = (row) => isPlainObject(row) && row.ruleId === "CYCLE_TYPE" && row.scope === "production" && isValidFile(row.source, true) && isValidFile(row.target, true) && isPosInt(row.line) && isPosInt(row.column) && KINDS.has(row.kind) && Array.isArray(row.members) && row.members.length > 0 && row.members.every((member) => isValidFile(member, true)) && Array.isArray(row.chain) && row.chain.length > 0 && row.chain.every((edge) => isValidChainEdge(edge)) && row.suggestion === ADVICE.CYCLE_TYPE;
+            const isValidLimitation = (row) => isPlainObject(row) && row.ruleId === "DYNAMIC_UNKNOWN" && ["production", "test"].includes(row.scope) && isValidFile(row.source, row.scope === "production") && row.target === null && isPosInt(row.line) && isPosInt(row.column) && KINDS.has(row.kind) && Array.isArray(row.chain) && row.chain.length > 0 && row.chain.every((edge) => isValidChainEdge(edge, true)) && row.suggestion === ADVICE.DYNAMIC_UNKNOWN;
+            const isValidHistogram = (histogram) => isPlainObject(histogram) && Object.entries(histogram).every(([key, value]) => /^\d+$/.test(key) && isNonNegInt(value));
+            const isValidHotspot = (item) => isPlainObject(item) && isValidFile(item.path, true) && WORKSPACES.includes(item.workspace) && typeof item.name === "string" && isPosInt(item.startLine) && isPosInt(item.endLine) && item.endLine >= item.startLine && isPosInt(item.lines) && isNonNegInt(item.paramCount) && isNonNegInt(item.maxNestingDepth) && typeof item.isComponent === "boolean" && typeof item.isHook === "boolean";
+            const isValidComplexity = (complexity) => {
+              if (!isPlainObject(complexity) || complexity.mode !== "report_only" || complexity.hardBlocking !== false) return false;
+              const { definitions: defs, functions: fns, components: comps, hooks, parameters: params, nesting: nest, hotspots } = complexity;
+              if (!isPlainObject(defs) || defs.mode !== "report_only" || defs.hardBlocking !== false || !Array.isArray(defs.functionNodes) || !defs.functionNodes.length || !defs.functionNodes.every(isNonEmptyString) || !Array.isArray(defs.nestingControlFlowNodes) || !defs.nestingControlFlowNodes.length || !defs.nestingControlFlowNodes.every(isNonEmptyString) || !["functionLines", "componentRule", "hookRule", "parameterCount", "nestedFunctionScope"].every((key) => isNonEmptyString(defs[key]))) return false;
+              if (!hasExactKeys(fns, ["total", "gt100", "gt150", "gt200", "gt300"]) || !Object.values(fns).every(isNonNegInt) || !(fns.total >= fns.gt100 && fns.gt100 >= fns.gt150 && fns.gt150 >= fns.gt200 && fns.gt200 >= fns.gt300)) return false;
+              if (!hasExactKeys(comps, ["total", "gt150", "gt250"]) || !Object.values(comps).every(isNonNegInt) || !(comps.total >= comps.gt150 && comps.gt150 >= comps.gt250)) return false;
+              if (!hasExactKeys(hooks, ["total", "gt100", "gt150"]) || !Object.values(hooks).every(isNonNegInt) || !(hooks.total >= hooks.gt100 && hooks.gt100 >= hooks.gt150)) return false;
+              if (!hasExactKeys(params, ["ge5", "ge6", "ge7", "max", "histogram"]) || ![params.ge5, params.ge6, params.ge7, params.max].every(isNonNegInt) || !(params.ge5 >= params.ge6 && params.ge6 >= params.ge7) || !isValidHistogram(params.histogram)) return false;
+              if (!hasExactKeys(nest, ["ge4", "ge5", "ge6", "max", "histogram"]) || ![nest.ge4, nest.ge5, nest.ge6, nest.max].every(isNonNegInt) || !(nest.ge4 >= nest.ge5 && nest.ge5 >= nest.ge6) || !isValidHistogram(nest.histogram)) return false;
+              return hasExactKeys(hotspots, ["longestFunctions", "longestComponents", "longestHooks", "mostParameters", "deepestNesting"]) && Object.values(hotspots).every((items) => Array.isArray(items) && items.every(isValidHotspot));
+            };
+            const isValidWorkspaces = (workspaces) => {
+              const hasE2e = fs.readdirSync(process.cwd()).includes("e2e");
+              if (workspaces.length !== (hasE2e ? WORKSPACES.length + 1 : WORKSPACES.length)) return false;
+              const seen = new Set();
+              for (const row of workspaces) {
+                if (!hasExactKeys(row, ["dir", "production", "test"]) || typeof row.dir !== "string" || seen.has(row.dir)) return false;
+                if (WORKSPACES.includes(row.dir)) { if (!isPosInt(row.production) || !isNonNegInt(row.test)) return false; }
+                else if (hasE2e && row.dir === "e2e") { if (row.production !== 0 || !isNonNegInt(row.test)) return false; }
+                else return false;
+                seen.add(row.dir);
+              }
+              return WORKSPACES.every((dir) => seen.has(dir)) && (!hasE2e || seen.has("e2e"));
+            };
+            try {
+              if (!SHA_PATTERN.test(BASE) || (PHASE !== undefined && !isKnownPhase(PHASE))) throw new Error();
+              const args = ["../trusted/scripts/check-baseline.mjs", "--base", BASE];
+              if (PHASE !== undefined) args.push("--phase", PHASE);
+              args.push("--format", "json");
+              const child = spawnSync(process.execPath, args, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+              if (child.error != null || child.signal != null) throw new Error();
+              const report = JSON.parse(child.stdout);
+              if (!isPlainObject(report) || child.status !== report.exitCode || ![0, 1].includes(child.status) || report.base !== BASE || !SHA_PATTERN.test(report.source) || (PHASE === undefined ? report.phase !== undefined : report.phase !== PHASE)) throw new Error();
+              if (!REPORT_ARRAYS.every((key) => Array.isArray(report[key]))) throw new Error();
+              const expectedExit = report.errors.length || report.added.length || report.worsened.length ? 1 : 0;
+              if (report.exitCode !== expectedExit || ((report.exceptions.length > 0 || report.retiredExceptions.length > 0) && !isKnownPhase(PHASE))) throw new Error();
+              if (!isValidWorkspaces(report.workspaces) || !isValidComplexity(report.complexity)) throw new Error();
+              if (!report.added.every((row) => isValidFinding(row, "added")) || !report.worsened.every((row) => isValidFinding(row, "worsened")) || !report.retained.every((row) => isValidFinding(row, "retained")) || !report.removed.every((row) => isValidRegistryItem(row, false)) || !report.exceptions.every((row) => isValidRegistryItem(row, true)) || !report.retiredExceptions.every((row) => isValidRegistryItem(row, true)) || !report.warnings.every(isValidWarning) || !report.typeCycles.every(isValidTypeCycle) || !report.limitations.every(isValidLimitation) || !report.errors.every(isNonEmptyString)) throw new Error();
+              console.log(`Retained ${report.retained.length}, removed ${report.removed.length}, added ${report.added.length}, worsened ${report.worsened.length}`);
+              console.log(`Warnings ${report.warnings.length}, type cycles ${report.typeCycles.length}, dynamic targets ${report.limitations.length}`);
+              for (const row of [...report.added, ...report.worsened]) {
+                const loc = typeof row.object === "string" ? `${row.object} (${row.lines} lines)` : (row.object.edges ?? [row.object]).map((edge) => `${edge.source}${row.line ? `:${row.line}:${row.column}` : ""} -> ${edge.target}`).join(" / ");
+                console.log(`${row.ruleId} ${JSON.stringify(loc)} ${ADVICE[row.ruleId]}`);
+              }
+              if (report.errors.length) console.log(`Registry mismatch (${report.errors.length} item(s)); inspect locally with check:baseline.`);
+              process.exitCode = child.status || report.errors.length || report.added.length || report.worsened.length ? 1 : 0;
+            } catch {
+              console.error("Invalid baseline report. Check trusted history, registry, phase, and scan inputs.");
+              process.exitCode = 2;
+            }
+          '
+
+  tools:
+    name: Governance self-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+          run_install: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - run: pnpm test:size
+      - run: pnpm test:deps
+      - run: pnpm test:baseline
+      - run: pnpm test:check
+      - run: pnpm test:guards
+
+  test-shared:
+    name: Unit Tests (Shared)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+          run_install: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run shared tests
+        run: pnpm --dir packages/shared run test
+
+  test-machine:
+    name: Unit Tests (Machine)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+          run_install: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run machine tests
+        run: pnpm --dir apps/machine run test
+
+  test-web:
+    name: Unit Tests (Web)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+          run_install: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run web tests
+        run: pnpm --dir apps/web run test
+
+  test-api:
+    name: Integration Tests (API & DO)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+          run_install: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run API & DO integration tests
+        run: pnpm --dir apps/api run test
+
+  installer-sandbox:
+    name: Signed Linux Installer Sandbox
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+          run_install: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify signed Linux installer in isolated shell
+        run: pnpm test:installer
+
+  go-machine:
+    name: Go Machine (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
         with:
           go-version-file: apps/machine/go/go.mod
           cache-dependency-path: apps/machine/go/go.sum
-      - run: go vet ./... && go test -race ./...
-      - run: |
-          for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOARCH="$arch" go build -trimpath -o "$RUNNER_TEMP/shiguang-machine-linux-$arch" .
-          done
 
-  verify:
-    name: Verify
+      - name: Verify Go modules, vet, race tests and both Linux binaries
+        run: bash scripts/check-go.sh
+
+  browser:
+    name: Chromium (core flows and offline PWA)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -55,24 +484,73 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Check formatting
-        run: pnpm format:check
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm test:e2e
+        env:
+          SHIGUANG_FULL_E2E: "1"
+      - run: pnpm test:browser-gate
 
-      - name: Lint
-        run: pnpm lint
+  build:
+    name: Build (Web + Worker Dry-Run)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Typecheck
-        run: pnpm typecheck
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+          run_install: false
 
-      - name: Test
-        run: pnpm test
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
 
-      - name: Verify signed Linux installer in isolated shell
-        run: pnpm --filter @shiguang/api exec vitest run --root ../.. apps/api/test/machine-installer.test.ts
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
 
-      - name: Build web and Worker bundle
+      - name: Build Machine bundle, Web assets, and Worker dry-run
         run: pnpm build
+
+  ci-gate:
+    name: CI Summary Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs:
+      - format
+      - lint
+      - typecheck
+      - architecture
+      - tools
+      - test-shared
+      - test-machine
+      - test-web
+      - test-api
+      - installer-sandbox
+      - go-machine
+      - browser
+      - build
+    if: always()
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Verify all required CI jobs succeeded
+        env:
+          CI_NEEDS_JSON: ${{ toJSON(needs) }}
+        run: node scripts/ci-gate.mjs

@@ -5,6 +5,15 @@ import { z } from "zod";
 /* ------------------------------------------------------------------ */
 
 export const MACHINE_PROTOCOL_VERSION = 2 as const;
+/** Hello protocol versions this server accepts. Bump the maximum only for a breaking wire change. */
+export const MACHINE_PROTOCOL_MIN_VERSION = 1 as const;
+export const MACHINE_PROTOCOL_MAX_VERSION = MACHINE_PROTOCOL_VERSION;
+/**
+ * Oldest signed Go client this server still dispatches ordinary RPCs to. Older
+ * clients stay connected so the owner can still request a verified update.
+ * The recommended version is the instance's pinned MACHINE_RELEASE_VERSION.
+ */
+export const MACHINE_CLIENT_MINIMUM_VERSION = "v0.1.0";
 export const MACHINE_DEFAULT_EXEC_TIMEOUT_MS = 30_000;
 export const MACHINE_MAX_EXEC_TIMEOUT_MS = 120_000;
 export const MACHINE_DEFAULT_MAX_OUTPUT_BYTES = 65_536;
@@ -20,17 +29,11 @@ export const MACHINE_V1_METHODS = [
 ] as const;
 export const machineCapabilityMethodSchema = z.enum([
   ...MACHINE_V1_METHODS,
-  "process.start",
-  "process.get",
-  "process.wait",
-  "process.cancel",
-  "process.list",
   "browser",
   "browser.view",
   "view.release",
   "maintenance",
   "desktop.open",
-  "transfer.put",
 ]);
 export type MachineRpcMethod = z.infer<typeof machineCapabilityMethodSchema>;
 
@@ -60,18 +63,81 @@ export type MachineRiskAssessment = z.infer<typeof machineRiskAssessmentSchema>;
 /* Handshake & Heartbeat                                               */
 /* ------------------------------------------------------------------ */
 
+const knownMethods: ReadonlySet<string> = new Set(machineCapabilityMethodSchema.options);
+
 export const machineHelloSchema = z.object({
   type: z.literal("hello"),
-  protocolVersion: z.union([z.literal(1), z.literal(MACHINE_PROTOCOL_VERSION)]),
+  protocolVersion: z
+    .number()
+    .int()
+    .min(MACHINE_PROTOCOL_MIN_VERSION)
+    .max(MACHINE_PROTOCOL_MAX_VERSION),
   nodeId: z.string().min(1).max(128).optional(),
   hostname: z.string().min(1).max(255),
   platform: z.string().min(1).max(64),
   nodeVersion: z.string().min(1).max(64),
   workspace: z.string().min(1).max(1024),
-  capabilities: z.array(machineCapabilityMethodSchema),
+  // Tolerant reader: an upgraded client may declare methods a rolled-back server
+  // does not know. Drop them instead of refusing the whole connection.
+  capabilities: z
+    .array(z.string().min(1).max(64))
+    .max(64)
+    .transform((list) => list.filter((m): m is MachineRpcMethod => knownMethods.has(m))),
   autoUpdate: z.boolean().optional(),
 });
 export type MachineHello = z.infer<typeof machineHelloSchema>;
+
+/* ------------------------------------------------------------------ */
+/* Client version policy (mirrored by the Go client's releaseNumber)   */
+/* ------------------------------------------------------------------ */
+
+/** Canonical vX.Y.Z only: no prerelease, build metadata, leading zeros or floating tags. */
+export function parseMachineRelease(value: string): [number, number, number] | null {
+  const match = /^v(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/.exec(value);
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+}
+
+const compareRelease = (a: [number, number, number], b: [number, number, number]) =>
+  a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+
+/** Whether a signed client at `current` may move to `offered`. Never downgrades. */
+export function machineReleaseIsNewer(offered: string, current: string): boolean {
+  const next = parseMachineRelease(offered);
+  const now = parseMachineRelease(current);
+  return Boolean(next && now && compareRelease(next, now) > 0);
+}
+
+export type MachineClientStatus = "current" | "update_recommended" | "unsupported" | "unknown";
+export type MachineClientPolicy = { minimum: string; recommended?: string | null };
+
+export function machineClientStatus(
+  nodeVersion: string,
+  policy: MachineClientPolicy = { minimum: MACHINE_CLIENT_MINIMUM_VERSION },
+): MachineClientStatus {
+  const version = parseMachineRelease(nodeVersion);
+  const minimum = parseMachineRelease(policy.minimum);
+  if (!version || !minimum) return "unknown";
+  if (compareRelease(version, minimum) < 0) return "unsupported";
+  const recommended = policy.recommended ? parseMachineRelease(policy.recommended) : null;
+  return recommended && compareRelease(version, recommended) < 0 ? "update_recommended" : "current";
+}
+
+/**
+ * Methods the server may call on this connection. v1 is the Node reference
+ * client; v2 clients below the minimum version are only offered `maintenance`.
+ */
+export function machineHelloMethods(
+  hello: MachineHello,
+  policy: MachineClientPolicy = { minimum: MACHINE_CLIENT_MINIMUM_VERSION },
+): MachineRpcMethod[] {
+  if (hello.protocolVersion === 1) {
+    return MACHINE_V1_METHODS.filter((m) => hello.capabilities.includes(m));
+  }
+  if (machineClientStatus(hello.nodeVersion, policy) === "unsupported") {
+    return hello.capabilities.filter((m) => m === "maintenance");
+  }
+  return [...new Set(hello.capabilities)];
+}
 
 export const machineHeartbeatSchema = z.object({
   type: z.literal("heartbeat"),
@@ -211,39 +277,6 @@ export const machineViewInputSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("scroll"), delta: z.number().int().min(-1000).max(1000) }).strict(),
 ]);
 const processOwner = z.string().min(1).max(256);
-const processQuery = z
-  .object({
-    owner: processOwner,
-    processId: rpcIdSchema,
-    afterSeq: z.number().int().nonnegative().optional(),
-    waitMs: z.number().int().min(0).max(20_000).optional(),
-  })
-  .strict();
-export const machineProcessStartSchema = z
-  .object({
-    owner: processOwner,
-    idempotencyKey: z.string().min(1).max(256),
-    executable: z.string().min(1).max(1024),
-    argv: z.array(z.string().max(16384)).max(128).optional(),
-    cwd: z.string().max(1024).optional(),
-    timeoutMs: z.number().int().min(100).max(MACHINE_MAX_EXEC_TIMEOUT_MS).optional(),
-  })
-  .strict();
-const processResult = z.object({
-  processId: rpcIdSchema,
-  state: z.enum(["running", "exited", "failed", "timed_out", "cancelled"]),
-  exitCode: z.number().int().nullable(),
-  nextSeq: z.number().int().nonnegative(),
-  truncated: z.boolean(),
-  events: z.array(
-    z.object({
-      seq: z.number().int().nonnegative(),
-      channel: z.enum(["stdout", "stderr"]),
-      data: z.string(),
-    }),
-  ),
-});
-export type MachineProcessResult = z.infer<typeof processResult>;
 const request = <M extends MachineRpcMethod, S extends z.ZodType>(method: M, params: S) =>
   z.object({ type: z.literal("rpc_request"), id: rpcIdSchema, method: z.literal(method), params });
 const params = {
@@ -253,11 +286,6 @@ const params = {
   exec: machineExecParamsSchema,
   stat: machineStatParamsSchema,
   read_artifact_bytes: machineReadArtifactBytesParamsSchema,
-  "process.start": machineProcessStartSchema,
-  "process.get": processQuery,
-  "process.wait": processQuery,
-  "process.cancel": processQuery,
-  "process.list": z.object({ owner: processOwner }).strict(),
   browser: machineBrowserSchema.extend({
     owner: processOwner.optional(),
     userControl: z.boolean().optional(),
@@ -268,13 +296,6 @@ const params = {
   maintenance: z
     .object({ action: z.enum(["update", "uninstall", "enable_updates", "disable_updates"]) })
     .strict(),
-  "transfer.put": z
-    .object({
-      path: z.string().min(1).max(1024),
-      contentBase64: z.string().max(14_000_000),
-      sha256: z.string().regex(/^[a-f0-9]{64}$/),
-    })
-    .strict(),
 } satisfies Record<MachineRpcMethod, z.ZodType>;
 export const machineRpcRequestSchema = z.discriminatedUnion("method", [
   request("list", params["list"]),
@@ -283,17 +304,11 @@ export const machineRpcRequestSchema = z.discriminatedUnion("method", [
   request("exec", params["exec"]),
   request("stat", params["stat"]),
   request("read_artifact_bytes", params["read_artifact_bytes"]),
-  request("process.start", params["process.start"]),
-  request("process.get", params["process.get"]),
-  request("process.wait", params["process.wait"]),
-  request("process.cancel", params["process.cancel"]),
-  request("process.list", params["process.list"]),
   request("browser", params["browser"]),
   request("desktop.open", params["desktop.open"]),
   request("browser.view", params["browser.view"]),
   request("view.release", params["view.release"]),
   request("maintenance", params.maintenance),
-  request("transfer.put", params["transfer.put"]),
 ]);
 export type MachineRpcRequest = z.infer<typeof machineRpcRequestSchema>;
 
@@ -373,21 +388,11 @@ export const machineRpcResultSchemas = {
   exec: machineExecResultSchema,
   stat: machineStatResultSchema,
   read_artifact_bytes: machineReadArtifactBytesResultSchema,
-  "process.start": processResult,
-  "process.get": processResult,
-  "process.wait": processResult,
-  "process.cancel": processResult,
-  "process.list": z.object({ items: z.array(processResult) }),
   browser: machineBrowserResultSchema,
   "desktop.open": z.object({ opened: z.literal(true) }),
   "browser.view": z.object({ opened: z.literal(true) }),
   "view.release": z.object({ released: z.literal(true) }),
   maintenance: z.object({ accepted: z.literal(true) }),
-  "transfer.put": z.object({
-    path: z.string(),
-    bytesWritten: z.number().int().nonnegative(),
-    sha256: z.string(),
-  }),
 } satisfies Record<MachineRpcMethod, z.ZodType>;
 export type MachineRpcResultMap = {
   [M in MachineRpcMethod]: z.infer<(typeof machineRpcResultSchemas)[M]>;
@@ -428,17 +433,11 @@ export const machineRpcSuccessResponseSchema = z.discriminatedUnion("method", [
   response("exec"),
   response("stat"),
   response("read_artifact_bytes"),
-  response("process.start"),
-  response("process.get"),
-  response("process.wait"),
-  response("process.cancel"),
-  response("process.list"),
   response("browser"),
   response("desktop.open"),
   response("browser.view"),
   response("view.release"),
   response("maintenance"),
-  response("transfer.put"),
 ]);
 export type MachineRpcSuccessResponse = z.infer<typeof machineRpcSuccessResponseSchema>;
 

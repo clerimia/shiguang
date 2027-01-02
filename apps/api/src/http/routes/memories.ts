@@ -10,7 +10,8 @@ import {
   type MemoryImportResponse,
 } from "@shiguang/shared";
 import { z } from "zod";
-import { isProtectedMemory } from "../../durable/repos/memory";
+import { isProtectedMemory } from "../../domains/memory";
+import { operatingModeError } from "../../durable/recovery-mode";
 import { getHub } from "../../durable/user-hub";
 import { ApiError, badRequest, conflict, notFound } from "../../lib/errors";
 import { safeMemoryPath } from "../../lib/text";
@@ -26,6 +27,11 @@ memoryRoutes.post("/api/memories/import", async (c) => {
   if (Number(c.req.header("content-length")) > MEMORY_IMPORT_LIMIT + 64 * 1024) {
     throw badRequest("文件不能超过 10 MB");
   }
+  const hub = getHub(c.env);
+  // 请求不能在鉴权或解析之后重新取得新代际，否则旧请求会在解冻后自行提交。
+  const expectedEpoch = c.get("operatingEpoch");
+  if (expectedEpoch === undefined) throw operatingModeError();
+  await hub.assertOperatingEpoch(expectedEpoch);
   const form = await c.req.formData().catch(() => null);
   const file = form?.get("file");
   if (!form || !(file instanceof File) || form.getAll("file").length !== 1) {
@@ -41,11 +47,12 @@ memoryRoutes.post("/api/memories/import", async (c) => {
   const { name, extension, type, text, warning } = await parseMemoryImport(file);
   const folder = options.data.folder ?? classifyImport(name, text);
   const key = `media/owner/imports/${crypto.randomUUID()}.${extension}`;
-  const hub = getHub(c.env);
+  // 解析可能横跨恢复周期，写入原件前再次核对入口代际。
+  await hub.assertOperatingEpoch(expectedEpoch);
   await c.env.MEDIA.put(key, file.stream(), { httpMetadata: { contentType: type } });
   let saved;
   try {
-    saved = await hub.importMemory({ name, key, folder, text, warning });
+    saved = await hub.importMemory({ name, key, folder, text, warning, expectedEpoch });
   } catch (error) {
     await c.env.MEDIA.delete(key);
     throw error;
@@ -58,23 +65,18 @@ memoryRoutes.post("/api/memories/import", async (c) => {
     ...(warning ? { warning } : {}),
   };
   if (options.data.organize && !warning) {
-    const model = await hub.getModelConfig();
-    if (model.availability !== "ready") {
-      result.warning = "尚未接通可用模型，文件已保存，暂不自动整理";
-    } else {
-      try {
-        const task = await hub.organizeImport({
-          name,
-          path: saved.path,
-          r2Key: key,
-          imageKey: type.startsWith("image/") ? key : null,
-          automatic: !options.data.folder,
-        });
-        result.task_id = task.id;
-        if (text.length > 14_000) result.warning = "全文已保存，自动整理读取前 1.4 万字";
-      } catch {
-        result.warning = "文件已保存，整理任务启动失败";
-      }
+    try {
+      const task = await hub.organizeImport({
+        name,
+        path: saved.path,
+        imageKey: type.startsWith("image/") ? key : null,
+        automatic: !options.data.folder,
+        expectedEpoch,
+      });
+      result.task_id = task.id;
+      if (text.length > 14_000) result.warning = "全文已保存，自动整理读取前 1.4 万字";
+    } catch {
+      result.warning = "文件已保存，整理任务启动失败";
     }
   }
   return c.json(result, 201);
@@ -129,6 +131,7 @@ memoryRoutes.delete("/api/memories/file", async (c) => {
   const query = readQuery(c, memoryDeleteQuerySchema);
   const path = safeMemoryPath(query.path);
   if (isProtectedMemory(path)) {
+    // DEF-11（未批准的现状缺陷边界，非长期预期行为）：路由层返回 400 PROTECTED_FILE，与仓储层 deleteMemoryFile 的 400 BAD_REQUEST 不一致，此处保持现状不统一。
     throw new ApiError(400, "PROTECTED_FILE", "核心记忆文件不能删除，可以编辑");
   }
   const result = await getHub(c.env).removeMemory({ ...query, path });

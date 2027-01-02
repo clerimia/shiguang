@@ -1,7 +1,16 @@
 import type { Approval, EditableField, RiskLevel } from "@shiguang/shared";
-import { toIso } from "@shiguang/shared";
+import { editableFieldSchema, toIso } from "@shiguang/shared";
+import {
+  isMachineApprovalTool,
+  validateApprovalEdit,
+  parseApprovalJson,
+  parseApprovalPlainObject,
+  sanitizeApprovalPublicPayload,
+  validateMachineApprovalSnapshot,
+  type ApprovalDecision,
+  type ApprovalStatus,
+} from "../../lib/approval-policy";
 import type { SqliteDatabase, SqliteExecutor } from "../sqlite";
-import { updateApprovalPart } from "./outbox";
 
 export interface ApprovalRow {
   id: string;
@@ -9,6 +18,7 @@ export interface ApprovalRow {
   task_id: string | null;
   run_id: string | null;
   tool_task_id: number | null;
+  authorized_machine_id: string | null;
   tool_name: string;
   tool_call_id: string;
   action_summary: string;
@@ -17,39 +27,46 @@ export interface ApprovalRow {
   editable_fields_json: string;
   edited_params_json: string | null;
   execution_result_json: string | null;
-  status: "pending" | "approved" | "rejected" | "expired";
+  status: ApprovalStatus;
   expires_at: number;
   created_at: number;
   resolved_at: number | null;
 }
 
-const parseJson = <T>(raw: string | null, fallback: T): T => {
-  if (!raw) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
+const nonEmpty = (value: unknown): value is string =>
+  typeof value === "string" && value.trim().length > 0;
+
+const parseEditableFields = (raw: string | null | undefined): EditableField[] => {
+  const parsed = parseApprovalJson<unknown>(raw, []);
+  const fields = editableFieldSchema.array().safeParse(parsed);
+  return fields.success ? fields.data : [];
 };
 
-export const mapApproval = (row: ApprovalRow): Approval => ({
-  id: row.id,
-  session_id: row.session_id,
-  task_id: row.task_id,
-  run_id: row.run_id,
-  tool_name: row.tool_name,
-  tool_call_id: row.tool_call_id,
-  action_summary: row.action_summary,
-  risk_level: row.risk_level,
-  payload: parseJson<Record<string, unknown>>(row.params_json, {}),
-  editable_fields: parseJson<EditableField[]>(row.editable_fields_json, []),
-  edited_params: parseJson<Record<string, string> | null>(row.edited_params_json, null),
-  execution_result: parseJson<Record<string, unknown> | null>(row.execution_result_json, null),
-  status: row.status,
-  expires_at: toIso(row.expires_at)!,
-  created_at: toIso(row.created_at)!,
-  resolved_at: toIso(row.resolved_at),
-});
+export const mapApproval = (row: ApprovalRow): Approval => {
+  const editedResult = validateApprovalEdit(row.tool_name, row.edited_params_json);
+  return {
+    id: row.id,
+    session_id: row.session_id,
+    task_id: row.task_id,
+    run_id: row.run_id,
+    authorized_machine_id: row.authorized_machine_id,
+    tool_name: row.tool_name,
+    tool_call_id: row.tool_call_id,
+    action_summary: row.action_summary,
+    risk_level: row.risk_level,
+    payload: sanitizeApprovalPublicPayload(
+      row.tool_name,
+      parseApprovalPlainObject(row.params_json) ?? {},
+    ),
+    editable_fields: parseEditableFields(row.editable_fields_json),
+    edited_params: editedResult.status === "edited" ? editedResult.params : null,
+    execution_result: parseApprovalPlainObject(row.execution_result_json),
+    status: row.status,
+    expires_at: toIso(row.expires_at)!,
+    created_at: toIso(row.created_at)!,
+    resolved_at: toIso(row.resolved_at),
+  };
+};
 
 export const createApprovalIfAbsent = async (
   db: SqliteExecutor,
@@ -59,6 +76,7 @@ export const createApprovalIfAbsent = async (
     taskId?: string | null;
     runId?: string | null;
     toolTaskId: number | null;
+    authorizedMachineId?: string | null;
     toolName: string;
     toolCallId: string;
     actionSummary: string;
@@ -69,17 +87,37 @@ export const createApprovalIfAbsent = async (
   },
   now: number,
 ): Promise<boolean> => {
+  const authorizedMachineId = nonEmpty(input.authorizedMachineId)
+    ? input.authorizedMachineId.trim()
+    : null;
+  if (isMachineApprovalTool(input.toolName)) {
+    const check = validateMachineApprovalSnapshot({
+      task_id: input.taskId ?? null,
+      run_id: input.runId ?? null,
+      tool_task_id: input.toolTaskId,
+      authorized_machine_id: authorizedMachineId,
+      tool_name: input.toolName,
+      tool_call_id: input.toolCallId,
+      params_json: JSON.stringify(input.params),
+      expires_at: input.expiresAt,
+    });
+    if (!check.ok) {
+      throw new Error(check.reason);
+    }
+  }
+  // 授权设备与审批快照必须在同一条原子 INSERT 中落库，防止中途失败留下未绑定但可见的孤立审批。
   const inserted = await db.runCounted(
     `INSERT OR IGNORE INTO approvals
-      (id, session_id, task_id, run_id, tool_task_id, tool_name, tool_call_id,
+      (id, session_id, task_id, run_id, tool_task_id, authorized_machine_id, tool_name, tool_call_id,
        action_summary, risk_level, params_json, editable_fields_json,
        edited_params_json, execution_result_json, status, expires_at, created_at, resolved_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'pending', ?, ?, NULL)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'pending', ?, ?, NULL)`,
     input.id,
     input.sessionId,
     input.taskId ?? null,
     input.runId ?? null,
     input.toolTaskId,
+    authorizedMachineId,
     input.toolName,
     input.toolCallId,
     input.actionSummary,
@@ -110,10 +148,15 @@ export const listApprovals = async (
   return rows.map(mapApproval);
 };
 
-export type ApprovalDecision = Exclude<ApprovalRow["status"], "pending">;
+export type SyncApprovalPart = (
+  tx: SqliteExecutor,
+  id: string,
+  status: ApprovalDecision,
+) => Promise<void>;
 
-/** Only the first decision wins, including when a resumed hook races its signal sender. */
+// 信号发送方和恢复钩子可能同时结算。只有首次更新会同步卡片，失败时一起回滚。
 export const settleApproval = (
+  syncApprovalPart: SyncApprovalPart,
   db: SqliteDatabase,
   id: string,
   status: ApprovalDecision,
@@ -129,7 +172,7 @@ export const settleApproval = (
       now,
       id,
     );
-    if (changed) await updateApprovalPart(tx, id, status);
+    if (changed) await syncApprovalPart(tx, id, status);
     return { changed: changed > 0, approval: await getApprovalRow(tx, id) };
   });
 

@@ -1,6 +1,15 @@
-import type { NotificationPayload, PushSubscribeRequest } from "@shiguang/shared";
+import {
+  notificationForBriefing,
+  type BriefingUpdatedEvent,
+  type NotificationPayload,
+  type NotificationPreferences,
+  type PushSubscribeRequest,
+} from "@shiguang/shared";
 import type { Env } from "../env";
 import { base64UrlDecode, base64UrlEncode } from "../lib/crypto";
+import { isOutboundDeliveryDisabled } from "../lib/staging-safety";
+import { deletePushSubscription, getPushSubscriptions } from "../durable/repos/push";
+import type { SqliteDatabase } from "../durable/sqlite";
 
 const encoder = new TextEncoder();
 const ecdh = { name: "ECDH", namedCurve: "P-256" };
@@ -101,20 +110,87 @@ export async function sendWebPush(
   config: VapidConfig,
   subscription: PushSubscribeRequest,
   payload: NotificationPayload,
-) {
+  options?: { shouldStop?: () => boolean | Promise<boolean> },
+): Promise<number | null> {
   const { endpoint, keys } = subscription;
+  const [authHeader, body] = await Promise.all([
+    authorization(config, endpoint),
+    encrypt(keys, payload),
+  ]);
+  if (options?.shouldStop && (await options.shouldStop())) return null;
   const response = await fetchPush(endpoint, {
     method: "POST",
     redirect: "manual",
     signal: AbortSignal.timeout(5000),
     headers: {
-      Authorization: await authorization(config, endpoint),
+      Authorization: authHeader,
       "Content-Type": "application/octet-stream",
       "Content-Encoding": "aes128gcm",
       TTL: "3600",
     },
-    body: await encrypt(keys, payload),
+    body,
   });
   void response.body?.cancel().catch(() => {});
   return response.status;
 }
+
+export interface BriefingPushInput {
+  db: SqliteDatabase;
+  env: Env;
+  event: BriefingUpdatedEvent;
+  readPreferences: () => Promise<NotificationPreferences>;
+  shouldStop?: () => boolean | Promise<boolean>;
+}
+
+export interface BriefingPushResult {
+  sent: number;
+  skipped: boolean;
+}
+
+/** Send the same briefing payload used by the foreground Notification API. */
+export async function sendBriefingPush({
+  db,
+  env,
+  event,
+  readPreferences,
+  shouldStop,
+}: BriefingPushInput): Promise<BriefingPushResult> {
+  if (isOutboundDeliveryDisabled(env)) return { sent: 0, skipped: true };
+  if (shouldStop && (await shouldStop())) return { sent: 0, skipped: true };
+  try {
+    const preferences = await readPreferences();
+    if (shouldStop && (await shouldStop())) return { sent: 0, skipped: true };
+    const payload = notificationForBriefing(event, preferences);
+    if (!payload) return { sent: 0, skipped: true };
+    const config = vapidConfig(env);
+    if (!config) return { sent: 0, skipped: true };
+
+    const subscriptions = await getPushSubscriptions(db);
+    if (shouldStop && (await shouldStop())) return { sent: 0, skipped: true };
+    let sent = 0;
+    await Promise.all(
+      subscriptions.map(async (subscription) => {
+        if (shouldStop && (await shouldStop())) return;
+        try {
+          const status = await sendWebPush(config, subscription, payload, { shouldStop });
+          if (status === null) return;
+          if (status === 404 || status === 410) {
+            if (shouldStop && (await shouldStop())) return;
+            await deletePushSubscription(db, subscription.endpoint);
+            return;
+          }
+          if (status >= 200 && status < 300) sent += 1;
+        } catch {
+          // A failed endpoint must not make the durable publication fail.
+        }
+      }),
+    );
+    return { sent, skipped: false };
+  } catch {
+    // Preference, subscription, and transport failures are advisory. The
+    // briefing row and its WSS event have already been committed separately.
+    return { sent: 0, skipped: true };
+  }
+}
+
+export const sendBriefingNotification = sendBriefingPush;

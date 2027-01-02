@@ -1,44 +1,20 @@
 import { Hono } from "hono";
-import {
-  artifactListQuerySchema,
-  createArtifactShareSchema,
-  publishArtifactInputSchema,
-  updateArtifactShareSchema,
-} from "@shiguang/shared";
-import { isSafeBitmapArtifact, safeDownloadMime } from "../../durable/repos/artifacts";
+import { artifactListQuerySchema, publishArtifactInputSchema } from "@shiguang/shared";
 import { getHub } from "../../durable/user-hub";
-import { base64UrlEncode } from "../../lib/crypto";
-import { badRequest, notFound } from "../../lib/errors";
+import { ApiError, badRequest, forbidden, notFound } from "../../lib/errors";
 import { sha256Hex } from "../../lib/secrets";
-import { requireOwnerCookieSameOrigin } from "../middleware";
+import { r2MediaStore } from "../../services/media";
+import { safeArtifactFilename, safeDownloadMime } from "../artifact-download";
 import type { AppEnv } from "../types";
 import { readJson, readQuery } from "../validate";
 
 export const artifactRoutes = new Hono<AppEnv>();
 
-export const parseStrictVersion = (raw: string): number => {
-  if (!/^[1-9]\d*$/.test(raw)) throw badRequest("版本号不合法");
-  const version = Number(raw);
-  if (!Number.isSafeInteger(version) || version < 1) throw badRequest("版本号不合法");
-  return version;
-};
-
-export const buildSafeArtifactFilename = (
-  title: string,
-  fallbackId: string,
-  version: number,
-): string => {
-  const cleaned = title
-    .replace(/[^\p{L}\p{N}_.-]+/gu, "_")
-    .replace(/^\.+/, "")
-    .replace(/\.+$/, "")
-    .slice(0, 80);
-  return `${cleaned || fallbackId}-v${version}`;
-};
-
-export const buildAttachmentDisposition = (filename: string): string => {
-  const ascii = filename.replace(/[^\x20-\x7e]/g, "_").replace(/["\\;\r\n]/g, "_") || "artifact";
-  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
+const parseVersion = (value: string) => {
+  if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) {
+    throw badRequest("版本号不合法");
+  }
+  return Number(value);
 };
 
 artifactRoutes.get("/api/artifacts", async (c) => {
@@ -48,8 +24,27 @@ artifactRoutes.get("/api/artifacts", async (c) => {
 
 artifactRoutes.post("/api/artifacts", async (c) => {
   const body = await readJson(c, publishArtifactInputSchema);
-  const published = await getHub(c.env).publishArtifact(body);
-  return c.json(published, published.isNew ? 201 : 200);
+  const result = await getHub(c.env).publishArtifactResult(body);
+  if (!result.ok) {
+    if (result.error === "version_conflict") {
+      return c.json(
+        {
+          error: { code: "VERSION_CONFLICT", message: result.message },
+          ...(result.current_version !== undefined
+            ? { current_version: result.current_version }
+            : {}),
+        },
+        409,
+      );
+    }
+    if (result.error === "not_found") throw notFound(result.message);
+    if (result.error === "forbidden") throw forbidden(result.message);
+    throw badRequest(result.message);
+  }
+  return c.json(
+    { artifact: result.artifact, revision: result.revision, isNew: result.isNew },
+    result.isNew ? 201 : 200,
+  );
 });
 
 artifactRoutes.get("/api/artifacts/:id", async (c) => {
@@ -63,113 +58,66 @@ artifactRoutes.delete("/api/artifacts/:id", async (c) => {
   return c.json({ ok });
 });
 
+artifactRoutes.post("/api/artifacts/:id/restore", async (c) => {
+  const result = await getHub(c.env).restoreArtifact(c.req.param("id"));
+  if (result.status === "not_found") throw notFound("产出物不存在");
+  if (result.status === "expired") {
+    return c.json(
+      { error: { code: "ARTIFACT_RESTORE_EXPIRED", message: "已超过 30 天恢复期限" } },
+      410,
+    );
+  }
+  return c.json({ artifact: result.artifact, already_active: result.alreadyActive });
+});
+
 artifactRoutes.get("/api/artifacts/:id/versions/:version", async (c) => {
-  const version = parseStrictVersion(c.req.param("version"));
+  const version = parseVersion(c.req.param("version"));
   const found = await getHub(c.env).getArtifactVersion(c.req.param("id"), version);
   if (!found) throw notFound("产出物版本不存在");
   return c.json(found);
 });
 
 artifactRoutes.get("/api/artifacts/:id/versions/:version/download", async (c) => {
-  const version = parseStrictVersion(c.req.param("version"));
+  const version = parseVersion(c.req.param("version"));
   const found = await getHub(c.env).getArtifactVersion(c.req.param("id"), version);
   if (!found) throw notFound("产出物版本不存在");
   const { revision } = found;
-  const filename = buildSafeArtifactFilename(
-    revision.title,
-    revision.artifact_id,
-    revision.version,
-  );
-  const isSafeImage = isSafeBitmapArtifact(revision.type, revision.mime_type);
-  const safeMime = safeDownloadMime(revision.mime_type, isSafeImage);
+  const filename = safeArtifactFilename(revision.title, revision.version, revision.artifact_id);
+  const mime = safeDownloadMime(revision.mime_type, "private");
 
   if (revision.r2_key) {
-    const object = await c.env.MEDIA.get(revision.r2_key);
+    const object = await r2MediaStore(c.env.MEDIA).get(revision.r2_key);
     if (!object) throw notFound("产出物文件实体不存在");
-    const objectMime = object.httpMetadata?.contentType ?? revision.mime_type;
-    const downloadMime = safeDownloadMime(
-      objectMime,
-      isSafeImage && isSafeBitmapArtifact(revision.type, objectMime),
-    );
-    return new Response(object.body, {
+    const bytes = new Uint8Array(await new Response(object.body).arrayBuffer());
+    if (revision.sha256) {
+      const actual = await sha256Hex(bytes);
+      if (actual !== revision.sha256.trim().toLowerCase()) {
+        throw new ApiError(500, "CHECKSUM_MISMATCH", "交付内容校验失败");
+      }
+    }
+    return new Response(bytes, {
       headers: {
-        "content-type": downloadMime,
-        "content-disposition": buildAttachmentDisposition(filename),
+        "content-type": mime,
+        "content-disposition": `attachment; filename="${encodeURIComponent(filename)}"`,
         "x-content-type-options": "nosniff",
         "cache-control": "private, no-store",
       },
     });
   }
 
-  const contentType =
-    safeMime.startsWith("text/") || safeMime === "application/json"
-      ? `${safeMime}; charset=utf-8`
-      : safeMime;
-  return new Response(revision.content_text ?? "", {
+  const text = revision.content_text ?? "";
+  if (revision.sha256) {
+    const actual = await sha256Hex(new TextEncoder().encode(text));
+    if (actual !== revision.sha256.trim().toLowerCase()) {
+      throw new ApiError(500, "CHECKSUM_MISMATCH", "交付内容校验失败");
+    }
+  }
+  return new Response(text, {
     headers: {
-      "content-type": contentType,
-      "content-disposition": buildAttachmentDisposition(filename),
+      "content-type": mime.startsWith("text/") ? `${mime}; charset=utf-8` : mime,
+      "content-disposition": `attachment; filename="${encodeURIComponent(filename)}"`,
       "x-content-type-options": "nosniff",
       "cache-control": "private, no-store",
     },
   });
-});
-
-/* ------------------------------------------------------------------ */
-/* Public share management (owner session Cookie + same-origin only)   */
-/* ------------------------------------------------------------------ */
-
-artifactRoutes.use("/api/artifacts/:id/share", async (c, next) => {
-  await next();
-  c.res.headers.set("x-robots-tag", "noindex, nofollow");
-});
-
-artifactRoutes.get("/api/artifacts/:id/share", requireOwnerCookieSameOrigin, async (c) => {
-  const state = await getHub(c.env).getArtifactShare(c.req.param("id"));
-  if (!state) throw notFound("产出物不存在");
-  return c.json(state);
-});
-
-artifactRoutes.post("/api/artifacts/:id/share", requireOwnerCookieSameOrigin, async (c) => {
-  const body = await readJson(c, createArtifactShareSchema);
-  const token = base64UrlEncode(crypto.getRandomValues(new Uint8Array(32)));
-  const tokenHash = await sha256Hex(token);
-  const state = await getHub(c.env).createArtifactShare({
-    artifactId: c.req.param("id"),
-    version: body.version,
-    expectedShareEpoch: body.expected_share_epoch,
-    tokenHash,
-  });
-  return c.json(
-    {
-      share_epoch: state.share_epoch,
-      share: state.share,
-      share_path: `/share/${token}`,
-    },
-    201,
-  );
-});
-
-artifactRoutes.put("/api/artifacts/:id/share", requireOwnerCookieSameOrigin, async (c) => {
-  const body = await readJson(c, updateArtifactShareSchema);
-  const state = await getHub(c.env).updateArtifactShare({
-    artifactId: c.req.param("id"),
-    version: body.version,
-    bindingId: body.binding_id,
-  });
-  return c.json(state);
-});
-
-artifactRoutes.delete("/api/artifacts/:id/share", requireOwnerCookieSameOrigin, async (c) => {
-  const rawIfMatch = c.req.header("If-Match")?.trim() ?? "";
-  const bindingId = rawIfMatch
-    .replace(/^W\//i, "")
-    .replace(/^"(.*)"$/, "$1")
-    .trim();
-  if (!bindingId) throw badRequest("撤销分享必须提供 If-Match 绑定标识");
-  const state = await getHub(c.env).deleteArtifactShare({
-    artifactId: c.req.param("id"),
-    bindingId,
-  });
-  return c.json(state);
 });

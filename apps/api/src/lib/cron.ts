@@ -26,3 +26,11 @@ export const isValidCron = (expression: string): boolean => {
     return false;
   }
 };
+
+/** 将 HH:mm 时刻转为每日 cron 表达式；格式无效时回退默认时分。 */
+export const cronForTime = (time: string, fallbackHour = 7, fallbackMinute = 30): string => {
+  const match = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(time.trim());
+  const hour = match ? Number(match[1]) : fallbackHour;
+  const minute = match ? Number(match[2]) : fallbackMinute;
+  return `${minute} ${hour} * * *`;
+};

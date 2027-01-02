@@ -279,12 +279,34 @@ export const updateApprovalPart = async (
   }
 };
 
+export const updateBrowserHandoffPart = async (
+  db: SqliteExecutor,
+  handoffId: string,
+  status: "released" | "cancelled" | "expired",
+): Promise<void> => {
+  const rows = await db.all<OutboxRow>(
+    `SELECT * FROM outbox WHERE parts_json LIKE '%"browser_handoff"%'`,
+  );
+  for (const row of rows) {
+    const parts = parseParts(row.parts_json);
+    let changed = false;
+    const updated = parts.map((part) => {
+      if (part.type !== "browser_handoff" || part.handoff_id !== handoffId) return part;
+      changed = true;
+      return { ...part, status };
+    });
+    if (!changed) continue;
+    await db.run(`UPDATE outbox SET parts_json = ? WHERE id = ?`, JSON.stringify(updated), row.id);
+  }
+};
+
 export const updateTaskStatusParts = async (
   db: SqliteExecutor,
   taskId: string,
+  runId: string | null,
   status: TaskStatus,
   summary: string,
-  artifactRef?: ArtifactRef,
+  artifactRef?: ArtifactRef | null,
 ): Promise<void> => {
   const rows = await db.all<{ id: string; parts_json: string }>(
     `SELECT id, parts_json FROM outbox WHERE parts_json LIKE '%"task_status"%'`,
@@ -294,8 +316,17 @@ export const updateTaskStatusParts = async (
     let changed = false;
     const updated = parts.map((part) => {
       if (part.type !== "task_status" || part.task_id !== taskId) return part;
+      if (part.run_id && part.run_id !== runId) return part;
+      // Legacy receipts without a run ID may already describe a historical result.
+      if (!part.run_id && (part.artifact_ref || part.status === "done")) return part;
       changed = true;
-      return { ...part, status, summary, ...(artifactRef ? { artifact_ref: artifactRef } : {}) };
+      return {
+        ...part,
+        ...(runId ? { run_id: runId } : {}),
+        status,
+        summary,
+        artifact_ref: artifactRef ?? undefined,
+      };
     });
     if (!changed) continue;
     await db.run(`UPDATE outbox SET parts_json = ? WHERE id = ?`, JSON.stringify(updated), row.id);
@@ -308,4 +339,290 @@ export const findOutboxById = async (
 ): Promise<OutboxMessage | null> => {
   const row = await db.get<OutboxRow>(`SELECT * FROM outbox WHERE id = ?`, id);
   return row ? mapMessage(row) : null;
+};
+
+/* ------------------------------------------------------------------ */
+/* Persistent Outbound Delivery State (backed by channel_events)       */
+/* ------------------------------------------------------------------ */
+
+export type OutboundDeliveryStatus =
+  "queued" | "delivered" | "retryable_failed" | "unknown_outcome";
+
+export type OutboundReconcileAction = "confirm_delivered" | "retry" | "skip";
+
+export interface OutboundDeliveryRecord {
+  id: string;
+  channel: Channel;
+  outbox_id: string;
+  target_id: string | null;
+  delivery_status: OutboundDeliveryStatus;
+  attempt_count: number;
+  next_retry_at: number | null;
+  supports_dedupe: boolean;
+  dedupe_key: string | null;
+  last_http_status: number | null;
+  last_error_code: string | null;
+  last_error: string | null;
+  external_message_id: string | null;
+  reconciled_at: number | null;
+  reconcile_note: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface OutboundEventRow {
+  id: string;
+  channel: Channel;
+  external_event_id: string;
+  chat_id: string | null;
+  outbox_id: string | null;
+  payload_json: string;
+  status: "received" | "processed" | "sent" | "failed";
+  error: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface OutboundPayloadState {
+  delivery_status?: OutboundDeliveryStatus;
+  attempt_count?: number;
+  next_retry_at?: number | null;
+  supports_dedupe?: boolean;
+  dedupe_key?: string | null;
+  last_http_status?: number | null;
+  last_error_code?: string | null;
+  external_message_id?: string | null;
+  messageId?: string | null;
+  reconciled_at?: number | null;
+  reconcile_note?: string | null;
+}
+
+const mapChannelEventStatus = (status: OutboundDeliveryStatus): "received" | "sent" | "failed" => {
+  if (status === "delivered") return "sent";
+  if (status === "queued") return "received";
+  return "failed";
+};
+
+const parseOutboundPayload = (json: string): OutboundPayloadState => {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as OutboundPayloadState)
+      : {};
+  } catch {
+    return {};
+  }
+};
+
+const inferDeliveryStatus = (
+  row: OutboundEventRow,
+  payload: OutboundPayloadState,
+): OutboundDeliveryStatus => {
+  if (
+    payload.delivery_status === "queued" ||
+    payload.delivery_status === "delivered" ||
+    payload.delivery_status === "retryable_failed" ||
+    payload.delivery_status === "unknown_outcome"
+  ) {
+    return payload.delivery_status;
+  }
+  if (row.status === "sent") return "delivered";
+  if (row.status === "received") return "queued";
+  return "unknown_outcome";
+};
+
+const mapOutboundDelivery = (row: OutboundEventRow): OutboundDeliveryRecord => {
+  const payload = parseOutboundPayload(row.payload_json);
+  const deliveryStatus = inferDeliveryStatus(row, payload);
+  return {
+    id: row.id,
+    channel: row.channel === "feishu" ? "feishu" : "web",
+    outbox_id: row.outbox_id ?? row.external_event_id,
+    target_id: row.chat_id,
+    delivery_status: deliveryStatus,
+    attempt_count:
+      typeof payload.attempt_count === "number" && Number.isFinite(payload.attempt_count)
+        ? payload.attempt_count
+        : 0,
+    next_retry_at:
+      typeof payload.next_retry_at === "number" && Number.isFinite(payload.next_retry_at)
+        ? payload.next_retry_at
+        : null,
+    supports_dedupe: Boolean(payload.supports_dedupe),
+    dedupe_key: typeof payload.dedupe_key === "string" ? payload.dedupe_key : null,
+    last_http_status:
+      typeof payload.last_http_status === "number" && Number.isFinite(payload.last_http_status)
+        ? payload.last_http_status
+        : null,
+    last_error_code: typeof payload.last_error_code === "string" ? payload.last_error_code : null,
+    last_error: row.error,
+    external_message_id:
+      typeof payload.external_message_id === "string"
+        ? payload.external_message_id
+        : typeof payload.messageId === "string"
+          ? payload.messageId
+          : null,
+    reconciled_at:
+      typeof payload.reconciled_at === "number" && Number.isFinite(payload.reconciled_at)
+        ? payload.reconciled_at
+        : null,
+    reconcile_note: typeof payload.reconcile_note === "string" ? payload.reconcile_note : null,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+};
+
+export interface UpsertOutboundDeliveryInput {
+  channel: Channel;
+  outboxId: string;
+  targetId: string | null;
+  deliveryStatus: OutboundDeliveryStatus;
+  attemptCount: number;
+  nextRetryAt: number | null;
+  supportsDedupe: boolean;
+  dedupeKey: string | null;
+  lastHttpStatus?: number | null;
+  lastErrorCode?: string | null;
+  lastError?: string | null;
+  externalMessageId?: string | null;
+  reconciledAt?: number | null;
+  reconcileNote?: string | null;
+}
+
+export const upsertOutboundDeliveryState = async (
+  db: SqliteExecutor,
+  input: UpsertOutboundDeliveryInput,
+  now: number,
+): Promise<OutboundDeliveryRecord> => {
+  const id = newId("chev");
+  const sqlStatus = mapChannelEventStatus(input.deliveryStatus);
+  const payload: OutboundPayloadState = {
+    delivery_status: input.deliveryStatus,
+    attempt_count: input.attemptCount,
+    next_retry_at: input.nextRetryAt,
+    supports_dedupe: input.supportsDedupe,
+    dedupe_key: input.dedupeKey,
+    last_http_status: input.lastHttpStatus ?? null,
+    last_error_code: input.lastErrorCode ?? null,
+    external_message_id: input.externalMessageId ?? null,
+    reconciled_at: input.reconciledAt ?? null,
+    reconcile_note: input.reconcileNote ?? null,
+  };
+  await db.run(
+    `INSERT INTO channel_events
+      (id, channel, external_event_id, direction, chat_id, sender_id, message_id,
+       outbox_id, payload_json, status, error, created_at, updated_at)
+     VALUES (?, ?, ?, 'outbound', ?, NULL, NULL, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(channel, external_event_id, direction) DO UPDATE SET
+       chat_id = COALESCE(excluded.chat_id, channel_events.chat_id),
+       outbox_id = COALESCE(excluded.outbox_id, channel_events.outbox_id),
+       payload_json = excluded.payload_json,
+       status = excluded.status,
+       error = excluded.error,
+       updated_at = excluded.updated_at`,
+    id,
+    input.channel,
+    input.outboxId,
+    input.targetId,
+    input.outboxId,
+    JSON.stringify(payload),
+    sqlStatus,
+    input.lastError ?? null,
+    now,
+    now,
+  );
+  const row = (await db.get<OutboundEventRow>(
+    `SELECT * FROM channel_events
+      WHERE channel = ? AND external_event_id = ? AND direction = 'outbound'`,
+    input.channel,
+    input.outboxId,
+  ))!;
+  return mapOutboundDelivery(row);
+};
+
+export const getOutboundDelivery = async (
+  db: SqliteExecutor,
+  channel: Channel,
+  outboxId: string,
+): Promise<OutboundDeliveryRecord | null> => {
+  const row = await db.get<OutboundEventRow>(
+    `SELECT * FROM channel_events
+      WHERE channel = ? AND external_event_id = ? AND direction = 'outbound'`,
+    channel,
+    outboxId,
+  );
+  return row ? mapOutboundDelivery(row) : null;
+};
+
+export const listOutboundDeliveries = async (
+  db: SqliteExecutor,
+  options: {
+    channel?: Channel;
+    status?: OutboundDeliveryStatus;
+    limit?: number;
+  } = {},
+): Promise<OutboundDeliveryRecord[]> => {
+  const limit = options.limit ?? 50;
+  const rows = options.channel
+    ? await db.all<OutboundEventRow>(
+        `SELECT * FROM channel_events
+          WHERE direction = 'outbound' AND channel = ?
+          ORDER BY updated_at DESC LIMIT ?`,
+        options.channel,
+        limit,
+      )
+    : await db.all<OutboundEventRow>(
+        `SELECT * FROM channel_events
+          WHERE direction = 'outbound'
+          ORDER BY updated_at DESC LIMIT ?`,
+        limit,
+      );
+  const mapped = rows.map(mapOutboundDelivery);
+  return options.status ? mapped.filter((item) => item.delivery_status === options.status) : mapped;
+};
+
+// Apply the limit only after excluding quarantined and deferred deliveries.
+// The alarm and dispatcher must agree, including the insertion-before-tracking crash window.
+const outboundSchedule = `WITH pending AS (
+  SELECT o.id, o.created_at, e.id AS event_id, e.updated_at, e.status,
+         CASE WHEN json_valid(e.payload_json) THEN e.payload_json ELSE '{}' END AS payload
+    FROM outbox o LEFT JOIN channel_events e
+      ON e.channel = ? AND e.external_event_id = o.id AND e.direction = 'outbound'
+   WHERE o.target_channel = ? AND o.dispatch_status = 'pending'
+), scheduled AS (
+  SELECT id, created_at, CASE
+    WHEN event_id IS NULL THEN created_at
+    WHEN COALESCE(json_extract(payload, '$.delivery_status'), status) IN ('queued', 'received')
+      THEN COALESCE(json_extract(payload, '$.next_retry_at'), updated_at)
+    WHEN json_extract(payload, '$.delivery_status') = 'retryable_failed'
+      AND json_type(payload, '$.next_retry_at') IN ('integer', 'real')
+      THEN json_extract(payload, '$.next_retry_at')
+  END AS due_at FROM pending
+)`;
+
+export const listDueOutboundOutbox = async (
+  db: SqliteExecutor,
+  channel: Channel,
+  now: number,
+  limit = 20,
+): Promise<OutboxMessage[]> => {
+  const rows = await db.all<OutboxRow>(
+    `${outboundSchedule}
+     SELECT o.* FROM scheduled s JOIN outbox o ON o.id = s.id
+     WHERE s.due_at <= ? ORDER BY s.created_at, s.id LIMIT ?`,
+    channel,
+    `chat:${channel}`,
+    now,
+    Math.max(0, limit),
+  );
+  return rows.map(mapMessage);
+};
+
+export const nextOutboundRetryAt = async (db: SqliteExecutor): Promise<number | null> => {
+  const row = await db.get<{ due_at: number | null }>(
+    `${outboundSchedule} SELECT MIN(due_at) AS due_at FROM scheduled`,
+    "feishu",
+    "chat:feishu",
+  );
+  return row?.due_at ?? null;
 };

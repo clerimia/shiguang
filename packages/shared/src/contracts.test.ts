@@ -4,39 +4,34 @@ import {
   apiErrorSchema,
   approvalResolveSchema,
   approvalSchema,
-  artifactCategorySchema,
+  artifactCategory,
   artifactDetailSchema,
   artifactListQuerySchema,
-  artifactPartSchema,
   artifactRefSchema,
-  artifactShareRecordSchema,
+  artifactRevisionSchema,
+  artifactRevisionSummarySchema,
   artifactShareStateSchema,
+  createArtifactShareResponseSchema,
+  createArtifactShareSchema,
+  updateArtifactShareSchema,
+  artifactPartSchema,
   artifactSummarySchema,
-  artifactTypeSchema,
-  AVATAR_PRESET_IDS,
-  avatarRefSchema,
-  avatarUploadResponseSchema,
   bootstrapSchema,
   botSchema,
   botUpdateSchema,
   briefingGenerateRequestSchema,
   briefingListResponseSchema,
-  briefingNotificationFor,
   briefingPeriodSchema,
   briefingPreferenceUpdateSchema,
   capabilitiesConfigSchema,
   capabilityTestSchema,
   chatSendSchema,
-  createArtifactShareResponseSchema,
-  createArtifactShareSchema,
   createMomentSchema,
   createTaskSchema,
   dailyBriefingSchema,
-  dedupeArtifactRefs,
   defaultNotificationPreferences,
   discoveredModelSchema,
   executionProfileSchema,
-  generalSettingsSchema,
   inspectorOverviewSchema,
   MACHINE_PROTOCOL_VERSION,
   machineHeartbeatSchema,
@@ -51,19 +46,22 @@ import {
   memorySearchQuerySchema,
   memoryWriteOutcomeSchema,
   messagePartSchema,
-  modelAvailabilitySchema,
   modelCapabilitiesSchema,
+  modelAvailabilitySchema,
   modelConfigSchema,
+  modelFailureSchema,
+  modelStatusSchema,
+  modelTestResponseSchema,
+  onboardingCompleteSchema,
+  taskCallbackSchema,
+  taskDetailSchema,
+  taskReceiptSchema,
+  userMessageSchema,
   modelConfigUpdateSchema,
   modelDiscoverRequestSchema,
   modelDiscoverResponseSchema,
-  modelTestResponseSchema,
   modelTierModelsSchema,
-  modelUnavailableReasonSchema,
-  notificationCategory,
   notificationFor,
-  onboardingCompleteSchema,
-  onboardingStatusSchema,
   outboxMessageSchema,
   outboxTargetChannelSchema,
   overlapPolicySchema,
@@ -81,15 +79,10 @@ import {
   momentSchema,
   momentListQuerySchema,
   tagSchema,
-  taskDetailSchema,
-  taskStatusPartSchema,
-  textPartSchema,
   threadDetailSchema,
   threadSummarySchema,
   taskEffortSchema,
-  updateArtifactShareSchema,
   updateMomentSchema,
-  userMessageSchema,
   taskReplySchema,
   taskRunSchema,
   taskRunStatusSchema,
@@ -113,8 +106,238 @@ const lineage = {
   is_final: true,
 };
 
+describe("first meeting and model availability", () => {
+  const complete = {
+    action: "complete",
+    user_display_name: " 小明 ",
+    bot_name: " 拾光 ",
+    avatar: { kind: "preset", id: "preset-1" },
+    profile: { mode: "initialize", expected_version: 1, content_md: "# 我对你的了解" },
+  };
+
+  it("keeps skip empty and requires the entire complete branch", () => {
+    expect(onboardingCompleteSchema.parse({ action: "skip" })).toEqual({ action: "skip" });
+    expect(onboardingCompleteSchema.parse(complete)).toEqual({
+      ...complete,
+      user_display_name: "小明",
+      bot_name: "拾光",
+    });
+    const preserve = {
+      ...complete,
+      avatar: { kind: "upload", id: "upload-2" },
+      profile: { mode: "preserve" },
+    };
+    expect(onboardingCompleteSchema.parse(preserve)).toMatchObject({
+      avatar: preserve.avatar,
+      profile: preserve.profile,
+    });
+    for (const key of Object.keys(complete)) {
+      expect(onboardingCompleteSchema.safeParse({ ...complete, [key]: undefined }).success).toBe(
+        false,
+      );
+    }
+    for (const request of [
+      { bot_name: "拾光" },
+      { action: "skip", bot_name: "拾光" },
+      { action: "skip", profile: { mode: "preserve" } },
+      { ...complete, bot_name: " " },
+      { ...complete, user_display_name: "名".repeat(41) },
+      { ...complete, interests: [] },
+      { ...complete, api_key: "extra" },
+      { ...complete, installation: {} },
+      { ...complete, briefing_time: "07:30" },
+      { ...complete, avatar: { ...complete.avatar, url: "extra" } },
+      { ...preserve, avatar: { ...preserve.avatar, id: "https://example.org/image" } },
+      { ...preserve, avatar: { ...preserve.avatar, owner: "extra" } },
+      { ...preserve, profile: { ...preserve.profile, content_md: "" } },
+      { ...complete, profile: { ...complete.profile, path: "SOUL.md" } },
+      { ...complete, profile: { ...complete.profile, expected_version: 0 } },
+      { ...complete, profile: { ...complete.profile, content_md: "a".repeat(200_001) } },
+    ]) {
+      expect(onboardingCompleteSchema.safeParse(request).success).toBe(false);
+    }
+    for (const legacy of [{ quiet_mode: true }, { focus_areas: ["写作"] }]) {
+      expect(onboardingCompleteSchema.safeParse({ ...complete, ...legacy }).success).toBe(false);
+      expect(botUpdateSchema.safeParse(legacy).success).toBe(false);
+    }
+  });
+
+  it("shares failure reasons and retry delays across config, test and request errors", () => {
+    expect(modelAvailabilitySchema.options).toEqual([
+      "unconfigured",
+      "unverified",
+      "ready",
+      "blocked",
+    ]);
+    for (const reason of [
+      "not_configured",
+      "auth_failed",
+      "invalid_model",
+      "insufficient_balance",
+      "daily_limit",
+      "rate_limited",
+      "unavailable",
+    ]) {
+      const failure = { reason, retry_after: 0 };
+      expect(modelFailureSchema.parse(failure)).toEqual(failure);
+      expect(modelStatusSchema.parse({ availability: "blocked", ...failure })).toMatchObject(
+        failure,
+      );
+      expect(
+        modelTestResponseSchema.parse({ ok: false, latency_ms: 1, model: "test", ...failure }),
+      ).toMatchObject(failure);
+      expect(
+        apiErrorSchema.parse({ error: { code: "MODEL_ERROR", message: "重试", ...failure } }).error,
+      ).toMatchObject(failure);
+    }
+    expect(modelStatusSchema.safeParse({ availability: "mock" }).success).toBe(false);
+    expect(modelFailureSchema.safeParse({ reason: "unknown" }).success).toBe(false);
+    for (const retry_after of [-1, 0.5, "1", Number.MAX_SAFE_INTEGER + 1]) {
+      expect(modelFailureSchema.safeParse({ reason: "rate_limited", retry_after }).success).toBe(
+        false,
+      );
+    }
+  });
+});
+
+describe("versioned deliveries", () => {
+  const first = { artifact_id: "art", version: 1 };
+  const refs = [first, { ...first, version: 2 }];
+
+  it("retains two versions of a single artifact in chat, tasks and receipts", () => {
+    const chat = { text: "参考", artifact_refs: refs };
+    const create = {
+      title: "新任务",
+      prompt: "参考",
+      source_artifact_refs: refs,
+      authorized_machine_id: "machine",
+      memory_import_path: "notes/raw.md",
+      memory_import_attachment_refs: ["media/source"],
+    };
+    const reply = { text: "参考", source_artifact_refs: refs };
+    const receipt = {
+      task_id: "task",
+      run_id: "run",
+      status: "done",
+      summary: "完成",
+      published_artifact_refs: refs,
+    };
+    expect(chatSendSchema.parse(chat)).toEqual(chat);
+    expect(createTaskSchema.parse(create)).toMatchObject(create);
+    expect(taskReplySchema.parse(reply)).toMatchObject(reply);
+    expect(taskReceiptSchema.parse(receipt)).toEqual(receipt);
+    expect(
+      taskCallbackSchema.parse({
+        ...receipt,
+        title: "完成",
+        user_facing_message: null,
+        origin_channel: "web",
+        target_channel: "web",
+        is_scheduled: false,
+        created_at: 1,
+      }),
+    ).toMatchObject(receipt);
+    const history = {
+      id: "user",
+      session_id: "session",
+      turn_id: null,
+      content: "参考",
+      created_at: now,
+      referenced_artifact_refs: refs,
+    };
+    expect(userMessageSchema.parse(history)).toMatchObject(history);
+    expect(
+      messagePartSchema.parse({ type: "text", text: "参考", source_artifact_refs: refs }),
+    ).toMatchObject(reply);
+    expect(chatSendSchema.safeParse({ ...chat, artifact_ids: ["art"] }).success).toBe(false);
+    expect(
+      userMessageSchema.safeParse({ ...history, referenced_artifact_ids: ["art"] }).success,
+    ).toBe(false);
+    expect(createTaskSchema.safeParse({ ...create, source_artifact_ids: ["art"] }).success).toBe(
+      false,
+    );
+    expect(taskReplySchema.safeParse({ ...reply, prior_artifact_refs: refs }).success).toBe(false);
+    expect(
+      taskReceiptSchema.safeParse({ ...receipt, published_artifact_ids: ["art"] }).success,
+    ).toBe(false);
+    expect(taskReceiptSchema.safeParse({ ...receipt, prior_artifact_refs: refs }).success).toBe(
+      false,
+    );
+    expect(chatSendSchema.safeParse({ artifact_refs: [first, first] }).success).toBe(false);
+    expect(artifactRefSchema.safeParse({ ...first, title: "extra" }).success).toBe(false);
+    for (const version of [undefined, 0, -1, 1.5, "1", Number.MAX_SAFE_INTEGER + 1]) {
+      expect(
+        chatSendSchema.safeParse({ ...chat, artifact_refs: [first, { ...first, version }] })
+          .success,
+      ).toBe(false);
+    }
+  });
+
+  it("requires both revision baselines, one source, and bounded text bytes", () => {
+    const draft = { type: "web", title: "页面", content_text: "<p>1</p>" };
+    const revision = { ...draft, artifact_id: "art", base_version: 1, expected_current_version: 2 };
+    expect(publishArtifactInputSchema.parse(draft)).toEqual(draft);
+    expect(publishArtifactInputSchema.parse(revision)).toEqual(revision);
+    for (const invalid of [
+      { ...draft, source_machine_path: "out.html" },
+      { ...draft, base_version: 1 },
+      { ...draft, expected_current_version: 1 },
+      { ...revision, base_version: undefined },
+      { ...revision, expected_current_version: undefined },
+      { ...revision, base_version: 3 },
+      { ...revision, expected_current_version: Number.MAX_SAFE_INTEGER + 1 },
+      { ...draft, content_text: "字".repeat(350_000) },
+      { ...draft, content_text: "a".repeat(1_000_001) },
+    ]) {
+      expect(publishArtifactInputSchema.safeParse(invalid).success).toBe(false);
+    }
+  });
+
+  it("makes category and exact type mutually exclusive and uses verified MIME", () => {
+    expect(artifactListQuerySchema.parse({})).toEqual({});
+    expect(artifactListQuerySchema.parse({ type: "web" })).toEqual({ type: "web" });
+    for (const category of ["web", "document", "data", "image", "file"]) {
+      expect(artifactListQuerySchema.parse({ category })).toEqual({ category });
+      expect(artifactListQuerySchema.safeParse({ category, type: "file" }).success).toBe(false);
+    }
+    expect(artifactListQuerySchema.safeParse({ category: "all" }).success).toBe(false);
+    for (const subtype of ["png", "jpeg", "webp", "gif"]) {
+      expect(artifactCategory("file", "image/" + subtype)).toBe("image");
+    }
+    expect(artifactCategory("file", "image/svg+xml")).toBe("file");
+    expect(artifactCategory("file", "text/html")).toBe("file");
+    expect(artifactCategory("code", "image/png")).toBe("file");
+    expect(artifactCategory("web", "text/html")).toBe("web");
+  });
+
+  it("separates first publication, rebinding, and link-free state", () => {
+    const create = { version: 1, expected_share_epoch: 0 };
+    const update = { version: 2, binding_id: "binding" };
+    const state = { share_epoch: 1, share: { ...update, updated_at: now } };
+    const created = { ...state, url: "/share/" + "a".repeat(43) };
+    expect(createArtifactShareSchema.parse(create)).toEqual(create);
+    expect(updateArtifactShareSchema.parse(update)).toEqual(update);
+    expect(artifactShareStateSchema.parse(state)).toEqual(state);
+    expect(artifactShareStateSchema.parse({ share_epoch: 2, share: null }).share).toBeNull();
+    expect(createArtifactShareResponseSchema.parse(created)).toEqual(created);
+    expect(artifactShareStateSchema.safeParse(created).success).toBe(false);
+    expect(
+      artifactShareStateSchema.safeParse({
+        ...state,
+        share: { ...state.share, token_hash: "extra" },
+      }).success,
+    ).toBe(false);
+    expect(
+      createArtifactShareSchema.safeParse({ ...create, expected_share_epoch: -1 }).success,
+    ).toBe(false);
+    expect(createArtifactShareSchema.safeParse({ ...create, ...update }).success).toBe(false);
+    expect(updateArtifactShareSchema.safeParse({ ...update, binding_id: " " }).success).toBe(false);
+    expect(updateArtifactShareSchema.safeParse({ ...update, version: 0 }).success).toBe(false);
+  });
+});
+
 describe("shared contracts (single-user v1)", () => {
-  it("validates single-user bootstrap, bot, general settings, and onboarding contracts (RFC-0007)", () => {
+  it("validates single-user bootstrap and bot schemas", () => {
     const parsed = bootstrapSchema.parse({
       owner: {
         display_name: "小明",
@@ -124,182 +347,21 @@ describe("shared contracts (single-user v1)", () => {
       bot: {
         name: "拾光",
         avatar_url: null,
-        avatar: { kind: "preset", id: "sky-1" },
         briefing_time: "07:30",
         created_at: now,
         updated_at: now,
       },
-      onboarding_status: "completed",
       needs_onboarding: false,
+      onboarding_status: "completed",
       server_time: now,
     });
     expect(parsed.bot.evening_briefing_time).toBe("21:00");
     expect(parsed.bot.timezone).toBe("Asia/Shanghai");
-    expect(parsed.onboarding_status).toBe("completed");
-    expect(onboardingStatusSchema.safeParse("pending").success).toBe(true);
-    expect(onboardingStatusSchema.safeParse("skipped").success).toBe(true);
-    expect(onboardingStatusSchema.safeParse("unknown").success).toBe(false);
-
-    // Strictly reject removed fields (focus_areas, quiet_mode, avatar_url on update)
-    expect(
-      botSchema.safeParse({
-        name: "拾光",
-        avatar_url: null,
-        focus_areas: ["写作"],
-        briefing_time: "07:30",
-        created_at: now,
-        updated_at: now,
-      }).success,
-    ).toBe(false);
-    expect(
-      botSchema.safeParse({
-        name: "拾光",
-        avatar_url: null,
-        quiet_mode: true,
-        briefing_time: "07:30",
-        created_at: now,
-        updated_at: now,
-      }).success,
-    ).toBe(false);
+    expect(bootstrapSchema.safeParse({ ...parsed, onboarding_status: "pending" }).success).toBe(
+      false,
+    );
     expect(botUpdateSchema.safeParse({ evening_briefing_time: "21:30" }).success).toBe(true);
     expect(botUpdateSchema.safeParse({ evening_briefing_time: "25:00" }).success).toBe(false);
-    expect(botUpdateSchema.safeParse({ focus_areas: ["写作"] }).success).toBe(false);
-    expect(botUpdateSchema.safeParse({ quiet_mode: false }).success).toBe(false);
-    expect(botUpdateSchema.safeParse({ avatar_url: "https://example.com/a.png" }).success).toBe(
-      false,
-    );
-    expect(botUpdateSchema.safeParse({ avatar: { kind: "upload", id: "av_123" } }).success).toBe(
-      true,
-    );
-    expect(
-      generalSettingsSchema.safeParse({
-        owner_display_name: "小明",
-        bot_name: "拾光",
-        avatar_url: null,
-        avatar: null,
-        briefing_time: "07:30",
-        evening_briefing_time: "21:00",
-        timezone: "Asia/Shanghai",
-        font_scale: "normal",
-        notifications: defaultNotificationPreferences,
-      }).success,
-    ).toBe(true);
-    expect(
-      generalSettingsSchema.safeParse({
-        owner_display_name: "小明",
-        bot_name: "拾光",
-        avatar_url: null,
-        focus_areas: [],
-        briefing_time: "07:30",
-        evening_briefing_time: "21:00",
-        timezone: "Asia/Shanghai",
-        font_scale: "normal",
-        notifications: defaultNotificationPreferences,
-      }).success,
-    ).toBe(false);
-    expect(
-      generalSettingsSchema.safeParse({
-        owner_display_name: "小明",
-        bot_name: "拾光",
-        avatar_url: null,
-        quiet_mode: true,
-        briefing_time: "07:30",
-        evening_briefing_time: "21:00",
-        timezone: "Asia/Shanghai",
-        font_scale: "normal",
-        notifications: defaultNotificationPreferences,
-      }).success,
-    ).toBe(false);
-
-    // Avatar presets & upload response
-    expect(AVATAR_PRESET_IDS.length).toBeGreaterThanOrEqual(12);
-    expect(AVATAR_PRESET_IDS.some((id) => id.startsWith("sky-"))).toBe(true);
-    expect(AVATAR_PRESET_IDS.some((id) => id.startsWith("warm-"))).toBe(true);
-    expect(avatarRefSchema.safeParse({ kind: "preset", id: "sky-1", extra: 1 }).success).toBe(
-      false,
-    );
-    expect(avatarRefSchema.safeParse({ kind: "upload", id: "av_1" }).success).toBe(true);
-    expect(
-      avatarUploadResponseSchema.safeParse({ id: "av_1", avatar_url: "/api/settings/avatar/av_1" })
-        .success,
-    ).toBe(true);
-
-    // Onboarding discriminated union
-    expect(onboardingCompleteSchema.safeParse({ action: "skip" }).success).toBe(true);
-    expect(onboardingCompleteSchema.safeParse({ action: "skip", bot_name: "拾光" }).success).toBe(
-      false,
-    );
-    expect(
-      onboardingCompleteSchema.safeParse({
-        action: "complete",
-        user_display_name: "小明",
-        bot_name: "拾光",
-        avatar: { kind: "preset", id: "sky-1" },
-        profile: {
-          mode: "initialize",
-          expected_version: 1,
-          content_md: "# 我对你的了解\n",
-        },
-      }).success,
-    ).toBe(true);
-    expect(
-      onboardingCompleteSchema.safeParse({
-        action: "complete",
-        user_display_name: "小明",
-        bot_name: "拾光",
-        avatar: { kind: "upload", id: "av_1" },
-        profile: { mode: "preserve" },
-      }).success,
-    ).toBe(true);
-    // Reject extra secrets, tickets, or removed fields on onboarding complete
-    expect(
-      onboardingCompleteSchema.safeParse({
-        action: "complete",
-        user_display_name: "小明",
-        bot_name: "拾光",
-        avatar: { kind: "preset", id: "sky-1" },
-        profile: { mode: "preserve" },
-        api_key: "sk-secret",
-      }).success,
-    ).toBe(false);
-    expect(
-      onboardingCompleteSchema.safeParse({
-        action: "complete",
-        user_display_name: "小明",
-        bot_name: "拾光",
-        avatar: { kind: "preset", id: "sky-1" },
-        profile: { mode: "preserve" },
-        pairing_code: "pair_ticket",
-      }).success,
-    ).toBe(false);
-    expect(
-      onboardingCompleteSchema.safeParse({
-        action: "complete",
-        user_display_name: "小明",
-        bot_name: "拾光",
-        avatar: { kind: "preset", id: "sky-1" },
-        profile: { mode: "initialize", expected_version: 0, content_md: "" },
-      }).success,
-    ).toBe(false);
-    expect(
-      onboardingCompleteSchema.safeParse({
-        action: "complete",
-        user_display_name: "小明",
-        bot_name: "拾光",
-        avatar: { kind: "preset", id: "sky-1" },
-        profile: { mode: "preserve", content_md: "should-fail" },
-      }).success,
-    ).toBe(false);
-    expect(
-      onboardingCompleteSchema.safeParse({
-        action: "complete",
-        user_display_name: "  ",
-        bot_name: "拾光",
-        avatar: { kind: "preset", id: "sky-1" },
-        profile: { mode: "preserve" },
-      }).success,
-    ).toBe(false);
-
     expect(
       accountSettingsSchema.safeParse({ auth_mode: "passcode", session_version: 1 }).success,
     ).toBe(true);
@@ -438,26 +500,16 @@ describe("shared contracts (single-user v1)", () => {
     expect(wsFrameSchema.safeParse({ type: "moments.updated" }).success).toBe(true);
   });
 
-  it("validates Chat send with text, moment handoff, thread handoff, or versioned artifact refs", () => {
+  it("validates Chat send with text, moment handoff, thread handoff, or artifact references", () => {
     expect(chatSendSchema.safeParse({}).success).toBe(false);
     expect(chatSendSchema.safeParse({ text: "   " }).success).toBe(false);
     expect(chatSendSchema.safeParse({ text: "整理一下" }).success).toBe(true);
     expect(chatSendSchema.safeParse({ handoff_moment_ids: ["mom_1"] }).success).toBe(true);
     expect(chatSendSchema.safeParse({ handoff_thread_ids: ["thr_1"] }).success).toBe(true);
     expect(
-      chatSendSchema.safeParse({ artifact_refs: [{ artifact_id: "art_1", version: 2 }] }).success,
+      chatSendSchema.safeParse({ artifact_refs: [{ artifact_id: "art_1", version: 1 }] }).success,
     ).toBe(true);
     expect(chatSendSchema.safeParse({ text: "飞书消息", channel: "feishu" }).success).toBe(true);
-    expect(
-      userMessageSchema.safeParse({
-        id: "um_1",
-        session_id: "main",
-        content: "看这个",
-        referenced_artifact_refs: [{ artifact_id: "art_1", version: 1 }],
-        turn_id: "turn_1",
-        created_at: now,
-      }).success,
-    ).toBe(true);
   });
 
   it("accepts all 7 message part types including artifact and generic approval_request, degrading unknown types to text", () => {
@@ -475,7 +527,6 @@ describe("shared contracts (single-user v1)", () => {
         title: "调研 VPS 磁盘",
         status: "running",
         summary: "推进中",
-        artifact_ref: { artifact_id: "art_1", version: 2 },
       },
       {
         type: "artifact",
@@ -517,23 +568,6 @@ describe("shared contracts (single-user v1)", () => {
     for (const part of parts) {
       expect(messagePartSchema.safeParse(part).success).toBe(true);
     }
-    expect(
-      taskStatusPartSchema.parse({
-        type: "task_status",
-        task_id: "task_1",
-        title: "完成",
-        status: "done",
-        summary: "ok",
-        artifact_ref: { artifact_id: "art_1", version: 3 },
-      }).artifact_ref,
-    ).toEqual({ artifact_id: "art_1", version: 3 });
-    expect(
-      textPartSchema.parse({
-        type: "text",
-        text: "引用",
-        source_artifact_refs: [{ artifact_id: "art_1", version: 1 }],
-      }).source_artifact_refs,
-    ).toEqual([{ artifact_id: "art_1", version: 1 }]);
     expect(
       questionPartSchema.parse({
         type: "question",
@@ -579,13 +613,8 @@ describe("shared contracts (single-user v1)", () => {
 
   it("validates unified Task (one_off & routine) and TaskRun contracts", () => {
     expect(
-      createTaskSchema.safeParse({
-        kind: "one_off",
-        title: "查资料",
-        prompt: "帮我调研 MCP",
-        source_artifact_refs: [{ artifact_id: "art_1", version: 1 }],
-        authorized_machine_ids: ["node_1"],
-      }).success,
+      createTaskSchema.safeParse({ kind: "one_off", title: "查资料", prompt: "帮我调研 MCP" })
+        .success,
     ).toBe(true);
     expect(
       createTaskSchema.safeParse({ kind: "routine", title: "早报", prompt: "总结" }).success,
@@ -616,21 +645,15 @@ describe("shared contracts (single-user v1)", () => {
         effort: "high",
         target_channel: "web",
         fire_at: null,
-        authorized_machine_ids: ["node_1"],
       }).success,
     ).toBe(true);
     expect(taskReplySchema.parse({ text: "顺便加价格对比" })).toEqual({
       text: "顺便加价格对比",
       strategy: "steer",
     });
-    expect(
-      taskReplySchema.parse({
-        text: "完成后补充摘要",
-        strategy: "enqueue",
-        source_artifact_refs: [{ artifact_id: "art_1", version: 2 }],
-        authorized_machine_ids: ["node_1"],
-      }).strategy,
-    ).toBe("enqueue");
+    expect(taskReplySchema.parse({ text: "完成后补充摘要", strategy: "enqueue" }).strategy).toBe(
+      "enqueue",
+    );
 
     const trigger = taskTriggerSchema.parse({
       id: "trg_1",
@@ -699,7 +722,7 @@ describe("shared contracts (single-user v1)", () => {
       turn_id: "turn_1",
       origin_message_id: null,
       conclusion: null,
-      artifact_refs: [{ artifact_id: "art_1", version: 2 }],
+      artifact_refs: [{ artifact_id: "art_1", version: 1 }],
       has_unseen_result: false,
       started_at: now,
       completed_at: null,
@@ -707,92 +730,13 @@ describe("shared contracts (single-user v1)", () => {
     });
     expect(run.status).toBe("waiting");
     expect(run.conversation_id).toBe(42);
-    expect(run.artifact_refs).toEqual([{ artifact_id: "art_1", version: 2 }]);
-    expect(
-      taskDetailSchema.safeParse({
-        task,
-        runs: [run],
-        latest_steps: [],
-        artifacts: [
-          {
-            id: "arev_1",
-            artifact_id: "art_1",
-            version: 1,
-            title: "初稿",
-            type: "document",
-            mime_type: "text/markdown",
-            language: null,
-            summary: "摘要",
-            base_version: null,
-            r2_key: null,
-            download_url: "/api/artifacts/art_1/versions/1/download",
-            size_bytes: 12,
-            sha256: "abc",
-            change_note: "",
-            task_id: "task_1",
-            run_id: "run_1",
-            source_machine_path: null,
-            created_at: now,
-          },
-        ],
-        messages: [],
-        user_messages: [],
-      }).success,
-    ).toBe(true);
+    expect(run.artifact_refs).toEqual([{ artifact_id: "art_1", version: 1 }]);
+    expect(taskRunSchema.safeParse({ ...run, artifact_ids: ["art_1"] }).success).toBe(false);
   });
 
-  it("validates Artifact, ArtifactRevision, ArtifactRef deduping, category filter, and share schemas (RFC-0008)", () => {
-    expect(artifactTypeSchema.safeParse("web").success).toBe(true);
-    expect(artifactCategorySchema.safeParse("image").success).toBe(true);
-    expect(artifactCategorySchema.safeParse("code").success).toBe(false);
-
-    // Ref validation & deduping
-    expect(artifactRefSchema.safeParse({ artifact_id: "art_1", version: 1 }).success).toBe(true);
-    expect(
-      artifactRefSchema.safeParse({ artifact_id: "art_1", version: 1, extra: true }).success,
-    ).toBe(false);
-    expect(artifactRefSchema.safeParse({ artifact_id: "art_1", version: 0 }).success).toBe(false);
-    expect(
-      artifactRefSchema.safeParse({ artifact_id: "art_1", version: Number.MAX_SAFE_INTEGER + 1 })
-        .success,
-    ).toBe(false);
-    expect(
-      dedupeArtifactRefs([
-        { artifact_id: "art_1", version: 1 },
-        { artifact_id: "art_1", version: 2 },
-        { artifact_id: "art_1", version: 1 },
-        { artifact_id: "art_2", version: 1 },
-      ]),
-    ).toEqual([
-      { artifact_id: "art_1", version: 1 },
-      { artifact_id: "art_1", version: 2 },
-      { artifact_id: "art_2", version: 1 },
-    ]);
-
-    // List query mutual exclusion
-    expect(artifactListQuerySchema.safeParse({ type: "web" }).success).toBe(true);
-    expect(artifactListQuerySchema.safeParse({ category: "image" }).success).toBe(true);
-    expect(artifactListQuerySchema.safeParse({ type: "web", category: "web" }).success).toBe(false);
-
-    // Publish input XOR & revision baseline rules
+  it("validates Artifact, ArtifactRevision, and publishArtifactInput", () => {
     expect(
       publishArtifactInputSchema.safeParse({ title: "空内容", type: "document" }).success,
-    ).toBe(false);
-    expect(
-      publishArtifactInputSchema.safeParse({
-        title: "双来源",
-        type: "file",
-        content_text: "hi",
-        source_machine_path: "outputs/chart.png",
-      }).success,
-    ).toBe(false);
-    expect(
-      publishArtifactInputSchema.safeParse({
-        title: "空文本加路径",
-        type: "file",
-        content_text: "",
-        source_machine_path: "outputs/chart.png",
-      }).success,
     ).toBe(false);
     expect(
       publishArtifactInputSchema.safeParse({
@@ -803,59 +747,9 @@ describe("shared contracts (single-user v1)", () => {
     ).toBe(true);
     expect(
       publishArtifactInputSchema.safeParse({
-        title: "交互网页",
-        type: "web",
-        content_text: "<!doctype html><html></html>",
-      }).success,
-    ).toBe(true);
-    expect(
-      publishArtifactInputSchema.safeParse({
         title: "导出图",
         type: "file",
         source_machine_path: "outputs/chart.png",
-      }).success,
-    ).toBe(true);
-    expect(
-      publishArtifactInputSchema.safeParse({
-        title: "新建不允许基线",
-        type: "document",
-        content_text: "x",
-        base_version: 1,
-      }).success,
-    ).toBe(false);
-    expect(
-      publishArtifactInputSchema.safeParse({
-        title: "新建不允许预期头",
-        type: "document",
-        content_text: "x",
-        expected_current_version: 1,
-      }).success,
-    ).toBe(false);
-    expect(
-      publishArtifactInputSchema.safeParse({
-        artifact_id: "art_1",
-        title: "修订缺基线",
-        type: "document",
-        content_text: "x",
-      }).success,
-    ).toBe(false);
-    expect(
-      publishArtifactInputSchema.safeParse({
-        artifact_id: "art_1",
-        base_version: 1,
-        title: "修订缺预期头",
-        type: "document",
-        content_text: "x",
-      }).success,
-    ).toBe(false);
-    expect(
-      publishArtifactInputSchema.safeParse({
-        artifact_id: "art_1",
-        base_version: 1,
-        expected_current_version: 2,
-        title: "修订合法",
-        type: "document",
-        content_text: "x",
       }).success,
     ).toBe(true);
 
@@ -882,10 +776,11 @@ describe("shared contracts (single-user v1)", () => {
         version: 2,
         title: "部署脚本",
         type: "code",
-        mime_type: "text/x-shellscript",
         language: "bash",
         summary: "自动备份脚本",
         base_version: 1,
+        source_machine_id: "mach_1",
+        mime_type: "text/x-shellscript",
         content_text: "#!/usr/bin/env bash\necho ok\n",
         r2_key: null,
         download_url: "/api/artifacts/art_1/versions/2/download",
@@ -904,10 +799,11 @@ describe("shared contracts (single-user v1)", () => {
           version: 2,
           title: "部署脚本",
           type: "code",
-          mime_type: "text/x-shellscript",
           language: "bash",
           summary: "自动备份脚本",
           base_version: 1,
+          source_machine_id: "mach_1",
+          mime_type: "text/x-shellscript",
           r2_key: null,
           download_url: "/api/artifacts/art_1/versions/2/download",
           size_bytes: 512,
@@ -921,7 +817,23 @@ describe("shared contracts (single-user v1)", () => {
       ],
     });
     expect(detail.current_revision.version).toBe(2);
-    expect(detail.current_revision.base_version).toBe(1);
+    const revision = detail.current_revision;
+    expect(taskDetailSchema.shape.artifacts.parse(detail.revisions)).toEqual(detail.revisions);
+    expect(taskDetailSchema.shape.artifacts.safeParse([summary]).success).toBe(false);
+    for (const field of ["title", "type", "language", "summary", "base_version"] as const) {
+      expect(artifactRevisionSchema.safeParse({ ...revision, [field]: undefined }).success).toBe(
+        false,
+      );
+    }
+    expect(artifactRevisionSchema.safeParse({ ...revision, base_version: null }).success).toBe(
+      false,
+    );
+    expect(artifactRevisionSummarySchema.safeParse({ ...revision, base_version: 2 }).success).toBe(
+      false,
+    );
+    expect(
+      artifactRevisionSummarySchema.parse({ ...revision, version: 1, base_version: null }),
+    ).not.toHaveProperty("content_text");
     expect(
       artifactPartSchema.safeParse({
         type: "artifact",
@@ -931,37 +843,6 @@ describe("shared contracts (single-user v1)", () => {
         version: 2,
       }).success,
     ).toBe(true);
-
-    // Share schemas
-    const shareRecord = artifactShareRecordSchema.parse({
-      version: 2,
-      binding_id: "bind_1",
-      updated_at: now,
-    });
-    expect(
-      artifactShareStateSchema.parse({ share_epoch: 1, share: shareRecord }).share?.version,
-    ).toBe(2);
-    expect(artifactShareStateSchema.parse({ share_epoch: 0, share: null }).share).toBeNull();
-    expect(
-      createArtifactShareSchema.safeParse({ version: 2, expected_share_epoch: 0 }).success,
-    ).toBe(true);
-    expect(
-      createArtifactShareSchema.safeParse({ version: 2, expected_share_epoch: 0, extra: 1 })
-        .success,
-    ).toBe(false);
-    expect(
-      createArtifactShareResponseSchema.safeParse({
-        share_epoch: 1,
-        share: shareRecord,
-        share_path: "/share/tok_abc",
-      }).success,
-    ).toBe(true);
-    expect(updateArtifactShareSchema.safeParse({ version: 3, binding_id: "bind_1" }).success).toBe(
-      true,
-    );
-    expect(
-      updateArtifactShareSchema.safeParse({ version: 3, binding_id: "bind_1", token: "x" }).success,
-    ).toBe(false);
   });
 
   it("validates generic Approval and Capabilities settings (Feishu, MCP, Skills, VPS Machine, Search)", () => {
@@ -1124,7 +1005,7 @@ describe("shared contracts (single-user v1)", () => {
     ).toBe(true);
   });
 
-  it("preserves morning/evening Dual Briefing & independent notifications including versioned Artifact links", () => {
+  it("preserves morning/evening Dual Briefing & notifications including Artifact proactive alerts", () => {
     expect(briefingPeriodSchema.safeParse("morning").success).toBe(true);
     expect(briefingPeriodSchema.safeParse("evening").success).toBe(true);
     expect(briefingPeriodSchema.safeParse("noon").success).toBe(false);
@@ -1168,92 +1049,36 @@ describe("shared contracts (single-user v1)", () => {
       period: "evening",
     });
 
-    expect(
-      wsFrameSchema.safeParse({
-        type: "briefing.updated",
-        date: "2026-12-20",
-        period: "evening",
-        notify: true,
-      }).success,
-    ).toBe(true);
-
     const prefs = { ...defaultNotificationPreferences, enabled: true };
-    // Independent briefing notifications
-    expect(
-      briefingNotificationFor({ date: "2026-12-20", period: "morning", notify: true }, prefs),
-    ).toEqual({
-      title: "拾光",
-      body: "早间简报已送达",
-      tag: "briefing:2026-12-20:morning",
-      url: "/briefing?date=2026-12-20&period=morning",
-    });
-    expect(
-      briefingNotificationFor({ date: "2026-12-20", period: "evening", notify: true }, prefs),
-    ).toEqual({
-      title: "拾光",
-      body: "晚间简报已送达",
-      tag: "briefing:2026-12-20:evening",
-      url: "/briefing?date=2026-12-20&period=evening",
-    });
-    expect(
-      briefingNotificationFor({ date: "2026-12-20", period: "evening", notify: false }, prefs),
-    ).toBeNull();
-    expect(
-      briefingNotificationFor(
-        { date: "2026-12-20", period: "morning", notify: true },
-        { ...prefs, enabled: false },
-      ),
-    ).toBeNull();
-    expect(
-      briefingNotificationFor(
-        { date: "2026-12-20", period: "morning", notify: true },
-        { ...prefs, categories: { ...prefs.categories, briefing: false } },
-      ),
-    ).toBeNull();
-
-    // Briefing outbox parts no longer trigger notifications
-    const briefingOutbox = {
-      id: "out_evening",
-      target_channel: "chat" as const,
-      channel: "web" as const,
-      parts: [
-        {
-          type: "briefing" as const,
-          date: "2026-12-20",
-          period: "evening" as const,
-          highlights: ["今日复盘"],
-          pending_reminders: [],
+    const eveningNotice = notificationFor(
+      {
+        id: "out_evening",
+        target_channel: "chat",
+        channel: "web",
+        parts: [
+          {
+            type: "briefing",
+            date: "2026-12-20",
+            period: "evening",
+            highlights: ["今日复盘"],
+            pending_reminders: [],
+          },
+        ],
+        lineage: {
+          ...lineage,
+          trigger_type: "system",
+          trigger_source: "evening_briefing",
         },
-      ],
-      lineage: {
-        ...lineage,
-        trigger_type: "system" as const,
-        trigger_source: "evening_briefing",
+        notified: true,
+        dispatch_status: "pending",
+        created_at: now,
       },
-      notified: true,
-      dispatch_status: "pending" as const,
-      created_at: now,
-    };
-    expect(notificationCategory(briefingOutbox)).toBeNull();
-    expect(notificationFor(briefingOutbox, prefs)).toBeNull();
-
-    // Onboarding welcome is visible in chat but never notifies
-    const onboardingWelcome = {
-      id: "out_welcome",
-      target_channel: "chat" as const,
-      channel: "web" as const,
-      parts: [{ type: "text" as const, text: "你好，初次见面。" }],
-      lineage: {
-        ...lineage,
-        trigger_type: "system" as const,
-        trigger_source: "onboarding",
-      },
-      notified: true,
-      dispatch_status: "pending" as const,
-      created_at: now,
-    };
-    expect(notificationCategory(onboardingWelcome)).toBeNull();
-    expect(notificationFor(onboardingWelcome, prefs)).toBeNull();
+      prefs,
+    );
+    expect(eveningNotice).toMatchObject({
+      body: "晚间简报已送达",
+      url: "/briefing?period=evening",
+    });
 
     const artifactNotice = notificationFor(
       {
@@ -1266,7 +1091,7 @@ describe("shared contracts (single-user v1)", () => {
             artifact_id: "art_42",
             title: "调研报告",
             artifact_type: "document",
-            version: 3,
+            version: 1,
           },
         ],
         lineage: {
@@ -1282,8 +1107,32 @@ describe("shared contracts (single-user v1)", () => {
     );
     expect(artifactNotice).toMatchObject({
       body: "你有一条新提醒",
-      url: "/artifacts/art_42?v=3",
+      url: "/artifacts/art_42?v=1",
     });
+    expect(
+      notificationFor(
+        {
+          id: "out_task",
+          target_channel: "task:task_1",
+          channel: "web",
+          parts: [
+            {
+              type: "task_status",
+              task_id: "task_1",
+              title: "交付",
+              summary: "",
+              status: "done",
+              artifact_ref: { artifact_id: "a/b", version: 2 },
+            },
+          ],
+          lineage: { ...lineage, trigger_type: "background_task" },
+          notified: true,
+          dispatch_status: "sent",
+          created_at: now,
+        },
+        prefs,
+      )?.url,
+    ).toBe("/artifacts/a%2Fb?v=2");
   });
 
   it("validates Brain <-> VPS Machine WebSocket RPC wire protocol frames", () => {
@@ -1443,6 +1292,7 @@ describe("shared contracts (single-user v1)", () => {
     ).toBe(true);
 
     const cfg = modelConfigSchema.parse({
+      availability: "unverified",
       configured: true,
       source: "ui",
       masked_key: "sk-****1234",
@@ -1450,27 +1300,14 @@ describe("shared contracts (single-user v1)", () => {
       base_url: "https://api.anthropic.com",
       model: "claude-sonnet-4-6",
       daily_token_budget: null,
-      availability: "unverified",
     });
     expect(cfg.tier_models).toEqual({ fast: "", balanced: "", deep: "" });
-    expect(cfg.availability).toBe("unverified");
-
-    expect(modelAvailabilitySchema.safeParse("ready").success).toBe(true);
-    expect(modelAvailabilitySchema.safeParse("blocked").success).toBe(true);
-    expect(modelAvailabilitySchema.safeParse("offline").success).toBe(false);
-    for (const reason of [
-      "not_configured",
-      "auth_failed",
-      "invalid_model",
-      "insufficient_balance",
-      "daily_limit",
-      "rate_limited",
-      "unavailable",
-    ]) {
-      expect(modelUnavailableReasonSchema.safeParse(reason).success).toBe(true);
-    }
+    const blocked = { availability: "blocked", reason: "rate_limited", retry_after: 12 };
+    expect(modelConfigSchema.parse({ ...cfg, ...blocked })).toMatchObject(blocked);
+    expect(modelConfigSchema.safeParse({ ...cfg, availability: undefined }).success).toBe(false);
 
     const cfgWithCaps = modelConfigSchema.parse({
+      availability: "ready",
       configured: true,
       source: "ui",
       masked_key: "sk-****1234",
@@ -1478,9 +1315,6 @@ describe("shared contracts (single-user v1)", () => {
       base_url: "https://api.anthropic.com",
       model: "claude-sonnet-4-6",
       daily_token_budget: 100_000,
-      availability: "blocked",
-      reason: "rate_limited",
-      retry_after: 30,
       tier_models: {
         fast: "claude-haiku-4-5",
         balanced: "claude-sonnet-4-6",
@@ -1490,28 +1324,6 @@ describe("shared contracts (single-user v1)", () => {
     });
     expect(cfgWithCaps.active_capabilities?.context_window).toBe(200_000);
     expect(cfgWithCaps.tier_models.deep).toBe("claude-opus-4-6");
-    expect(cfgWithCaps.reason).toBe("rate_limited");
-    expect(cfgWithCaps.retry_after).toBe(30);
-    expect(
-      modelTestResponseSchema.safeParse({
-        ok: false,
-        latency_ms: 120,
-        model: "claude-sonnet-4-6",
-        reason: "auth_failed",
-        retry_after: 0,
-        error: "invalid key",
-      }).success,
-    ).toBe(true);
-    expect(
-      apiErrorSchema.safeParse({
-        error: {
-          code: "MODEL_UNAVAILABLE",
-          message: "rate limited",
-          reason: "rate_limited",
-          retry_after: 60,
-        },
-      }).success,
-    ).toBe(true);
     expect(cfg.thinking_level).toBeNull();
     expect(
       modelConfigUpdateSchema.safeParse({
@@ -1587,5 +1399,68 @@ describe("shared contracts (single-user v1)", () => {
     expect(pairing.install_ps1_path).toBe("/api/machine/install.ps1");
     expect(shared.memoryFolderNameSchema.safeParse("SOUL.md").success).toBe(false);
     expect(shared.memoryFolderNameSchema.safeParse("soul.md").success).toBe(false);
+  });
+
+  it("validates browser_handoff message part and view release schemas without sensitive fields", async () => {
+    const shared = await import("./index");
+    const now = new Date().toISOString();
+    const part = shared.messagePartSchema.parse({
+      type: "browser_handoff",
+      handoff_id: "bh_1",
+      node_id: "node_1",
+      node_name: "studio",
+      space_id: 2,
+      task_id: "task_1",
+      run_id: "run_1",
+      can_view: true,
+      can_release: true,
+      status: "waiting",
+      expires_at: now,
+    });
+    expect(part).toMatchObject({
+      type: "browser_handoff",
+      handoff_id: "bh_1",
+      node_id: "node_1",
+      space_id: 2,
+      status: "waiting",
+    });
+    expect(
+      shared.browserHandoffPartSchema.safeParse({
+        type: "browser_handoff",
+        handoff_id: "bh_1",
+        node_id: "node_1",
+        node_name: "studio",
+        space_id: 3,
+        status: "waiting",
+        expires_at: now,
+      }).success,
+    ).toBe(false);
+    expect(
+      shared.browserHandoffPartSchema.safeParse({
+        type: "browser_handoff",
+        handoff_id: "bh_1",
+        node_id: "node_1",
+        node_name: "studio",
+        status: "waiting",
+        expires_at: now,
+        url: "https://secret.example/login",
+      }).success,
+    ).toBe(false);
+    expect(shared.machineViewReleaseRequestSchema.parse({})).toEqual({});
+    expect(shared.machineViewReleaseRequestSchema.parse({ handoff_id: "bh_1" })).toEqual({
+      handoff_id: "bh_1",
+    });
+    expect(
+      shared.machineViewReleaseRequestSchema.safeParse({ handoff_id: "bh_1", extra: true }).success,
+    ).toBe(false);
+    expect(shared.machineViewReleaseResponseSchema.parse({ released: true })).toEqual({
+      released: true,
+    });
+    expect(
+      shared.machineViewReleaseResponseSchema.parse({
+        released: true,
+        resumed_handoff_ids: ["bh_1"],
+      }),
+    ).toEqual({ released: true, resumed_handoff_ids: ["bh_1"] });
   });
 });

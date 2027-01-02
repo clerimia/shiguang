@@ -14,7 +14,6 @@ import { authMode, verifyPasscode } from "../../services/auth";
 import { setSession } from "../middleware";
 import type { AppEnv } from "../types";
 import { readJson } from "../validate";
-import { rpcFailureResponse } from "./rpc-result";
 
 export const authRoutes = new Hono<AppEnv>();
 
@@ -27,7 +26,7 @@ authRoutes.get("/api/auth/config", (c) =>
 );
 
 authRoutes.post("/api/auth/login", async (c) => {
-  const { passcode } = await readJson(c, loginSchema);
+  const { passcode } = await readJson(c, loginSchema.strict());
   verifyPasscode(c.env, passcode);
   const hub = getHub(c.env);
   const ver = await hub.currentSessionVersion();
@@ -48,9 +47,20 @@ authRoutes.get("/api/bootstrap", async (c) => {
 
 authRoutes.post("/api/onboarding/complete", async (c) => {
   const input = await readJson(c, onboardingCompleteSchema);
-  const result = await getHub(c.env).completeOnboarding(input);
-  if (!result.ok) return rpcFailureResponse(result);
-  return c.json(result.data);
+  const hub = getHub(c.env);
+  try {
+    return c.json(await hub.completeOnboarding(input));
+  } catch (error) {
+    if ((error as { code?: string }).code === "VERSION_CONFLICT")
+      return c.json(
+        {
+          error: { code: "VERSION_CONFLICT", message: "画像已被修改" },
+          file: await hub.memoryFile("PROFILE.md"),
+        },
+        409,
+      );
+    throw error;
+  }
 });
 
 authRoutes.get("/api/bot", async (c) => c.json(await getHub(c.env).readBot()));

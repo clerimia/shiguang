@@ -9,7 +9,8 @@ import type {
   ThinkingLevel,
   ToolSet,
 } from "@shiguang/shared";
-import { defaultModelsForProvider } from "./model-catalog";
+export { modelNameFor } from "../lib/model-catalog";
+export { MEMORY_IMPORT_TOOL_NAMES } from "./machine-policy";
 
 export interface CostBudget {
   maxSteps: number;
@@ -47,6 +48,14 @@ export const MACHINE_TOOL_NAMES = [
   "machine_browser",
 ] as const;
 
+export const CAPABILITIES_TOOL_NAMES = [
+  "web_search",
+  "web_fetch",
+  "mcp_list_tools",
+  "mcp_call",
+  "skill_load",
+] as const;
+
 export const TOOL_SETS: Record<ToolSet, string[]> = {
   channel_root: [
     "moment_search",
@@ -63,13 +72,10 @@ export const TOOL_SETS: Record<ToolSet, string[]> = {
     "schedule_create",
     "schedule_update",
     "schedule_remove",
-    "web_search",
-    "web_fetch",
+    ...CAPABILITIES_TOOL_NAMES,
     "publish_artifact",
     "list_artifacts",
     "read_artifact",
-    "mcp_list_tools",
-    "mcp_call",
     "send_message",
     "report_result",
   ],
@@ -83,14 +89,11 @@ export const TOOL_SETS: Record<ToolSet, string[]> = {
     "schedule_create",
     "schedule_update",
     "schedule_remove",
-    "web_search",
-    "web_fetch",
+    ...CAPABILITIES_TOOL_NAMES,
     "publish_artifact",
     "list_artifacts",
     "read_artifact",
     ...MACHINE_TOOL_NAMES,
-    "mcp_list_tools",
-    "mcp_call",
     "send_message",
     "report_result",
   ],
@@ -185,26 +188,3 @@ export const maxOutputTokensFor = (
   thinkingLevel
     ? THINKING_BUDGETS[thinkingLevel].maxOutputTokens
     : COST_BUDGETS[profile.cost_tier].maxOutputTokens;
-
-export const modelNameFor = (
-  tier: ModelTier,
-  env: {
-    LLM_MODEL?: string;
-    AGENT_MODEL?: string;
-    LLM_MODEL_FAST?: string;
-    LLM_MODEL_BALANCED?: string;
-    LLM_MODEL_DEEP?: string;
-  },
-): string => {
-  const configured = env.LLM_MODEL?.trim();
-  const agent = env.AGENT_MODEL?.trim();
-  const defaults = defaultModelsForProvider("anthropic");
-  switch (tier) {
-    case "fast":
-      return env.LLM_MODEL_FAST?.trim() || configured || agent || defaults.fast;
-    case "balanced":
-      return env.LLM_MODEL_BALANCED?.trim() || configured || agent || defaults.balanced;
-    case "deep":
-      return env.LLM_MODEL_DEEP?.trim() || agent || configured || defaults.deep;
-  }
-};

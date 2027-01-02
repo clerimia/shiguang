@@ -1,15 +1,9 @@
-import type {
-  MachineNode,
-  MachineNodeStatus,
-  MachineRole,
-  MachineTrustMode,
-  McpServer,
-  McpTransport,
-  SkillItem,
-} from "@shiguang/shared";
+import type { McpServer, McpTransport, SkillItem } from "@shiguang/shared";
 import { newId, toIso } from "@shiguang/shared";
+import { isMcpToolAllowed, type SkillLoadResult } from "../../lib/capability-rules";
 import type { SqliteExecutor } from "../sqlite";
-import { getConfigRow, setConfig } from "./settings";
+
+export { isMcpToolAllowed, type SkillLoadResult };
 
 /* ---------------------------------------------------------------- */
 /* MCP Servers                                                       */
@@ -32,14 +26,22 @@ export interface McpServerRow {
   updated_at: number;
 }
 
-const parseStringArray = (raw: string): string[] => {
+export const parseMcpAllowedTools = (raw: string): string[] | null => {
   try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) &&
+      parsed.every((value) => typeof value === "string" && value.trim())
+      ? parsed
+      : null;
   } catch {
-    return [];
+    return null;
   }
 };
+
+export const mcpPolicy = (row: McpServerRow) => ({
+  enabled: row.enabled === 1,
+  allowedTools: parseMcpAllowedTools(row.allowed_tools_json),
+});
 
 export const mapMcpServer = (row: McpServerRow): McpServer => ({
   id: row.id,
@@ -48,7 +50,7 @@ export const mapMcpServer = (row: McpServerRow): McpServer => ({
   transport: row.transport,
   enabled: row.enabled === 1,
   require_approval: row.require_approval === 1,
-  allowed_tools: parseStringArray(row.allowed_tools_json),
+  allowed_tools: parseMcpAllowedTools(row.allowed_tools_json) ?? [],
   has_auth_header: Boolean(row.auth_header_enc),
   masked_auth_header: row.auth_header_enc ? "****" : null,
   last_checked_at: toIso(row.last_checked_at),
@@ -127,7 +129,9 @@ export const updateMcpServerRow = async (
     patch.transport ?? existing.transport,
     (patch.enabled ?? existing.enabled === 1) ? 1 : 0,
     (patch.require_approval ?? existing.require_approval === 1) ? 1 : 0,
-    JSON.stringify(patch.allowed_tools ?? parseStringArray(existing.allowed_tools_json)),
+    patch.allowed_tools === undefined
+      ? existing.allowed_tools_json
+      : JSON.stringify(patch.allowed_tools),
     patch.auth_header_enc !== undefined ? patch.auth_header_enc : existing.auth_header_enc,
     now,
     id,
@@ -160,105 +164,6 @@ export const deleteMcpServerRow = async (db: SqliteExecutor, id: string): Promis
   (await db.runCounted(`DELETE FROM mcp_servers WHERE id = ?`, id)) > 0;
 
 /* ---------------------------------------------------------------- */
-/* Machine Nodes (Personal Linux VPS)                                */
-/* ---------------------------------------------------------------- */
-
-export const DEFAULT_MACHINE_NODE_ID = "vps-primary";
-
-export interface MachineNodeRow {
-  id: string;
-  name: string;
-  enabled: number;
-  role?: MachineRole | null;
-  trust_mode?: MachineTrustMode | null;
-  token_hash: string;
-  token_enc: string | null;
-  workspace_root: string;
-  status: MachineNodeStatus;
-  hostname: string | null;
-  platform: string | null;
-  node_version: string | null;
-  uptime_sec: number | null;
-  disk_free_mb: number | null;
-  last_heartbeat_at: number | null;
-  created_at: number;
-  updated_at: number;
-}
-
-export const mapMachineNode = (row: MachineNodeRow): MachineNode => ({
-  id: row.id,
-  name: row.name,
-  enabled: row.enabled === 1,
-  role: row.role ?? "companion",
-  is_default: row.role === "primary" && row.enabled === 1,
-  trust_mode: row.trust_mode === "autonomous" ? "autonomous" : "confirm_high_risk",
-  status: row.status,
-  has_token: Boolean(row.token_hash),
-  masked_token: row.token_hash ? "****" : null,
-  workspace_root: row.workspace_root,
-  hostname: row.hostname,
-  platform: row.platform,
-  node_version: row.node_version,
-  uptime_sec: row.uptime_sec,
-  disk_free_mb: row.disk_free_mb,
-  last_heartbeat_at: toIso(row.last_heartbeat_at),
-  created_at: toIso(row.created_at)!,
-  updated_at: toIso(row.updated_at)!,
-});
-
-export const getMachineNodeByTokenHash = async (
-  db: SqliteExecutor,
-  tokenHash: string,
-): Promise<MachineNodeRow | null> =>
-  (await db.get<MachineNodeRow>(
-    `SELECT * FROM machine_nodes WHERE token_hash = ? AND enabled = 1 LIMIT 1`,
-    tokenHash,
-  )) ?? null;
-
-export const updateMachineTelemetry = async (
-  db: SqliteExecutor,
-  id: string,
-  telemetry: {
-    status: MachineNodeStatus;
-    hostname?: string | null;
-    platform?: string | null;
-    nodeVersion?: string | null;
-    workspaceRoot?: string | null;
-    uptimeSec?: number | null;
-    diskFreeMb?: number | null;
-    lastHeartbeatAt?: number | null;
-  },
-  now: number,
-): Promise<MachineNodeRow | null> => {
-  const existing = await db.get<MachineNodeRow>(`SELECT * FROM machine_nodes WHERE id = ?`, id);
-  if (!existing) return null;
-  await db.run(
-    `UPDATE machine_nodes
-        SET status = ?,
-            hostname = COALESCE(?, hostname),
-            platform = COALESCE(?, platform),
-            node_version = COALESCE(?, node_version),
-            workspace_root = COALESCE(?, workspace_root),
-            uptime_sec = COALESCE(?, uptime_sec),
-            disk_free_mb = COALESCE(?, disk_free_mb),
-            last_heartbeat_at = COALESCE(?, last_heartbeat_at),
-            updated_at = ?
-      WHERE id = ?`,
-    telemetry.status,
-    telemetry.hostname ?? null,
-    telemetry.platform ?? null,
-    telemetry.nodeVersion ?? null,
-    telemetry.workspaceRoot ?? null,
-    telemetry.uptimeSec ?? null,
-    telemetry.diskFreeMb ?? null,
-    telemetry.lastHeartbeatAt ?? null,
-    now,
-    id,
-  );
-  return (await db.get<MachineNodeRow>(`SELECT * FROM machine_nodes WHERE id = ?`, id)) ?? null;
-};
-
-/* ---------------------------------------------------------------- */
 /* Skills Catalog (builtin + optional memory skills/ folder)         */
 /* ---------------------------------------------------------------- */
 
@@ -286,10 +191,48 @@ const BUILTIN_SKILLS: ReadonlyArray<Omit<SkillItem, "enabled" | "updated_at">> =
   },
 ];
 
+const BUILTIN_SKILL_CONTENT: Record<string, string> = {
+  "research-brief": `# 深度调研与简报
+
+1. 明确问题、时效和交付范围，复杂调研交给后台任务。
+2. 搜索多个独立来源，优先读取原始文档，核验时间、事实和冲突信息。
+3. 用 Markdown 写明结论、依据、来源和未解问题。用户要求保留文档时显式发布交付。`,
+  "vps-ops": `# 个人 VPS 安全运维
+
+1. 在后台任务中确认绑定设备和授权范围；设备不可用时报告，禁止换机。
+2. 先读取环境与日志，限定文件操作在任务工作区。高危操作走既有审批。
+3. 操作后用只读检查核对结果。连接中断导致结果未知时，先核实再决定下一步。`,
+  "artifact-delivery": `# 原子产出物交付
+
+1. 在工作区完成并检查草稿，准备标题、类型和摘要。
+2. 用 publish_artifact 发布；修订前读取创作基线和当前版本。遇到版本冲突先核对内容。
+3. 返回交付 ID 和版本。若要公开分享，由主人确认指定版本。`,
+};
+
 const SKILLS_STATE_KEY = "skills_enabled_map";
 
-const readSkillsState = async (db: SqliteExecutor): Promise<Record<string, boolean>> => {
-  const row = await getConfigRow(db, SKILLS_STATE_KEY);
+interface SkillsConfigReader {
+  getConfigRow(
+    db: SqliteExecutor,
+    key: typeof SKILLS_STATE_KEY,
+  ): Promise<{ value_json: string } | null>;
+}
+
+interface SkillsConfig extends SkillsConfigReader {
+  setConfig(
+    db: SqliteExecutor,
+    key: typeof SKILLS_STATE_KEY,
+    valueJson: string,
+    encrypted: false,
+    now: number,
+  ): Promise<void>;
+}
+
+const readSkillsState = async (
+  db: SqliteExecutor,
+  skillsConfig: SkillsConfigReader,
+): Promise<Record<string, boolean>> => {
+  const row = await skillsConfig.getConfigRow(db, SKILLS_STATE_KEY);
   if (!row) return {};
   try {
     return JSON.parse(row.value_json) as Record<string, boolean>;
@@ -298,8 +241,12 @@ const readSkillsState = async (db: SqliteExecutor): Promise<Record<string, boole
   }
 };
 
-export const listSkills = async (db: SqliteExecutor, now: number): Promise<SkillItem[]> => {
-  const state = await readSkillsState(db);
+export const listSkills = async (
+  db: SqliteExecutor,
+  skillsConfig: SkillsConfigReader,
+  now: number,
+): Promise<SkillItem[]> => {
+  const state = await readSkillsState(db, skillsConfig);
   const builtins: SkillItem[] = BUILTIN_SKILLS.map((item) => ({
     ...item,
     enabled: state[item.id] ?? true,
@@ -323,17 +270,40 @@ export const listSkills = async (db: SqliteExecutor, now: number): Promise<Skill
   return [...builtins, ...custom];
 };
 
+export const loadSkill = async (
+  db: SqliteExecutor,
+  skillsConfig: SkillsConfigReader,
+  skillId: string,
+  now: number,
+): Promise<SkillLoadResult> => {
+  const skill = (await listSkills(db, skillsConfig, now)).find((item) => item.id === skillId);
+  if (!skill) return { status: "missing" };
+  if (!skill.enabled) return { status: "disabled", skill };
+  const content =
+    skill.source === "builtin"
+      ? BUILTIN_SKILL_CONTENT[skill.id]
+      : (
+          await db.get<{ content_md: string }>(
+            "SELECT content_md FROM memory_files WHERE folder = 'skills' AND path = ?",
+            skill.path,
+          )
+        )?.content_md;
+  if (content === undefined) return { status: "missing" };
+  return { status: "loaded", skill, content_md: content };
+};
+
 export const setSkillEnabled = async (
   db: SqliteExecutor,
+  skillsConfig: SkillsConfig,
   skillId: string,
   enabled: boolean,
   now: number,
 ): Promise<SkillItem | null> => {
-  const current = await listSkills(db, now);
+  const current = await listSkills(db, skillsConfig, now);
   const target = current.find((s) => s.id === skillId);
   if (!target) return null;
-  const state = await readSkillsState(db);
+  const state = await readSkillsState(db, skillsConfig);
   state[skillId] = enabled;
-  await setConfig(db, SKILLS_STATE_KEY, JSON.stringify(state), false, now);
+  await skillsConfig.setConfig(db, SKILLS_STATE_KEY, JSON.stringify(state), false, now);
   return { ...target, enabled, updated_at: toIso(now)! };
 };

@@ -9,7 +9,7 @@ import {
   listCatalogModelsForProvider,
   lookupPiModel,
   recommendTierForModel,
-} from "../agent/model-catalog";
+} from "../lib/model-catalog";
 import type { SqliteExecutor } from "../durable/sqlite";
 import type { Env } from "../env";
 import { resolveRuntimeModel } from "./runtime-config";

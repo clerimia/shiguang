@@ -1,14 +1,14 @@
+import { notificationsApi } from "@/features/notifications";
 import {
-  briefingNotificationFor,
   notificationFor,
+  notificationForBriefing,
   pushSubscribeSchema,
-  type BriefingPeriod,
+  type BriefingUpdatedEvent,
   type NotificationPayload,
   type NotificationPreferences,
   type OutboxMessage,
   type PushConfig,
 } from "@shiguang/shared";
-import { api } from "./api";
 
 export function notificationStatus() {
   const ios =
@@ -44,7 +44,16 @@ export function canNotify() {
   return document.visibilityState !== "visible" && notificationStatus().permission === "granted";
 }
 
-async function deliverNotification(payload: NotificationPayload): Promise<boolean> {
+export function notifyMessage(message: OutboxMessage, preferences: NotificationPreferences) {
+  return showNotification(notificationFor(message, preferences));
+}
+
+export function notifyBriefing(event: BriefingUpdatedEvent, preferences: NotificationPreferences) {
+  return showNotification(notificationForBriefing(event, preferences));
+}
+
+async function showNotification(payload: NotificationPayload | null) {
+  if (!payload || !canNotify()) return false;
   const { title, body, tag, url } = payload;
   try {
     const notice = new Notification(title, { body, tag });
@@ -64,23 +73,6 @@ async function deliverNotification(payload: NotificationPayload): Promise<boolea
       return false;
     }
   }
-}
-
-export async function notifyMessage(message: OutboxMessage, preferences: NotificationPreferences) {
-  if (!canNotify()) return false;
-  const payload = notificationFor(message, preferences);
-  if (!payload) return false;
-  return deliverNotification(payload);
-}
-
-export async function notifyBriefing(
-  event: { date: string; period: BriefingPeriod; notify: boolean },
-  preferences: NotificationPreferences,
-) {
-  if (!canNotify()) return false;
-  const payload = briefingNotificationFor(event, preferences);
-  if (!payload) return false;
-  return deliverNotification(payload);
 }
 
 async function registerNotificationWorker() {
@@ -121,7 +113,7 @@ export async function subscribePush(config: PushConfig) {
     const previous = subscription?.options?.applicationServerKey;
     const previousKey = previous && new Uint8Array(previous);
     if (subscription && previousKey && !key.every((byte, i) => byte === previousKey[i])) {
-      await api.unsubscribePush(subscription.endpoint);
+      await notificationsApi.unsubscribePush(subscription.endpoint);
       await subscription.unsubscribe();
       subscription = null;
     }
@@ -133,7 +125,7 @@ export async function subscribePush(config: PushConfig) {
       created = true;
     }
     const input = pushSubscribeSchema.parse(subscription.toJSON());
-    await api.subscribePush(input);
+    await notificationsApi.subscribePush(input);
     return true;
   } catch {
     if (created) await subscription?.unsubscribe().catch(() => false);
@@ -146,7 +138,7 @@ export async function unsubscribePush() {
     const registration = await navigator.serviceWorker?.getRegistration("/");
     const subscription = await registration?.pushManager.getSubscription();
     if (!subscription) return true;
-    await api.unsubscribePush(subscription.endpoint);
+    await notificationsApi.unsubscribePush(subscription.endpoint);
     return await subscription.unsubscribe();
   } catch {
     return false;

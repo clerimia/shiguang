@@ -1,3 +1,58 @@
+import {
+  machineReleaseSchema,
+  parseMachineRelease,
+  type MachineInstallation,
+} from "@shiguang/shared";
+import type { Env } from "../env";
+
+const MACHINE_RELEASE_PUBLIC_KEY_RE =
+  /^-----BEGIN (RSA )?PUBLIC KEY-----\n[A-Za-z0-9+/\n]+={0,2}\n-----END \1PUBLIC KEY-----$/;
+
+export type ResolvedMachineRelease =
+  | {
+      available: true;
+      version: string;
+      baseUrl: string;
+      publicKey: string;
+      installShPath: "/api/machine/install-linux.sh";
+    }
+  | {
+      available: false;
+      installShPath: Extract<MachineInstallation["install_sh_path"], "/api/machine/install.sh">;
+    };
+
+export function resolveMachineRelease(
+  env: Pick<
+    Env,
+    "MACHINE_RELEASE_VERSION" | "MACHINE_RELEASE_PUBLIC_KEY" | "MACHINE_RELEASE_BASE_URL"
+  >,
+): ResolvedMachineRelease {
+  const version = env.MACHINE_RELEASE_VERSION?.trim();
+  const publicKey = env.MACHINE_RELEASE_PUBLIC_KEY?.replaceAll("\\n", "\n").trim();
+  if (!version || !publicKey || !MACHINE_RELEASE_PUBLIC_KEY_RE.test(publicKey)) {
+    return { available: false, installShPath: "/api/machine/install.sh" };
+  }
+  const baseUrl =
+    env.MACHINE_RELEASE_BASE_URL?.trim() ||
+    `https://github.com/clerimia/shiguang/releases/download/machine-${version}`;
+  const parsed = machineReleaseSchema.safeParse({ version, baseUrl });
+  if (!parsed.success || !parseMachineRelease(parsed.data.version)) {
+    return { available: false, installShPath: "/api/machine/install.sh" };
+  }
+  try {
+    installerUrl(parsed.data.baseUrl, false);
+  } catch {
+    return { available: false, installShPath: "/api/machine/install.sh" };
+  }
+  return {
+    available: true,
+    version: parsed.data.version,
+    baseUrl: parsed.data.baseUrl,
+    publicKey,
+    installShPath: "/api/machine/install-linux.sh",
+  };
+}
+
 function installerUrl(value: string, origin: boolean): string {
   const url = new URL(value);
   const local =
@@ -31,9 +86,7 @@ export function buildLinuxInstaller({
   if (
     !/^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}$/.test(version) ||
     /^latest$/i.test(version) ||
-    !/^-----BEGIN (RSA )?PUBLIC KEY-----\n[A-Za-z0-9+/\n]+={0,2}\n-----END \1PUBLIC KEY-----$/.test(
-      key,
-    )
+    !MACHINE_RELEASE_PUBLIC_KEY_RE.test(key)
   ) {
     throw new Error("Missing or invalid pinned Machine release or public key");
   }
@@ -260,6 +313,21 @@ PUBLIC_KEY
   ' "$tmp/SHA256SUMS") || fail 'Invalid or ambiguous checksum manifest.'
   actual=$(sha256sum "$tmp/$asset")
   [[ $actual == "$expected  $tmp/$asset" ]] || fail 'Release checksum mismatch.'
+  local elf_magic elf_arch expected_arch
+  elf_magic=$(od -An -tx1 -N4 -- "$tmp/$asset" | tr -s ' ' | sed 's/^ //; s/ $//')
+  if [[ $elf_magic == '7f 45 4c 46' ]]; then
+    case $asset in
+      *-amd64) expected_arch='02 01 3e 00' ;;
+      *-arm64) expected_arch='02 01 b7 00' ;;
+    esac
+    elf_arch=$(
+      printf '%s %s\n' \
+        "$(od -An -tx1 -j4 -N2 -- "$tmp/$asset")" \
+        "$(od -An -tx1 -j18 -N2 -- "$tmp/$asset")" |
+        tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//'
+    )
+    [[ $elf_arch == "$expected_arch" ]] || fail 'Release binary architecture mismatch.'
+  fi
   bin_stage=$(mktemp -d "$bin_dir/.$name.XXXXXXXXXX")
   install -m 0755 "$tmp/$asset" "$bin_stage/new"
   chmod 0711 "$bin_stage"

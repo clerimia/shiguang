@@ -42,6 +42,7 @@ const mcpRpcCall = async <T>(
   server: McpServerConnection,
   method: string,
   params: Record<string, unknown> = {},
+  signal?: AbortSignal,
 ): Promise<T> => {
   const headers: Record<string, string> = {
     "content-type": "application/json",
@@ -53,6 +54,8 @@ const mcpRpcCall = async <T>(
   }
   const response = await connectorFetch(server.url, {
     method: "POST",
+    // A 307/308 can resend a side-effecting request to another receiver.
+    redirect: method === "tools/call" ? "manual" : "follow",
     headers,
     body: JSON.stringify({
       jsonrpc: "2.0",
@@ -60,7 +63,9 @@ const mcpRpcCall = async <T>(
       method,
       params,
     }),
-    signal: AbortSignal.timeout(20_000),
+    signal: signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(20_000)])
+      : AbortSignal.timeout(20_000),
   });
   if (!response.ok) {
     throw new Error(`MCP 服务返回 ${response.status}`);
@@ -85,11 +90,12 @@ export const callMcpTool = async (
   server: McpServerConnection,
   toolName: string,
   args: Record<string, unknown>,
+  signal?: AbortSignal,
 ): Promise<{ text: string; isError: boolean }> => {
   const result = await mcpRpcCall<{
     content?: Array<{ type?: string; text?: string }>;
     isError?: boolean;
-  }>(server, "tools/call", { name: toolName, arguments: args });
+  }>(server, "tools/call", { name: toolName, arguments: args }, signal);
   const text = Array.isArray(result.content)
     ? result.content
         .map((item) => (typeof item.text === "string" ? item.text : JSON.stringify(item)))

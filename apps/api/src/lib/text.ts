@@ -1,4 +1,4 @@
-import { ApiError } from "./errors";
+import { ApiError } from "./api-error";
 
 export const truncate = (value: string, limit: number): string => {
   if (value.length <= limit) return value;

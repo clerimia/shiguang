@@ -1,9 +1,5 @@
 import { Hono } from "hono";
-import {
-  machineInstallationProgressSchema,
-  machinePairSchema,
-  machineReleaseSchema,
-} from "@shiguang/shared";
+import { machineInstallationProgressSchema, machinePairSchema } from "@shiguang/shared";
 import {
   buildInstallPs1,
   buildInstallSh,
@@ -12,7 +8,7 @@ import {
 } from "../../generated/machine-bundle";
 import { getHub } from "../../durable/user-hub";
 import { conflict, unauthorized } from "../../lib/errors";
-import { buildLinuxInstaller } from "../../services/machine-installer";
+import { buildLinuxInstaller, resolveMachineRelease } from "../../services/machine-installer";
 import type { AppEnv } from "../types";
 
 export const machineRoutes = new Hono<AppEnv>();
@@ -31,22 +27,18 @@ machineRoutes.get("/api/machine/bundle.mjs", () => {
 });
 
 machineRoutes.on("GET", ["/api/machine/install-linux.sh", "/api/machine/release"], (c) => {
-  const version = c.env.MACHINE_RELEASE_VERSION;
-  const publicKey = c.env.MACHINE_RELEASE_PUBLIC_KEY?.replaceAll("\\n", "\n");
   c.header("Cache-Control", "no-store");
-  if (version && publicKey) {
+  const resolved = resolveMachineRelease(c.env);
+  if (resolved.available) {
     try {
-      const baseUrl =
-        c.env.MACHINE_RELEASE_BASE_URL ??
-        `https://github.com/clerimia/shiguang/releases/download/machine-${version}`;
-      const release = machineReleaseSchema.parse({ version, baseUrl });
+      const { version, baseUrl, publicKey } = resolved;
       const script = buildLinuxInstaller({
         origin: requestOrigin(c.req.url),
         version,
         baseUrl,
         publicKey,
       });
-      if (c.req.path === "/api/machine/release") return c.json(release);
+      if (c.req.path === "/api/machine/release") return c.json({ version, baseUrl });
       return c.body(script, 200, {
         "Content-Type": "text/x-sh; charset=utf-8",
         "X-Content-Type-Options": "nosniff",

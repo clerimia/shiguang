@@ -16,6 +16,9 @@ import { getHub } from "../src/durable/user-hub";
 import type { Env } from "../src/env";
 import { app } from "../src/http/app";
 import { issueSessionToken } from "../src/lib/session";
+import { generateDailyBriefing } from "../src/agent/daily";
+import { buildProfileMarkdown, formatProfileContext } from "@shiguang/shared/profile";
+import { readProfile } from "../src/domains/memory";
 
 const bindings = env as unknown as Env;
 const path = "topics/note.md";
@@ -31,6 +34,64 @@ beforeEach(async () => {
 });
 
 describe("Memory mutations", () => {
+  it("reads a fresh PROFILE.md for both briefings and respects cleared interests", async () => {
+    await withDatabase(async (db) => {
+      const payloads: string[] = [];
+      const guard = {
+        text: async (_scope: string, _system: string, payload: string) => {
+          payloads.push(payload);
+          return JSON.stringify({
+            title: "简报",
+            summary: "要点",
+            sections: [],
+            highlights: ["要点"],
+          });
+        },
+      };
+      for (const [index, period] of (["morning", "evening"] as const).entries()) {
+        const interests = index ? [] : ["阅读", "摄影"];
+        const body =
+          buildProfileMarkdown({ introduction: "喜欢散步", interests }) + "\n- 偶尔出游\n";
+        await db.transaction((tx) =>
+          saveMemoryFileByUser(
+            tx,
+            {
+              path: PROFILE_PATH,
+              contentMd: body,
+              expectedVersion: index + 1,
+            },
+            now + index,
+          ),
+        );
+        const snapshot = await readProfile(db);
+        expect(snapshot).toMatchObject({ version: index + 2, interests });
+        await generateDailyBriefing(
+          { db, isMock: false, guard },
+          {
+            date: "2026-12-20",
+            period,
+            botName: "拾光",
+            preference: period,
+            recentMoments: [],
+            tasks: [],
+            routines: [],
+            memoryIndex: "",
+          },
+        );
+        const payload = JSON.parse(payloads[index]!);
+        expect(payload).toMatchObject({
+          profile_version: index + 2,
+          profile: formatProfileContext(snapshot),
+          period,
+          preference: period,
+        });
+        expect(payload).not.toHaveProperty("focus_areas");
+        if (index) expect(payload.profile).not.toContain("摄影");
+        else expect(payload.profile).toContain("摄影");
+      }
+    });
+  });
+
   it("records explicit user saves but skips identical Bot writes and rejects stale baselines", async () => {
     await withDatabase(async (db) => {
       const content = "# Notes\nOriginal";

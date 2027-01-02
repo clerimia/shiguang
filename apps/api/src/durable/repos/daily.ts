@@ -6,6 +6,7 @@ import type {
   DiaryUpdateRequest,
 } from "@shiguang/shared";
 import { toIso } from "@shiguang/shared";
+import { briefingContentFingerprint, type BriefingContent } from "../../domains/daily";
 import type { SqliteExecutor } from "../sqlite";
 
 interface BriefingRow {
@@ -69,6 +70,36 @@ export interface UpsertBriefingInput {
   pending_reminders: Array<{ title: string; suggested_prompt: string }>;
 }
 
+export { briefingContentFingerprint, type BriefingContent };
+
+export const claimBriefingReminderMarker = async (
+  db: SqliteExecutor,
+  key: string,
+  now: number,
+): Promise<boolean> => {
+  return (
+    (await db.runCounted(
+      `INSERT OR IGNORE INTO app_config (key, value_json, encrypted, updated_at)
+       VALUES (?, ?, 0, ?)`,
+      key,
+      JSON.stringify({ notified: true }),
+      now,
+    )) > 0
+  );
+};
+
+const rowContentFingerprint = (row: BriefingRow): string =>
+  briefingContentFingerprint({
+    title: row.title,
+    summary: row.summary,
+    sections: parseJson<BriefingSection[]>(row.sections_json, []),
+    highlights: parseJson<string[]>(row.highlights_json, []),
+    pending_reminders: parseJson<Array<{ title: string; suggested_prompt: string }>>(
+      row.pending_reminders_json,
+      [],
+    ),
+  });
+
 export const listBriefings = async (db: SqliteExecutor, limit = 28): Promise<DailyBriefing[]> => {
   const rows = await db.all<BriefingRow>(
     `SELECT * FROM daily_briefings
@@ -92,60 +123,59 @@ export const getBriefing = async (
   return row ? mapBriefing(row) : null;
 };
 
-const briefingContent = (briefing: UpsertBriefingInput): string =>
-  JSON.stringify([
-    briefing.title,
-    briefing.summary,
-    briefing.sections,
-    briefing.highlights,
-    briefing.pending_reminders,
-  ]);
-
-export const isNewBriefingContent = (
-  previous: DailyBriefing | null,
-  next: UpsertBriefingInput,
-): boolean => !previous || briefingContent(previous) !== briefingContent(next);
-
-export const claimBriefingNotification = async (
-  db: SqliteExecutor,
-  date: string,
-  period: BriefingPeriod,
-  now: number,
-): Promise<boolean> =>
-  (await db.runCounted(
-    `INSERT OR IGNORE INTO briefing_notification_claims (dedupe_key, notified_at) VALUES (?, ?)`,
-    `briefing:${date}:${period}`,
-    now,
-  )) === 1;
-
 export const upsertBriefing = async (
   db: SqliteExecutor,
   input: UpsertBriefingInput,
   now: number,
 ): Promise<DailyBriefing> => {
+  return (await upsertBriefingIfChanged(db, input, now)).briefing;
+};
+
+export const upsertBriefingIfChanged = async (
+  db: SqliteExecutor,
+  input: UpsertBriefingInput,
+  now: number,
+): Promise<{ briefing: DailyBriefing; changed: boolean }> => {
   const period: BriefingPeriod = input.period ?? "morning";
-  await db.run(
-    `INSERT INTO daily_briefings
-      (date, period, title, summary, sections_json, highlights_json, pending_reminders_json, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(date, period) DO UPDATE SET
-       title = excluded.title,
-       summary = excluded.summary,
-       sections_json = excluded.sections_json,
-       highlights_json = excluded.highlights_json,
-       pending_reminders_json = excluded.pending_reminders_json,
-       updated_at = excluded.updated_at`,
+  const existing = await db.get<BriefingRow>(
+    `SELECT * FROM daily_briefings WHERE date = ? AND period = ?`,
     input.date,
     period,
-    input.title,
-    input.summary,
-    JSON.stringify(input.sections),
-    JSON.stringify(input.highlights),
-    JSON.stringify(input.pending_reminders),
-    now,
-    now,
   );
-  return (await getBriefing(db, input.date, period))!;
+  const changed =
+    !existing || rowContentFingerprint(existing) !== briefingContentFingerprint(input);
+  if (changed) {
+    await db.run(
+      `INSERT INTO daily_briefings
+        (date, period, title, summary, sections_json, highlights_json, pending_reminders_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(date, period) DO UPDATE SET
+         title = excluded.title,
+         summary = excluded.summary,
+         sections_json = excluded.sections_json,
+         highlights_json = excluded.highlights_json,
+         pending_reminders_json = excluded.pending_reminders_json,
+         updated_at = excluded.updated_at`,
+      input.date,
+      period,
+      input.title,
+      input.summary,
+      JSON.stringify(input.sections),
+      JSON.stringify(input.highlights),
+      JSON.stringify(input.pending_reminders),
+      now,
+      now,
+    );
+  }
+  const row = changed
+    ? await db.get<BriefingRow>(
+        `SELECT * FROM daily_briefings WHERE date = ? AND period = ?`,
+        input.date,
+        period,
+      )
+    : existing;
+  if (!row) throw new Error("简报写入后无法读取");
+  return { briefing: mapBriefing(row), changed };
 };
 
 export const listDiaries = async (db: SqliteExecutor, limit = 30): Promise<CompanionDiary[]> => {

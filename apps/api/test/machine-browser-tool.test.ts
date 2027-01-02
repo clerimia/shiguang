@@ -7,6 +7,7 @@ import {
   machineInstallationSchema,
   machineRpcRequestSchema,
   type Approval,
+  taskDetailSchema,
   type MachineRpcRequest,
 } from "@shiguang/shared";
 import { expect, it, onTestFinished } from "vitest";
@@ -114,8 +115,9 @@ async function browserMachine(
     };
     const response = await request("/api/tasks", {
       kind: "one_off",
+      ...(role === "server" ? { authorized_machine_id: node_id } : {}),
       title: "浏览器操作",
-      ...(role === "server" ? { authorized_machine_ids: [node_id] } : {}),
+      source_artifact_refs: [],
       prompt: `[mock]${JSON.stringify(directive)}`,
     });
     expect(response.status).toBe(201);
@@ -123,9 +125,10 @@ async function browserMachine(
     return () =>
       expect
         .poll(
-          async () =>
-            (await (await request(`/api/tasks/${id}`)).json<{ task: { status: string } }>()).task
-              .status,
+          async () => {
+            const detail = taskDetailSchema.parse(await (await request(`/api/tasks/${id}`)).json());
+            return detail.task.status;
+          },
           { timeout: 5000 },
         )
         .toBe("done");
@@ -145,6 +148,16 @@ it("does not dispatch a model-requested browser call in the main chat even with 
     args: { node_id, action: "open" },
     report: { kind: "success", summary: "聊天测试", user_facing_message: "聊天测试完成" },
   };
+  expect(
+    (
+      await request("/api/chat/send", {
+        channel: "web",
+        text: `[mock]${JSON.stringify(directive)}`,
+        artifact_ids: [node_id],
+      })
+    ).status,
+  ).toBe(400);
+  expect(calls).toEqual([]);
   expect(
     (
       await request("/api/chat/send", {
@@ -176,7 +189,7 @@ it("identifies the device and directs the user to release it after handoff, list
   const tool = toolsForSet("task", tools).find((t) => t.name === "machine_browser")!;
   const api = {
     memo: async () => undefined,
-    snapshot: async () => ({ kind: "task", homeId: node_id, authorizedMachineIds: [] }),
+    snapshot: async () => ({ kind: "task", homeId: node_id, machineRole: "primary" }),
   } as unknown as ToolExecutionApi;
   for (const action of ["handoff", "list", "snapshot"]) {
     const result = await tool.execute({ action }, api, BACKGROUND_CONTEXT);
@@ -206,7 +219,7 @@ it("rejects browser handoff when view.release is unavailable", async () => {
   const tool = toolsForSet("task", tools).find((t) => t.name === "machine_browser")!;
   const api = {
     memo: async () => undefined,
-    snapshot: async () => ({ kind: "task", homeId: node_id, authorizedMachineIds: [] }),
+    snapshot: async () => ({ kind: "task", homeId: node_id, machineRole: "primary" }),
   } as unknown as ToolExecutionApi;
 
   const result = await tool.execute({ action: "handoff" }, api, BACKGROUND_CONTEXT);
@@ -252,6 +265,45 @@ it("rejects takeover overrides, invalid spaces and invalid browser inputs before
   }
   expect(calls).toEqual([]);
 }, 15000);
+
+it.each([
+  { action: "navigate", url: "https://example.org/review-private-url" },
+  { action: "fill", ref: "review-private-ref", text: "review-private-text" },
+])(
+  "keeps actual browser $action values out of API, Inspector and WS cards",
+  async (input) => {
+    const { node_id, calls, start, pending, resolve, request } = await browserMachine("server");
+    const bindings = env as unknown as Env;
+    const cookie = `${SESSION_COOKIE}=${await issueSessionToken(bindings.SESSION_SECRET!, 1)}`;
+    const upgrade = await app.request(
+      "/ws",
+      { headers: { cookie, Upgrade: "websocket" } },
+      bindings,
+    );
+    const socket = upgrade.webSocket!;
+    socket.accept();
+    onTestFinished(() => socket.close());
+    const frames: string[] = [];
+    socket.addEventListener("message", (event) => frames.push(String(event.data)));
+    const done = await start({ node_id, ...input });
+    await expect
+      .poll(pending)
+      .toMatchObject({ tool_name: "machine_browser", payload: { action: input.action } });
+    const approval = (await pending())!;
+    await expect.poll(() => frames.join("\n")).toContain(approval.id);
+    const detail = await (await request(`/api/approvals/${approval.id}`)).text();
+    const inspector = await (await request("/api/inspector/overview")).text();
+    for (const output of [JSON.stringify(approval), detail, inspector, frames.join("\n")]) {
+      expect(output).toContain(approval.id);
+      expect(output).not.toContain("review-private-");
+      expect(output).not.toContain("_scope_digest");
+    }
+    await resolve(approval.id, "reject");
+    await done();
+    expect(calls).toEqual([]);
+  },
+  15000,
+);
 
 it("reads without approval, then sends an approved navigation exactly once to the chosen server", async () => {
   const { node_id, calls, start, pending, resolve, request } = await browserMachine("server");

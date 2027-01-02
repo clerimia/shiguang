@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
 import samples from "../../../apps/machine/go/testdata/protocol.json";
+import compatibility from "../../../apps/machine/go/testdata/compatibility.json";
 import {
+  MACHINE_CLIENT_MINIMUM_VERSION,
+  MACHINE_PROTOCOL_MAX_VERSION,
+  MACHINE_PROTOCOL_MIN_VERSION,
   MACHINE_V1_METHODS,
+  machineClientStatus,
+  machineHelloMethods,
+  machineReleaseIsNewer,
+  machineCapabilityMethodSchema,
   machineHelloSchema,
   machineRpcRequestSchema,
   machineRpcResponseSchema,
@@ -10,7 +18,36 @@ import {
   machineInstallationCreateSchema,
   machineInstallationProgressSchema,
   machineInstallationStatusSchema,
+  machinePairingSchema,
 } from "./contracts";
+
+describe("Machine version compatibility shared with the Go client", () => {
+  it("pins the accepted protocol range and minimum client version", () => {
+    expect([MACHINE_PROTOCOL_MIN_VERSION, MACHINE_PROTOCOL_MAX_VERSION]).toEqual([
+      compatibility.protocol.minimum,
+      compatibility.protocol.maximum,
+    ]);
+    expect(MACHINE_CLIENT_MINIMUM_VERSION).toBe(compatibility.client.minimum);
+    expect(samples.hello.protocolVersion).toBeLessThanOrEqual(MACHINE_PROTOCOL_MAX_VERSION);
+    expect(samples.hello.protocolVersion).toBeGreaterThanOrEqual(MACHINE_PROTOCOL_MIN_VERSION);
+  });
+
+  it.each(compatibility.versions)("classifies client $nodeVersion as $status", (row) => {
+    expect(machineClientStatus(row.nodeVersion, compatibility.client)).toBe(row.status);
+  });
+
+  it.each(compatibility.hellos)("$name", ({ hello, accepted, methods }) => {
+    const parsed = machineHelloSchema.safeParse(hello);
+    expect(parsed.success).toBe(accepted);
+    if (parsed.success) {
+      expect(machineHelloMethods(parsed.data, compatibility.client)).toEqual(methods);
+    }
+  });
+
+  it.each(compatibility.releases)("$name", ({ current, offered, update }) => {
+    expect(machineReleaseIsNewer(offered, current)).toBe(update);
+  });
+});
 
 describe("Linux Machine protocol", () => {
   it("parses the same v2 frames as the Go daemon", () => {
@@ -65,5 +102,31 @@ describe("Linux Machine protocol", () => {
       }).success;
     expect(desktop(1)).toBe(true);
     expect(desktop(2)).toBe(false);
+  });
+  it("rejects pruned non-goal RPC methods and enforces install_sh_path enum on pairing", () => {
+    for (const removed of [
+      "process.start",
+      "process.get",
+      "process.wait",
+      "process.cancel",
+      "process.list",
+      "transfer.put",
+    ]) {
+      expect(machineCapabilityMethodSchema.safeParse(removed).success).toBe(false);
+      expect(
+        machineRpcRequestSchema.safeParse({
+          type: "rpc_request",
+          id: "removed_test",
+          method: removed,
+          params: {},
+        }).success,
+      ).toBe(false);
+    }
+    expect(
+      machinePairingSchema.shape.install_sh_path.safeParse("/api/machine/install-linux.sh").success,
+    ).toBe(true);
+    expect(
+      machinePairingSchema.shape.install_sh_path.safeParse("/api/machine/evil.sh").success,
+    ).toBe(false);
   });
 });

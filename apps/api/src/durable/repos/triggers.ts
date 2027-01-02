@@ -1,7 +1,7 @@
 import type { Bot, Channel, OverlapPolicy, TaskTrigger, TriggerKind } from "@shiguang/shared";
 import { newId, toIso } from "@shiguang/shared";
-import { nextRunAt } from "../../lib/cron";
-import { cronForTime } from "../schema";
+import { cronForTime, nextRunAt } from "../../lib/cron";
+import { markTaskRunSkipped } from "../../domains/task/task-runs.repo";
 import type { SqliteExecutor, SqliteValue } from "../sqlite";
 
 export interface ChannelRootRow {
@@ -275,6 +275,15 @@ export const updateTriggerRow = async (
     now,
     id,
   );
+  // Firing a once also clears enabled. Persist an explicit pause separately on the
+  // queued run, even when the user pauses in the same millisecond as the fire.
+  if (patch.enabled === false && existing.trigger_kind === "once") {
+    const pending = await db.all<{ id: string }>(
+      "SELECT id FROM task_runs WHERE trigger_id = ? AND status = 'queued'",
+      id,
+    );
+    for (const run of pending) await markTaskRunSkipped(db, run.id, "trigger_disabled", now);
+  }
   return getTriggerRow(db, id);
 };
 
@@ -288,6 +297,27 @@ export const dueTriggers = async (db: SqliteExecutor, now: number): Promise<Task
       ORDER BY next_fire_at ASC`,
     now,
   );
+
+/** Within the caller's transaction, fold schedules across ticks and scheduler restarts.
+ * Rank the whole pending set before applying any FIFO page or concurrency limit. */
+export const collapseQueuedTriggerRuns = async (
+  db: SqliteExecutor,
+  now: number,
+  triggerId?: string,
+): Promise<void> => {
+  const older = await db.all<{ id: string }>(
+    `SELECT id FROM (
+       SELECT id, ROW_NUMBER() OVER (
+         PARTITION BY trigger_id ORDER BY planned_at DESC, started_at DESC, id DESC
+       ) AS position
+       FROM task_runs
+       WHERE status = 'queued' AND session_kind IN ('task', 'dreaming')
+         AND trigger_id IS NOT NULL ${triggerId === undefined ? "" : "AND trigger_id = ?"}
+     ) WHERE position > 1`,
+    ...(triggerId === undefined ? [] : [triggerId]),
+  );
+  for (const run of older) await markTaskRunSkipped(db, run.id, "superseded", now);
+};
 
 export const nextTriggerFireAt = async (db: SqliteExecutor): Promise<number | null> => {
   const row = await db.get<{ next: number | null }>(

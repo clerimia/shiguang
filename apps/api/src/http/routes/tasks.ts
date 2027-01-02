@@ -11,12 +11,11 @@ import { isValidCron } from "../../lib/cron";
 import { badRequest, notFound } from "../../lib/errors";
 import type { AppEnv } from "../types";
 import { readJson, readQuery } from "../validate";
-import { rpcFailureResponse } from "./rpc-result";
 
 export const taskRoutes = new Hono<AppEnv>();
 
 taskRoutes.get("/api/tasks", async (c) => {
-  const query = readQuery(c, taskListQuerySchema);
+  const query = readQuery(c, taskListQuerySchema.strict());
   const tasks = await getHub(c.env).listTaskItems(query);
   return c.json({ tasks });
 });
@@ -26,9 +25,8 @@ taskRoutes.post("/api/tasks", async (c) => {
   if (body.kind === "routine" && body.crons?.some((expr) => !isValidCron(expr))) {
     throw badRequest("cron 表达式无效");
   }
-  const result = await getHub(c.env).createTask(body);
-  if (!result.ok) return rpcFailureResponse(result);
-  return c.json(result.data, 201);
+  const task = await getHub(c.env).createTask(body);
+  return c.json(task, 201);
 });
 
 taskRoutes.get("/api/tasks/:id", async (c) => {
@@ -54,9 +52,7 @@ taskRoutes.delete("/api/tasks/:id", async (c) => {
 
 taskRoutes.post("/api/tasks/:id/reply", async (c) => {
   const body = await readJson(c, taskReplySchema);
-  const result = await getHub(c.env).replyToTask(c.req.param("id"), body);
-  if (!result.ok) return rpcFailureResponse(result);
-  return c.json(result.data, 202);
+  return c.json(await getHub(c.env).replyToTask(c.req.param("id"), body), 202);
 });
 
 taskRoutes.post("/api/tasks/:id/cancel", async (c) => {
@@ -65,14 +61,13 @@ taskRoutes.post("/api/tasks/:id/cancel", async (c) => {
 });
 
 taskRoutes.post("/api/tasks/:id/run", async (c) => {
-  const result = await getHub(c.env).runTaskNow(c.req.param("id"));
-  if (!result.ok) return rpcFailureResponse(result);
-  return c.json({ run: result.data }, 202);
+  const run = await getHub(c.env).runTaskNow(c.req.param("id"));
+  return c.json({ run }, 202);
 });
 
 taskRoutes.get("/api/profile", async (c) => c.json(await getHub(c.env).readProfileSettings()));
 
 taskRoutes.put("/api/profile", async (c) => {
-  const body = await readJson(c, profileSettingsSchema);
+  const body = await readJson(c, profileSettingsSchema.strict());
   return c.json(await getHub(c.env).saveProfileSettings(body));
 });

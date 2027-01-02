@@ -1,20 +1,116 @@
 import {
   defaultTrustModeForRole,
   newId,
+  toIso,
   type MachineInstallation,
   type MachineInstallationCreate,
   type MachineInstallationStatus,
   type MachineInstallationProgress,
   type MachineNode,
+  type MachineNodeStatus,
   type MachinePairing,
   type MachinePatch,
   type MachineRole,
+  type MachineTrustMode,
 } from "@shiguang/shared";
 import { badRequest, conflict, notFound } from "../../lib/errors";
 import { sha256Hex } from "../../lib/secrets";
 import type { SqliteDatabase, SqliteExecutor } from "../sqlite";
-import { DEFAULT_MACHINE_NODE_ID, mapMachineNode, type MachineNodeRow } from "./capabilities";
-import { getSetting, setSetting } from "./settings";
+
+export const DEFAULT_MACHINE_NODE_ID = "vps-primary";
+
+export interface MachineNodeRow {
+  id: string;
+  name: string;
+  enabled: number;
+  role?: MachineRole | null;
+  trust_mode?: MachineTrustMode | null;
+  token_hash: string;
+  token_enc: string | null;
+  workspace_root: string;
+  status: MachineNodeStatus;
+  hostname: string | null;
+  platform: string | null;
+  node_version: string | null;
+  uptime_sec: number | null;
+  disk_free_mb: number | null;
+  last_heartbeat_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export const mapMachineNode = (row: MachineNodeRow): MachineNode => ({
+  id: row.id,
+  name: row.name,
+  enabled: row.enabled === 1,
+  role: row.role ?? "companion",
+  is_default: row.role === "primary" && row.enabled === 1,
+  trust_mode: row.trust_mode === "autonomous" ? "autonomous" : "confirm_high_risk",
+  status: row.status,
+  has_token: Boolean(row.token_hash),
+  masked_token: row.token_hash ? "****" : null,
+  workspace_root: row.workspace_root,
+  hostname: row.hostname,
+  platform: row.platform,
+  node_version: row.node_version,
+  uptime_sec: row.uptime_sec,
+  disk_free_mb: row.disk_free_mb,
+  last_heartbeat_at: toIso(row.last_heartbeat_at),
+  created_at: toIso(row.created_at)!,
+  updated_at: toIso(row.updated_at)!,
+});
+
+export const getMachineNodeByTokenHash = async (
+  db: SqliteExecutor,
+  tokenHash: string,
+): Promise<MachineNodeRow | null> =>
+  (await db.get<MachineNodeRow>(
+    `SELECT * FROM machine_nodes WHERE token_hash = ? AND enabled = 1 LIMIT 1`,
+    tokenHash,
+  )) ?? null;
+
+export const updateMachineTelemetry = async (
+  db: SqliteExecutor,
+  id: string,
+  telemetry: {
+    status: MachineNodeStatus;
+    hostname?: string | null;
+    platform?: string | null;
+    nodeVersion?: string | null;
+    workspaceRoot?: string | null;
+    uptimeSec?: number | null;
+    diskFreeMb?: number | null;
+    lastHeartbeatAt?: number | null;
+  },
+  now: number,
+): Promise<MachineNodeRow | null> => {
+  const existing = await db.get<MachineNodeRow>(`SELECT * FROM machine_nodes WHERE id = ?`, id);
+  if (!existing) return null;
+  await db.run(
+    `UPDATE machine_nodes
+        SET status = ?,
+            hostname = COALESCE(?, hostname),
+            platform = COALESCE(?, platform),
+            node_version = COALESCE(?, node_version),
+            workspace_root = COALESCE(?, workspace_root),
+            uptime_sec = COALESCE(?, uptime_sec),
+            disk_free_mb = COALESCE(?, disk_free_mb),
+            last_heartbeat_at = COALESCE(?, last_heartbeat_at),
+            updated_at = ?
+      WHERE id = ?`,
+    telemetry.status,
+    telemetry.hostname ?? null,
+    telemetry.platform ?? null,
+    telemetry.nodeVersion ?? null,
+    telemetry.workspaceRoot ?? null,
+    telemetry.uptimeSec ?? null,
+    telemetry.diskFreeMb ?? null,
+    telemetry.lastHeartbeatAt ?? null,
+    now,
+    id,
+  );
+  return (await db.get<MachineNodeRow>(`SELECT * FROM machine_nodes WHERE id = ?`, id)) ?? null;
+};
 
 const WS_PATH = "/api/machine/ws";
 const deviceToken = () =>
@@ -72,18 +168,24 @@ const insertNode = async (
   );
 };
 
+export interface MachineBootstrapState {
+  isInitialized: (db: SqliteExecutor) => Promise<boolean>;
+  markInitialized: (tx: SqliteExecutor, now: number) => Promise<void>;
+}
+
 /** Seed the environment token only once so revocation survives cold starts. */
 export const bootstrapMachines = async (
   db: SqliteDatabase,
   envToken: string | undefined,
   now: number,
+  state: MachineBootstrapState,
 ) => {
-  if (await getSetting(db, "machines_initialized")) return;
+  if (await state.isInitialized(db)) return;
   const hash = envToken?.trim() ? await sha256Hex(envToken.trim()) : null;
   await db.transaction(async (tx) => {
     if (hash && !(await tx.get("SELECT id FROM machine_nodes LIMIT 1")))
       await insertNode(tx, DEFAULT_MACHINE_NODE_ID, "My VPS", hash, now, "primary");
-    await setSetting(tx, "machines_initialized", true, now);
+    await state.markInitialized(tx, now);
   });
 };
 

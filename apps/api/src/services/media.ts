@@ -1,11 +1,5 @@
-import type { SafeBitmapMime } from "@shiguang/shared";
-
-export {
-  isSafeBitmapMime,
-  normalizeMime,
-  SAFE_BITMAP_MIMES,
-  type SafeBitmapMime,
-} from "@shiguang/shared";
+import { ApiError } from "../lib/errors";
+import { createLogger, redactValue } from "../lib/logger";
 
 export const MOMENT_MEDIA_KEY_PATTERN =
   /^moments\/owner\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:png|jpg|webp|gif|webm|m4a|mp3|ogg|wav|pdf|txt|md|csv|json|zip|docx|xlsx|pptx|doc|xls|ppt)$/;
@@ -15,52 +9,7 @@ const MOMENT_INLINE_EXT_PATTERN = /\.(?:png|jpg|webp|gif|webm|m4a|mp3|ogg|wav)$/
 export const IMPORT_KEY_PATTERN =
   /^media\/owner\/imports\/[0-9a-f-]{36}\.(?:md|txt|pdf|docx|png|jpe?g|webp|gif)$/;
 
-export const AVATAR_KEY_PATTERN =
-  /^avatars\/owner\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:png|jpg|webp)$/;
-
-export function detectSafeBitmapMime(bytes: Uint8Array): SafeBitmapMime | null {
-  if (
-    bytes.byteLength >= 8 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a
-  ) {
-    return "image/png";
-  }
-  if (bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return "image/jpeg";
-  }
-  if (
-    bytes.byteLength >= 6 &&
-    bytes[0] === 0x47 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x38 &&
-    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
-    bytes[5] === 0x61
-  ) {
-    return "image/gif";
-  }
-  if (
-    bytes.byteLength >= 12 &&
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
-  ) {
-    return "image/webp";
-  }
-  return null;
-}
+export const ARTIFACT_KEY_PATTERN = /^artifacts\/[A-Za-z0-9_-]+\/v[1-9]\d*$/;
 
 export const MAX_MOMENT_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_MOMENT_AUDIO_BYTES = 20 * 1024 * 1024;
@@ -197,24 +146,60 @@ export interface MediaStore {
     contentType: string,
   ): Promise<void>;
   get(key: string): Promise<{ body: ReadableStream; contentType: string; etag: string } | null>;
+  head(key: string): Promise<{ contentType: string | null } | null>;
   delete(key: string): Promise<void>;
 }
 
+const logR2Failure = (op: string, key: string, startMs: number, error: unknown): never => {
+  createLogger({ correlationId: `r2_${crypto.randomUUID()}` }).error("r2.operation_failed", {
+    durationMs: Date.now() - startMs,
+    errorCategory: "storage_r2",
+    errorCode: "R2_UNAVAILABLE",
+    detail: `r2_${op}_failed`,
+    meta: { op, key, error: redactValue(error) },
+  });
+  throw new ApiError(503, "R2_UNAVAILABLE", "对象存储暂时不可用");
+};
+
 export const r2MediaStore = (bucket: R2Bucket): MediaStore => ({
   async put(key, body, contentType) {
-    await bucket.put(key, body, { httpMetadata: { contentType } });
+    const start = Date.now();
+    try {
+      await bucket.put(key, body, { httpMetadata: { contentType } });
+    } catch (error) {
+      logR2Failure("put", key, start, error);
+    }
   },
   async get(key) {
-    const object = await bucket.get(key);
-    return (
-      object && {
-        body: object.body,
-        contentType: object.httpMetadata?.contentType ?? "application/octet-stream",
-        etag: object.httpEtag,
-      }
-    );
+    const start = Date.now();
+    try {
+      const object = await bucket.get(key);
+      return (
+        object && {
+          body: object.body,
+          contentType: object.httpMetadata?.contentType ?? "application/octet-stream",
+          etag: object.httpEtag,
+        }
+      );
+    } catch (error) {
+      return logR2Failure("get", key, start, error);
+    }
+  },
+  async head(key) {
+    const start = Date.now();
+    try {
+      const head = await bucket.head(key);
+      return head ? { contentType: head.httpMetadata?.contentType ?? null } : null;
+    } catch (error) {
+      return logR2Failure("head", key, start, error);
+    }
   },
   async delete(key) {
-    await bucket.delete(key);
+    const start = Date.now();
+    try {
+      await bucket.delete(key);
+    } catch (error) {
+      logR2Failure("delete", key, start, error);
+    }
   },
 });

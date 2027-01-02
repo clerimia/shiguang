@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { buildInstallSh as buildGeneratedInstallSh } from "../../api/src/generated/machine-bundle.js";
+import ts from "typescript";
 import { buildInstallPs1, buildInstallSh } from "../src/installer.js";
 
 const execFileAsync = promisify(execFile);
@@ -36,15 +36,16 @@ function runBash(script: string, syntaxOnly = false) {
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const machineRoot = path.resolve(testDir, "..");
-const generatedPath = path.resolve(machineRoot, "../api/src/generated/machine-bundle.ts");
 let bundleDir: string;
 let bundlePath: string;
 let bundleShaPath: string;
+let generatedPath: string;
 
 beforeAll(async () => {
   bundleDir = await fs.mkdtemp(path.join(os.tmpdir(), "shiguang-test-build-"));
   bundlePath = path.join(bundleDir, "machine-daemon.mjs");
   bundleShaPath = `${bundlePath}.sha256`;
+  generatedPath = path.join(bundleDir, "machine-bundle.ts");
   await execFileAsync(process.execPath, ["scripts/build-bundle.mjs", "--test-outdir", bundleDir], {
     cwd: machineRoot,
   });
@@ -191,6 +192,7 @@ describe("Single-file machine bundle", () => {
     );
     expect(generated).toContain("export function buildInstallSh(");
     expect(generated).toContain("export function buildInstallPs1(");
+    expect(generated).not.toMatch(/^import\s+.*from\s+["']\.\/installer/m);
   });
 
   it("supports --help, --version, and rejects invalid arguments", async () => {
@@ -545,13 +547,36 @@ ${install}
     ).resolves.toBeDefined();
   });
 
-  it("keeps generated install.sh behavior in sync with installer.ts", () => {
+  it("keeps generated install.sh and install.ps1 behavior in sync with installer.ts", async () => {
     const options = {
       origin: validOrigin,
       sha256: validSha,
       version: "0.1.0",
     };
-    expect(buildGeneratedInstallSh(options)).toBe(buildInstallSh(options));
+    const generatedTs = await fs.readFile(generatedPath, "utf8");
+    const transpiled = ts.transpileModule(generatedTs, {
+      compilerOptions: {
+        module: ts.ModuleKind.ESNext,
+        target: ts.ScriptTarget.ES2022,
+      },
+    }).outputText;
+    const modulePath = path.join(bundleDir, "machine-bundle.mjs");
+    await fs.writeFile(modulePath, transpiled, "utf8");
+    const probePath = path.join(bundleDir, "check-installer.mjs");
+    await fs.writeFile(
+      probePath,
+      [
+        'import { buildInstallPs1, buildInstallSh } from "./machine-bundle.mjs";',
+        `const options = ${JSON.stringify(options)};`,
+        "process.stdout.write(JSON.stringify({ sh: buildInstallSh(options), ps1: buildInstallPs1(options) }));",
+      ].join("\n"),
+      "utf8",
+    );
+    const probe = await runNodeWithStdin([probePath]);
+    expect(probe.exitCode, probe.stderr).toBe(0);
+    const parsed = JSON.parse(probe.stdout) as { sh: string; ps1: string };
+    expect(parsed.sh).toBe(buildInstallSh(options));
+    expect(parsed.ps1).toBe(buildInstallPs1(options));
   });
   it("generates hardened install.ps1 that parses cleanly in PowerShell", async () => {
     const ps1 = buildInstallPs1({

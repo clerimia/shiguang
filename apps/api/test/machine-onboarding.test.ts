@@ -248,6 +248,11 @@ describe("Machine onboarding", () => {
     await expect.poll(async () => (await status(session)).stage).toBe("paired");
   });
   it("blocks legacy creation, default overrides and direct Companion conversion", async () => {
+    for (const legacy of [{ quiet_mode: true }, { focus_areas: [] }]) {
+      expect((await request(installations, "POST", { role: "server", ...legacy })).status).toBe(
+        400,
+      );
+    }
     const session = await create("server");
     const { node_id } = (await (await pair(session)).json()) as { node_id: string };
     expect((await request(devices, "POST", { name: "Legacy", role: "primary" })).status).toBe(410);

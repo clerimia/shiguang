@@ -18,6 +18,7 @@ import {
 import { getHub } from "../src/durable/user-hub";
 import type { Env } from "../src/env";
 import { app } from "../src/http/app";
+import { buildProfileMarkdown } from "@shiguang/shared/profile";
 
 const bindings = env as unknown as Env;
 
@@ -87,6 +88,7 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
     expect(bootRes.status).toBe(200);
     const boot = bootstrapSchema.parse(await bootRes.json());
     expect(boot.needs_onboarding).toBe(true);
+    expect(boot.onboarding_status).toBe("pending");
 
     const onboardRes = await api(cookie, "/api/onboarding/complete", {
       method: "POST",
@@ -94,12 +96,11 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
         action: "complete",
         user_display_name: "林深",
         bot_name: "拾光",
-        avatar: { kind: "preset", id: "sky-1" },
+        avatar: { kind: "preset", id: "0" },
         profile: {
           mode: "initialize",
           expected_version: 1,
-          content_md:
-            "# 我对你的了解\n\n## 自我介绍\n你好\n\n## 明确兴趣\n- AI\n- 阅读\n\n## Bot 观察\n",
+          content_md: buildProfileMarkdown({ introduction: "", interests: ["AI", "阅读"] }),
         },
       },
     });
@@ -115,6 +116,72 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
     expect(logoutRes.status).toBe(200);
     const revoked = await api(cookie, "/api/bootstrap");
     expect(revoked.status).toBe(401);
+  });
+
+  it("rejects removed fields and malformed references before any mutation", async () => {
+    const cookie = await login();
+    const task = { title: "测试", prompt: "测试" };
+    const ref = { artifact_id: "art_test", version: 1 };
+    const cases: [string, string, unknown][] = [
+      ["POST", "/api/onboarding/complete", { bot_name: "旧请求", user_display_name: "测试" }],
+      ["POST", "/api/onboarding/complete", { action: "skip", quiet_mode: true }],
+      [
+        "POST",
+        "/api/onboarding/complete",
+        {
+          action: "complete",
+          user_display_name: "测试",
+          bot_name: "助手",
+          avatar: { kind: "preset", id: "0" },
+          profile: { mode: "preserve", focus_areas: [] },
+        },
+      ],
+      ["PUT", "/api/settings/general", { bot_name: "旧请求", quiet_mode: true }],
+      ["PUT", "/api/settings/general", { focus_areas: [] }],
+      ["PUT", "/api/bot", { quiet_mode: false }],
+      ["PUT", "/api/bot", { focus_areas: [] }],
+      ["PUT", "/api/profile", { focus_areas: [] }],
+      ["POST", "/api/chat/send", { text: "测试", artifact_ids: ["art_test"] }],
+      ["POST", "/api/chat/send", { artifact_refs: [ref, ref] }],
+      ["POST", "/api/tasks", { ...task, source_artifact_ids: ["art_test"] }],
+      ["PATCH", "/api/tasks/old", { source_artifact_ids: [] }],
+      ["POST", "/api/tasks/old/reply", { text: "测试", source_artifact_ids: [] }],
+      [
+        "POST",
+        "/api/tasks/old/reply",
+        { text: "测试", source_artifact_refs: [{ artifact_id: "art_test" }] },
+      ],
+      [
+        "POST",
+        "/api/artifacts",
+        { title: "旧修订", type: "document", artifact_id: "art_test", content_text: "test" },
+      ],
+    ];
+    for (const [method, path, body] of cases) {
+      const response = await api(cookie, path, { method, body });
+      expect(response.status, method + " " + path).toBe(400);
+      expect(await response.json()).toMatchObject({ error: { code: "BAD_REQUEST" } });
+    }
+    const history = chatHistoryResponseSchema.parse(
+      await (await api(cookie, "/api/chat/history")).json(),
+    );
+    expect(history.user_messages).toEqual([]);
+  });
+
+  it("accepts only the bare skip action and preserves the initial profile", async () => {
+    const cookie = await login();
+    const hub = getHub(bindings);
+    const before = await hub.memoryFile("PROFILE.md");
+    const response = await api(cookie, "/api/onboarding/complete", {
+      method: "POST",
+      body: { action: "skip" },
+    });
+    expect(response.status).toBe(200);
+    expect(bootstrapSchema.parse(await response.json())).toMatchObject({
+      needs_onboarding: false,
+      onboarding_status: "skipped",
+    });
+    expect(await hub.memoryFile("PROFILE.md")).toEqual(before);
   });
 
   it("keeps Moments independent through thread membership, edit, search and deletion without triggering AI", async () => {
@@ -230,7 +297,7 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
         artifact_id: v1.artifact.id,
         base_version: 1,
         expected_current_version: 1,
-        title: "架构重构总结",
+        title: "架构重构总结修订版",
         type: "document",
         content_text: "# v2 正文\n更新版本",
         change_note: "补充 VPS 审批",
@@ -243,10 +310,44 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
     expect(detail.artifact.current_version).toBe(2);
     expect(detail.revisions).toHaveLength(2);
     expect(detail.current_revision.content_text).toContain("v2 正文");
+    expect(detail.current_revision).toMatchObject({
+      version: 2,
+      base_version: 1,
+      title: "架构重构总结修订版",
+    });
+    expect(detail.revisions[1]).toMatchObject({
+      version: 1,
+      base_version: null,
+      title: "架构重构总结",
+    });
+    const stale = await api(cookie, "/api/artifacts", {
+      method: "POST",
+      body: {
+        artifact_id: v1.artifact.id,
+        base_version: 1,
+        expected_current_version: 1,
+        title: "冲突",
+        type: "document",
+        content_text: "stale",
+      },
+    });
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({
+      error: { code: "VERSION_CONFLICT" },
+      current_version: 2,
+    });
+    for (const version of ["0", "01", "1e0", "1.0", "+1", "9007199254740992"]) {
+      const path = `/api/artifacts/${v1.artifact.id}/versions/${version}`;
+      expect((await api(cookie, path)).status).toBe(400);
+      expect((await api(cookie, path + "/download")).status).toBe(400);
+    }
 
     // Download v1 snapshot
     const dlRes = await api(cookie, `/api/artifacts/${v1.artifact.id}/versions/1/download`);
     expect(dlRes.status).toBe(200);
+    expect(dlRes.headers.get("content-disposition")).toContain(
+      encodeURIComponent("架构重构总结-v1"),
+    );
     expect(await dlRes.text()).toContain("v1 正文");
 
     // Delete routine task — artifact stays independently accessible.
@@ -284,6 +385,14 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
       return h.messages.find((m) => m.parts.some((p) => p.type === "artifact"));
     });
     expect(outbox.parts.some((p) => p.type === "artifact" && p.title === "脚本产物")).toBe(true);
+    expect(outbox.parts).toContainEqual(
+      expect.objectContaining({
+        type: "artifact",
+        artifact_id: expect.any(String),
+        version: 1,
+        title: "脚本产物",
+      }),
+    );
 
     const search = await (
       await api(cookie, "/api/chat/search?q=脚本产物")

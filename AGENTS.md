@@ -20,6 +20,10 @@
 | 改 Machine / 多设备 / 浏览器            | [docs/arch/MACHINE-ONBOARDING.md](docs/arch/MACHINE-ONBOARDING.md)（RFC-0006）及 [MACHINE.md](docs/arch/MACHINE.md) |
 | 改 Task / 定时调度 / 多 Channel         | [docs/arch/TASKS.md](docs/arch/TASKS.md)（RFC-0004）                                                                |
 | 改一刻、线索、离线补传或引用            | [术语](GLOSSARY.md)、[Epic 2](docs/PRODUCT.md#moment-stream)、[RFC-0005](docs/arch/MOMENT-STREAM.md)                |
+| 写代码 / 拆模块 / 查规模预算与测试组织  | [通用工程规范](docs/engineering/STANDARDS.md)（领域、命名、中文注释、规模预算与阅读示例）                           |
+| 改 Web 分层、状态、引用或 Shared 契约   | [Web 与 Shared 专项规范](docs/engineering/WEB-AND-SHARED.md)（目录、WSS、引用旅程、依赖样例与双端导航）             |
+| 改后端 API / UserHub / 调度 / 事务边界  | [后端分层与运行时边界](docs/engineering/BACKEND.md)（两条真实链路、DI、仓储私有边界与 P2-03 依赖样例）              |
+| 确认 AI 协作边界或申请规则例外          | [协作权限与例外流程](docs/engineering/STANDARDS.md#ai-collaboration)                                                |
 | 改前端 / 视觉 / 组件                    | [DESIGN.md](DESIGN.md)（硬性约束，必读）                                                                            |
 
 `CLAUDE.md` 通过 `@AGENTS.md` 引入本文件；修改索引只改这里。
@@ -41,24 +45,29 @@
 
 ## 3. 常用命令
 
-前置：Node ≥ 22.12、pnpm 9.15（`corepack enable`）。
+前置：Node ≥ 22.12、pnpm 9.15（`corepack enable`）。选择可信提交、补验 Linux 或排查 CI 时读[统一验收](docs/engineering/CHECKS.md)。
 
 ```bash
 pnpm install
 pnpm dev            # 构建 Web，并行启动 API(8787) + Vite(5173)
 pnpm dev:api        # 仅 Worker；需先构建 Web
 pnpm dev:web        # 仅 Vite
-pnpm build          # Web 构建 + Worker dry-run 打包
-pnpm typecheck      # 四个 workspace
+pnpm build          # 依次构建 machine、Web 静态资源与 Worker dry-run 打包
+pnpm typecheck      # 四个 workspace + E2E 类型检查（CI typecheck 作业执行同一根命令）
+pnpm typecheck:e2e  # 仅 E2E 类型检查（tsconfig.e2e.json）
 pnpm lint           # ESLint flat config
+pnpm format:check   # Prettier 格式检查（CI format 作业执行）
 pnpm test           # Vitest：shared / machine / api / web
 pnpm test:api
 pnpm test:web
-pnpm format         # Prettier
+pnpm test:e2e       # 隔离 Playwright 套件（CI browser）
+pnpm check:quick    # 格式、Lint 和类型，列出剩余项
+pnpm check -- --base <可信提交完整SHA>  # 完整检查
+pnpm format         # Prettier 格式化
 ```
 
 - 本地环境变量在 `apps/api/.dev.vars`（已 gitignore）：passcode/mock 模式需要 `APP_PASSCODE`、`SESSION_SECRET`；离线 Web Push 可选配置 `VAPID_PUBLIC_KEY`、`VAPID_PRIVATE_KEY`、`VAPID_SUBJECT`（未配时自动降级为仅前台 `Notification API`）。
-- 模型与外部能力（Tavily、飞书个人私聊、MCP/Skills 与 VPS Machine）支持在「设置」页内加密配置并热生效，未配置时读取环境配置。Mock 只在本地开发或测试显式设置 `ALLOW_MOCK_LLM=true` 时可用；没有可用的真实模型时，引导修复，不自动回退 Mock。
+- 模型与外部能力（Tavily、飞书个人私聊、MCP/Skills 与 VPS Machine）支持在「设置」页内加密配置并热生效，未配置时平滑回退 `.dev.vars`；仅显式 `APP_ENV=development` 且 `LLM_PROVIDER=mock` 时启用确定性 Mock，生产及非开发环境禁用 Mock 并引导修复（`APP_ENV=test` 表述差异归 `HD-06` 待人工确认）。
 - 本地数据在仓库根目录 `.wrangler/`（已 gitignore），删除即可重置。
 - 开发地址：<http://localhost:5173>；API：<http://127.0.0.1:8787>。
 
@@ -89,6 +98,9 @@ packages/
 docs/
   PRODUCT.md                产品需求规格（User Stories，单一事实源）
   ARCHITECTURE.md           RFC-0000：总体四层架构与子架构 RFC 导航
+  engineering/
+    STANDARDS.md            通用工程规范、规模预算、AI 协作权限、例外流程与测试组织
+    WEB-AND-SHARED.md       Web 与 Shared 专项工程规范（目录、状态、WSS、引用与依赖边界）
   arch/
     STORAGE.md              RFC-0001：五处存储域、Vault、Agent 工作区与 Artifacts 生命周期
     TOOLS.md                RFC-0002：工具分层、延迟加载、压缩友好与审批/重放矩阵
@@ -108,7 +120,7 @@ CLAUDE.md                   指向本索引
 - TypeScript strict + `noUncheckedIndexedAccess` + `noUnusedLocals`；提交前跑 `typecheck`、`lint`、`test`、`build`。
 - 前后端共享 Zod 契约；新增 API 字段先改 `packages/shared/src/contracts.ts`。
 - 前端数据用 TanStack Query；实时用 WSS，断线重连后失效查询。
-- **发布前数据库**：直接维护 `apps/api/src/durable/schema.ts` 的当前结构，验证从空库启动与重复初始化；不引入历史版本链。
+- **数据库 Schema 与迁移（存在冲突 · 待人工确认 `HD-07`）**：当前实现中 `apps/api/src/durable/schema.ts` 委托 `apps/api/src/durable/migrations.ts` 执行 `SHIGUANG_MIGRATIONS`（v1–v3）及冻结校验和 `FROZEN_MIGRATION_CHECKSUMS`，与早期“发布前仅维护单结构”文档表述及 [#26](https://github.com/clerimia/shiguang/issues/26) 存在口径冲突。在 `HD-07` 完成人工决策前，禁止改写既有冻结迁移版本、禁止推断已正式上线，权威状态与冲突依据见 [STANDARDS.md](docs/engineering/STANDARDS.md) 与 [Issue #66](https://github.com/clerimia/shiguang/issues/66)。
 - **单人实例，免 D1**：1 个部署对应 1 个 `UserHub` Durable Object（SQLite）+ R2 媒体与产物存储；所有外部请求统一先经 Worker 网关转发至 DO。
 - **单人边界**：本项目仅服务单人自部署场景，不引入多成员/协管视角或邮件发信链路。
 - **高风险操作走通用审批挂起**：不要绕过 `approvals` 与 `ToolPark` / Signal 挂起确认机制（服务于受限 MCP 工具及 `confirm_high_risk` 协管电脑上的高危操作；Bot 专属 `autonomous` 电脑默认自动执行）。
@@ -135,6 +147,8 @@ CLAUDE.md                   指向本索引
 ### Issue tracker
 
 GitHub Issues（仓库为 public）。规格与工单都在仓库的 Issues 里，标签见下一节。用 `gh issue list` / `gh issue create` 读写。
+
+查阅或更新工程治理路线、阶段审计、决策记录和执行清单时，使用 [GitHub Issues 治理索引](https://github.com/clerimia/shiguang/issues/51#issuecomment-8180451610)。仓库仅保留长期工程规范和索引。
 
 ### Triage labels
 

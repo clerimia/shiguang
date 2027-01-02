@@ -1,3 +1,4 @@
+import { recoveryEvidenceSchema } from "../../durable/recovery-mode";
 import { Hono } from "hono";
 import {
   botUpdateSchema,
@@ -7,11 +8,12 @@ import {
   machineBrowserSchema,
   machineMaintenanceSchema,
   machineViewSchema,
+  machineViewReleaseRequestSchema,
+  machineViewReleaseResponseSchema,
   machineNodeUpdateSchema,
   machinePatchSchema,
   mcpServerCreateSchema,
   mcpServerUpdateSchema,
-  memoryContentMdSchema,
   modelConfigUpdateSchema,
   modelDiscoverRequestSchema,
   modelDiscoverResponseSchema,
@@ -22,24 +24,102 @@ import {
   settingsOverviewSchema,
   settingsUsageSchema,
   skillUpdateSchema,
+  systemStatusSchema,
 } from "@shiguang/shared";
 import { z } from "zod";
+import { assertMaintenanceConfirm, assertOwnerBrowserInput } from "../../lib/machine-policy";
 import { getHub } from "../../durable/user-hub";
 import { badRequest, notFound } from "../../lib/errors";
-import { MAX_AVATAR_BYTES } from "../../services/avatar";
-import { isSafeExternalUrl } from "../../services/link-preview";
-import { requireOwnerCookieSameOrigin } from "../middleware";
+import { AVATAR_MAX_REQUEST_BYTES, isAvatarOwnedBy, sanitizeAvatar } from "../../services/avatar";
 import type { AppEnv } from "../types";
 import { readJson, readQuery } from "../validate";
+import { probeR2 } from "./health";
 
 export const settingsRoutes = new Hono<AppEnv>().basePath("/api/settings");
+
+const readBoundedAvatarBody = async (request: Request): Promise<Uint8Array> => {
+  const contentLength = request.headers.get("content-length");
+  if (contentLength !== null) {
+    const parsed = Number(contentLength);
+    if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > AVATAR_MAX_REQUEST_BYTES) {
+      throw badRequest("avatar request is too large");
+    }
+  }
+  if (!request.body) return new Uint8Array();
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > AVATAR_MAX_REQUEST_BYTES) {
+        try {
+          await reader.cancel();
+        } catch {
+          /* request rejection is final */
+        }
+        throw badRequest("avatar request is too large");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const body = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return body;
+};
+settingsRoutes.post("/avatar", async (c) => {
+  const body = await readBoundedAvatarBody(c.req.raw);
+  const form = await new Response(body, { headers: c.req.raw.headers })
+    .formData()
+    .catch(() => null);
+  const file = form?.get("file");
+  if (!(file instanceof File)) throw badRequest("缺少 file 字段");
+  let avatar;
+  try {
+    avatar = await sanitizeAvatar(file);
+  } catch (error) {
+    throw badRequest(error instanceof Error ? error.message : "头像文件无效");
+  }
+  const ownerId = c.var.session.sub;
+  const id = crypto.randomUUID();
+  const r2Key = `avatars/${ownerId}/${id}.png`;
+  await c.env.MEDIA.put(r2Key, avatar.bytes, { httpMetadata: { contentType: avatar.mimeType } });
+  return c.json(
+    {
+      id,
+      r2_key: r2Key,
+      url: `/api/media/${r2Key}`,
+      mime_type: avatar.mimeType,
+      size_bytes: avatar.bytes.length,
+      width: avatar.width,
+      height: avatar.height,
+    },
+    201,
+  );
+});
+
+settingsRoutes.delete("/avatar/:id", async (c) => {
+  const ownerId = c.var.session.sub;
+  const key = `avatars/${ownerId}/${c.req.param("id")}.png`;
+  if (!isAvatarOwnedBy(key, ownerId)) throw badRequest("头像引用无效");
+  return c.json({ ok: await getHub(c.env).discardAvatar(key) });
+});
 
 const generalUpdateSchema = z
   .object({
     owner_display_name: ownerPreferencesUpdateSchema.shape.display_name,
     font_scale: ownerPreferencesUpdateSchema.shape.font_scale,
     bot_name: botUpdateSchema.shape.name,
-    avatar: botUpdateSchema.shape.avatar,
+    avatar_url: botUpdateSchema.shape.avatar_url,
     briefing_time: botUpdateSchema.shape.briefing_time,
     evening_briefing_time: botUpdateSchema.shape.evening_briefing_time,
     timezone: botUpdateSchema.shape.timezone,
@@ -47,8 +127,8 @@ const generalUpdateSchema = z
   })
   .strict();
 
-const soulSaveSchema = z.object({
-  content_md: memoryContentMdSchema,
+const soulSaveSchema = z.strictObject({
+  content_md: z.string().max(100_000),
   expected_version: z.number().int().nonnegative(),
 });
 
@@ -77,6 +157,10 @@ settingsRoutes.post("/model/probe", async (c) => {
 });
 settingsRoutes.get("/usage", async (c) => {
   return c.json(settingsUsageSchema.parse(await getHub(c.env).settingsUsage()));
+});
+settingsRoutes.get("/system-status", async (c) => {
+  const r2 = await probeR2(c.env.MEDIA);
+  return c.json(systemStatusSchema.parse(await getHub(c.env).getSystemStatus(r2.status)));
 });
 
 /* Group 3: Capabilities & Connectors */
@@ -133,20 +217,21 @@ settingsRoutes.get("/capabilities/machines/installations/:id", async (c) =>
 settingsRoutes.post("/capabilities/machines/:id/maintenance", async (c) => {
   const input = await readJson(c, machineMaintenanceSchema);
   const id = c.req.param("id");
-  if (input.action === "uninstall" && input.confirm !== id) throw badRequest("请确认卸载目标设备");
+  assertMaintenanceConfirm(id, input);
   return c.json(await getHub(c.env).maintainMachine(id, input), 202);
 });
 settingsRoutes.post("/capabilities/machines/:id/browser", async (c) => {
   const input = await readJson(c, machineBrowserSchema);
-  if (input.action === "resume") throw badRequest("请显式交还控制权");
-  if (input.url !== undefined && !isSafeExternalUrl(input.url))
-    throw badRequest("需要有效的公开网页地址");
-  if (input.spaceId && input.spaceId > 2) throw badRequest("无效的浏览器空间");
+  assertOwnerBrowserInput(input);
   return c.json(await getHub(c.env).callMachineRpc("browser", input, 30000, c.req.param("id")));
 });
 settingsRoutes.post("/capabilities/machines/:id/release", async (c) => {
-  await readJson(c, z.object({}).strict());
-  return c.json(await getHub(c.env).releaseMachineView(c.req.param("id")));
+  const input = await readJson(c, machineViewReleaseRequestSchema);
+  return c.json(
+    machineViewReleaseResponseSchema.parse(
+      await getHub(c.env).releaseMachineView(c.req.param("id"), input.handoff_id),
+    ),
+  );
 });
 settingsRoutes.get("/capabilities/machines/:id/view", async (c) => {
   if (c.req.header("Upgrade")?.toLowerCase() !== "websocket") return c.body(null, 426);
@@ -195,35 +280,108 @@ settingsRoutes.delete("/moment-capture", async (c) => {
   return c.json(await getHub(c.env).disableMomentCaptureToken());
 });
 
-/* Owner-uploaded Bot avatar */
-settingsRoutes.post("/avatar", requireOwnerCookieSameOrigin, async (c) => {
-  if (Number(c.req.header("content-length")) > MAX_AVATAR_BYTES + 64 * 1024) {
-    throw badRequest("头像文件不能超过 2 MB");
+/* Encryption key status & rotation (non-secret metadata only) */
+settingsRoutes.get("/security/keys", async (c) => {
+  return c.json(await getHub(c.env).getEncryptionKeyStatus());
+});
+settingsRoutes.post("/security/keys/rotate", async (c) => {
+  const raw = await c.req.text();
+  if (raw.trim()) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw badRequest("请求体 JSON 格式无效");
+    }
+    if (!z.object({}).strict().safeParse(parsed).success) {
+      throw badRequest("密钥轮换请求体只能为空对象");
+    }
   }
-  const form = await c.req.formData().catch(() => null);
-  const file = form?.get("file");
-  if (!form || !(file instanceof File) || form.getAll("file").length !== 1) {
-    throw badRequest("请选择一个头像文件");
-  }
-  if (file.size <= 0) throw badRequest("头像文件为空");
-  if (file.size > MAX_AVATAR_BYTES) throw badRequest("头像文件不能超过 2 MB");
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  const uploaded = await getHub(c.env).uploadAvatar({
-    name: file.name,
-    type: file.type,
-    bytes,
-  });
-  return c.json(uploaded, 201);
+  return c.json(await getHub(c.env).rotateDataEncryptionKeys());
 });
 
-/* SOUL.md (personality & preferences — owner settings only) */
+const backupTriggerSchema = z
+  .object({
+    kind: z.enum(["daily", "pre_release", "manual"]).optional(),
+    idempotency_key: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict();
+
+settingsRoutes.get("/security/backups", async (c) => {
+  return c.json(await getHub(c.env).getBackupStatus());
+});
+settingsRoutes.post("/security/backups", async (c) => {
+  const raw = await c.req.text();
+  let input: z.infer<typeof backupTriggerSchema> = {};
+  if (raw.trim()) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw badRequest("请求体 JSON 格式无效");
+    }
+    const checked = backupTriggerSchema.safeParse(parsed);
+    if (!checked.success) throw badRequest("备份请求参数无效");
+    input = checked.data;
+  }
+  return c.json(
+    await getHub(c.env).runBackup({
+      kind: input.kind,
+      idempotencyKey: input.idempotency_key,
+    }),
+    201,
+  );
+});
+settingsRoutes.post("/security/backups/:id/verify", async (c) => {
+  return c.json(await getHub(c.env).verifyBackupPoint(c.req.param("id")));
+});
+
+const recoveryFreezeSchema = z.object({ reason: z.string().trim().min(1).max(200) }).strict();
+const recoveryUnfreezeSchema = z
+  .object({
+    confirm_verified: z.literal(true),
+    reconciliation_id: z.string().uuid(),
+  })
+  .strict();
+
+settingsRoutes.get("/security/recovery", async (c) => {
+  return c.json(await getHub(c.env).getRecoveryStatus());
+});
+settingsRoutes.post("/security/recovery/freeze", async (c) => {
+  const input = await readJson(c, recoveryFreezeSchema);
+  return c.json(await getHub(c.env).freezeRecovery(input.reason));
+});
+settingsRoutes.post("/security/recovery/reconcile", async (c) => {
+  const input = await readJson(c, recoveryEvidenceSchema);
+  const result = await getHub(c.env).reconcileRecovery(input);
+  if (result.missing_r2_objects)
+    return c.json(
+      {
+        ...result,
+        error: {
+          code: "RECOVERY_R2_MISSING",
+          message: "R2 对象缺失，恢复保持冻结",
+        },
+      },
+      409,
+    );
+  return c.json(result);
+});
+settingsRoutes.post("/security/recovery/unfreeze", async (c) => {
+  if (c.env.RECOVERY_MODE === "true" || c.env.MAINTENANCE_MODE === "true") {
+    return c.json({ error: { code: "RECOVERY_ENV_ACTIVE", message: "请先移除外部冻结开关" } }, 409);
+  }
+  const input = await readJson(c, recoveryUnfreezeSchema);
+  return c.json(await getHub(c.env).unfreezeRecovery(input));
+});
+
+/* SOUL.md (personality & preferences) */
 settingsRoutes.get("/soul", async (c) => {
   const file = await getHub(c.env).getSoulFile();
   return c.json(file);
 });
 settingsRoutes.put("/soul", async (c) => {
   const body = await readJson(c, soulSaveSchema);
-  await getHub(c.env).getSoulFile();
   const result = await getHub(c.env).saveSoul(body);
   if (!result.ok) {
     return c.json(
@@ -247,14 +405,14 @@ settingsRoutes.put("/general", async (c) => {
   }
   if (
     body.bot_name !== undefined ||
-    body.avatar !== undefined ||
+    body.avatar_url !== undefined ||
     body.briefing_time !== undefined ||
     body.evening_briefing_time !== undefined ||
     body.timezone !== undefined
   ) {
     await hub.saveBot({
       ...(body.bot_name !== undefined ? { name: body.bot_name } : {}),
-      ...(body.avatar !== undefined ? { avatar: body.avatar } : {}),
+      ...(body.avatar_url !== undefined ? { avatar_url: body.avatar_url } : {}),
       ...(body.briefing_time !== undefined ? { briefing_time: body.briefing_time } : {}),
       ...(body.evening_briefing_time !== undefined
         ? { evening_briefing_time: body.evening_briefing_time }

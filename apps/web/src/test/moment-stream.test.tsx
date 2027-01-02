@@ -1,17 +1,11 @@
-import type {
-  Bootstrap,
-  MomentCaptureSettings,
-  Moment,
-  Tag,
-  ThreadSummary,
-} from "@shiguang/shared";
+import type { Moment, Tag, ThreadSummary } from "@shiguang/shared";
 import { notifyManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastProvider } from "../components/toast";
-import { readPendingHandoff, clearPendingHandoff } from "../lib/handoff";
+import { readPendingHandoff, clearPendingHandoff } from "@/features/chat/handoff";
 import {
   extractHashtags,
   formatDurationMs,
@@ -20,14 +14,13 @@ import {
   groupByHappenedDay,
 } from "../lib/stream-helpers";
 import {
-  clearOfflineCapturesForTest,
-  enqueueOfflineCapture,
-  flushOfflineCaptures,
-  listOfflineCaptures,
-} from "../lib/stream-offline";
-import { captureMoment } from "../lib/moment-capture";
-import { MomentStreamPage } from "../pages/MomentStreamPage";
-import { GeneralSettings } from "../pages/settings/GeneralSettings";
+  createInMemoryOfflineStorage,
+  createInMemoryShareTargetStorage,
+  createMomentStreamStore,
+  type MomentStreamStore,
+} from "../lib/moment-stream-store";
+import { MomentStreamPage } from "@/features/moment-stream";
+import { waitFor, jsonResponse } from "./moment-test-utils";
 
 const makeEntry = (overrides: Partial<Moment> = {}): Moment => ({
   id: overrides.id ?? "ent_1",
@@ -44,23 +37,6 @@ const makeEntry = (overrides: Partial<Moment> = {}): Moment => ({
   updated_at: overrides.updated_at ?? "2026-12-25T10:30:00.000Z",
 });
 
-const waitFor = async (predicate: () => boolean, timeoutMs = 2000) => {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    if (predicate()) return;
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 15));
-    });
-  }
-  throw new Error("Timed out waiting for condition");
-};
-
-const jsonResponse = (body: unknown, status = 200) =>
-  new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
-
 const setInputValue = (el: HTMLInputElement | HTMLTextAreaElement, value: string) => {
   const proto =
     el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -70,9 +46,15 @@ const setInputValue = (el: HTMLInputElement | HTMLTextAreaElement, value: string
   el.dispatchEvent(new Event("change", { bubbles: true }));
 };
 
-describe("stream helpers & offline queue", () => {
-  beforeEach(async () => {
-    await clearOfflineCapturesForTest();
+describe("stream helpers & moment-stream-store", () => {
+  let store: MomentStreamStore;
+
+  beforeEach(() => {
+    store = createMomentStreamStore({
+      offlineStorage: createInMemoryOfflineStorage(),
+      shareTargetStorage: createInMemoryShareTargetStorage(),
+      isOnline: () => true,
+    });
   });
 
   it("extracts hashtags, formats durations, and groups by happened_at day", () => {
@@ -130,7 +112,7 @@ describe("stream helpers & offline queue", () => {
 
   it("replays the exact same request once after a lost acknowledgement", async () => {
     const first = vi.fn().mockRejectedValue(new TypeError("Failed to fetch"));
-    const result = await captureMoment(
+    const result = await store.capture(
       {
         content: "  骑行  ",
         tags: ["运动"],
@@ -145,7 +127,7 @@ describe("stream helpers & offline queue", () => {
     );
     expect(result).toBe("queued");
     const send = vi.fn().mockResolvedValue({});
-    await Promise.all([flushOfflineCaptures(send), flushOfflineCaptures(send)]);
+    await Promise.all([store.flush(send), store.flush(send)]);
     expect(send).toHaveBeenCalledTimes(1);
     expect(send.mock.calls[0]).toEqual(first.mock.calls[0]);
     expect(send.mock.calls[0]?.[0]).toEqual({
@@ -157,13 +139,13 @@ describe("stream helpers & offline queue", () => {
       thread_id: "thr_1",
       client_event_id: expect.any(String),
     });
-    expect(await listOfflineCaptures()).toEqual([]);
+    expect(await store.listPending()).toEqual([]);
   });
 
   it("keeps the upload key and audio duration, and never queues a partial media capture", async () => {
     const send = vi.fn().mockRejectedValue(new TypeError("Failed to fetch"));
     await expect(
-      captureMoment(
+      store.capture(
         {
           content: "",
           tags: [],
@@ -201,36 +183,138 @@ describe("stream helpers & offline queue", () => {
       },
       { kind: "link", url: "https://example.com" },
     ]);
-    expect(await listOfflineCaptures()).toEqual([]);
+    expect(await store.listPending()).toEqual([]);
   });
 
-  it("enqueues offline captures and flushes in chronological order with client_event_id", async () => {
-    await enqueueOfflineCapture({
+  it("enqueues offline captures, projects/filters/deduplicates them, and flushes in chronological order", async () => {
+    const threads: ThreadSummary[] = [
+      {
+        id: "th_life",
+        title: "生活笔记",
+        moment_count: 3,
+        latest_happened_at: "2026-12-25T08:00:00.000Z",
+        latest_preview: "preview",
+        created_at: "2026-12-01T00:00:00.000Z",
+        updated_at: "2026-12-25T08:00:00.000Z",
+      },
+    ];
+    await store.enqueuePending({
+      client_event_id: "evt-dup",
+      happened_at: "2026-12-23T08:00:00.000Z",
+      created_at: "2026-12-23T08:00:00.000Z",
+      content: "已被服务端收录",
+      tags: ["生活"],
+      pinned: false,
+      links: [],
+    });
+    await store.enqueuePending({
       client_event_id: "evt-older",
       happened_at: "2026-12-24T08:00:00.000Z",
       created_at: "2026-12-24T08:00:00.000Z",
       content: "旧的离线记录",
       tags: ["生活"],
       pinned: false,
+      thread_id: "th_life",
       links: [],
     });
-    await enqueueOfflineCapture({
+    await store.enqueuePending({
       client_event_id: "evt-newer",
       happened_at: "2026-12-25T08:00:00.000Z",
       created_at: "2026-12-25T08:00:00.000Z",
       content: "新的离线记录",
       tags: ["灵感"],
       pinned: true,
-      links: [{ url: "https://example.com", title: "Example" }],
+      links: [{ url: "https://www.example.com/path", title: "Example" }],
     });
 
+    const pending = await store.listPending();
+    const serverEntries = [makeEntry({ id: "srv_1", client_event_id: "evt-dup" })];
+
+    // Deduplicates client_event_id already returned by server and projects domain + thread metadata.
+    const visibleAll = store.projectVisibleOffline(pending, serverEntries, threads, {
+      pillKind: "all",
+      kindFilter: "all",
+      selectedDate: null,
+      search: "",
+    });
+    expect(visibleAll.map((pair) => pair.entry.id)).toEqual([
+      "offline_evt-newer",
+      "offline_evt-older",
+    ]);
+    expect(visibleAll[0]?.entry.attachments[0]?.domain).toBe("example.com");
+    expect(visibleAll[1]?.entry.thread_title).toBe("生活笔记");
+    expect(visibleAll[1]?.entry.thread_moment_count).toBe(3);
+
+    // Filter by pinned, tag, kind=link, kind=image, and search query.
+    expect(
+      store
+        .projectVisibleOffline(pending, serverEntries, threads, {
+          pillKind: "pinned",
+          kindFilter: "all",
+          selectedDate: null,
+          search: "",
+        })
+        .map((pair) => pair.entry.id),
+    ).toEqual(["offline_evt-newer"]);
+    expect(
+      store
+        .projectVisibleOffline(pending, serverEntries, threads, {
+          pillKind: "tag",
+          activeTag: "生活",
+          kindFilter: "all",
+          selectedDate: null,
+          search: "",
+        })
+        .map((pair) => pair.entry.id),
+    ).toEqual(["offline_evt-older"]);
+    expect(
+      store
+        .projectVisibleOffline(pending, serverEntries, threads, {
+          pillKind: "all",
+          kindFilter: "link",
+          selectedDate: null,
+          search: "example",
+        })
+        .map((pair) => pair.entry.id),
+    ).toEqual(["offline_evt-newer"]);
+    expect(
+      store.projectVisibleOffline(pending, serverEntries, threads, {
+        pillKind: "all",
+        kindFilter: "image",
+        selectedDate: null,
+        search: "",
+      }),
+    ).toEqual([]);
+
+    const merged = store.mergeEntries(visibleAll, serverEntries);
+    expect(merged.map((m) => m.id)).toEqual(["srv_1", "offline_evt-newer", "offline_evt-older"]);
+
     const sent: string[] = [];
-    const result = await flushOfflineCaptures(async (input) => {
+    const result = await store.flush(async (input) => {
       sent.push(input.client_event_id ?? "");
     });
-    expect(result).toEqual({ flushed: 2, failed: 0 });
-    expect(sent).toEqual(["evt-older", "evt-newer"]);
-    expect(await listOfflineCaptures()).toEqual([]);
+    expect(result).toEqual({ flushed: 3, failed: 0 });
+    expect(sent).toEqual(["evt-dup", "evt-older", "evt-newer"]);
+    expect(await store.listPending()).toEqual([]);
+  });
+
+  it("consumes and normalizes shared-target payload once from storage adapter", async () => {
+    const shareStore = createMomentStreamStore({
+      offlineStorage: createInMemoryOfflineStorage(),
+      shareTargetStorage: createInMemoryShareTargetStorage({
+        title: "标题",
+        text: "正文",
+        url: " https://example.com ",
+        files: [],
+      }),
+    });
+    expect(await shareStore.consumeSharedPayload()).toEqual({
+      title: "标题",
+      text: "标题\n正文",
+      url: "https://example.com",
+      files: [],
+    });
+    expect(await shareStore.consumeSharedPayload()).toBeNull();
   });
 });
 
@@ -239,10 +323,9 @@ describe("MomentStreamPage", () => {
   let root: ReturnType<typeof createRoot>;
   let queryClient: QueryClient;
 
-  beforeEach(async () => {
+  beforeEach(() => {
     notifyManager.setNotifyFunction((fn) => act(() => fn()));
     clearPendingHandoff();
-    await clearOfflineCapturesForTest();
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -498,130 +581,5 @@ describe("MomentStreamPage", () => {
     });
     expect(readPendingHandoff()).toEqual([{ id: "th_japan", kind: "thread", preview: "日本旅行" }]);
     expect(fetchSpy.mock.calls.some(([u]) => String(u).includes("/api/chat/send"))).toBe(false);
-  });
-});
-
-describe("GeneralSettings Moment Capture Webhook card", () => {
-  let container: HTMLDivElement;
-  let root: ReturnType<typeof createRoot>;
-  let queryClient: QueryClient;
-
-  beforeEach(() => {
-    notifyManager.setNotifyFunction((fn) => act(() => fn()));
-    container = document.createElement("div");
-    document.body.appendChild(container);
-    root = createRoot(container);
-    queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-  });
-
-  afterEach(async () => {
-    await act(async () => root.unmount());
-    notifyManager.setNotifyFunction((fn) => fn());
-    container.remove();
-    queryClient.clear();
-    vi.restoreAllMocks();
-  });
-
-  it("supports generating, rotating, and disabling capture token", async () => {
-    let settings: MomentCaptureSettings = {
-      enabled: false,
-      token_preview: null,
-      updated_at: null,
-      endpoint_path: "/api/moments/capture",
-    };
-
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url === "/api/settings/moment-capture" && (!init?.method || init.method === "GET")) {
-        return jsonResponse(settings);
-      }
-      if (url === "/api/settings/moment-capture/rotate" && init?.method === "POST") {
-        settings = {
-          enabled: true,
-          token_preview: "sg_cap_••••1234",
-          updated_at: "2026-12-25T10:00:00.000Z",
-          endpoint_path: "/api/moments/capture",
-        };
-        return jsonResponse({ token: "sg_cap_secret_plaintext_token_1234", settings });
-      }
-      if (url === "/api/settings/moment-capture" && init?.method === "DELETE") {
-        settings = {
-          enabled: false,
-          token_preview: null,
-          updated_at: null,
-          endpoint_path: "/api/moments/capture",
-        };
-        return jsonResponse(settings);
-      }
-      if (url === "/api/settings/soul") {
-        return jsonResponse({
-          path: "SOUL.md",
-          content_md: "",
-          version: 1,
-          updated_at: "2026-12-25T00:00:00.000Z",
-          revisions: [],
-        });
-      }
-      if (url === "/api/push/config") {
-        return jsonResponse({
-          vapid_configured: false,
-          vapid_public_key: null,
-          subscription_count: 0,
-          preferences: {
-            enabled: false,
-            categories: { approval: true, briefing: true, proactive: true },
-          },
-        });
-      }
-      return jsonResponse({});
-    });
-
-    const bootstrap: Bootstrap = {
-      owner: {
-        display_name: "主人",
-        font_scale: "normal",
-        updated_at: "2026-12-25T00:00:00.000Z",
-      },
-      bot: {
-        name: "拾光",
-        avatar_url: null,
-        briefing_time: "08:00",
-        evening_briefing_time: "21:00",
-        timezone: "Asia/Shanghai",
-        created_at: "2026-01-01T00:00:00.000Z",
-        updated_at: "2026-12-25T00:00:00.000Z",
-      },
-      onboarding_status: "completed",
-      needs_onboarding: false,
-      server_time: "2026-12-25T10:00:00.000Z",
-    };
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <ToastProvider>
-            <MemoryRouter>
-              <GeneralSettings bootstrap={bootstrap} />
-            </MemoryRouter>
-          </ToastProvider>
-        </QueryClientProvider>,
-      );
-    });
-
-    await waitFor(() => container.textContent?.includes("未启用") ?? false);
-    const generateBtn = [...container.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("生成密钥"),
-    )!;
-    await act(async () => {
-      generateBtn.click();
-    });
-    await waitFor(
-      () => container.textContent?.includes("sg_cap_secret_plaintext_token_1234") ?? false,
-    );
-    expect(container.textContent).toContain("已启用");
-    expect(container.textContent).toContain("轮换密钥");
-    expect(container.textContent).toContain("停用");
   });
 });

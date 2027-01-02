@@ -1,59 +1,90 @@
 import { Hono } from "hono";
-import { safeDownloadMime } from "../../durable/repos/artifacts";
+import { z } from "zod";
+import type { PublicArtifactShare } from "../../durable/artifact-shares";
 import { getHub } from "../../durable/user-hub";
-import { base64UrlEncode } from "../../lib/crypto";
+import { badRequest, conflict, forbidden, notFound } from "../../lib/errors";
+import type { Env } from "../../env";
 import { sha256Hex } from "../../lib/secrets";
-import { detectSafeBitmapMime } from "../../services/media";
+import { createArtifactShareResponseSchema } from "@shiguang/shared";
+import { safeArtifactFilename, safeDownloadMime } from "../artifact-download";
 import type { AppEnv } from "../types";
-import { buildAttachmentDisposition, buildSafeArtifactFilename } from "./artifacts";
+import { readJson } from "../validate";
 
-export const shareRoutes = new Hono<AppEnv>();
+const createShareSchema = z
+  .object({
+    version: z.number().int().positive().safe(),
+    expected_share_epoch: z.number().int().nonnegative().safe(),
+  })
+  .strict();
 
-const SHARE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,128}$/;
+const updateShareSchema = z
+  .object({
+    version: z.number().int().positive().safe(),
+    binding_id: z.string().trim().min(1).max(200),
+  })
+  .strict();
 
-const FORBIDDEN_OVERRIDE_KEYS = [
-  "v",
-  "version",
-  "artifact_id",
-  "id",
-  "path",
-  "key",
-  "r2_key",
-  "task_id",
-  "run_id",
-  "source_machine_id",
-  "source_machine_path",
-] as const;
+const shareEnabled = (env: Env): boolean =>
+  env.PUBLIC_SHARE_ENABLED === "true" &&
+  env.RECOVERY_MODE !== "true" &&
+  env.MAINTENANCE_MODE !== "true";
 
-const SHARE_BASE_HEADERS = {
-  "cache-control": "private, no-store",
-  "referrer-policy": "no-referrer",
-  "x-robots-tag": "noindex, nofollow",
-  "x-content-type-options": "nosniff",
-  "x-frame-options": "DENY",
-} as const;
+const shareTokenPattern = /^[A-Za-z0-9_-]{43}$/;
+const bindingPattern = /^[A-Za-z0-9_-]{1,200}$/;
 
-const notFoundShare = (): Response =>
-  new Response("Not Found", {
-    status: 404,
-    headers: {
-      ...SHARE_BASE_HEADERS,
-      "content-type": "text/plain; charset=utf-8",
-    },
+const hubForSharing = (env: Env) => getHub(env);
+
+const readIfMatch = (request: Request): string => {
+  const raw = request.headers.get("If-Match")?.trim();
+  if (!raw) throw badRequest("缺少 If-Match");
+  const value = raw.startsWith('"') && raw.endsWith('"') ? raw.slice(1, -1) : raw;
+  if (!bindingPattern.test(value)) throw badRequest("If-Match 不合法");
+  return value;
+};
+
+const noStoreHeaders = (contentType?: string): Headers => {
+  const headers = new Headers({
+    "cache-control": "private, no-store",
+    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'",
+    "referrer-policy": "no-referrer",
+    "x-robots-tag": "noindex, nofollow",
+    "x-content-type-options": "nosniff",
   });
+  if (contentType) headers.set("content-type", contentType);
+  return headers;
+};
 
-const hasOverrideQueryParam = (url: URL): boolean =>
-  FORBIDDEN_OVERRIDE_KEYS.some((key) => url.searchParams.has(key));
+/** Public share misses are deliberately empty so they cannot disclose route or token data. */
+export const publicShareNotFound = (): Response =>
+  new Response(null, { status: 404, headers: noStoreHeaders() });
 
-export const escapeHtml = (input: string): string =>
-  input
+const escapeHtml = (value: string): string =>
+  value
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
 
-export const safeJsonForScript = (value: unknown): string =>
+const publicType = (type: string): string =>
+  (
+    ({ web: "web", document: "document", data: "data", file: "file", code: "code" }) as Record<
+      string,
+      string
+    >
+  )[type] ?? "file";
+
+const shareUrl = (token: string): string => `/share/${token}`;
+
+const randomNonce = (): string => {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return btoa(String.fromCharCode(...bytes))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
+};
+
+const safeJsonScript = (value: unknown): string =>
   JSON.stringify(value)
     .replaceAll("<", "\\u003c")
     .replaceAll(">", "\\u003e")
@@ -61,240 +92,141 @@ export const safeJsonForScript = (value: unknown): string =>
     .replaceAll("\u2028", "\\u2028")
     .replaceAll("\u2029", "\\u2029");
 
-const formatByteSize = (bytes: number): string => {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+export const renderPublicArtifactHtml = (
+  token: string,
+  share: PublicArtifactShare,
+  nonce?: string,
+): string => {
+  const download = `/share/${token}/download/${share.binding_id}`;
+  const title = escapeHtml(share.title);
+  const mime = escapeHtml(safeDownloadMime(share.mime_type, "public"));
+  const type = escapeHtml(publicType(share.type));
+  const size = escapeHtml(String(share.size_bytes));
+  const isWeb = share.type === "web" && share.content_text !== null && Boolean(nonce);
+  const content =
+    share.content_text === null
+      ? `<p><a href="${escapeHtml(download)}">下载原件</a></p>`
+      : isWeb
+        ? `<iframe id="sg-preview" src="/artifact-preview.html" sandbox="allow-scripts" referrerpolicy="no-referrer" title="${title}" style="width:100%;height:70vh;border:0;display:block"></iframe><script type="application/json" id="sg-payload">${safeJsonScript({ html: share.content_text })}</script><script nonce="${escapeHtml(nonce!)}">(function(){var f=document.getElementById("sg-preview"),p=document.getElementById("sg-payload");if(!f||!p)return;var sent=false,data=JSON.parse(p.textContent||"{}");function send(){if(sent||!f.contentWindow)return;sent=true;f.contentWindow.postMessage({type:"shiguang:artifact-preview",version:1,html:data.html||""},"*");}window.addEventListener("message",function(e){if(e.source===f.contentWindow&&e.data&&e.data.type==="shiguang:preview-ready")send();});f.addEventListener("load",send);})();</script><noscript><pre>${escapeHtml(share.content_text)}</pre></noscript><p><a href="${escapeHtml(download)}">下载原件</a></p>`
+        : `<pre>${escapeHtml(share.content_text)}</pre><p><a href="${escapeHtml(download)}">下载原件</a></p>`;
+  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>body{font-family:system-ui,sans-serif;max-width:72rem;margin:2rem auto;padding:0 1rem;color:#111}dl{display:flex;gap:1.5rem;flex-wrap:wrap}dt{font-weight:600}dd{margin:0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f5f5f5;padding:1rem}</style></head><body><main><h1>${title}</h1><dl><div><dt>版本</dt><dd>${share.version}</dd></div><div><dt>类型</dt><dd>${type}</dd></div><div><dt>MIME</dt><dd>${mime}</dd></div><div><dt>大小</dt><dd>${size}</dd></div></dl>${content}</main></body></html>`;
+  return html;
 };
 
-const renderShareHtml = (params: {
-  token: string;
-  bindingId: string;
-  title: string;
-  version: number;
-  type: "document" | "code" | "data" | "file" | "web";
-  mimeType: string;
-  sizeBytes: number;
-  language: string | null;
-  contentText: string | null;
-  isSafeImage: boolean;
-}): { html: string; csp: string } => {
-  const scriptNonce = base64UrlEncode(crypto.getRandomValues(new Uint8Array(18)));
-  const downloadHref = `/share/${encodeURIComponent(params.token)}/download/${encodeURIComponent(params.bindingId)}`;
-  const escapedTitle = escapeHtml(params.title);
-  const escapedMeta = `v${params.version} · ${escapeHtml(formatByteSize(params.sizeBytes))}`;
-  const langLabel = params.language ? ` · ${escapeHtml(params.language)}` : "";
-
-  let bodyHtml: string;
-  let scriptHtml = "";
-
-  if (params.type === "document") {
-    bodyHtml = `<article class="doc">${escapeHtml(params.contentText ?? "")}</article>`;
-  } else if (params.type === "data") {
-    bodyHtml = `<pre class="code"><code>${escapeHtml(params.contentText ?? "")}</code></pre>`;
-  } else if (params.type === "code") {
-    bodyHtml = `
-      <div class="code-bar">
-        <span class="meta">${escapeHtml(params.language ?? params.mimeType)}</span>
-        <button type="button" id="copy-btn" class="btn">复制</button>
-      </div>
-      <pre class="code"><code id="code-content">${escapeHtml(params.contentText ?? "")}</code></pre>`;
-    scriptHtml = `<script nonce="${scriptNonce}">(function(){var b=document.getElementById("copy-btn"),el=document.getElementById("code-content");if(!b||!el||!navigator.clipboard)return;b.addEventListener("click",function(){navigator.clipboard.writeText(el.textContent||"").then(function(){b.textContent="已复制";setTimeout(function(){b.textContent="复制";},1500);}).catch(function(){});});})();</script>`;
-  } else if (params.type === "file") {
-    if (params.isSafeImage) {
-      const inlineHref = `${downloadHref}?inline=1`;
-      bodyHtml = `<div class="media-wrap"><img src="${escapeHtml(inlineHref)}" alt="${escapedTitle}" referrerpolicy="no-referrer"></div>`;
-    } else {
-      bodyHtml = `<div class="file-box"><p class="meta">${escapedTitle}</p><a class="btn primary" href="${escapeHtml(downloadHref)}">下载文件</a></div>`;
-    }
-  } else {
-    const previewNonce = base64UrlEncode(crypto.getRandomValues(new Uint8Array(18)));
-    const payloadJson = safeJsonForScript({
-      nonce: previewNonce,
-      html: params.contentText ?? "",
-    });
-    bodyHtml = `<div class="frame-wrap"><iframe id="preview-frame" src="/artifact-preview.html#${previewNonce}" sandbox="allow-scripts" referrerpolicy="no-referrer" title="${escapedTitle}"></iframe></div>`;
-    scriptHtml = `<script nonce="${scriptNonce}">(function(){var p=${payloadJson};var f=document.getElementById("preview-frame");if(!f)return;var sent=false;function onReady(e){if(sent)return;if(!f.contentWindow||e.source!==f.contentWindow||e.origin!=="null")return;var d=e.data;if(!d||d.type!=="shiguang:artifact-preview-ready"||d.nonce!==p.nonce)return;sent=true;window.removeEventListener("message",onReady);f.contentWindow.postMessage({type:"shiguang:artifact-preview",nonce:p.nonce,html:p.html},"*");}window.addEventListener("message",onReady);})();</script>`;
+const publicPage = (token: string, share: PublicArtifactShare): Response => {
+  const isWeb = share.type === "web" && share.content_text !== null;
+  const nonce = isWeb ? randomNonce() : undefined;
+  const headers = noStoreHeaders("text/html; charset=utf-8");
+  if (nonce) {
+    headers.set(
+      "content-security-policy",
+      `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; frame-src 'self'`,
+    );
   }
-
-  const csp = [
-    "default-src 'none'",
-    `script-src 'nonce-${scriptNonce}'`,
-    "style-src 'unsafe-inline'",
-    "img-src 'self' data:",
-    "frame-src 'self'",
-    "connect-src 'none'",
-    "base-uri 'none'",
-    "form-action 'none'",
-    "object-src 'none'",
-    "media-src 'none'",
-    "frame-ancestors 'none'",
-  ].join("; ");
-
-  const html = `<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex,nofollow">
-<meta name="referrer" content="no-referrer">
-<title>${escapedTitle}</title>
-<style>
-:root{color-scheme:light dark;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif}
-*{box-sizing:border-box}
-html,body{margin:0;padding:0;min-height:100%;background:#f7f8fa;color:#181a1f}
-@media (prefers-color-scheme:dark){html,body{background:#121418;color:#edf0f5}}
-.shell{max-width:960px;margin:0 auto;padding:16px}
-.head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0 16px;flex-wrap:wrap}
-.title-group{min-width:0}
-h1{margin:0;font-size:18px;font-weight:500;line-height:1.4;word-break:break-word}
-.meta{font-size:13px;font-weight:400;opacity:.68;margin-top:4px}
-.btn{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:8px;border:1px solid rgba(128,128,128,.28);background:transparent;color:inherit;font-size:13px;font-weight:500;text-decoration:none;cursor:pointer}
-.btn.primary{background:#181a1f;color:#fff;border-color:transparent}
-@media (prefers-color-scheme:dark){.btn.primary{background:#edf0f5;color:#121418}}
-.doc{white-space:pre-wrap;word-break:break-word;line-height:1.75;font-size:15px;padding:20px;border-radius:12px;background:#fff;border:1px solid rgba(128,128,128,.16)}
-.code{margin:0;padding:16px;border-radius:12px;background:#fff;border:1px solid rgba(128,128,128,.16);overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;line-height:1.6}
-.code-bar{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
-.media-wrap{padding:12px;border-radius:12px;background:#fff;border:1px solid rgba(128,128,128,.16);text-align:center}
-.media-wrap img{max-width:100%;height:auto;border-radius:6px;display:inline-block}
-.file-box{padding:36px 20px;border-radius:12px;background:#fff;border:1px solid rgba(128,128,128,.16);text-align:center;display:flex;flex-direction:column;align-items:center;gap:14px}
-.frame-wrap{border-radius:12px;overflow:hidden;border:1px solid rgba(128,128,128,.16);background:#fff;height:75vh;min-height:420px}
-.frame-wrap iframe{width:100%;height:100%;border:0;display:block}
-@media (prefers-color-scheme:dark){.doc,.code,.media-wrap,.file-box,.frame-wrap{background:#1b1f26;border-color:rgba(255,255,255,.1)}}
-</style>
-</head>
-<body>
-<div class="shell">
-  <header class="head">
-    <div class="title-group">
-      <h1>${escapedTitle}</h1>
-      <div class="meta">${escapedMeta}${params.type === "code" ? langLabel : ""}</div>
-    </div>
-    <a class="btn" href="${escapeHtml(downloadHref)}">下载</a>
-  </header>
-  <main>${bodyHtml}</main>
-</div>
-${scriptHtml}
-</body>
-</html>`;
-
-  return { html, csp };
+  return new Response(renderPublicArtifactHtml(token, share, nonce), {
+    status: 200,
+    headers,
+  });
 };
 
-shareRoutes.get("/share", () => notFoundShare());
+export const shareRoutes = new Hono<AppEnv>();
+
+/* Owner-only management surface. requireAuth in middleware.ts enforces owner cookie & same-origin CSRF guards. */
+shareRoutes.get("/api/artifacts/:id/share", async (c) => {
+  const state = await hubForSharing(c.env).getArtifactShareState(c.req.param("id"));
+  if (!state) throw notFound("交付不存在");
+  return c.json(state);
+});
+
+shareRoutes.post("/api/artifacts/:id/share", async (c) => {
+  const body = await readJson(c, createShareSchema);
+  if (!shareEnabled(c.env)) throw forbidden("公开分享未启用");
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  const token = btoa(String.fromCharCode(...bytes))
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replace(/=+$/, "");
+  const created = await hubForSharing(c.env).createArtifactShare({
+    artifactId: c.req.param("id"),
+    version: body.version,
+    expectedShareEpoch: body.expected_share_epoch,
+    tokenHash: await sha256Hex(token),
+  });
+  if (!("share" in created))
+    throw created.error === "not_found" ? notFound("交付不存在") : conflict("分享状态已变化");
+  const result = createArtifactShareResponseSchema.safeParse({ ...created, url: shareUrl(token) });
+  if (!result.success) throw badRequest("无法确认所选版本");
+  return c.json(result.data, 201);
+});
+
+shareRoutes.put("/api/artifacts/:id/share", async (c) => {
+  const body = await readJson(c, updateShareSchema);
+  if (!shareEnabled(c.env)) throw forbidden("公开分享未启用");
+  const state = await hubForSharing(c.env).updateArtifactShare({
+    artifactId: c.req.param("id"),
+    version: body.version,
+    bindingId: body.binding_id,
+  });
+  if ("error" in state)
+    throw state.error === "not_found" ? notFound("交付不存在") : conflict("分享状态已变化");
+  return c.json(state);
+});
+
+shareRoutes.delete("/api/artifacts/:id/share", async (c) => {
+  const bindingId = readIfMatch(c.req.raw);
+  const state = await hubForSharing(c.env).revokeArtifactShare({
+    artifactId: c.req.param("id"),
+    bindingId,
+  });
+  if ("error" in state)
+    throw state.error === "not_found" ? notFound("交付不存在") : conflict("分享状态已变化");
+  return c.json({ ok: true, ...state });
+});
+
+const disabledPublicShare = (): Response => publicShareNotFound();
 
 shareRoutes.get("/share/:token", async (c) => {
-  try {
-    const token = c.req.param("token");
-    if (!SHARE_TOKEN_PATTERN.test(token)) return notFoundShare();
-    const url = new URL(c.req.url);
-    if (hasOverrideQueryParam(url)) return notFoundShare();
-
-    const tokenHash = await sha256Hex(token);
-    const shared = await getHub(c.env).resolvePublicArtifactShare(tokenHash);
-    if (!shared) return notFoundShare();
-
-    if (shared.r2_key) {
-      const exists =
-        typeof c.env.MEDIA.head === "function"
-          ? await c.env.MEDIA.head(shared.r2_key)
-          : await c.env.MEDIA.get(shared.r2_key);
-      if (!exists) return notFoundShare();
-    }
-
-    const { html, csp } = renderShareHtml({
-      token,
-      bindingId: shared.binding_id,
-      title: shared.title,
-      version: shared.version,
-      type: shared.type,
-      mimeType: shared.mime_type,
-      sizeBytes: shared.size_bytes,
-      language: shared.language,
-      contentText: shared.content_text,
-      isSafeImage: shared.is_safe_image,
-    });
-
-    return new Response(html, {
-      status: 200,
-      headers: {
-        ...SHARE_BASE_HEADERS,
-        "content-type": "text/html; charset=utf-8",
-        "content-security-policy": csp,
-      },
-    });
-  } catch {
-    return notFoundShare();
-  }
+  if (!shareEnabled(c.env)) return disabledPublicShare();
+  const token = c.req.param("token");
+  if (!shareTokenPattern.test(token)) return disabledPublicShare();
+  const share = await hubForSharing(c.env).resolveArtifactShare(await sha256Hex(token));
+  if (!share) return disabledPublicShare();
+  if (share.r2_key && !(await c.env.MEDIA.head(share.r2_key))) return disabledPublicShare();
+  return publicPage(token, share);
 });
 
 shareRoutes.get("/share/:token/download/:binding_id", async (c) => {
-  try {
-    const token = c.req.param("token");
-    const bindingId = c.req.param("binding_id");
-    if (!SHARE_TOKEN_PATTERN.test(token) || !bindingId) return notFoundShare();
-    const url = new URL(c.req.url);
-    if (hasOverrideQueryParam(url)) return notFoundShare();
+  if (!shareEnabled(c.env)) return disabledPublicShare();
+  const token = c.req.param("token");
+  const bindingId = c.req.param("binding_id");
+  if (!shareTokenPattern.test(token) || !bindingPattern.test(bindingId))
+    return disabledPublicShare();
+  const share = await hubForSharing(c.env).resolveArtifactShareDownload(
+    await sha256Hex(token),
+    bindingId,
+  );
+  if (!share) return disabledPublicShare();
 
-    const tokenHash = await sha256Hex(token);
-    const shared = await getHub(c.env).resolvePublicArtifactShare(tokenHash);
-    if (!shared || shared.binding_id !== bindingId) return notFoundShare();
-
-    const wantInline = url.searchParams.get("inline") === "1";
-    const filename = buildSafeArtifactFilename(shared.title, "artifact", shared.version);
-
-    if (shared.r2_key) {
-      const object = await c.env.MEDIA.get(shared.r2_key);
-      if (!object) return notFoundShare();
-      if (wantInline && shared.is_safe_image) {
-        const bytes = new Uint8Array(await object.arrayBuffer());
-        const verifiedBitmap = detectSafeBitmapMime(bytes);
-        if (verifiedBitmap) {
-          return new Response(bytes, {
-            status: 200,
-            headers: {
-              ...SHARE_BASE_HEADERS,
-              "content-type": verifiedBitmap,
-              "content-disposition": "inline",
-            },
-          });
-        }
-        return new Response(bytes, {
-          status: 200,
-          headers: {
-            ...SHARE_BASE_HEADERS,
-            "content-type": "application/octet-stream",
-            "content-disposition": buildAttachmentDisposition(filename),
-          },
-        });
-      }
-      const downloadMime = safeDownloadMime(shared.mime_type, shared.is_safe_image);
-      return new Response(object.body, {
-        status: 200,
-        headers: {
-          ...SHARE_BASE_HEADERS,
-          "content-type": downloadMime,
-          "content-disposition": buildAttachmentDisposition(filename),
-        },
-      });
-    }
-
-    const downloadMime = safeDownloadMime(shared.mime_type, false);
-    const contentType =
-      downloadMime.startsWith("text/") || downloadMime === "application/json"
-        ? `${downloadMime}; charset=utf-8`
-        : downloadMime;
-    return new Response(shared.content_text ?? "", {
-      status: 200,
-      headers: {
-        ...SHARE_BASE_HEADERS,
-        "content-type": contentType,
-        "content-disposition": buildAttachmentDisposition(filename),
-      },
-    });
-  } catch {
-    return notFoundShare();
+  const safeMime = safeDownloadMime(share.mime_type, "public");
+  if (share.r2_key) {
+    const object = await c.env.MEDIA.get(share.r2_key);
+    if (!object) return disabledPublicShare();
+    const headers = noStoreHeaders(safeMime);
+    headers.set(
+      "content-disposition",
+      `attachment; filename="${encodeURIComponent(safeArtifactFilename(share.title, share.version))}"`,
+    );
+    return new Response(object.body, { status: 200, headers });
   }
-});
 
-shareRoutes.all("/share/*", () => notFoundShare());
+  const headers = noStoreHeaders(
+    safeMime === "application/octet-stream"
+      ? "application/octet-stream"
+      : "text/plain; charset=utf-8",
+  );
+  headers.set(
+    "content-disposition",
+    `attachment; filename="${encodeURIComponent(safeArtifactFilename(share.title, share.version))}"`,
+  );
+  return new Response(share.content_text ?? "", { status: 200, headers });
+});

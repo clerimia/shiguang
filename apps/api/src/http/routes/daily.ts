@@ -10,7 +10,6 @@ import { getHub } from "../../durable/user-hub";
 import { badRequest, notFound } from "../../lib/errors";
 import type { AppEnv } from "../types";
 import { readJson } from "../validate";
-import { rpcFailureResponse } from "./rpc-result";
 
 export const dailyRoutes = new Hono<AppEnv>();
 
@@ -32,9 +31,7 @@ dailyRoutes.put("/api/briefings/preference", async (c) => {
 dailyRoutes.post("/api/briefings/generate", async (c) => {
   const raw = await c.req.text();
   const body = raw.trim() ? briefingGenerateRequestSchema.parse(JSON.parse(raw)) : {};
-  const result = await getHub(c.env).generateBriefing(body.date, body.period ?? "morning");
-  if (!result.ok) return rpcFailureResponse(result);
-  return c.json(result.data, 201);
+  return c.json(await getHub(c.env).generateBriefing(body.date, body.period ?? "morning"), 201);
 });
 
 dailyRoutes.get("/api/diaries", async (c) => c.json(await getHub(c.env).listDiaries()));
@@ -42,9 +39,7 @@ dailyRoutes.get("/api/diaries", async (c) => c.json(await getHub(c.env).listDiar
 dailyRoutes.post("/api/diaries/generate", async (c) => {
   const raw = await c.req.text();
   const body = raw.trim() ? diaryGenerateRequestSchema.parse(JSON.parse(raw)) : {};
-  const result = await getHub(c.env).generateDiary(body.date);
-  if (!result.ok) return rpcFailureResponse(result);
-  return c.json(result.data, 201);
+  return c.json(await getHub(c.env).generateDiary(body.date), 201);
 });
 
 dailyRoutes.get("/api/diaries/:date", async (c) => {

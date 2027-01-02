@@ -1,0 +1,126 @@
+{
+  "protocol": { "minimum": 1, "maximum": 2 },
+  "client": { "minimum": "v0.1.0", "recommended": "v0.2.0" },
+  "versions": [
+    { "nodeVersion": "v0.0.9", "status": "unsupported" },
+    { "nodeVersion": "v0.1.0", "status": "update_recommended" },
+    { "nodeVersion": "v0.1.10", "status": "update_recommended" },
+    { "nodeVersion": "v0.2.0", "status": "current" },
+    { "nodeVersion": "v0.10.0", "status": "current" },
+    { "nodeVersion": "v1.0.0", "status": "current" },
+    { "nodeVersion": "dev", "status": "unknown" },
+    { "nodeVersion": "latest", "status": "unknown" },
+    { "nodeVersion": "v0.3.0-rc.1", "status": "unknown" },
+    { "nodeVersion": "v01.0.0", "status": "unknown" }
+  ],
+  "hellos": [
+    {
+      "name": "a rolled-back server keeps only the capabilities it knows from an upgraded client",
+      "hello": {
+        "type": "hello",
+        "protocolVersion": 2,
+        "hostname": "sample-host",
+        "platform": "linux",
+        "nodeVersion": "v0.3.0",
+        "workspace": "/workspace",
+        "capabilities": ["list", "exec", "future.method", "maintenance"],
+        "autoUpdate": true,
+        "futureField": { "ignored": true }
+      },
+      "accepted": true,
+      "methods": ["list", "exec", "maintenance"]
+    },
+    {
+      "name": "a client below the minimum version can only be asked to update",
+      "hello": {
+        "type": "hello",
+        "protocolVersion": 2,
+        "hostname": "sample-host",
+        "platform": "linux",
+        "nodeVersion": "v0.0.9",
+        "workspace": "/workspace",
+        "capabilities": ["list", "exec", "maintenance"]
+      },
+      "accepted": true,
+      "methods": ["maintenance"]
+    },
+    {
+      "name": "the Node reference client keeps the v1 method set",
+      "hello": {
+        "type": "hello",
+        "protocolVersion": 1,
+        "hostname": "sample-host",
+        "platform": "linux",
+        "nodeVersion": "v22.12.0",
+        "workspace": "/workspace",
+        "capabilities": ["list", "read", "browser", "maintenance"]
+      },
+      "accepted": true,
+      "methods": ["list", "read"]
+    },
+    {
+      "name": "a protocol newer than the server range is refused",
+      "hello": {
+        "type": "hello",
+        "protocolVersion": 3,
+        "hostname": "sample-host",
+        "platform": "linux",
+        "nodeVersion": "v0.3.0",
+        "workspace": "/workspace",
+        "capabilities": ["list"]
+      },
+      "accepted": false
+    },
+    {
+      "name": "a protocol older than the server range is refused",
+      "hello": {
+        "type": "hello",
+        "protocolVersion": 0,
+        "hostname": "sample-host",
+        "platform": "linux",
+        "nodeVersion": "v0.3.0",
+        "workspace": "/workspace",
+        "capabilities": ["list"]
+      },
+      "accepted": false
+    }
+  ],
+  "releases": [
+    {
+      "name": "a rolled-back server never downgrades an upgraded client",
+      "current": "v0.3.0",
+      "offered": "v0.2.0",
+      "update": false
+    },
+    {
+      "name": "the same pinned version is not reinstalled",
+      "current": "v0.3.0",
+      "offered": "v0.3.0",
+      "update": false
+    },
+    {
+      "name": "a newer pinned version is offered",
+      "current": "v0.2.0",
+      "offered": "v0.3.0",
+      "update": true
+    },
+    {
+      "name": "numeric, not lexical, ordering",
+      "current": "v0.9.0",
+      "offered": "v0.10.0",
+      "update": true
+    },
+    {
+      "name": "development builds never self-update",
+      "current": "dev",
+      "offered": "v0.3.0",
+      "update": false
+    },
+    {
+      "name": "floating tags are never trusted",
+      "current": "v0.2.0",
+      "offered": "latest",
+      "update": false
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 # 贡献指南
 
-这是一个单人 MVP，但代码按可持续演进的方式组织。下面的约定用于保持仓库干净、可测试、可回滚。
+这是一个单人自部署个人智能体项目，代码按可持续演进的方式组织。本文聚焦本地开发、分层基础约定、测试入口与安全清单；全仓权威文档分工、通用工程原则与 AI 协作边界见 [docs/engineering/STANDARDS.md](docs/engineering/STANDARDS.md) §1。
 
 ## 环境
 
@@ -33,7 +33,7 @@ pnpm dev
 - 同步写入（拾光（Moment Stream）、记忆、任务创建）直接读写 DO SQLite；需要模型思考的动作进入 Event Inbox，返回 `202`。
 - 业务错误抛 `ApiError(status, code, message)`；错误响应统一由 `errorResponse` 序列化。
 - SQL 放在 `src/durable/repos/`，不要散落在路由或 Agent 代码里。
-- 发布前直接维护 `apps/api/src/durable/schema.ts` 中唯一的当前结构。空库一次建成，重复初始化不覆盖用户数据；不添加版本序列、历史回填或旧表适配。
+- 数据库 Schema 由 `apps/api/src/durable/schema.ts` 委托 `apps/api/src/durable/migrations.ts`（当前含 `SHIGUANG_MIGRATIONS` v1–v3 及冻结校验和 `FROZEN_MIGRATION_CHECKSUMS`）。该实现与早期“发布前单结构”口径存在冲突（`HD-07` 待人工确认）：未获确认前禁止改写既有冻结版本，也不据此推断已上线。
 - 搜索优先走 FTS5 trigram，并保留短查询/无 FTS 时的 `LIKE` 降级路径。
 - 高风险操作（VPS Machine、受限外部 MCP 工具等）必须走通用审批挂起流程，不得直接执行。
 
@@ -42,7 +42,7 @@ pnpm dev
 - 系统提示只描述稳定行为，不写入用户私密数据；用户上下文从记忆与拾光（Moment Stream）动态注入。
 - 新增工具时同时定义 JSON Schema、执行分支、返回语义；终态工具必须告知 runner 停止后续步骤。
 - 不修改拾光（Moment Stream）历史；写入记忆要精炼，并在 Outbox 中带 `updated_memory_paths`，便于 UI 显示来源。
-- Mock LLM 必须保持确定性，任何新流程都要能在无密钥环境下跑通。
+- Mock LLM 保持确定性，但仅在显式 `APP_ENV=development` 且 `LLM_PROVIDER=mock` 时启用；非开发环境（含生产与未配置密钥）不自动回退 Mock（`APP_ENV=test` 口径差异归 `HD-06` 待人工确认）。
 
 ### 前端（`apps/web`）
 
@@ -59,7 +59,7 @@ pnpm dev
 - 提交前运行：
 
 ```bash
-pnpm format
+pnpm format:check
 pnpm lint
 pnpm typecheck
 pnpm test
@@ -81,8 +81,18 @@ pnpm build
 
 ## 测试
 
-- API 集成测试在 `apps/api/test/`，通过 `cloudflare:test` 的 `SELF` 调真实 Worker；优先覆盖契约、状态机与错误路径。
+提交前按[统一验收](docs/engineering/CHECKS.md)选择可信提交、核实完整检查和 CI 必需项。快速反馈用 `pnpm check:quick`。
+
+- API 集成测试在 `apps/api/test/`，基于 `@cloudflare/vitest-plugin`（配置见 `apps/api/vitest.config.ts`，非旧版 pool 插件）：
+  - `cloudflare:test` 中的 `SELF` 与 `env` 均已标注 `@deprecated`（当前存量测试仍多处导入 `env`，未使用 `SELF`）；新测试的默认替代方式为从 `"cloudflare:workers"` 导入 `exports` 与 `env`，普通请求使用 `exports.default.fetch()` 走默认 `main` Worker 与测试绑定。
+  - 需要按用例注入自定义 `Env`（例如切换 `PUBLIC_SHARE_ENABLED`、`RECOVERY_MODE`、`APP_ENV` 或自定义绑定）时，因 `exports.default.fetch()` 固定使用 Miniflare 默认绑定，应显式调用 `worker.fetch(request, customEnv, createExecutionContext())`（或针对 Hono 路由层调用 `app.request(..., customEnv)`），并在涉及 `waitUntil` 时配合 `waitOnExecutionContext(ctx)`。
+  - `cloudflare:test` 的非弃用运行时辅助包括 `reset()`、`runInDurableObject()`、`runDurableObjectAlarm()`、`createExecutionContext()` 与 `waitOnExecutionContext()`；优先覆盖契约、状态机、权限与错误路径。
 - 纯逻辑与 UI 辅助函数用 Vitest 单测；组件测试目前只覆盖工具层，新增测试请沿用现有环境。
+- E2E 类型检查覆盖 `playwright.config.ts`、`e2e/harness.ts` 与两套 Playwright 套件（`e2e/core-flows.spec.ts`、`e2e/pwa-offline.spec.ts`）：
+  - `pnpm typecheck:e2e`：仅校验 E2E 配置、辅助代码与测试文件（已并入 `pnpm typecheck`，随现有 CI `typecheck` 作业自动执行，不改变四个 workspace 的检查范围）。
+  - `pnpm test:e2e`：先构建 `apps/web/dist`，再以临时持久化目录、随机回环端口、合成口令/密钥与 `mock` LLM 启动隔离 `wrangler dev` 执行真实鉴权、持久化与浏览器套件（CI `browser`）。`e2e/harness.ts` 会显式覆盖 `.dev.vars.example` 中的外部凭据变量，避免本地 `.dev.vars` 漏入测试进程。
+  - 若未安装 Playwright 内置 Chromium，在 Windows/macOS 会自动回退系统 Chrome；也可通过 `PLAYWRIGHT_CHROMIUM_CHANNEL` 指定通道，或在 Linux/CI 先执行 `pnpm exec playwright install chromium`。
+  - 按旅程、源码行和失败类别定位。`Chromium`、`Wrangler` 先检查安装和本地启动，`expect` 先复核相应行为。默认关闭截图、视频、trace 和 HTML 报告，避免记录认证信息与页面正文。
 - 修复 bug 时先补一个会失败的测试，再修。
 
 ## 安全
