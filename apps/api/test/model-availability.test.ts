@@ -16,6 +16,7 @@ import { ModelGuard } from "../src/durable/model-guard";
 import { generateCompanionDiary, generateDailyBriefing } from "../src/agent/daily";
 import type { Env } from "../src/env";
 import { testModelConfig } from "../src/services/connection-test";
+import { bindConfigStore } from "../src/services/config-store";
 import { resolveRuntimeModel } from "../src/services/runtime-config";
 
 const { settings } = vi.hoisted(() => ({ settings: new Map<string, string>() }));
@@ -33,6 +34,19 @@ vi.mock("../src/durable/repos/settings", () => ({
     return true;
   },
 }));
+
+// config-store 由 UserHub 静态块绑定；本文件未导入 UserHub，需显式绑定内存桩。
+bindConfigStore({
+  getConfigRow: async (_db, key) => {
+    const value = settings.get(key);
+    return value === undefined ? null : { value_json: value };
+  },
+  compareAndSetConfig: async (_db, key, expectedRaw, nextRaw) => {
+    if ((settings.get(key) ?? null) !== expectedRaw) return false;
+    settings.set(key, nextRaw);
+    return true;
+  },
+});
 
 vi.mock("../src/durable/repos/usage", () => ({
   tokensInRange: async () => 0,
