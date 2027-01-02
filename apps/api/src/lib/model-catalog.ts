@@ -16,27 +16,39 @@ import { ZAI_CODING_CN_MODELS } from "@earendil-works/pi-ai/providers/zai-coding
 import { ZAI_MODELS } from "@earendil-works/pi-ai/providers/zai.models";
 import type { ModelCapabilities, ModelProvider, ModelTier } from "@shiguang/shared";
 
-type CatalogMap = Record<string, Model<Api>>;
+type CatalogMap = Readonly<Record<string, Model<Api>>>;
+type RawCatalogMap = Readonly<
+  Record<string, Omit<Model<Api>, "compat"> & { readonly compat?: unknown }>
+>;
+
+/**
+ * pi-ai 各家静态目录的条目标注为具体 `Model<TApi>`，其条件类型 `compat` 在收宽到
+ * `Model<Api>` 时无法自动协变；此处经单点辅助函数集中收窄，避免散落 `as unknown as`。
+ */
+const toCatalogMap = (catalog: RawCatalogMap): CatalogMap => catalog as CatalogMap;
+
+const ANTHROPIC_CATALOG = toCatalogMap(ANTHROPIC_MODELS);
+const OPENAI_CATALOG = toCatalogMap(OPENAI_MODELS);
 
 /**
  * Core 14 @earendil-works/pi-ai static chat catalogs (~103.5 KB raw, zero SDK deps).
  * Avoids importing models.generated.js (~1 MB) inside Cloudflare Workers.
  */
 const CORE_CATALOGS: ReadonlyArray<readonly [string, CatalogMap]> = [
-  ["anthropic", ANTHROPIC_MODELS as unknown as CatalogMap],
-  ["openai", OPENAI_MODELS as unknown as CatalogMap],
-  ["deepseek", DEEPSEEK_MODELS as unknown as CatalogMap],
-  ["google", GOOGLE_MODELS as unknown as CatalogMap],
-  ["moonshotai", MOONSHOTAI_MODELS as unknown as CatalogMap],
-  ["moonshotai-cn", MOONSHOTAI_CN_MODELS as unknown as CatalogMap],
-  ["minimax", MINIMAX_MODELS as unknown as CatalogMap],
-  ["minimax-cn", MINIMAX_CN_MODELS as unknown as CatalogMap],
-  ["qwen-token-plan-cn", QWEN_TOKEN_PLAN_CN_MODELS as unknown as CatalogMap],
-  ["zai", ZAI_MODELS as unknown as CatalogMap],
-  ["zai-coding-cn", ZAI_CODING_CN_MODELS as unknown as CatalogMap],
-  ["xai", XAI_MODELS as unknown as CatalogMap],
-  ["mistral", MISTRAL_MODELS as unknown as CatalogMap],
-  ["groq", GROQ_MODELS as unknown as CatalogMap],
+  ["anthropic", ANTHROPIC_CATALOG],
+  ["openai", OPENAI_CATALOG],
+  ["deepseek", toCatalogMap(DEEPSEEK_MODELS)],
+  ["google", toCatalogMap(GOOGLE_MODELS)],
+  ["moonshotai", toCatalogMap(MOONSHOTAI_MODELS)],
+  ["moonshotai-cn", toCatalogMap(MOONSHOTAI_CN_MODELS)],
+  ["minimax", toCatalogMap(MINIMAX_MODELS)],
+  ["minimax-cn", toCatalogMap(MINIMAX_CN_MODELS)],
+  ["qwen-token-plan-cn", toCatalogMap(QWEN_TOKEN_PLAN_CN_MODELS)],
+  ["zai", toCatalogMap(ZAI_MODELS)],
+  ["zai-coding-cn", toCatalogMap(ZAI_CODING_CN_MODELS)],
+  ["xai", toCatalogMap(XAI_MODELS)],
+  ["mistral", toCatalogMap(MISTRAL_MODELS)],
+  ["groq", toCatalogMap(GROQ_MODELS)],
 ];
 
 const CATALOG_BY_PROVIDER = new Map<string, CatalogMap>(CORE_CATALOGS);
@@ -116,13 +128,16 @@ export const recommendTierForModel = (
 };
 
 export const modelSupportsTemperature = (model: Pick<Model<Api>, "compat">): boolean => {
-  const compat = model.compat as { supportsTemperature?: boolean } | undefined;
-  return compat?.supportsTemperature !== false;
+  const compat: unknown = model.compat;
+  if (!compat || typeof compat !== "object" || !("supportsTemperature" in compat)) {
+    return true;
+  }
+  return compat.supportsTemperature !== false;
 };
 
 export const listCatalogModelsForProvider = (provider: ModelProvider): Model<Api>[] => {
-  if (provider === "anthropic") return Object.values(ANTHROPIC_MODELS) as unknown as Model<Api>[];
-  if (provider === "openai") return Object.values(OPENAI_MODELS) as unknown as Model<Api>[];
+  if (provider === "anthropic") return Object.values(ANTHROPIC_CATALOG);
+  if (provider === "openai") return Object.values(OPENAI_CATALOG);
   return [];
 };
 
@@ -141,19 +156,19 @@ const pickModelId = (
 
 const ANTHROPIC_DEFAULTS: Record<ModelTier, string> = {
   fast: pickModelId(
-    ANTHROPIC_MODELS as unknown as CatalogMap,
+    ANTHROPIC_CATALOG,
     ["claude-haiku-4-5", "claude-haiku-5-5", "claude-haiku-4-5-20251001"],
     "fast",
     "claude-haiku-4-5",
   ),
   balanced: pickModelId(
-    ANTHROPIC_MODELS as unknown as CatalogMap,
+    ANTHROPIC_CATALOG,
     ["claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6"],
     "balanced",
     "claude-sonnet-5-5",
   ),
   deep: pickModelId(
-    ANTHROPIC_MODELS as unknown as CatalogMap,
+    ANTHROPIC_CATALOG,
     ["claude-opus-5", "claude-opus-5-5", "claude-opus-4-7", "claude-opus-4-6"],
     "deep",
     "claude-opus-5",
@@ -162,19 +177,19 @@ const ANTHROPIC_DEFAULTS: Record<ModelTier, string> = {
 
 const OPENAI_DEFAULTS: Record<ModelTier, string> = {
   fast: pickModelId(
-    OPENAI_MODELS as unknown as CatalogMap,
+    OPENAI_CATALOG,
     ["gpt-4.1-mini", "gpt-5-mini", "gpt-5.4-mini", "gpt-4o-mini"],
     "fast",
     "gpt-4.1-mini",
   ),
   balanced: pickModelId(
-    OPENAI_MODELS as unknown as CatalogMap,
+    OPENAI_CATALOG,
     ["gpt-5.4", "gpt-4.1", "gpt-5.1", "gpt-4o"],
     "balanced",
     "gpt-4.1",
   ),
   deep: pickModelId(
-    OPENAI_MODELS as unknown as CatalogMap,
+    OPENAI_CATALOG,
     ["gpt-5.4-pro", "o3", "gpt-5-pro", "gpt-5"],
     "deep",
     "gpt-5.4-pro",
