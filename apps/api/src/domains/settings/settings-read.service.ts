@@ -2,14 +2,19 @@ import type {
   Bot,
   CapabilitiesConfig,
   CostTier,
+  FeishuConfig,
   GeneralSettings,
+  MachineNode,
+  McpServer,
   ModelConfig,
   ModelTier,
   NotificationPreferences,
   OwnerProfile,
   ProfileSettingsResponse,
+  SearchCapability,
   SettingsOverview,
   SettingsUsage,
+  SkillItem,
 } from "@shiguang/shared";
 
 export interface SettingsReadServiceDeps {
@@ -23,12 +28,16 @@ export interface SettingsReadServiceDeps {
   readNotificationPreferences: () => Promise<NotificationPreferences>;
   readModelConfig: () => Promise<ModelConfig>;
   readSettingsUsage: () => Promise<SettingsUsage>;
-  readCapabilities: () => Promise<CapabilitiesConfig>;
+  readSearchCapability: () => Promise<SearchCapability>;
+  readFeishuConfig: () => Promise<FeishuConfig>;
+  listMcpServers: () => Promise<McpServer[]>;
+  listSkills: () => Promise<SkillItem[]>;
+  listMachines: () => Promise<MachineNode[]>;
 }
 
 /**
- * 设置域只读聚合服务：收拢档案档位读取、通用设置与设置页四组概览，
- * 仅接收只读窄端口，避免回调整套 DO RPC 或泄露存储句柄。
+ * 设置域只读聚合服务：统一收拢档案档位读取、通用设置、能力五路聚合（含 primary 选择）
+ * 与设置页四组概览，仅接收底层只读窄端口，避免重复规则或回调整套 DO RPC。
  */
 export class SettingsReadService {
   constructor(private readonly deps: SettingsReadServiceDeps) {}
@@ -47,15 +56,20 @@ export class SettingsReadService {
     return this.readGeneralSettingsInternal();
   }
 
+  async getCapabilitiesConfig(): Promise<CapabilitiesConfig> {
+    await this.deps.ensureReady();
+    return this.readCapabilitiesInternal();
+  }
+
   async getSettingsOverview(): Promise<SettingsOverview> {
     await this.deps.ensureReady();
-    // 保留与原 UserHub 一致的六路并发聚合，直接通过底层只读端口取数避免重复 await ready。
+    // 与单项 RPC 共用内部聚合与底层只读端口，保留六路并发且避免重复 await ready。
     const [sessionVersion, modelConfig, profile, usage, capabilities, general] = await Promise.all([
       this.deps.readSessionVersion(),
       this.deps.readModelConfig(),
       this.readProfileSettings(),
       this.deps.readSettingsUsage(),
-      this.deps.readCapabilities(),
+      this.readCapabilitiesInternal(),
       this.readGeneralSettingsInternal(),
     ]);
     return {
@@ -64,6 +78,18 @@ export class SettingsReadService {
       capabilities,
       general,
     };
+  }
+
+  private async readCapabilitiesInternal(): Promise<CapabilitiesConfig> {
+    const [search, feishu, mcpServers, skills, machines] = await Promise.all([
+      this.deps.readSearchCapability(),
+      this.deps.readFeishuConfig(),
+      this.deps.listMcpServers(),
+      this.deps.listSkills(),
+      this.deps.listMachines(),
+    ]);
+    const machine = machines.find((node) => node.role === "primary") ?? null;
+    return { search, feishu, mcp_servers: mcpServers, skills, machine, machines };
   }
 
   private async readGeneralSettingsInternal(): Promise<GeneralSettings> {

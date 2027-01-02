@@ -435,6 +435,34 @@ describe("Settings redesign backend", () => {
 
     expect(
       (
+        await request("/api/settings/capabilities/search", {
+          method: "PUT",
+          body: JSON.stringify({
+            api_key: "tvly-overview-secret-key",
+            enabled: true,
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    expect(
+      (
+        await request("/api/settings/capabilities/feishu", {
+          method: "PUT",
+          body: JSON.stringify({
+            enabled: true,
+            app_id: "cli_overview",
+            app_secret: "fs-overview-app-secret",
+            verification_token: "fs-overview-verify-token",
+            encrypt_key: "fs-overview-encrypt-key",
+            allowed_open_id: "ou_overview",
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    expect(
+      (
         await request("/api/settings/capabilities/mcp", {
           method: "POST",
           body: JSON.stringify({
@@ -469,9 +497,17 @@ describe("Settings redesign backend", () => {
     const res = await request("/api/settings/overview");
     expect(res.status).toBe(200);
     const raw = await res.text();
-    expect(raw).not.toContain("sk-mcp-overview-secret");
-    expect(raw).not.toContain("hash_pri");
-    expect(raw).not.toContain("hash_sec");
+    for (const secret of [
+      "sk-mcp-overview-secret",
+      "tvly-overview-secret-key",
+      "fs-overview-app-secret",
+      "fs-overview-verify-token",
+      "fs-overview-encrypt-key",
+      "hash_pri",
+      "hash_sec",
+    ]) {
+      expect(raw).not.toContain(secret);
+    }
 
     const overview = settingsOverviewSchema.parse(JSON.parse(raw));
     expect(overview.account).toEqual({ auth_mode: "passcode", session_version: 1 });
@@ -492,15 +528,28 @@ describe("Settings redesign backend", () => {
     await runInDurableObject(getHub(bindings), async (instance, state) => {
       const sql = state.storage.sql;
       const totalChanges = () => Number(sql.exec("SELECT total_changes() AS c").one().c);
-      const before = totalChanges();
-      const general = await instance.getGeneralSettings();
-      const full = await instance.getSettingsOverview();
-      expect(totalChanges() - before).toBe(0);
-      expect(full.general).toEqual(general);
+      const nowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2027-01-02T10:00:00.000Z"));
+      try {
+        const before = totalChanges();
+        const general = await instance.getGeneralSettings();
+        const capabilities = await instance.getCapabilitiesConfig();
+        const modelConfig = await instance.getModelConfig();
+        const usage = await instance.settingsUsage();
+        const profile = await instance.readProfileSettings();
+        const full = await instance.getSettingsOverview();
+        expect(totalChanges() - before).toBe(0);
+        expect(full.general).toEqual(general);
+        expect(full.capabilities).toEqual(capabilities);
+        expect(full.model.config).toEqual(modelConfig);
+        expect(full.model.usage).toEqual(usage);
+        expect(full.model.profile).toEqual(profile);
 
-      // 正对照：原地 UPDATE 不改行数，total_changes() 必须检出写入。
-      sql.exec("UPDATE bot_profile SET name = name WHERE id = 1");
-      expect(totalChanges() - before).toBe(1);
+        // 正对照：原地 UPDATE 不改行数，total_changes() 必须检出写入。
+        sql.exec("UPDATE bot_profile SET name = name WHERE id = 1");
+        expect(totalChanges() - before).toBe(1);
+      } finally {
+        nowSpy.mockRestore();
+      }
     });
   });
 });

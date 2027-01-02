@@ -808,23 +808,13 @@ export class UserHub extends DurableObject<Env> {
       readOwnerProfile: () => getOwnerProfile(this.db),
       readBotProfile: () => getBotProfile(this.db),
       readNotificationPreferences: () => getNotificationPreferences(this.db, getSetting),
-      readModelConfig: async () =>
-        (await resolveRuntimeModel(this.db, this.env, {}, false, this.now())).view,
-      readSettingsUsage: async () => {
-        const limit = await readDailyTokenBudget(this.db, this.env);
-        return readUsage(this.db, this.timezone, this.now(), limit, await this.guard.isHeld());
-      },
-      readCapabilities: async () => {
-        const [search, feishu, mcpServers, skills, machines] = await Promise.all([
-          resolveSearchConfig(this.db, this.env).then((result) => result.view),
-          resolveFeishuConfig(this.db, this.env).then((result) => result.view),
-          listMcpServerRows(this.db).then((rows) => rows.map(mapMcpServer)),
-          listSkills(this.db, skillsConfig, this.now()),
-          this.machineRuntime.list(),
-        ]);
-        const machine = machines.find((node) => node.role === "primary") ?? null;
-        return { search, feishu, mcp_servers: mcpServers, skills, machine, machines };
-      },
+      readModelConfig: () => this.readModelConfigInternal(),
+      readSettingsUsage: () => this.readSettingsUsageInternal(),
+      readSearchCapability: () => this.readSearchCapabilityInternal(),
+      readFeishuConfig: () => this.readFeishuConfigInternal(),
+      listMcpServers: () => this.readMcpServersInternal(),
+      listSkills: () => this.readSkillItemsInternal(),
+      listMachines: () => this.readMachineNodesInternal(),
     });
     const ready = this.ctx.blockConcurrencyWhile(async () => {
       this.db = new DurableObjectSqliteDatabase(this.ctx.storage);
@@ -3950,15 +3940,23 @@ export class UserHub extends DurableObject<Env> {
     return this.settingsReadService.readProfileSettings();
   }
 
-  async settingsUsage(): Promise<SettingsUsage> {
-    await this.ready;
+  private async readSettingsUsageInternal(): Promise<SettingsUsage> {
     const limit = await readDailyTokenBudget(this.db, this.env);
     return readUsage(this.db, this.timezone, this.now(), limit, await this.guard.isHeld());
   }
 
+  async settingsUsage(): Promise<SettingsUsage> {
+    await this.ready;
+    return this.readSettingsUsageInternal();
+  }
+
+  private async readModelConfigInternal(): Promise<ModelConfig> {
+    return (await resolveRuntimeModel(this.db, this.env, {}, false, this.now())).view;
+  }
+
   async getModelConfig(): Promise<ModelConfig> {
     await this.ready;
-    return (await resolveRuntimeModel(this.db, this.env, {}, false, this.now())).view;
+    return this.readModelConfigInternal();
   }
 
   async saveModelConfig(input: ModelConfigUpdate): Promise<ModelConfig> {
@@ -4006,9 +4004,13 @@ export class UserHub extends DurableObject<Env> {
     return { status };
   }
 
+  private async readSearchCapabilityInternal(): Promise<SearchCapability> {
+    return (await resolveSearchConfig(this.db, this.env)).view;
+  }
+
   async getSearchCapability(): Promise<SearchCapability> {
     await this.ready;
-    return (await resolveSearchConfig(this.db, this.env)).view;
+    return this.readSearchCapabilityInternal();
   }
 
   async saveSearchCapability(input: SearchCapabilityUpdate): Promise<SearchCapability> {
@@ -4017,9 +4019,13 @@ export class UserHub extends DurableObject<Env> {
     return (await resolveSearchConfig(this.db, this.env, input, true, this.now())).view;
   }
 
+  private async readFeishuConfigInternal(): Promise<FeishuConfig> {
+    return (await resolveFeishuConfig(this.db, this.env)).view;
+  }
+
   async getFeishuConfig(): Promise<FeishuConfig> {
     await this.ready;
-    return (await resolveFeishuConfig(this.db, this.env)).view;
+    return this.readFeishuConfigInternal();
   }
 
   async saveFeishuConfig(input: FeishuConfigUpdate): Promise<FeishuConfig> {
@@ -4028,9 +4034,13 @@ export class UserHub extends DurableObject<Env> {
     return (await resolveFeishuConfig(this.db, this.env, input, true, this.now())).view;
   }
 
+  private async readMcpServersInternal(): Promise<McpServer[]> {
+    return (await listMcpServerRows(this.db)).map(mapMcpServer);
+  }
+
   async listMcpServers(): Promise<McpServer[]> {
     await this.ready;
-    return (await listMcpServerRows(this.db)).map(mapMcpServer);
+    return this.readMcpServersInternal();
   }
 
   async createMcpServer(input: McpServerCreateRequest): Promise<McpServer> {
@@ -4085,9 +4095,13 @@ export class UserHub extends DurableObject<Env> {
     return deleteMcpServerRow(this.db, id);
   }
 
+  private readSkillItemsInternal(): Promise<SkillItem[]> {
+    return listSkills(this.db, skillsConfig, this.now());
+  }
+
   async listSkillItems(): Promise<SkillItem[]> {
     await this.ready;
-    return listSkills(this.db, skillsConfig, this.now());
+    return this.readSkillItemsInternal();
   }
 
   async updateSkillEnabled(id: string, enabled: boolean): Promise<SkillItem | null> {
@@ -4101,9 +4115,13 @@ export class UserHub extends DurableObject<Env> {
     return ensureSoulFile(this.db, this.now());
   }
 
+  private readMachineNodesInternal(): Promise<MachineNode[]> {
+    return this.machineRuntime.list();
+  }
+
   async listMachineNodes(): Promise<MachineNode[]> {
     await this.ready;
-    return this.machineRuntime.list();
+    return this.readMachineNodesInternal();
   }
 
   private get machineInstallPath(): MachineInstallation["install_sh_path"] {
@@ -4294,16 +4312,7 @@ export class UserHub extends DurableObject<Env> {
   }
 
   async getCapabilitiesConfig(): Promise<CapabilitiesConfig> {
-    await this.ready;
-    const [search, feishu, mcpServers, skills, machines] = await Promise.all([
-      this.getSearchCapability(),
-      this.getFeishuConfig(),
-      this.listMcpServers(),
-      this.listSkillItems(),
-      this.listMachineNodes(),
-    ]);
-    const machine = machines.find((node) => node.role === "primary") ?? null;
-    return { search, feishu, mcp_servers: mcpServers, skills, machine, machines };
+    return this.settingsReadService.getCapabilitiesConfig();
   }
 
   async testCapability(input: CapabilityTestRequest): Promise<ConnectionTestResponse> {
