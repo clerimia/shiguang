@@ -2,7 +2,6 @@ import type { McpServer, McpTransport, SkillItem } from "@shiguang/shared";
 import { newId, toIso } from "@shiguang/shared";
 import { isMcpToolAllowed, type SkillLoadResult } from "../../lib/capability-rules";
 import type { SqliteExecutor } from "../sqlite";
-import { getConfigRow, setConfig } from "./settings";
 
 export { isMcpToolAllowed, type SkillLoadResult };
 
@@ -212,8 +211,28 @@ const BUILTIN_SKILL_CONTENT: Record<string, string> = {
 
 const SKILLS_STATE_KEY = "skills_enabled_map";
 
-const readSkillsState = async (db: SqliteExecutor): Promise<Record<string, boolean>> => {
-  const row = await getConfigRow(db, SKILLS_STATE_KEY);
+interface SkillsConfigReader {
+  getConfigRow(
+    db: SqliteExecutor,
+    key: typeof SKILLS_STATE_KEY,
+  ): Promise<{ value_json: string } | null>;
+}
+
+interface SkillsConfig extends SkillsConfigReader {
+  setConfig(
+    db: SqliteExecutor,
+    key: typeof SKILLS_STATE_KEY,
+    valueJson: string,
+    encrypted: false,
+    now: number,
+  ): Promise<void>;
+}
+
+const readSkillsState = async (
+  db: SqliteExecutor,
+  skillsConfig: SkillsConfigReader,
+): Promise<Record<string, boolean>> => {
+  const row = await skillsConfig.getConfigRow(db, SKILLS_STATE_KEY);
   if (!row) return {};
   try {
     return JSON.parse(row.value_json) as Record<string, boolean>;
@@ -222,8 +241,12 @@ const readSkillsState = async (db: SqliteExecutor): Promise<Record<string, boole
   }
 };
 
-export const listSkills = async (db: SqliteExecutor, now: number): Promise<SkillItem[]> => {
-  const state = await readSkillsState(db);
+export const listSkills = async (
+  db: SqliteExecutor,
+  skillsConfig: SkillsConfigReader,
+  now: number,
+): Promise<SkillItem[]> => {
+  const state = await readSkillsState(db, skillsConfig);
   const builtins: SkillItem[] = BUILTIN_SKILLS.map((item) => ({
     ...item,
     enabled: state[item.id] ?? true,
@@ -249,10 +272,11 @@ export const listSkills = async (db: SqliteExecutor, now: number): Promise<Skill
 
 export const loadSkill = async (
   db: SqliteExecutor,
+  skillsConfig: SkillsConfigReader,
   skillId: string,
   now: number,
 ): Promise<SkillLoadResult> => {
-  const skill = (await listSkills(db, now)).find((item) => item.id === skillId);
+  const skill = (await listSkills(db, skillsConfig, now)).find((item) => item.id === skillId);
   if (!skill) return { status: "missing" };
   if (!skill.enabled) return { status: "disabled", skill };
   const content =
@@ -270,15 +294,16 @@ export const loadSkill = async (
 
 export const setSkillEnabled = async (
   db: SqliteExecutor,
+  skillsConfig: SkillsConfig,
   skillId: string,
   enabled: boolean,
   now: number,
 ): Promise<SkillItem | null> => {
-  const current = await listSkills(db, now);
+  const current = await listSkills(db, skillsConfig, now);
   const target = current.find((s) => s.id === skillId);
   if (!target) return null;
-  const state = await readSkillsState(db);
+  const state = await readSkillsState(db, skillsConfig);
   state[skillId] = enabled;
-  await setConfig(db, SKILLS_STATE_KEY, JSON.stringify(state), false, now);
+  await skillsConfig.setConfig(db, SKILLS_STATE_KEY, JSON.stringify(state), false, now);
   return { ...target, enabled, updated_at: toIso(now)! };
 };

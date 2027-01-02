@@ -51,58 +51,6 @@
     {
       "ruleId": "API_PRIVATE_REPO",
       "object": {
-        "source": "apps/api/src/durable/repos/approvals.ts",
-        "target": "apps/api/src/durable/repos/outbox.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "审批",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P6-05"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
-        "source": "apps/api/src/durable/repos/browser-handoffs.ts",
-        "target": "apps/api/src/durable/repos/outbox.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "审批",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P6-05"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
-        "source": "apps/api/src/durable/repos/browser-handoffs.ts",
-        "target": "apps/api/src/durable/repos/settings.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "审批",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P6-05"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
-        "source": "apps/api/src/durable/repos/capabilities.ts",
-        "target": "apps/api/src/durable/repos/settings.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Capabilities",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P6-05"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
         "source": "apps/api/src/durable/system-alerts.ts",
         "target": "apps/api/src/durable/repos/settings.ts",
         "scope": "production",

@@ -34,6 +34,7 @@ import {
 import { APPROVAL_SCOPE_DIGEST_KEY, type ApprovalRunBinding } from "../src/lib/approval-policy";
 import { createShiguangModels, MOCK_MODEL_ID, MOCK_PROVIDER_ID } from "../src/agent/pi-providers";
 import { TOOL_SETS } from "../src/agent/profile";
+import { getConfigRow } from "../src/durable/repos/settings";
 import { loadSkill, parseMcpAllowedTools } from "../src/durable/repos/capabilities";
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { getHub } from "../src/durable/user-hub";
@@ -1224,7 +1225,7 @@ describe("Capabilities Pi Durable Extension (#35)", () => {
     const hub = getHub(bindings);
     await runInDurableObject(hub, async (_instance, state) => {
       const db = new DurableObjectSqliteDatabase(state.storage);
-      const loaded = await loadSkill(db, "research-brief", Date.now());
+      const loaded = await loadSkill(db, { getConfigRow }, "research-brief", Date.now());
       expect(loaded.status).toBe("loaded");
       if (loaded.status === "loaded") expect(loaded.content_md).toContain("深度调研");
       expect(await searchWeb(db, bindings, "controlled query")).toContain("Controlled Hit");
@@ -1238,7 +1239,9 @@ describe("Capabilities Pi Durable Extension (#35)", () => {
     ).toBe(200);
     await runInDurableObject(hub, async (_instance, state) => {
       const db = new DurableObjectSqliteDatabase(state.storage);
-      expect((await loadSkill(db, "research-brief", Date.now())).status).toBe("disabled");
+      expect((await loadSkill(db, { getConfigRow }, "research-brief", Date.now())).status).toBe(
+        "disabled",
+      );
     });
     const steps = [
       { tool: "mcp_list_tools", args: { server_id: mcp.id } },

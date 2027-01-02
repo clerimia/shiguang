@@ -15,6 +15,7 @@ import {
   getOutboundDelivery,
   listDueOutboundOutbox,
   nextOutboundRetryAt,
+  updateApprovalPart,
   upsertOutboundDeliveryState,
 } from "../src/durable/repos/outbox";
 import { getLastInboundChannelTarget } from "../src/durable/repos/channels";
@@ -724,7 +725,7 @@ describe("Reliable outbound delivery state machine", () => {
         },
         now,
       );
-      await settleApproval(db, "apr_resolved", "approved", now + 10);
+      await settleApproval(updateApprovalPart, db, "apr_resolved", "approved", now + 10);
       await createApprovalIfAbsent(
         db,
         {

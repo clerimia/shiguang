@@ -1,7 +1,5 @@
 import type { BrowserHandoffStatus } from "@shiguang/shared";
 import type { SqliteDatabase, SqliteExecutor } from "../sqlite";
-import { updateBrowserHandoffPart } from "./outbox";
-import { compareAndSetConfig, getConfigRow } from "./settings";
 
 export const BROWSER_HANDOFF_PREFIX = "browser_handoff:";
 export const BROWSER_HANDOFF_TTL_MS = 30 * 60_000;
@@ -26,6 +24,27 @@ export interface BrowserHandoffRecord {
   created_at: number;
   resolved_at: number | null;
   resume_pending?: boolean;
+}
+
+export interface HandoffConfig {
+  getConfigRow(db: SqliteExecutor, key: string): Promise<{ value_json: string } | null>;
+  compareAndSetConfig(
+    db: SqliteExecutor,
+    key: string,
+    expectedRaw: string,
+    nextRaw: string,
+    encrypted: false,
+    now: number,
+  ): Promise<boolean>;
+}
+
+export interface HandoffPorts {
+  config: HandoffConfig;
+  syncBrowserHandoffPart(
+    tx: SqliteExecutor,
+    id: string,
+    status: BrowserHandoffDecision,
+  ): Promise<void>;
 }
 
 const configKey = (id: string) => `${BROWSER_HANDOFF_PREFIX}${id}`;
@@ -65,10 +84,11 @@ export const createBrowserHandoffIfAbsent = async (
 };
 
 export const getBrowserHandoff = async (
+  config: Pick<HandoffConfig, "getConfigRow">,
   db: SqliteExecutor,
   id: string,
 ): Promise<BrowserHandoffRecord | null> => {
-  const row = await getConfigRow(db, configKey(id));
+  const row = await config.getConfigRow(db, configKey(id));
   return row ? parseRecord(row.value_json) : null;
 };
 
@@ -88,11 +108,16 @@ const listAllHandoffs = async (db: SqliteExecutor): Promise<BrowserHandoffRecord
 export const pendingBrowserResumes = async (db: SqliteExecutor) =>
   (await listAllHandoffs(db)).filter((h) => h.status === "released" && h.resume_pending);
 
-export const acknowledgeBrowserResume = async (db: SqliteExecutor, id: string, now: number) => {
-  const row = await getConfigRow(db, configKey(id));
+export const acknowledgeBrowserResume = async (
+  config: HandoffConfig,
+  db: SqliteExecutor,
+  id: string,
+  now: number,
+) => {
+  const row = await config.getConfigRow(db, configKey(id));
   const current = row && parseRecord(row.value_json);
   if (!row || !current?.resume_pending || current.status !== "released") return;
-  await compareAndSetConfig(
+  await config.compareAndSetConfig(
     db,
     configKey(id),
     row.value_json,
@@ -134,13 +159,14 @@ export type BrowserHandoffDecision = Exclude<BrowserHandoffStatus, "waiting">;
 
 /** Only the first transition out of `waiting` wins (prevents duplicate resume/cancel races). */
 export const settleBrowserHandoff = (
+  { config, syncBrowserHandoffPart }: HandoffPorts,
   db: SqliteDatabase,
   id: string,
   status: BrowserHandoffDecision,
   now: number,
 ): Promise<{ changed: boolean; record: BrowserHandoffRecord | null }> =>
   db.transaction(async (tx) => {
-    const row = await getConfigRow(tx, configKey(id));
+    const row = await config.getConfigRow(tx, configKey(id));
     if (!row) return { changed: false, record: null };
     const current = parseRecord(row.value_json);
     if (!current) return { changed: false, record: null };
@@ -151,7 +177,7 @@ export const settleBrowserHandoff = (
       resolved_at: now,
       ...(status === "released" && current.tool_task_id !== null ? { resume_pending: true } : {}),
     };
-    const changed = await compareAndSetConfig(
+    const changed = await config.compareAndSetConfig(
       tx,
       configKey(id),
       row.value_json,
@@ -160,9 +186,9 @@ export const settleBrowserHandoff = (
       now,
     );
     if (!changed) {
-      const latest = await getBrowserHandoff(tx, id);
+      const latest = await getBrowserHandoff(config, tx, id);
       return { changed: false, record: latest };
     }
-    await updateBrowserHandoffPart(tx, id, status);
+    await syncBrowserHandoffPart(tx, id, status);
     return { changed: true, record: next };
   });

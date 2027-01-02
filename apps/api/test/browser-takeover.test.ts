@@ -1,6 +1,8 @@
 import { env, reset, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { settleBrowserHandoff } from "../src/durable/repos/browser-handoffs";
+import { updateBrowserHandoffPart } from "../src/durable/repos/outbox";
+import { compareAndSetConfig, getConfigRow } from "../src/durable/repos/settings";
 import { beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import {
   chatHistoryResponseSchema,
@@ -404,7 +406,16 @@ describe("Browser human takeover closed loop (#41)", () => {
     const part = (await ctx.getHandoffPart("chat", taskId))!;
     await runInDurableObject(ctx.hub, async (_instance, state) => {
       const db = new DurableObjectSqliteDatabase(state.storage);
-      await settleBrowserHandoff(db, part.handoff_id, "released", Date.now());
+      await settleBrowserHandoff(
+        {
+          config: { getConfigRow, compareAndSetConfig },
+          syncBrowserHandoffPart: updateBrowserHandoffPart,
+        },
+        db,
+        part.handoff_id,
+        "released",
+        Date.now(),
+      );
       const restarted = new UserHub(state, bindings);
       await restarted.bootstrap();
       await expect

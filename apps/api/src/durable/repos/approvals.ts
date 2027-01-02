@@ -11,7 +11,6 @@ import {
   type ApprovalStatus,
 } from "../../lib/approval-policy";
 import type { SqliteDatabase, SqliteExecutor } from "../sqlite";
-import { updateApprovalPart } from "./outbox";
 
 export interface ApprovalRow {
   id: string;
@@ -149,8 +148,15 @@ export const listApprovals = async (
   return rows.map(mapApproval);
 };
 
-/** Only the first decision wins, including when a resumed hook races its signal sender. */
+export type SyncApprovalPart = (
+  tx: SqliteExecutor,
+  id: string,
+  status: ApprovalDecision,
+) => Promise<void>;
+
+// 信号发送方和恢复钩子可能同时结算。只有首次更新会同步卡片，失败时一起回滚。
 export const settleApproval = (
+  syncApprovalPart: SyncApprovalPart,
   db: SqliteDatabase,
   id: string,
   status: ApprovalDecision,
@@ -166,7 +172,7 @@ export const settleApproval = (
       now,
       id,
     );
-    if (changed) await updateApprovalPart(tx, id, status);
+    if (changed) await syncApprovalPart(tx, id, status);
     return { changed: changed > 0, approval: await getApprovalRow(tx, id) };
   });
 

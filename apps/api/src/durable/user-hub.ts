@@ -265,6 +265,7 @@ import {
   type PublishArtifactResult,
 } from "./artifact-publication";
 import { ModelGuard } from "./model-guard";
+import { bindApprovalPorts } from "../domains/approval";
 import {
   countPendingApprovals,
   createApprovalIfAbsent,
@@ -276,19 +277,15 @@ import {
   mapApproval,
   nextPendingApprovalExpiryAt,
   recordApprovalExecution,
-  settleApproval,
 } from "./repos/approvals";
 import {
-  acknowledgeBrowserResume,
   type BrowserHandoffRecord,
   createBrowserHandoffIfAbsent,
   dueBrowserHandoffs,
   pendingBrowserResumes,
-  getBrowserHandoff,
   listWaitingBrowserHandoffsForNode,
   listWaitingBrowserHandoffsForSession,
   nextBrowserHandoffExpiryAt,
-  settleBrowserHandoff,
 } from "./repos/browser-handoffs";
 import {
   countArtifacts,
@@ -393,6 +390,8 @@ import {
   markOutboxSent,
   nextOutboundRetryAt,
   searchOutboxMessages,
+  updateApprovalPart,
+  updateBrowserHandoffPart,
   updateTaskStatusParts,
   upsertOutboundDeliveryState,
 } from "./repos/outbox";
@@ -500,6 +499,14 @@ import { cleanupAvatarUpload, isAvatarOwnedBy } from "../services/avatar";
 import { limitContext, formatProfileContext, parseProfileMarkdown } from "@shiguang/shared/profile";
 import { TaskCoordinator } from "./task-coordinator";
 import { TaskScheduler, type SchedulerGuard } from "./task-scheduler";
+
+const { settleApproval, getBrowserHandoff, acknowledgeBrowserResume, settleBrowserHandoff } =
+  bindApprovalPorts({
+    config: { getConfigRow, compareAndSetConfig },
+    syncApprovalPart: updateApprovalPart,
+    syncBrowserHandoffPart: updateBrowserHandoffPart,
+  });
+const skillsConfig = { getConfigRow, setConfig };
 
 const outboundStore: OutboundStore = {
   getLastInboundChannelTarget,
@@ -4080,13 +4087,13 @@ export class UserHub extends DurableObject<Env> {
 
   async listSkillItems(): Promise<SkillItem[]> {
     await this.ready;
-    return listSkills(this.db, this.now());
+    return listSkills(this.db, skillsConfig, this.now());
   }
 
   async updateSkillEnabled(id: string, enabled: boolean): Promise<SkillItem | null> {
     await this.ready;
     this.assertOperating();
-    return setSkillEnabled(this.db, id, enabled, this.now());
+    return setSkillEnabled(this.db, skillsConfig, id, enabled, this.now());
   }
 
   async getSoulFile(): Promise<MemoryFile> {
@@ -5587,7 +5594,7 @@ export class UserHub extends DurableObject<Env> {
         listUnacknowledgedCompletedTasks(this.db, channel, limit),
       getCapabilitiesSummary: async () => {
         const [skills, mcpRows] = await Promise.all([
-          listSkills(this.db, this.now()),
+          listSkills(this.db, skillsConfig, this.now()),
           listMcpServerRows(this.db),
         ]);
         return {
@@ -5887,7 +5894,7 @@ export class UserHub extends DurableObject<Env> {
           signal,
         );
       },
-      loadSkill: (skillId) => loadSkill(this.db, skillId, this.now()),
+      loadSkill: (skillId) => loadSkill(this.db, skillsConfig, skillId, this.now()),
 
       /* Task 5-tool suite (channel_root only) */
       startTask: async (input) => {
