@@ -266,6 +266,7 @@ import {
 import { fetchPageText, searchWeb, tavilySearch } from "../services/web";
 import { DiagnosticsService, type HealthDiagnosticsReport } from "../domains/diagnostics";
 import { ArtifactService } from "../domains/artifact";
+import { TaskCreationService } from "../domains/task";
 import * as shares from "./artifact-shares";
 import type { ArtifactRef } from "@shiguang/shared";
 import {
@@ -620,6 +621,7 @@ export class UserHub extends DurableObject<Env> {
   private artifactLifecycleQueue = Promise.resolve();
   private readonly momentService: MomentService;
   private readonly diagnosticsService: DiagnosticsService;
+  private readonly taskCreationService: TaskCreationService<OperatingFence>;
   private artifactService!: ArtifactService;
   private scheduler!: TaskScheduler;
   private taskCoordinator!: TaskCoordinator;
@@ -753,6 +755,21 @@ export class UserHub extends DurableObject<Env> {
         };
       },
       isBackupWired: () => isBackupBucketIsolated(this.env),
+    });
+    this.taskCreationService = new TaskCreationService<OperatingFence>({
+      getDb: () => this.db,
+      ensureReady: () => this.ready,
+      assertOperating: () => this.assertOperating(),
+      captureOperatingFence: () => this.captureOperatingFence(),
+      isFenceActive: (fence) => this.isFenceActive(fence),
+      runIfFenceActive: (fence, fn) => this.runIfFenceActive(fence, fn),
+      createOperatingModeError: () => operatingModeError(),
+      now: () => this.now(),
+      getTimezone: () => this.timezone,
+      postInitialCard: (input) => this.postMessage(input),
+      drainTasks: () => this.drainTasks(),
+      syncTaskParts: (taskId, fence) => this.syncTaskParts(taskId, fence),
+      syncAlarm: () => this.syncAlarm(),
     });
     const ready = this.ctx.blockConcurrencyWhile(async () => {
       this.db = new DurableObjectSqliteDatabase(this.ctx.storage);
@@ -2705,199 +2722,8 @@ export class UserHub extends DurableObject<Env> {
     );
   }
 
-  private async enqueueAndMaybeStartTask(input: {
-    taskRow: TaskRow;
-    sourceChannel: Channel;
-    targetChannel: Channel;
-    triggerType?: MessageLineage["trigger_type"];
-    triggerSource?: string;
-    turnId?: string | null;
-    originMessageId?: string | null;
-    postInitialStatusCard: boolean;
-    dedupeKey?: string | null;
-    attachment?: { name: string; path: string; imageKey: string | null };
-    fence?: OperatingFence;
-  }): Promise<{ task: Task; run: TaskRun }> {
-    const fence = input.fence ?? (await this.captureOperatingFence());
-    const now = this.now();
-    const turnId = input.turnId ?? newId("turn");
-    const triggerType =
-      input.triggerType ??
-      (input.taskRow.kind === "routine" ? "routine_schedule" : "background_task");
-    const triggerSource = input.triggerSource ?? input.taskRow.source;
-
-    const enqueued = await this.runIfFenceActive(fence, (tx) =>
-      enqueueTaskRunIdempotent(
-        tx,
-        {
-          taskId: input.taskRow.id,
-          dedupeKey: input.dedupeKey ?? null,
-          sessionKind: "task",
-          status: "queued",
-          triggerType,
-          triggerSource,
-          sourceChannel: input.sourceChannel,
-          targetChannel: input.targetChannel,
-          plannedAt: now,
-          turnId,
-          originMessageId: input.originMessageId ?? null,
-        },
-        now,
-      ),
-    );
-    if (!enqueued.ok) throw operatingModeError();
-    const { run: runRow } = enqueued.value;
-
-    if (input.postInitialStatusCard && (await this.isFenceActive(fence))) {
-      await this.postMessage({
-        channel: `chat:${input.targetChannel}`,
-        sourceChannel: input.targetChannel,
-        parts: [
-          {
-            type: "task_status",
-            task_id: input.taskRow.id,
-            run_id: runRow.id,
-            title: input.taskRow.title,
-            status: "queued",
-            summary: input.attachment
-              ? "正在整理导入的记忆"
-              : `${input.taskRow.source === "agent_delegation" ? "由助手拆解" : "手动创建"} · ${truncate(input.taskRow.prompt, 60)}`,
-          },
-        ],
-        notified: true,
-        isFinal: true,
-        lineage: {
-          turn_id: turnId,
-          trigger_type: triggerType,
-          trigger_source: triggerSource,
-          origin_message_id: input.originMessageId ?? null,
-          source_channel: input.targetChannel,
-          is_final: true,
-        },
-        runAnswerId: `task-init:${runRow.id}`,
-        fence,
-      });
-    }
-
-    if (await this.isFenceActive(fence)) {
-      await this.drainTasks();
-    }
-    if (await this.isFenceActive(fence)) {
-      await this.syncTaskParts(input.taskRow.id, fence);
-      await this.syncAlarm();
-    }
-
-    const task = (await getTask(this.db, input.taskRow.id))!;
-    const run = mapTaskRun((await getTaskRunRow(this.db, runRow.id))!);
-    return { task, run };
-  }
-
   async createTask(input: CreateTaskRequest): Promise<Task> {
-    await this.ready;
-    const fence = await this.captureOperatingFence();
-    const now = this.now();
-    const targetChannel: Channel = input.target_channel ?? "web";
-    const effort: TaskEffort = input.effort ?? "medium";
-
-    if (input.kind === "routine") {
-      const tz = input.timezone ?? this.timezone;
-      const fireAtMs = input.fire_at ? Date.parse(input.fire_at) : null;
-      const crons = input.crons ?? [];
-      const isOnce = Boolean(input.once) || (crons.length === 0 && fireAtMs !== null);
-      const created = await this.runIfFenceActive(fence, async (tx) => {
-        const taskRow = await createTaskRow(
-          tx,
-          {
-            kind: "routine",
-            title: input.title.trim(),
-            prompt: input.prompt.trim(),
-            status: "scheduled",
-            source: "routine_schedule",
-            sourceChannel: targetChannel,
-            originChannel: targetChannel,
-            targetChannel,
-            effort,
-            crons,
-            times: input.times ?? [],
-            timezone: tz,
-            scheduleStatus: "active",
-            once: isOnce,
-            nextRunAt: fireAtMs ?? undefined,
-            sourceMomentIds: input.source_moment_ids ?? [],
-            sourceArtifactRefs: input.source_artifact_refs ?? [],
-            authorizedMachineId: input.authorized_machine_id ?? null,
-          },
-          now,
-        );
-
-        if (fireAtMs !== null && crons.length === 0) {
-          await createTriggerRow(
-            tx,
-            {
-              taskId: taskRow.id,
-              triggerKind: "once",
-              fireAt: fireAtMs,
-              timezone: tz,
-              targetChannel,
-              enabled: true,
-            },
-            now,
-          );
-        } else {
-          for (const expr of crons) {
-            await createTriggerRow(
-              tx,
-              {
-                taskId: taskRow.id,
-                triggerKind: isOnce ? "once" : "cron",
-                cronExpr: expr,
-                fireAt: isOnce ? fireAtMs : null,
-                timezone: tz,
-                targetChannel,
-                enabled: true,
-              },
-              now,
-            );
-          }
-        }
-        await syncTaskScheduleSummary(tx, taskRow.id, now);
-        return (await getTask(tx, taskRow.id))!;
-      });
-      if (!created.ok) throw operatingModeError();
-      if (await this.isFenceActive(fence)) await this.syncAlarm();
-      return created.value;
-    }
-
-    const created = await this.runIfFenceActive(fence, (tx) =>
-      createTaskRow(
-        tx,
-        {
-          kind: "one_off",
-          title: input.title.trim(),
-          prompt: input.prompt.trim(),
-          status: "queued",
-          source: "user_request",
-          sourceChannel: targetChannel,
-          originChannel: targetChannel,
-          targetChannel,
-          effort,
-          sourceMomentIds: input.source_moment_ids ?? [],
-          sourceArtifactRefs: input.source_artifact_refs ?? [],
-          authorizedMachineId: input.authorized_machine_id ?? null,
-        },
-        now,
-      ),
-    );
-    if (!created.ok) throw operatingModeError();
-    const { task } = await this.enqueueAndMaybeStartTask({
-      taskRow: created.value,
-      sourceChannel: targetChannel,
-      targetChannel,
-      dedupeKey: input.client_event_id ? `task:${input.client_event_id}` : null,
-      postInitialStatusCard: true,
-      fence,
-    });
-    return task;
+    return this.taskCreationService.createTask(input);
   }
 
   async updateTask(id: string, input: UpdateTaskRequest): Promise<Task | null> {
@@ -3030,19 +2856,7 @@ export class UserHub extends DurableObject<Env> {
   }
 
   async runTaskNow(id: string): Promise<TaskRun> {
-    await this.ready;
-    this.assertOperating();
-    const row = await getTaskRow(this.db, id);
-    if (!row) throw notFound("任务不存在");
-    const { run } = await this.enqueueAndMaybeStartTask({
-      taskRow: row,
-      sourceChannel: row.source_channel,
-      targetChannel: row.target_channel,
-      triggerType: row.kind === "routine" ? "routine_schedule" : "background_task",
-      triggerSource: "manual_run",
-      postInitialStatusCard: row.kind !== "routine",
-    });
-    return run;
+    return this.taskCreationService.runTaskNow(id);
   }
 
   private async readTaskSteps(
@@ -5689,42 +5503,7 @@ export class UserHub extends DurableObject<Env> {
       loadSkill: (skillId) => loadSkill(this.db, skillsConfig, skillId, this.now()),
 
       /* Task 5-tool suite (channel_root only) */
-      startTask: async (input) => {
-        const now = this.now();
-        const originChannel = input.originChannel;
-        const targetChannel = input.targetChannel ?? originChannel;
-        const taskRow = await createTaskRow(
-          this.db,
-          {
-            kind: "one_off",
-            title: input.title,
-            prompt: input.prompt,
-            status: "queued",
-            source: "agent_delegation",
-            sourceChannel: originChannel,
-            originChannel,
-            targetChannel,
-            effort: input.effort ?? "medium",
-            expectedOutputs: input.expectedOutputs ?? [],
-            sourceArtifactRefs: input.priorArtifactRefs ?? [],
-            authorizedMachineId: input.authorizedMachineId ?? null,
-            turnId: input.turnId,
-            originMessageId: input.originMessageId,
-          },
-          now,
-        );
-        const { task, run } = await this.enqueueAndMaybeStartTask({
-          taskRow,
-          sourceChannel: originChannel,
-          targetChannel,
-          turnId: input.turnId,
-          originMessageId: input.originMessageId,
-          triggerType: "background_task",
-          triggerSource: "agent_delegation",
-          postInitialStatusCard: false,
-        });
-        return { task, runId: run.id, status: run.status };
-      },
+      startTask: (input) => this.taskCreationService.startTask(input),
       listTasks: async (filter) => {
         const items = await listTasks(this.db, {
           ...(filter.query ? { query: filter.query } : {}),

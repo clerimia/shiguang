@@ -1,4 +1,9 @@
 export { earliestAlarmAt, planAlarm } from "./alarm-plan";
+export {
+  TaskCreationService,
+  type StartTaskToolInput,
+  type TaskCreationServiceDeps,
+} from "./task-creation.service";
 export { getTask, listTasks } from "./task-queries";
 export {
   cancelActiveTaskRuns,
