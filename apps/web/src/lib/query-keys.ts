@@ -21,6 +21,7 @@ export const queryKeys = {
     ["artifact", id, "version", version] as const,
   artifactShare: (id: string) => ["artifact-share", id] as const,
   settingsOverview: ["settings", "overview"] as const,
+  settingsModel: ["settings", "model"] as const,
   settingsMachine: ["settings", "machine"] as const,
   welcomeMachines: ["welcome-machines"] as const,
   push: ["push"] as const,

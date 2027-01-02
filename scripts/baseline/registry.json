@@ -45,13 +45,6 @@
       "retire": "P7-01"
     },
     {
-      "ruleId": "SIZE_BLOCK_NEW_801_1000",
-      "object": "apps/web/src/pages/WelcomePage.tsx",
-      "domain": "Bot",
-      "reason": "初见页面仍编排分步配置、头像与保存流程",
-      "retire": "P5-02"
-    },
-    {
       "ruleId": "API_PRIVATE_REPO",
       "object": {
         "source": "apps/api/src/agent/extensions/capabilities.ts",

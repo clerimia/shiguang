@@ -290,4 +290,57 @@ describe("WelcomePage", () => {
       false,
     );
   });
+
+  it("steps back to profile review alert on VERSION_CONFLICT", async () => {
+    await mount({
+      respond: (url, init) => {
+        if (url === "/api/onboarding/complete" && init?.method === "POST") {
+          return jsonResponse({ error: { code: "VERSION_CONFLICT", message: "版本冲突" } }, 409);
+        }
+        return undefined;
+      },
+    });
+    await toTopics();
+    await press("跳过这一步");
+    await press("以后再说");
+    await vi.waitFor(() => expect(container.textContent).toContain("我对你的了解"));
+    await press("继续");
+    await vi.waitFor(() => expect(container.textContent).toContain("我们从今天开始吧"));
+    await press("开始");
+    await vi.waitFor(() =>
+      expect(container.textContent).toContain("画像已被修改，请重新核对或保留现有画像。"),
+    );
+  });
+
+  it("omits avatar_url in review mode submit after selecting a preset avatar (DEF-01)", async () => {
+    const initial = makeBootstrap(false);
+    initial.owner.display_name = "小满";
+    initial.bot.avatar_url = "https://example.test/old-avatar.png";
+    let sentBody: unknown = null;
+    await mount({
+      bootstrap: initial,
+      route: "/welcome?mode=review",
+      respond: (url, init) => {
+        if (url === "/api/settings/general" && init?.method === "PUT") {
+          sentBody = JSON.parse(String(init.body));
+          return jsonResponse({});
+        }
+        return undefined;
+      },
+    });
+    await press("继续");
+    await press("继续");
+    await press("小狐");
+    await press("继续");
+    await press("跳过这一步");
+    await press("以后再说");
+    await vi.waitFor(() => expect(container.textContent).toContain("我对你的了解"));
+    await press("继续");
+    await press("保存");
+    await vi.waitFor(() => expect(container.textContent).toContain("CHAT"));
+    expect(sentBody).toEqual({
+      owner_display_name: "小满",
+      bot_name: "拾光",
+    });
+  });
 });
