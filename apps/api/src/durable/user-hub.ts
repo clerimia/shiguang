@@ -600,6 +600,60 @@ class FenceAbortError extends Error {
   }
 }
 
+interface ActiveFencedTx {
+  aborted: boolean;
+  rollback: () => void;
+}
+
+const bindSqlParam = (value: unknown): unknown => {
+  if (value instanceof Uint8Array) return value.slice().buffer;
+  if (typeof value !== "bigint") return value;
+  if (value < BigInt(Number.MIN_SAFE_INTEGER) || value > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new RangeError(`Durable Object SQL cannot bind ${value} without losing precision`);
+  }
+  return Number(value);
+};
+
+const normalizeSqlRow = <T extends object>(raw: Record<string, unknown>): T => {
+  for (const key in raw) {
+    if (raw[key] instanceof ArrayBuffer) {
+      raw[key] = new Uint8Array(raw[key] as ArrayBuffer);
+    }
+  }
+  return raw as T;
+};
+
+/** 在原生 `storage.transaction` 内构造零额外 `await` 的受控执行器，写前同步校验 fence。 */
+const createGuardedStorageTxExecutor = (
+  storage: DurableObjectStorage,
+  guard: () => void,
+): SqliteExecutor => ({
+  exec: async (sql) => {
+    guard();
+    storage.sql.exec(sql);
+  },
+  run: async (sql, ...params) => {
+    guard();
+    storage.sql.exec(sql, ...params.map(bindSqlParam));
+  },
+  runCounted: async (sql, ...params) => {
+    guard();
+    storage.sql.exec(sql, ...params.map(bindSqlParam));
+    const cursor = storage.sql.exec("SELECT changes() AS changes");
+    const first = cursor.next();
+    return first.done ? 0 : Number((first.value as { changes?: unknown }).changes ?? 0);
+  },
+  get: async <T extends object>(sql: string, ...params: unknown[]) => {
+    const first = storage.sql.exec(sql, ...params.map(bindSqlParam)).next();
+    return first.done ? undefined : normalizeSqlRow<T>(first.value as Record<string, unknown>);
+  },
+  all: async <T extends object>(sql: string, ...params: unknown[]) =>
+    storage.sql
+      .exec(sql, ...params.map(bindSqlParam))
+      .toArray()
+      .map((item) => normalizeSqlRow<T>(item as Record<string, unknown>)),
+});
+
 const isOperatingFence = (value: unknown): value is OperatingFence =>
   typeof value === "object" &&
   value !== null &&
@@ -643,6 +697,7 @@ export class UserHub extends DurableObject<Env> {
   private runtimeFence = 0;
   private harnessFrozen = false;
   private harnessGeneration = 0;
+  private readonly activeFencedTransactions = new Set<ActiveFencedTx>();
 
   private get appVersion(): string {
     return resolveAppVersion(this.env as unknown as Parameters<typeof resolveAppVersion>[0]);
@@ -1217,45 +1272,63 @@ export class UserHub extends DurableObject<Env> {
     return this.captureOperatingFenceOrNull();
   }
 
-  private assertFenceSync(fence: OperatingFence): void {
-    if (this.operatingFrozen || this.runtimeFence !== fence.runtimeFence) {
-      throw new FenceAbortError();
-    }
-  }
-
   private async runIfFenceActive<T>(
     fence: OperatingFence,
     fn: (tx: SqliteExecutor) => Promise<T>,
   ): Promise<{ ok: true; value: T } | { ok: false }> {
     return this.queueRecovery(async () => {
+      // 直接使用原生 storage.transaction 并注册回滚句柄，消除 chord 适配器额外的 await 提交窗口；
+      // 冻结生效瞬间由 freezeRecovery 同步触发 rollback 并置 aborted，确保未提交操作必回滚且必报 RECOVERY_MODE。
+      let activeTx: ActiveFencedTx | null = null;
       try {
-        return await this.db.transaction(async (tx) => {
-          if (!(await this.isFenceActiveInTx(tx, fence))) return { ok: false as const };
-          this.assertFenceSync(fence);
-          // 每次业务写入前与事务提交前同步校验冻结标记与代际；失效时抛哨兵错误触发 SQLite 整体回滚。
-          const guardedTx: SqliteExecutor = {
-            exec: (sql) => {
-              this.assertFenceSync(fence);
-              return tx.exec(sql);
+        const txPromise = this.ctx.storage.transaction(async (txn) => {
+          const handle: ActiveFencedTx = {
+            aborted: false,
+            rollback: () => {
+              txn.rollback();
             },
-            run: (sql, ...params) => {
-              this.assertFenceSync(fence);
-              return tx.run(sql, ...params);
-            },
-            runCounted: (sql, ...params) => {
-              this.assertFenceSync(fence);
-              return tx.runCounted(sql, ...params);
-            },
-            get: (sql, ...params) => tx.get(sql, ...params),
-            all: (sql, ...params) => tx.all(sql, ...params),
           };
+          activeTx = handle;
+          this.activeFencedTransactions.add(handle);
+          const guardedTx = createGuardedStorageTxExecutor(this.ctx.storage, () => {
+            if (
+              handle.aborted ||
+              this.operatingFrozen ||
+              this.runtimeFence !== fence.runtimeFence
+            ) {
+              handle.aborted = true;
+              throw new FenceAbortError();
+            }
+          });
+          if (!(await this.isFenceActiveInTx(guardedTx, fence))) {
+            return { ok: false as const };
+          }
+          if (handle.aborted || this.operatingFrozen || this.runtimeFence !== fence.runtimeFence) {
+            handle.aborted = true;
+            throw new FenceAbortError();
+          }
           const value = await fn(guardedTx);
-          this.assertFenceSync(fence);
+          if (handle.aborted || this.operatingFrozen || this.runtimeFence !== fence.runtimeFence) {
+            handle.aborted = true;
+            throw new FenceAbortError();
+          }
           return { ok: true as const, value };
         });
+        const settled = await txPromise;
+        if (activeTx && (activeTx as ActiveFencedTx).aborted) {
+          return { ok: false as const };
+        }
+        return settled;
       } catch (error) {
         if (error instanceof FenceAbortError) return { ok: false as const };
+        if (activeTx && (activeTx as ActiveFencedTx).aborted) {
+          return { ok: false as const };
+        }
         throw error;
+      } finally {
+        if (activeTx) {
+          this.activeFencedTransactions.delete(activeTx);
+        }
       }
     });
   }
@@ -1303,6 +1376,15 @@ export class UserHub extends DurableObject<Env> {
     // so no in-flight continuation can claim work or update run associations after freeze starts.
     this.operatingFrozen = true;
     this.runtimeFence++;
+    // 同步回滚所有仍在途的受保护原生事务，消除末次校验与 SQLite 实际提交之间的竞态窗口。
+    for (const activeTx of this.activeFencedTransactions) {
+      try {
+        activeTx.rollback();
+        activeTx.aborted = true;
+      } catch {
+        // 若底层事务已完成提交或关闭，保持其已提交语义，不再改写返回值。
+      }
+    }
     this.machineRuntime.disconnectAll();
     return this.queueRecovery(async () => {
       this.operatingFrozen = true;

@@ -386,19 +386,10 @@ describe("#96 TaskScheduleService real DO regression", () => {
     expect(createRes.status).toBe(201);
     const created = taskSchema.parse(await createRes.json());
 
-    await runInDurableObject(getHub(bindings), async (instance) => {
+    await runInDurableObject(getHub(bindings), async (instance, state) => {
       const hub = instance as unknown as {
         ready: Promise<void>;
-        db: {
-          run: (...args: unknown[]) => Promise<unknown>;
-          runCounted: (...args: unknown[]) => Promise<number>;
-          transaction: <T>(
-            fn: (tx: {
-              run: (...args: unknown[]) => Promise<unknown>;
-              runCounted: (...args: unknown[]) => Promise<number>;
-            }) => Promise<T>,
-          ) => Promise<T>;
-        };
+        db: Parameters<typeof getTaskRow>[0];
         operatingFrozen: boolean;
         runtimeFence: number;
         createHost: () => HostScheduleTools;
@@ -434,34 +425,22 @@ describe("#96 TaskScheduleService real DO regression", () => {
 
       const isScheduleMutation = (sql: string) =>
         /\b(tasks|task_triggers|bot_profile)\b/i.test(sql) &&
+        !/^\s*SELECT\b/i.test(sql) &&
         !/UPDATE task_triggers SET enabled = 0, updated_at = \? WHERE enabled = 1/i.test(sql) &&
         !/UPDATE tasks SET schedule_status = 'paused'/i.test(sql) &&
         !/UPDATE tasks SET status = 'cancelled', updated_at = \? WHERE status IN/i.test(sql) &&
         !/INSERT OR IGNORE INTO (bot_profile|tasks|task_triggers)/i.test(sql);
 
       const violations: string[] = [];
-      const origTx = hub.db.transaction.bind(hub.db);
-      const txSpy = vi.spyOn(hub.db, "transaction").mockImplementation(async (fn) =>
-        origTx(async (tx) => {
-          const origRun = tx.run.bind(tx);
-          const origRunCounted = tx.runCounted.bind(tx);
-          tx.run = async (...args: unknown[]) => {
-            const sql = String(args[0] ?? "");
-            if (hub.operatingFrozen && isScheduleMutation(sql)) {
-              violations.push(`tx.run: ${sql}`);
-            }
-            return origRun(...args);
-          };
-          tx.runCounted = async (...args: unknown[]) => {
-            const sql = String(args[0] ?? "");
-            if (hub.operatingFrozen && isScheduleMutation(sql)) {
-              violations.push(`tx.runCounted: ${sql}`);
-            }
-            return origRunCounted(...args);
-          };
-          return fn(tx);
-        }),
-      );
+      const origExec = state.storage.sql.exec.bind(state.storage.sql);
+      const execSpy = vi
+        .spyOn(state.storage.sql, "exec")
+        .mockImplementation((query: string, ...args) => {
+          if (hub.operatingFrozen && isScheduleMutation(query)) {
+            violations.push(`sql.exec: ${query}`);
+          }
+          return origExec(query, ...args);
+        });
 
       try {
         // Race 1: updateTask vs freezeRecovery (same turn).
@@ -521,7 +500,7 @@ describe("#96 TaskScheduleService real DO regression", () => {
         expect(violations).toEqual([]);
         expect((await getTaskRow(hub.db as never, created.id))?.title).toBe("竞态基线");
       } finally {
-        txSpy.mockRestore();
+        execSpy.mockRestore();
       }
     });
   });
