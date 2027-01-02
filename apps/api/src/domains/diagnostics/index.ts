@@ -33,3 +33,4 @@ export {
   type HealthDiagnosticsReport,
   type ModelHealthConfigSnapshot,
 } from "./diagnostics.service";
+export { InspectorService, type InspectorServiceDeps } from "./inspector.service";

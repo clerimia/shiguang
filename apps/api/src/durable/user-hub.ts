@@ -62,7 +62,6 @@ import {
   type HealthDiagnosticEvent,
   type HealthState,
   type InspectorOverview,
-  type InspectorRuntimeTask,
   machineViewSchema,
   type MachineMaintenance,
   type MachineInstallation,
@@ -177,7 +176,6 @@ import {
   isMachineApprovalTool,
   isTerminalRunStatus,
   matchesApprovedMcpExecution,
-  inspectorOutboxMessage,
   sameApprovedOperation,
   sameMcpConnection,
   validateApprovalEdit,
@@ -264,7 +262,11 @@ import {
   type RotationStateView,
 } from "../services/key-rotation";
 import { fetchPageText, searchWeb, tavilySearch } from "../services/web";
-import { DiagnosticsService, type HealthDiagnosticsReport } from "../domains/diagnostics";
+import {
+  DiagnosticsService,
+  InspectorService,
+  type HealthDiagnosticsReport,
+} from "../domains/diagnostics";
 import { ArtifactService } from "../domains/artifact";
 import { TaskCreationService } from "../domains/task";
 import * as shares from "./artifact-shares";
@@ -621,6 +623,7 @@ export class UserHub extends DurableObject<Env> {
   private artifactLifecycleQueue = Promise.resolve();
   private readonly momentService: MomentService;
   private readonly diagnosticsService: DiagnosticsService;
+  private readonly inspectorService: InspectorService;
   private readonly taskCreationService: TaskCreationService<OperatingFence>;
   private artifactService!: ArtifactService;
   private scheduler!: TaskScheduler;
@@ -770,6 +773,33 @@ export class UserHub extends DurableObject<Env> {
       drainTasks: () => this.drainTasks(),
       syncTaskParts: (taskId, fence) => this.syncTaskParts(taskId, fence),
       syncAlarm: () => this.syncAlarm(),
+    });
+    this.inspectorService = new InspectorService({
+      ensureReady: () => this.ready,
+      now: () => this.now(),
+      listRunIdByConversationMap: () => listRunIdByConversationMap(this.db),
+      inspectRuntimeTasks: async () => {
+        const inspected = await this.harness.inspect(BACKGROUND_CONTEXT);
+        return inspected.tasks.map((item) => ({
+          id: Number(item.record.id),
+          conversationId: Number(item.record.conversationId),
+          kind: item.record.kind,
+          status: item.record.state.status,
+          ...(item.record.state.status === "sleeping" ? { until: item.record.state.until } : {}),
+        }));
+      },
+      latestDreamingRunIds: (limit) => latestDreamingRunIds(this.db, limit),
+      latestRevisionTimestampForRun: (runId) => latestRevisionTimestampForRun(this.db, runId),
+      memoryRevisionsForRun: (runId) => memoryRevisionsForRun(this.db, runId),
+      listEnabledTriggers: (limit) => listAllTriggers(this.db, { enabled: true, limit }),
+      listRecentOutbox: (limit) => listRecentOutbox(this.db, limit),
+      listPendingApprovals: (limit) => listPendingApprovals(this.db, limit),
+      listRunTraces: (limit) => listRunTraces(this.db, limit),
+      countPendingOutbox: () => countPendingOutbox(this.db),
+      countPendingApprovals: () => countPendingApprovals(this.db),
+      countActiveTasks: () => countActiveTasks(this.db),
+      countArtifacts: () => countArtifacts(this.db),
+      countMemoryFiles: async () => (await listMemoryFiles(this.db)).length,
     });
     const ready = this.ctx.blockConcurrencyWhile(async () => {
       this.db = new DurableObjectSqliteDatabase(this.ctx.storage);
@@ -4459,93 +4489,7 @@ export class UserHub extends DurableObject<Env> {
   /* ---------------------------------------------------------------- */
 
   async inspectorOverview(limit = 20): Promise<InspectorOverview> {
-    await this.ready;
-    const [runMap, inspected, runIds] = await Promise.all([
-      listRunIdByConversationMap(this.db),
-      this.harness.inspect(BACKGROUND_CONTEXT),
-      latestDreamingRunIds(this.db, 5),
-    ]);
-    const latestDiffs = await Promise.all(
-      runIds.map(async (runId) => {
-        const created = await latestRevisionTimestampForRun(this.db, runId);
-        return {
-          run_id: runId,
-          created_at: toIso(created ?? this.now())!,
-          files: await memoryRevisionsForRun(this.db, runId),
-        };
-      }),
-    );
-    const sleepingTasks: InspectorRuntimeTask[] = inspected.tasks
-      .filter((item) => item.record.state.status === "sleeping")
-      .map((item) => {
-        const sleepUntil =
-          item.record.state.status === "sleeping" ? item.record.state.until : undefined;
-        return {
-          task_id: Number(item.record.id),
-          conversation_id: Number(item.record.conversationId),
-          session_id: runMap.get(Number(item.record.conversationId)) ?? null,
-          kind: item.record.kind,
-          status: item.record.state.status,
-          until: sleepUntil !== undefined ? toIso(sleepUntil) : null,
-        };
-      });
-    const [
-      enabledTriggers,
-      outboxRecent,
-      pendingApprovalRows,
-      runTraces,
-      pendingOutbox,
-      pendingApprovals,
-      activeTasks,
-      artifactsCount,
-      memoryFiles,
-    ] = await Promise.all([
-      listAllTriggers(this.db, { enabled: true, limit }),
-      listRecentOutbox(this.db, limit),
-      listPendingApprovals(this.db, limit),
-      listRunTraces(this.db, limit),
-      countPendingOutbox(this.db),
-      countPendingApprovals(this.db),
-      countActiveTasks(this.db),
-      countArtifacts(this.db),
-      listMemoryFiles(this.db),
-    ]);
-    const activeTimers = enabledTriggers.map((t) => ({
-      id: t.id,
-      kind: (t.trigger_kind === "once" ? "follow_up" : "schedule") as "follow_up" | "schedule",
-      task_id: t.task_id,
-      run_id: null,
-      due_at: toIso(t.next_fire_at ?? t.fire_at ?? this.now())!,
-      status: "pending" as const,
-      note: t.cron_expr,
-    }));
-    return {
-      active_timers: activeTimers,
-      outbox_recent: outboxRecent.map(inspectorOutboxMessage),
-      pending_approvals: pendingApprovalRows.map((row) => ({
-        id: row.id,
-        session_id: row.session_id,
-        session_kind:
-          row.session_kind as InspectorOverview["pending_approvals"][number]["session_kind"],
-        task_id: row.task_id,
-        tool_name: row.tool_name,
-        action_summary: row.action_summary,
-        risk_level: row.risk_level,
-        status: row.status,
-        expires_at: toIso(row.expires_at)!,
-        created_at: toIso(row.created_at)!,
-      })),
-      run_traces: runTraces,
-      latest_dreaming_diffs: latestDiffs,
-      sleeping_tasks: sleepingTasks,
-      stats: {
-        pending_outbox: pendingOutbox,
-        pending_approvals: pendingApprovals,
-        active_tasks: activeTasks,
-        artifacts_count: artifactsCount,
-        memory_files: memoryFiles.length,
-      },
-    };
+    return this.inspectorService.overview(limit);
   }
 
   async healthDiagnostics(): Promise<HealthDiagnosticsReport> {
