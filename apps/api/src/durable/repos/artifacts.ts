@@ -281,16 +281,18 @@ export const isArtifactObjectReferenced = async (
 ): Promise<boolean> =>
   Boolean(await db.get(`SELECT 1 FROM artifact_revisions WHERE r2_key = ? LIMIT 1`, key));
 
+export interface ArtifactListFilter {
+  type?: ArtifactType;
+  category?: ArtifactCategory;
+  taskId?: string;
+  q?: string;
+  cursor?: string;
+  limit?: number;
+}
+
 export const listArtifacts = async (
   db: SqliteExecutor,
-  filter: {
-    type?: ArtifactType;
-    category?: ArtifactCategory;
-    taskId?: string;
-    q?: string;
-    cursor?: string;
-    limit?: number;
-  } = {},
+  filter: ArtifactListFilter = {},
 ): Promise<{ items: ArtifactSummary[]; next_cursor: string | null }> => {
   const limit = Math.min(Math.max(filter.limit ?? 30, 1), 100);
   const clauses: string[] = ["deleted_at IS NULL"];
@@ -393,19 +395,32 @@ export const getArtifactRevision = async (
   return { artifact: mapSummary(row), revision: mapRevision(rev) };
 };
 
-/** 仅在当前事务内执行软删除；公开分享撤销与生命周期审计由上层 ArtifactService 协调。 */
+export interface SoftDeleteArtifactResult {
+  shareEpoch: number;
+}
+
+/** 仅在当前事务内执行软删除并写入保留期；公开分享撤销、GC 入队与生命周期审计由上层 ArtifactService 协调。 */
 export const softDeleteArtifactRecord = async (
   db: SqliteExecutor,
   id: string,
   now: number,
-): Promise<boolean> => {
+  purgeAfter: number,
+): Promise<SoftDeleteArtifactResult | null> => {
+  const row = await db.get<{ share_epoch: number }>(
+    `SELECT share_epoch FROM artifacts WHERE id = ? AND deleted_at IS NULL`,
+    id,
+  );
+  if (!row) return null;
   const changed = await db.runCounted(
-    `UPDATE artifacts SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
+    `UPDATE artifacts SET deleted_at = ?, purge_after = ?, updated_at = ?
+      WHERE id = ? AND deleted_at IS NULL`,
     now,
+    purgeAfter,
     now,
     id,
   );
-  return changed > 0;
+  if (changed === 0) return null;
+  return { shareEpoch: row.share_epoch };
 };
 
 export const listArtifactsForTask = async (

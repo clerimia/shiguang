@@ -60,6 +60,22 @@ const queueArtifactMediaForGc = async (
   );
 };
 
+export const enqueueArtifactMediaForGc = async (
+  db: SqliteExecutor,
+  artifactId: string,
+  eligibleAt: number,
+  now: number,
+): Promise<number> => {
+  const mediaRows = await db.all<{ r2_key: string }>(
+    `SELECT DISTINCT r2_key FROM artifact_revisions WHERE artifact_id = ? AND r2_key IS NOT NULL`,
+    artifactId,
+  );
+  for (const item of mediaRows) {
+    await queueArtifactMediaForGc(db, item.r2_key, artifactId, eligibleAt, now);
+  }
+  return mediaRows.length;
+};
+
 interface LifecycleArtifactRow {
   id: string;
   deleted_at: number | null;
@@ -92,13 +108,7 @@ export const deleteArtifactWithLifecycle = async (
 
   await revokeArtifactShareForDeletedArtifact(db, artifactId, now);
 
-  const mediaRows = await db.all<{ r2_key: string }>(
-    `SELECT DISTINCT r2_key FROM artifact_revisions WHERE artifact_id = ? AND r2_key IS NOT NULL`,
-    artifactId,
-  );
-  for (const item of mediaRows) {
-    await queueArtifactMediaForGc(db, item.r2_key, artifactId, purgeAfter, now);
-  }
+  const mediaCount = await enqueueArtifactMediaForGc(db, artifactId, purgeAfter, now);
 
   await recordArtifactAudit(db, {
     artifactId,
@@ -106,7 +116,7 @@ export const deleteArtifactWithLifecycle = async (
     action: "artifact_deleted",
     reason: "user_delete",
     occurredAt: now,
-    detail: { purge_after: toIso(purgeAfter), media_count: mediaRows.length },
+    detail: { purge_after: toIso(purgeAfter), media_count: mediaCount },
   });
   return true;
 };

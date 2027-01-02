@@ -294,8 +294,10 @@ import {
   softDeleteArtifactRecord,
 } from "./repos/artifacts";
 import {
-  deleteArtifactWithLifecycle,
+  ARTIFACT_RETENTION_MS,
+  enqueueArtifactMediaForGc,
   nextArtifactGcAt,
+  recordArtifactAudit,
   restoreArtifactWithLifecycle,
   runArtifactMediaGc as executeArtifactMediaGc,
   type ArtifactGcResult,
@@ -550,6 +552,7 @@ export class UserHub extends DurableObject<Env> {
   private momentLifecycleQueue = Promise.resolve();
   private artifactLifecycleQueue = Promise.resolve();
   private readonly momentService: MomentService;
+  private artifactService!: ArtifactService;
   private scheduler!: TaskScheduler;
   private taskCoordinator!: TaskCoordinator;
   private models!: ReturnType<typeof createRuntimeModels>;
@@ -631,6 +634,63 @@ export class UserHub extends DurableObject<Env> {
     });
     const ready = this.ctx.blockConcurrencyWhile(async () => {
       this.db = new DurableObjectSqliteDatabase(this.ctx.storage);
+      this.artifactService = new ArtifactService({
+        repo: {
+          list: (filter) => listArtifactRows(this.db, filter),
+          getDetail: (id) => getArtifactDetail(this.db, id),
+          getRevision: (id, version) => getArtifactRevision(this.db, id, version),
+          softDelete: softDeleteArtifactRecord,
+        },
+        shares: {
+          getState: (artifactId) => shares.getArtifactShareState(this.db, artifactId),
+          create: (input, now) => shares.createArtifactShare(this.db, input, now),
+          update: (input, now) => shares.updateArtifactShare(this.db, input, now),
+          revoke: (input, now) => shares.revokeArtifactShare(this.db, input, now),
+          resolvePublic: (tokenHash) => shares.resolveArtifactShare(this.db, tokenHash),
+          resolvePublicDownload: (tokenHash, bindingId) =>
+            shares.resolveArtifactShareDownload(this.db, tokenHash, bindingId),
+          revokeForDeletedArtifact: shares.revokeArtifactShareForDeletedArtifact,
+        },
+        lifecycle: {
+          enqueueMediaGc: enqueueArtifactMediaForGc,
+          recordAudit: recordArtifactAudit,
+          restoreWithLifecycle: restoreArtifactWithLifecycle,
+        },
+        publication: {
+          getRunBinding: async (runId) => {
+            const run = await getTaskRunRow(this.db, runId);
+            if (!run) return null;
+            return {
+              authorizedMachineId: run.authorized_machine_id ?? null,
+              authorizedMachineRole: run.authorized_machine_role ?? null,
+            };
+          },
+          getDefaultMachineId: async () => (await this.getMachineNode())?.id,
+          publish: ({ input, sourceMachineId, authorizedMachineId, authorizedMachineRole, now }) =>
+            publishArtifact(
+              {
+                db: this.db,
+                media: this.env.MEDIA,
+                now,
+                authorizedMachineId,
+                authorizedMachineRole,
+                readMachine: (params) =>
+                  this.callMachineRpc(
+                    "read_artifact_bytes",
+                    params,
+                    35_000,
+                    sourceMachineId,
+                    authorizedMachineId,
+                    authorizedMachineRole,
+                  ),
+                broadcast: (frame) => this.broadcast(frame),
+              },
+              input,
+            ),
+        },
+        now: () => this.now(),
+        retentionMs: ARTIFACT_RETENTION_MS,
+      });
       this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
       this.machineRuntime = new MachineRuntime(
         this.ctx,
@@ -1595,7 +1655,7 @@ export class UserHub extends DurableObject<Env> {
 
   async listArtifacts(query: ArtifactListQuery = {}): Promise<ArtifactListResponse> {
     await this.ready;
-    return listArtifactRows(this.db, {
+    return this.artifactService.list({
       ...(query.type ? { type: query.type } : {}),
       ...(query.category ? { category: query.category } : {}),
       ...(query.task_id ? { taskId: query.task_id } : {}),
@@ -1607,7 +1667,7 @@ export class UserHub extends DurableObject<Env> {
 
   async getArtifactShareState(artifactId: string) {
     await this.ready;
-    return this.artifactService().getShareState(artifactId);
+    return this.artifactService.getShareState(artifactId);
   }
   async createArtifactShare(input: {
     artifactId: string;
@@ -1617,32 +1677,32 @@ export class UserHub extends DurableObject<Env> {
   }) {
     await this.ready;
     this.assertOperating();
-    return this.artifactService().createShare(input);
+    return this.artifactService.createShare(input);
   }
   async updateArtifactShare(input: { artifactId: string; version: number; bindingId: string }) {
     await this.ready;
     this.assertOperating();
-    return this.artifactService().updateShare(input);
+    return this.artifactService.updateShare(input);
   }
   async revokeArtifactShare(input: { artifactId: string; bindingId: string }) {
     await this.ready;
     this.assertOperating();
-    return this.artifactService().revokeShare(input);
+    return this.artifactService.revokeShare(input);
   }
   async resolveArtifactShare(tokenHash: string) {
     await this.ready;
     if (this.operatingFrozen) return null;
-    return this.artifactService().resolvePublicShare(tokenHash);
+    return this.artifactService.resolvePublicShare(tokenHash);
   }
   async resolveArtifactShareDownload(tokenHash: string, bindingId: string) {
     await this.ready;
     if (this.operatingFrozen) return null;
-    return this.artifactService().resolvePublicShareDownload(tokenHash, bindingId);
+    return this.artifactService.resolvePublicShareDownload(tokenHash, bindingId);
   }
 
   async getArtifact(id: string): Promise<ArtifactDetail | null> {
     await this.ready;
-    return getArtifactDetail(this.db, id);
+    return this.artifactService.getDetail(id);
   }
 
   async getArtifactVersion(
@@ -1650,28 +1710,7 @@ export class UserHub extends DurableObject<Env> {
     version: number,
   ): Promise<{ artifact: ArtifactSummary; revision: ArtifactRevision } | null> {
     await this.ready;
-    return getArtifactRevision(this.db, id, version);
-  }
-
-  private artifactService(): ArtifactService {
-    return new ArtifactService({
-      repo: { softDelete: softDeleteArtifactRecord },
-      shares: {
-        getState: (artifactId) => shares.getArtifactShareState(this.db, artifactId),
-        create: (input, now) => shares.createArtifactShare(this.db, input, now),
-        update: (input, now) => shares.updateArtifactShare(this.db, input, now),
-        revoke: (input, now) => shares.revokeArtifactShare(this.db, input, now),
-        resolvePublic: (tokenHash) => shares.resolveArtifactShare(this.db, tokenHash),
-        resolvePublicDownload: (tokenHash, bindingId) =>
-          shares.resolveArtifactShareDownload(this.db, tokenHash, bindingId),
-        revokeForDeletedArtifact: shares.revokeArtifactShareForDeletedArtifact,
-      },
-      lifecycle: {
-        deleteWithLifecycle: deleteArtifactWithLifecycle,
-        restoreWithLifecycle: restoreArtifactWithLifecycle,
-      },
-      now: () => this.now(),
-    });
+    return this.artifactService.getRevision(id, version);
   }
 
   private withArtifactLifecycleLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -1687,7 +1726,7 @@ export class UserHub extends DurableObject<Env> {
     await this.ready;
     this.assertOperating();
     const ok = await this.withArtifactLifecycleLock(() =>
-      this.db.transaction((tx) => this.artifactService().deleteWithLifecycle(tx, id)),
+      this.db.transaction((tx) => this.artifactService.delete(tx, id)),
     );
     if (ok) await this.syncAlarm();
     return ok;
@@ -1697,7 +1736,7 @@ export class UserHub extends DurableObject<Env> {
     await this.ready;
     this.assertOperating();
     const result = await this.withArtifactLifecycleLock(() =>
-      this.db.transaction((tx) => this.artifactService().restore(tx, id)),
+      this.db.transaction((tx) => this.artifactService.restore(tx, id)),
     );
     if (result.status === "restored" && !result.alreadyActive) await this.syncAlarm();
     return result;
@@ -1739,45 +1778,7 @@ export class UserHub extends DurableObject<Env> {
   ): Promise<{ artifact: ArtifactSummary; revision: ArtifactRevision; isNew: boolean }> {
     await this.ready;
     this.assertOperating();
-    const run = input.runId ? await getTaskRunRow(this.db, input.runId) : null;
-    const boundMachineId = input.runId
-      ? (run?.authorized_machine_id ?? null)
-      : input.authorizedMachineId;
-    if (
-      input.runId &&
-      input.source_machine_path &&
-      (!boundMachineId || input.authorizedMachineId !== boundMachineId)
-    )
-      throw badRequest("交付来源未获授权");
-    if (boundMachineId && input.source_machine_id && input.source_machine_id !== boundMachineId) {
-      throw badRequest("任务已绑定另一台设备，不能从指定设备交付");
-    }
-    const sourceId =
-      input.source_machine_path && input.content_text === undefined
-        ? (boundMachineId ?? input.source_machine_id ?? (await this.getMachineNode())?.id)
-        : undefined;
-    if (input.source_machine_path && input.content_text === undefined && !sourceId)
-      throw badRequest("没有指定来源设备或专属电脑");
-    return publishArtifact(
-      {
-        db: this.db,
-        media: this.env.MEDIA,
-        now: this.now(),
-        authorizedMachineId: boundMachineId,
-        authorizedMachineRole: run?.authorized_machine_role ?? null,
-        readMachine: (params) =>
-          this.callMachineRpc(
-            "read_artifact_bytes",
-            params,
-            35_000,
-            sourceId,
-            boundMachineId,
-            run?.authorized_machine_role,
-          ),
-        broadcast: (frame) => this.broadcast(frame),
-      },
-      { ...input, source_machine_id: sourceId },
-    );
+    return this.artifactService.publish(input);
   }
 
   /* ---------------------------------------------------------------- */
@@ -1915,7 +1916,7 @@ export class UserHub extends DurableObject<Env> {
       resolveMomentHandoff: (momentIds, threadIds) =>
         resolveMomentHandoff(this.db, momentIds, threadIds),
       getArtifactRevision: (artifactId, version) =>
-        getArtifactRevision(this.db, artifactId, version),
+        this.artifactService.getRevision(artifactId, version),
       findSubmissionByRequest: async (targetChannel, requestId) => {
         const root = await getChannelRoot(this.db, targetChannel);
         if (!root) return null;
@@ -3191,7 +3192,7 @@ export class UserHub extends DurableObject<Env> {
 
   private async validateArtifactRefs(refs: ArtifactRef[]) {
     return validateArtifactRefList(refs, (artifactId, version) =>
-      getArtifactRevision(this.db, artifactId, version),
+      this.artifactService.getRevision(artifactId, version),
     );
   }
 
@@ -5674,7 +5675,7 @@ export class UserHub extends DurableObject<Env> {
       },
       listArtifacts: async (filter) =>
         (
-          await listArtifactRows(this.db, {
+          await this.artifactService.list({
             ...(filter.type ? { type: filter.type } : {}),
             ...(filter.taskId ? { taskId: filter.taskId } : {}),
             ...(filter.q ? { q: filter.q } : {}),
@@ -5683,7 +5684,7 @@ export class UserHub extends DurableObject<Env> {
         ).items,
       readArtifact: async (id, version) => {
         if (version !== undefined) {
-          const found = await getArtifactRevision(this.db, id, version);
+          const found = await this.artifactService.getRevision(id, version);
           if (!found) return null;
           return {
             artifact: found.artifact,
@@ -5691,7 +5692,7 @@ export class UserHub extends DurableObject<Env> {
             revisions: [],
           };
         }
-        return getArtifactDetail(this.db, id);
+        return this.artifactService.getDetail(id);
       },
 
       machineNodes: () => this.listMachineNodes(),
