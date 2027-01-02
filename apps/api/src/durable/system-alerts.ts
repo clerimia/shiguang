@@ -1,5 +1,14 @@
-import type { SqliteDatabase } from "./sqlite";
-import { getSetting, setSetting } from "./repos/settings";
+import type { SqliteDatabase, SqliteExecutor } from "./sqlite";
+
+export interface SystemAlertSettingsPort {
+  getSetting(db: SqliteExecutor, key: string): Promise<string | null>;
+  setSetting(
+    db: SqliteExecutor,
+    key: string,
+    value: string | number | boolean,
+    now: number,
+  ): Promise<void>;
+}
 
 export const SYSTEM_ALERTS_STATE_KEY = "system_alerts_state";
 export const BACKUP_STALE_MS = 24 * 3600_000;
@@ -109,12 +118,13 @@ export async function evaluateAndNotifySystemAlerts(
   db: SqliteDatabase,
   input: SystemAlertInput,
   notify: (notice: SystemAlertNotice) => Promise<void>,
+  settings: SystemAlertSettingsPort,
 ): Promise<SystemAlertNotice[]> {
   const detected = detectSystemAlerts(input);
   const activeMap = new Map(detected.map((item) => [item.key, item]));
 
   const notices = await db.transaction(async (tx) => {
-    const prev = parseState(await getSetting(tx, SYSTEM_ALERTS_STATE_KEY));
+    const prev = parseState(await settings.getSetting(tx, SYSTEM_ALERTS_STATE_KEY));
     const next: AlertStateMap = {};
     const toSend: SystemAlertNotice[] = [];
 
@@ -145,7 +155,7 @@ export async function evaluateAndNotifySystemAlerts(
       }
     }
 
-    await setSetting(tx, SYSTEM_ALERTS_STATE_KEY, JSON.stringify(next), input.now);
+    await settings.setSetting(tx, SYSTEM_ALERTS_STATE_KEY, JSON.stringify(next), input.now);
     return toSend;
   });
 

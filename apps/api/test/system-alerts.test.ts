@@ -31,6 +31,7 @@ const guardStore: ModelGuardStore = {
   recordRunTrace,
   tokensInRange,
 };
+const alertSettingsPort = { getSetting, setSetting };
 import { localDayRange } from "../src/lib/time";
 
 const baseBindings = env as unknown as Env;
@@ -65,7 +66,7 @@ describe("Ticket #48: serious failure alerts, deduplication, recovery reset & bu
       });
 
       // 1. Healthy baseline emits nothing
-      await evaluateAndNotifySystemAlerts(db, healthy(t0), notify);
+      await evaluateAndNotifySystemAlerts(db, healthy(t0), notify, alertSettingsPort);
       expect(sent).toHaveLength(0);
 
       // 2. Brief stale backup / invalid model / offline machine (< grace) stay silent
@@ -88,12 +89,22 @@ describe("Ticket #48: serious failure alerts, deduplication, recovery reset & bu
           },
         ],
       });
-      await evaluateAndNotifySystemAlerts(db, faulted(t0), notify);
-      await evaluateAndNotifySystemAlerts(db, faulted(t0 + DEFAULT_ALERT_GRACE_MS - 1), notify);
+      await evaluateAndNotifySystemAlerts(db, faulted(t0), notify, alertSettingsPort);
+      await evaluateAndNotifySystemAlerts(
+        db,
+        faulted(t0 + DEFAULT_ALERT_GRACE_MS - 1),
+        notify,
+        alertSettingsPort,
+      );
       expect(sent).toHaveLength(0);
 
       // 3. Past 5m grace -> backup + model notify once, machine waits for 15m grace
-      await evaluateAndNotifySystemAlerts(db, faulted(t0 + DEFAULT_ALERT_GRACE_MS), notify);
+      await evaluateAndNotifySystemAlerts(
+        db,
+        faulted(t0 + DEFAULT_ALERT_GRACE_MS),
+        notify,
+        alertSettingsPort,
+      );
       expect(sent.map((n) => n.key)).toEqual(["backup_stale", "model_credentials_invalid"]);
 
       // 4. Repeat while still broken -> deduplicated (no duplicates)
@@ -101,11 +112,17 @@ describe("Ticket #48: serious failure alerts, deduplication, recovery reset & bu
         db,
         faulted(t0 + DEFAULT_ALERT_GRACE_MS + 60_000),
         notify,
+        alertSettingsPort,
       );
       expect(sent).toHaveLength(2);
 
       // 5. Past 15m machine offline grace -> notifies once (idle offline machine ignored)
-      await evaluateAndNotifySystemAlerts(db, faulted(t0 + MACHINE_OFFLINE_ALERT_GRACE_MS), notify);
+      await evaluateAndNotifySystemAlerts(
+        db,
+        faulted(t0 + MACHINE_OFFLINE_ALERT_GRACE_MS),
+        notify,
+        alertSettingsPort,
+      );
       expect(sent.map((n) => n.key)).toEqual([
         "backup_stale",
         "model_credentials_invalid",
@@ -119,12 +136,13 @@ describe("Ticket #48: serious failure alerts, deduplication, recovery reset & bu
         db,
         faulted(t0 + MACHINE_OFFLINE_ALERT_GRACE_MS + 600_000),
         notify,
+        alertSettingsPort,
       );
       expect(sent).toHaveLength(3);
 
       // 7. Recovery clears state without emitting duplicate notice
       const tRecover = t0 + MACHINE_OFFLINE_ALERT_GRACE_MS + 900_000;
-      await evaluateAndNotifySystemAlerts(db, healthy(tRecover), notify);
+      await evaluateAndNotifySystemAlerts(db, healthy(tRecover), notify, alertSettingsPort);
       expect(sent).toHaveLength(3);
 
       // 8. Recurrence after recovery is detected as a fresh episode
@@ -138,6 +156,7 @@ describe("Ticket #48: serious failure alerts, deduplication, recovery reset & bu
           blockedMachines: [],
         },
         notify,
+        alertSettingsPort,
       );
       expect(sent).toHaveLength(3);
       await evaluateAndNotifySystemAlerts(
@@ -149,6 +168,7 @@ describe("Ticket #48: serious failure alerts, deduplication, recovery reset & bu
           blockedMachines: [],
         },
         notify,
+        alertSettingsPort,
       );
       expect(sent).toHaveLength(4);
       expect(sent[3]!.key).toBe("backup_stale");

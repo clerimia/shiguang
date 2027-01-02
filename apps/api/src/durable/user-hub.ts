@@ -256,6 +256,14 @@ import {
   type RotationStateView,
 } from "../services/key-rotation";
 import { fetchPageText, searchWeb, tavilySearch } from "../services/web";
+import {
+  evaluateBackupFact,
+  evaluateMachineDiagnosticFact,
+  evaluateMachineStatusFact,
+  evaluateModelDiagnosticFact,
+  evaluateModelStatusFact,
+  evaluateSchedulerFact,
+} from "../domains/diagnostics";
 import { ArtifactService } from "../domains/artifact";
 import * as shares from "./artifact-shares";
 import type { ArtifactRef } from "@shiguang/shared";
@@ -4443,6 +4451,7 @@ export class UserHub extends DurableObject<Env> {
           },
         });
       },
+      { getSetting, setSetting },
     );
   }
 
@@ -4643,36 +4652,28 @@ export class UserHub extends DurableObject<Env> {
       error_category?: string;
     };
     try {
+      const now = this.now();
       const [resolved, held] = await Promise.all([
-        resolveRuntimeModel(this.db, this.env, {}, false, this.now()),
+        resolveRuntimeModel(this.db, this.env, {}, false, now),
         this.guard.isHeld(),
       ]);
       const view = resolved.view;
-      const status: HealthState =
-        view.provider === "mock" || (view.availability === "ready" && !held)
-          ? "ok"
-          : view.availability === "blocked" || held
-            ? "degraded"
-            : "unknown";
-      const errorCategory =
-        status === "degraded"
-          ? view.reason === "daily_limit" || view.reason === "insufficient_balance"
-            ? "quota"
-            : view.reason === "rate_limited"
-              ? "rate_limit"
-              : view.reason === "auth_failed"
-                ? "auth"
-                : "upstream_model"
-          : status === "unknown" && view.availability === "unconfigured"
-            ? "config"
-            : undefined;
-      modelCheck = {
-        status,
-        latency_ms: Math.max(0, Date.now() - modelStart),
+      // DEF-06：此处保留 healthDiagnostics 对 mock 及未校验 verifiedAt 新鲜度的既有 ok 口径。
+      const fact = evaluateModelDiagnosticFact({
+        provider: view.provider,
         availability: view.availability,
-        ...(view.reason ? { reason: view.reason } : {}),
-        circuit_open: held,
-        ...(errorCategory ? { error_category: errorCategory } : {}),
+        reason: view.reason ?? null,
+        held,
+        verifiedAt: resolved.verifiedAt,
+        now,
+      });
+      modelCheck = {
+        status: fact.status,
+        latency_ms: Math.max(0, Date.now() - modelStart),
+        availability: fact.availability,
+        ...(fact.reason ? { reason: fact.reason } : {}),
+        circuit_open: fact.circuitOpen,
+        ...(fact.errorCategory ? { error_category: fact.errorCategory } : {}),
       };
     } catch {
       modelCheck = {
@@ -4701,17 +4702,18 @@ export class UserHub extends DurableObject<Env> {
         ),
         this.ctx.storage.getAlarm(),
       ]);
-      const pendingTriggers = Number(trgRow?.count ?? 0);
-      const runningRuns = Number(runRow?.count ?? 0);
-      const alarmScheduled = alarm !== null;
-      const stalled = pendingTriggers > 0 && !alarmScheduled;
+      const fact = evaluateSchedulerFact({
+        pendingTriggers: Number(trgRow?.count ?? 0),
+        runningRuns: Number(runRow?.count ?? 0),
+        alarmScheduled: alarm !== null,
+      });
       schedulerCheck = {
-        status: stalled ? "degraded" : "ok",
+        status: fact.status,
         latency_ms: Math.max(0, Date.now() - schedStart),
-        pending_triggers: pendingTriggers,
-        running_runs: runningRuns,
-        alarm_scheduled: alarmScheduled,
-        ...(stalled ? { error_category: "internal" } : {}),
+        pending_triggers: fact.pendingTriggers,
+        running_runs: fact.runningRuns,
+        alarm_scheduled: fact.alarmScheduled,
+        ...(fact.errorCategory ? { error_category: fact.errorCategory } : {}),
       };
     } catch {
       schedulerCheck = {
@@ -4768,22 +4770,20 @@ export class UserHub extends DurableObject<Env> {
     };
     try {
       const nodes = await this.listMachineNodes();
-      const onlineCount = nodes.filter((n) => n.status === "online").length;
-      const enabledCount = nodes.filter((n) => n.enabled).length;
-      const status: HealthState =
-        nodes.length === 0
-          ? "unknown"
-          : onlineCount > 0
-            ? "ok"
-            : enabledCount > 0
-              ? "degraded"
-              : "unknown";
+      const fact = evaluateMachineDiagnosticFact(
+        nodes.map((node) => ({
+          enabled: node.enabled,
+          status: node.status,
+          lastHeartbeatAt: node.last_heartbeat_at ?? null,
+        })),
+        this.now(),
+      );
       machineCheck = {
-        status,
+        status: fact.status,
         latency_ms: Math.max(0, Date.now() - machineStart),
-        online_count: onlineCount,
-        total_count: nodes.length,
-        ...(status === "degraded" ? { error_category: "machine" } : {}),
+        online_count: fact.onlineCount,
+        total_count: fact.totalCount,
+        ...(fact.errorCategory ? { error_category: fact.errorCategory } : {}),
       };
     } catch {
       machineCheck = {
@@ -4815,32 +4815,22 @@ export class UserHub extends DurableObject<Env> {
     error_category?: string;
   }> {
     const start = Date.now();
-    const freshMs = 24 * 60 * 60 * 1000;
     const now = this.now();
     try {
       const backup = await getBackupStatus(this.db, this.env);
-      const rawVerifiedAt = backup.latest_verified?.verified_at ?? null;
-      const verifiedMs = rawVerifiedAt ? Date.parse(rawVerifiedAt) : NaN;
-      const hasValidTime = Number.isFinite(verifiedMs);
-      const verifiedAt = hasValidTime ? rawVerifiedAt : null;
-      const fresh = hasValidTime && verifiedMs <= now && now - verifiedMs <= freshMs;
-      const status: HealthState = !backup.configured
-        ? "unknown"
-        : backup.last_attempt?.status === "failed"
-          ? "degraded"
-          : fresh
-            ? "ok"
-            : "unknown";
+      const fact = evaluateBackupFact({
+        configured: backup.configured,
+        latestVerifiedAt: backup.latest_verified?.verified_at ?? null,
+        lastAttemptStatus: backup.last_attempt?.status ?? null,
+        now,
+      });
       return {
-        status,
+        status: fact.status,
         latency_ms: Math.max(0, Date.now() - start),
-        wired: backup.configured,
-        verified_at: verifiedAt,
-        ...(!backup.configured
-          ? { detail: "not_wired" }
-          : status === "degraded"
-            ? { error_category: "backup" }
-            : {}),
+        wired: fact.wired,
+        verified_at: fact.verifiedAt,
+        ...(fact.detail ? { detail: fact.detail } : {}),
+        ...(fact.errorCategory ? { error_category: fact.errorCategory } : {}),
       };
     } catch {
       return {
@@ -4855,9 +4845,6 @@ export class UserHub extends DurableObject<Env> {
 
   async getSystemStatus(r2: HealthState = "unknown"): Promise<SystemStatus> {
     const now = this.now();
-    const freshMs = 24 * 60 * 60 * 1000;
-    const isFresh = (ms: number | null | undefined): ms is number =>
-      typeof ms === "number" && Number.isFinite(ms) && ms <= now && now - ms <= freshMs;
     const checked_at = new Date(now).toISOString();
     const unknown = (): SystemStatus => ({
       version: this.appVersion,
@@ -4885,18 +4872,16 @@ export class UserHub extends DurableObject<Env> {
             this.guard.isHeld(),
           ]);
           const view = resolved.view;
-          if (view.provider === "mock") return { status: "unknown", verified_at: null };
-          const verifiedAt =
-            resolved.verifiedAt !== null && Number.isFinite(resolved.verifiedAt)
-              ? new Date(resolved.verifiedAt).toISOString()
-              : null;
-          if (view.availability === "blocked" || held) {
-            return { status: "degraded", verified_at: verifiedAt };
-          }
-          if (view.availability === "ready" && !held && isFresh(resolved.verifiedAt)) {
-            return { status: "ok", verified_at: verifiedAt };
-          }
-          return { status: "unknown", verified_at: verifiedAt };
+          // DEF-06：此处保留 getSystemStatus 对 mock 返回 unknown 且要求 verifiedAt 新鲜的既有口径。
+          const fact = evaluateModelStatusFact({
+            provider: view.provider,
+            availability: view.availability,
+            reason: view.reason ?? null,
+            held,
+            verifiedAt: resolved.verifiedAt,
+            now,
+          });
+          return { status: fact.status, verified_at: fact.verifiedAt };
         } catch {
           return { status: "degraded", verified_at: null };
         }
@@ -4909,8 +4894,11 @@ export class UserHub extends DurableObject<Env> {
             ),
             this.ctx.storage.getAlarm(),
           ]);
-          const stalled = Number(trgRow?.count ?? 0) > 0 && alarm === null;
-          return { status: stalled ? "degraded" : "ok" };
+          const fact = evaluateSchedulerFact({
+            pendingTriggers: Number(trgRow?.count ?? 0),
+            alarmScheduled: alarm !== null,
+          });
+          return { status: fact.status };
         } catch {
           return { status: "degraded" };
         }
@@ -4918,21 +4906,19 @@ export class UserHub extends DurableObject<Env> {
       (async (): Promise<SystemStatus["machine"]> => {
         try {
           const nodes = await this.listMachineNodes();
-          const enabled = nodes.filter((node) => node.enabled);
-          const freshOnline = enabled.filter((node) => {
-            if (node.status !== "online" || !node.last_heartbeat_at) return false;
-            return isFresh(Date.parse(node.last_heartbeat_at));
-          });
-          const hasOffline = enabled.some((node) => node.status !== "online");
-          const status: HealthState =
-            enabled.length === 0
-              ? "unknown"
-              : freshOnline.length === enabled.length
-                ? "ok"
-                : hasOffline
-                  ? "degraded"
-                  : "unknown";
-          return { status, online_count: freshOnline.length, total_count: nodes.length };
+          const fact = evaluateMachineStatusFact(
+            nodes.map((node) => ({
+              enabled: node.enabled,
+              status: node.status,
+              lastHeartbeatAt: node.last_heartbeat_at ?? null,
+            })),
+            now,
+          );
+          return {
+            status: fact.status,
+            online_count: fact.onlineCount,
+            total_count: fact.totalCount,
+          };
         } catch {
           return { status: "degraded", online_count: 0, total_count: 0 };
         }
