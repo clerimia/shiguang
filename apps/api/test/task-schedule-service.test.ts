@@ -257,4 +257,315 @@ describe("#96 TaskScheduleService real DO regression", () => {
       expect(await getTaskRow(hub.db, created.task.id)).toBeNull();
     });
   });
+
+  it("keeps stepwise createSchedule partial row on trigger failure and keeps task when removing non-last trigger", async () => {
+    await runInDurableObject(getHub(bindings), async (instance, state) => {
+      const hub = instance as unknown as {
+        ready: Promise<void>;
+        db: Parameters<typeof getTaskRow>[0];
+        syncAlarm: () => Promise<void>;
+        createHost: () => HostScheduleTools;
+      };
+      await hub.ready;
+      const host = hub.createHost();
+
+      // Stepwise createSchedule leaves task row when trigger insert fails, and skips syncAlarm.
+      const alarmSpy = vi.spyOn(hub, "syncAlarm");
+      state.storage.sql.exec(
+        `CREATE TRIGGER fail_schedule_trigger BEFORE INSERT ON task_triggers
+         BEGIN SELECT RAISE(ABORT, 'injected_schedule_trigger_failure'); END`,
+      );
+      try {
+        await expect(
+          host.createSchedule({
+            title: "分步留存任务",
+            prompt: "触发器失败仍留任务",
+            triggerKind: "cron",
+            cronExpr: "0 9 * * *",
+            timezone: "Asia/Shanghai",
+            targetChannel: "web",
+          }),
+        ).rejects.toThrow("injected_schedule_trigger_failure");
+        expect(alarmSpy).not.toHaveBeenCalled();
+        const orphanCount = Number(
+          state.storage.sql
+            .exec("SELECT COUNT(*) AS c FROM tasks WHERE title = '分步留存任务'")
+            .one().c,
+        );
+        expect(orphanCount).toBe(1);
+      } finally {
+        alarmSpy.mockRestore();
+        state.storage.sql.exec("DROP TRIGGER IF EXISTS fail_schedule_trigger");
+      }
+
+      // Removing a non-last trigger preserves the routine task and remaining trigger.
+      const multi = await instance.createTask({
+        kind: "routine",
+        title: "双触发器例行",
+        prompt: "删一个留一个",
+        crons: ["0 8 * * *", "0 20 * * *"],
+      });
+      expect(multi.triggers).toHaveLength(2);
+      const removed = await host.removeSchedule(multi.triggers[0]!.id);
+      expect(removed).toEqual({ ok: true });
+      expect(await getTaskRow(hub.db, multi.id)).not.toBeNull();
+      const remaining = await listTriggersForTask(hub.db, multi.id);
+      expect(remaining).toHaveLength(1);
+      expect(remaining[0]?.id).toBe(multi.triggers[1]!.id);
+    });
+  });
+
+  it("blocks stale Host create/update/remove after freezeRecovery with zero SQLite changes", async () => {
+    await runInDurableObject(getHub(bindings), async (instance, state) => {
+      const hub = instance as unknown as {
+        ready: Promise<void>;
+        db: Parameters<typeof getTaskRow>[0];
+        createHost: () => HostScheduleTools;
+        freezeRecovery: (reason: string) => Promise<{ frozen: boolean }>;
+      };
+      await hub.ready;
+      const host = hub.createHost();
+
+      const first = await host.createSchedule({
+        title: "旧任务一",
+        prompt: "p1",
+        triggerKind: "cron",
+        cronExpr: "0 9 * * *",
+        timezone: "Asia/Shanghai",
+        targetChannel: "web",
+      });
+      const second = await host.createSchedule({
+        title: "旧任务二",
+        prompt: "p2",
+        triggerKind: "cron",
+        cronExpr: "0 10 * * *",
+        timezone: "Asia/Shanghai",
+        targetChannel: "web",
+      });
+
+      const frozen = await hub.freezeRecovery("restore_drill");
+      expect(frozen.frozen).toBe(true);
+      const before = Number(state.storage.sql.exec("SELECT total_changes() AS c").one().c);
+
+      await expect(
+        host.createSchedule({
+          title: "冻结后第三条",
+          prompt: "p3",
+          triggerKind: "cron",
+          cronExpr: "0 11 * * *",
+          timezone: "Asia/Shanghai",
+          targetChannel: "web",
+        }),
+      ).rejects.toMatchObject({ status: 503, code: "RECOVERY_MODE" });
+      await expect(
+        host.updateSchedule(first.trigger.id, { title: "篡改标题" }),
+      ).rejects.toMatchObject({ status: 503, code: "RECOVERY_MODE" });
+      await expect(host.removeSchedule(second.trigger.id)).rejects.toMatchObject({
+        status: 503,
+        code: "RECOVERY_MODE",
+      });
+
+      const after = Number(state.storage.sql.exec("SELECT total_changes() AS c").one().c);
+      expect(after - before).toBe(0);
+      expect((await getTaskRow(hub.db, first.task.id))?.title).toBe("旧任务一");
+      expect(await getTaskRow(hub.db, second.task.id)).not.toBeNull();
+    });
+  });
+
+  it("prevents concurrent freeze races on HTTP updateTask/deleteTask and Host updateSchedule without post-freeze SQL writes or unfreeze replay", async () => {
+    const cookie = await login();
+    const createRes = await api(cookie, "/api/tasks", {
+      method: "POST",
+      body: JSON.stringify({
+        kind: "routine",
+        title: "竞态基线",
+        prompt: "并发冻结测试",
+        crons: ["0 9 * * *"],
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = taskSchema.parse(await createRes.json());
+
+    await runInDurableObject(getHub(bindings), async (instance) => {
+      const hub = instance as unknown as {
+        ready: Promise<void>;
+        db: {
+          run: (...args: unknown[]) => Promise<unknown>;
+          runCounted: (...args: unknown[]) => Promise<number>;
+          transaction: <T>(
+            fn: (tx: {
+              run: (...args: unknown[]) => Promise<unknown>;
+              runCounted: (...args: unknown[]) => Promise<number>;
+            }) => Promise<T>,
+          ) => Promise<T>;
+        };
+        operatingFrozen: boolean;
+        runtimeFence: number;
+        createHost: () => HostScheduleTools;
+        freezeRecovery: (reason: string) => Promise<{ frozen: boolean }>;
+        reconcileRecovery: (evidence: {
+          audit_reference: string;
+          deleted_moment_ids: string[];
+          revoked_artifact_ids: string[];
+          completed_external_ops: Array<{ outbox_id: string; channel: "feishu" }>;
+          unknown_outcome_ops: Array<{ outbox_id: string }>;
+        }) => Promise<{ reconciliation_id: string }>;
+        unfreezeRecovery: (input: {
+          confirm_verified: boolean;
+          reconciliation_id: string;
+        }) => Promise<{ frozen: boolean }>;
+      };
+      await hub.ready;
+      const host = hub.createHost();
+      const unfreeze = async (ref: string) => {
+        const reconciled = await hub.reconcileRecovery({
+          audit_reference: ref,
+          deleted_moment_ids: [],
+          revoked_artifact_ids: [],
+          completed_external_ops: [],
+          unknown_outcome_ops: [],
+        });
+        const unfrozen = await hub.unfreezeRecovery({
+          confirm_verified: true,
+          reconciliation_id: reconciled.reconciliation_id,
+        });
+        expect(unfrozen.frozen).toBe(false);
+      };
+
+      const isScheduleMutation = (sql: string) =>
+        /\b(tasks|task_triggers|bot_profile)\b/i.test(sql) &&
+        !/UPDATE task_triggers SET enabled = 0, updated_at = \? WHERE enabled = 1/i.test(sql) &&
+        !/UPDATE tasks SET schedule_status = 'paused'/i.test(sql) &&
+        !/UPDATE tasks SET status = 'cancelled', updated_at = \? WHERE status IN/i.test(sql) &&
+        !/INSERT OR IGNORE INTO (bot_profile|tasks|task_triggers)/i.test(sql);
+
+      const violations: string[] = [];
+      const origTx = hub.db.transaction.bind(hub.db);
+      const txSpy = vi.spyOn(hub.db, "transaction").mockImplementation(async (fn) =>
+        origTx(async (tx) => {
+          const origRun = tx.run.bind(tx);
+          const origRunCounted = tx.runCounted.bind(tx);
+          tx.run = async (...args: unknown[]) => {
+            const sql = String(args[0] ?? "");
+            if (hub.operatingFrozen && isScheduleMutation(sql)) {
+              violations.push(`tx.run: ${sql}`);
+            }
+            return origRun(...args);
+          };
+          tx.runCounted = async (...args: unknown[]) => {
+            const sql = String(args[0] ?? "");
+            if (hub.operatingFrozen && isScheduleMutation(sql)) {
+              violations.push(`tx.runCounted: ${sql}`);
+            }
+            return origRunCounted(...args);
+          };
+          return fn(tx);
+        }),
+      );
+
+      try {
+        // Race 1: updateTask vs freezeRecovery (same turn).
+        const updatePromise = instance.updateTask(created.id, { title: "racing_update" });
+        const freezePromise = hub.freezeRecovery("restore_drill");
+        const [updateRes] = await Promise.allSettled([updatePromise, freezePromise]);
+        expect(updateRes.status).toBe("rejected");
+        expect((updateRes as PromiseRejectedResult).reason).toMatchObject({
+          status: 503,
+          code: "RECOVERY_MODE",
+        });
+        expect(violations).toEqual([]);
+        expect((await getTaskRow(hub.db as never, created.id))?.title).toBe("竞态基线");
+
+        // Race 2: deleteTask while already frozen.
+        await expect(instance.deleteTask(created.id)).rejects.toMatchObject({
+          status: 503,
+          code: "RECOVERY_MODE",
+        });
+        expect(violations).toEqual([]);
+        expect(await getTaskRow(hub.db as never, created.id)).not.toBeNull();
+
+        // Race 3: Host updateSchedule while frozen (same fence guard).
+        await expect(
+          host.updateSchedule(created.triggers[0]!.id, { title: "racing_host" }),
+        ).rejects.toMatchObject({ status: 503, code: "RECOVERY_MODE" });
+        expect(violations).toEqual([]);
+
+        // Unfreeze does not replay rejected writes.
+        await unfreeze("audit-1");
+        expect((await getTaskRow(hub.db as never, created.id))?.title).toBe("竞态基线");
+
+        // Race 4: start deleteTask concurrently with fresh freezeRecovery.
+        const delPromise = instance.deleteTask(created.id);
+        const freeze2Promise = hub.freezeRecovery("restore_drill_2");
+        const [delRes] = await Promise.allSettled([delPromise, freeze2Promise]);
+        expect(delRes.status).toBe("rejected");
+        expect((delRes as PromiseRejectedResult).reason).toMatchObject({
+          status: 503,
+          code: "RECOVERY_MODE",
+        });
+        expect(violations).toEqual([]);
+        expect(await getTaskRow(hub.db as never, created.id)).not.toBeNull();
+
+        // Race 5: unfreeze, then start updateSchedule concurrently with freezeRecovery.
+        await unfreeze("audit-2");
+        const freeze3Promise = hub.freezeRecovery("restore_drill_3");
+        const hostUpdatePromise = host.updateSchedule(created.triggers[0]!.id, {
+          title: "host_after_freeze_start",
+        });
+        const [hostRes] = await Promise.allSettled([hostUpdatePromise, freeze3Promise]);
+        expect(hostRes.status).toBe("rejected");
+        expect((hostRes as PromiseRejectedResult).reason).toMatchObject({
+          status: 503,
+          code: "RECOVERY_MODE",
+        });
+        expect(violations).toEqual([]);
+        expect((await getTaskRow(hub.db as never, created.id))?.title).toBe("竞态基线");
+      } finally {
+        txSpy.mockRestore();
+      }
+    });
+  });
+
+  it("rejects stale runtimeFence generation when bumped between capture and commit", async () => {
+    const cookie = await login();
+    const createRes = await api(cookie, "/api/tasks", {
+      method: "POST",
+      body: JSON.stringify({
+        kind: "routine",
+        title: "代际检查基线",
+        prompt: "p",
+        crons: ["0 9 * * *"],
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = taskSchema.parse(await createRes.json());
+
+    await runInDurableObject(getHub(bindings), async (instance) => {
+      const hub = instance as unknown as {
+        ready: Promise<void>;
+        db: Parameters<typeof getTaskRow>[0];
+        runtimeFence: number;
+        captureOperatingFence: () => Promise<unknown>;
+      };
+      await hub.ready;
+      const origCapture = hub.captureOperatingFence.bind(instance);
+      const captureSpy = vi.spyOn(hub, "captureOperatingFence").mockImplementation(async () => {
+        const fence = await origCapture();
+        // 模拟捕获 fence 后发生运行代际切换（例如冻结后解冻）。
+        hub.runtimeFence += 1;
+        return fence;
+      });
+      try {
+        await expect(
+          instance.updateTask(created.id, { title: "旧代际修改" }),
+        ).rejects.toMatchObject({
+          status: 503,
+          code: "RECOVERY_MODE",
+        });
+        expect((await getTaskRow(hub.db, created.id))?.title).toBe("代际检查基线");
+      } finally {
+        captureSpy.mockRestore();
+      }
+    });
+  });
 });

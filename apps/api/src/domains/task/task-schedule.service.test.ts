@@ -171,17 +171,29 @@ const createMockHarness = () => {
     all,
   };
 
-  const deps: TaskScheduleServiceDeps = {
+  const fence = { token: 1 };
+  const deps: TaskScheduleServiceDeps<{ token: number }> = {
     getDb: () => db,
-    runInTransaction: vi.fn(async (fn) => {
-      events.push("txStart");
-      return fn(db);
-    }),
     ensureReady: vi.fn(async () => {
       events.push("ensureReady");
     }),
-    assertOperating: vi.fn(() => {
-      events.push("assertOperating");
+    captureOperatingFence: vi.fn(async () => {
+      events.push("captureFence");
+      return fence;
+    }),
+    isFenceActive: vi.fn(async () => {
+      events.push("isFenceActive");
+      return true;
+    }),
+    runIfFenceActive: vi.fn(async (_fence, fn) => {
+      events.push("runIfFenceActive");
+      return { ok: true as const, value: await fn(db) };
+    }),
+    createOperatingModeError: vi.fn(() => {
+      const err = new Error("系统处于恢复模式") as Error & { status: number; code: string };
+      err.status = 503;
+      err.code = "RECOVERY_MODE";
+      return err;
     }),
     now: () => BASE_TIME,
     syncAlarm: vi.fn(async () => {
@@ -190,12 +202,13 @@ const createMockHarness = () => {
     listArtifactRefsForRun: vi.fn(async () => []),
     morningBriefingTaskId: "sys_morning_briefing",
     eveningBriefingTaskId: "sys_evening_briefing",
-    updateBriefingTime: vi.fn(async () => {
+    updateBriefingTime: vi.fn(async (_period, _timeStr, _now, executor) => {
+      void executor;
       events.push("updateBriefingTime");
     }),
   };
 
-  return { service: new TaskScheduleService(deps), deps, tasks, triggers, events };
+  return { service: new TaskScheduleService(deps), deps, tasks, triggers, events, fence };
 };
 
 describe("TaskScheduleService", () => {
@@ -204,7 +217,7 @@ describe("TaskScheduleService", () => {
     const res = await h.service.updateTask("missing", { title: "新标题" });
     expect(res).toBeNull();
     expect(h.deps.syncAlarm).not.toHaveBeenCalled();
-    expect(h.events).toEqual(["ensureReady", "assertOperating", "txStart"]);
+    expect(h.events).toEqual(["ensureReady", "captureFence", "runIfFenceActive"]);
   });
 
   it("blocks deleting system tasks with 403 SYSTEM_TASK_PROTECTED before any delete or alarm sync", async () => {
@@ -214,7 +227,7 @@ describe("TaskScheduleService", () => {
       status: 403,
       code: "SYSTEM_TASK_PROTECTED",
     });
-    expect(h.events).toEqual(["ensureReady", "assertOperating"]);
+    expect(h.events).toEqual(["ensureReady", "captureFence", "runIfFenceActive"]);
     expect(h.deps.syncAlarm).not.toHaveBeenCalled();
   });
 
@@ -230,8 +243,9 @@ describe("TaskScheduleService", () => {
         targetChannel: "web",
       }),
     ).rejects.toMatchObject({ status: 400, code: "BAD_REQUEST" });
-    expect(h.events).toEqual([]);
+    expect(h.events).toEqual(["captureFence"]);
 
+    h.events.length = 0;
     const created = await h.service.createSchedule({
       title: "早间检查",
       prompt: "检查指标",
@@ -241,8 +255,32 @@ describe("TaskScheduleService", () => {
       targetChannel: "web",
     });
     expect(created.nextRuns).toHaveLength(3);
-    expect(h.events).toEqual(["insertTask", "insertTrigger", "syncSummary", "syncAlarm"]);
-    expect(h.deps.runInTransaction).not.toHaveBeenCalled();
+    expect(h.events).toEqual([
+      "captureFence",
+      "runIfFenceActive",
+      "insertTask",
+      "runIfFenceActive",
+      "insertTrigger",
+      "runIfFenceActive",
+      "syncSummary",
+      "isFenceActive",
+      "syncAlarm",
+    ]);
+    expect(h.deps.runIfFenceActive).toHaveBeenCalledTimes(3);
+  });
+
+  it("rejects stale fence without invoking write callback or syncAlarm", async () => {
+    const h = createMockHarness();
+    vi.mocked(h.deps.runIfFenceActive).mockResolvedValue({ ok: false as const });
+    await expect(h.service.updateTask("rtn_1", { title: "过期代际" })).rejects.toMatchObject({
+      status: 503,
+      code: "RECOVERY_MODE",
+    });
+    await expect(h.service.deleteTask("rtn_1")).rejects.toMatchObject({
+      status: 503,
+      code: "RECOVERY_MODE",
+    });
+    expect(h.deps.syncAlarm).not.toHaveBeenCalled();
   });
 
   it("syncs morning/evening briefing times only for 5-part numeric cron expressions", async () => {
@@ -259,10 +297,20 @@ describe("TaskScheduleService", () => {
     );
 
     await h.service.updateSchedule("trg_morning", { cronExpr: "5 7 * * *" });
-    expect(h.deps.updateBriefingTime).toHaveBeenCalledWith("morning", "07:05", BASE_TIME);
+    expect(h.deps.updateBriefingTime).toHaveBeenCalledWith(
+      "morning",
+      "07:05",
+      BASE_TIME,
+      expect.any(Object),
+    );
 
     await h.service.updateSchedule("trg_evening", { cronExpr: "45 21 * * *" });
-    expect(h.deps.updateBriefingTime).toHaveBeenCalledWith("evening", "21:45", BASE_TIME);
+    expect(h.deps.updateBriefingTime).toHaveBeenCalledWith(
+      "evening",
+      "21:45",
+      BASE_TIME,
+      expect.any(Object),
+    );
 
     vi.mocked(h.deps.updateBriefingTime).mockClear();
     await h.service.updateSchedule("trg_morning", { cronExpr: "*/15 * * * *" });

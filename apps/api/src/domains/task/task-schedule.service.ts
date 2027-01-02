@@ -18,6 +18,7 @@ import {
   mapTaskTrigger,
   syncTaskScheduleSummary,
   updateTriggerRow,
+  type TaskTriggerRow,
 } from "../../durable/repos/triggers";
 import type { SqliteExecutor } from "../../durable/sqlite";
 import { ApiError, badRequest } from "../../lib/api-error";
@@ -42,30 +43,57 @@ interface ScheduleListItem {
   last_fired_at: number | null;
 }
 
-/** `TaskScheduleService` 依赖的最小运行时与跨领域窄端口。 */
-export interface TaskScheduleServiceDeps {
+/** `TaskScheduleService` 依赖的最小运行时、恢复队列代际保护与跨领域窄端口。 */
+export interface TaskScheduleServiceDeps<TFence = unknown> {
   getDb(): SqliteExecutor;
-  runInTransaction<T>(fn: (tx: SqliteExecutor) => Promise<T>): Promise<T>;
   ensureReady(): Promise<void>;
-  assertOperating(): void;
+  captureOperatingFence(): Promise<TFence>;
+  isFenceActive(fence: TFence): Promise<boolean>;
+  runIfFenceActive<T>(
+    fence: TFence,
+    fn: (tx: SqliteExecutor) => Promise<T>,
+  ): Promise<{ ok: true; value: T } | { ok: false }>;
+  createOperatingModeError(): Error;
   now(): number;
   syncAlarm(): Promise<unknown>;
   listArtifactRefsForRun(runId: string): Promise<ArtifactRef[]>;
   morningBriefingTaskId: string;
   eveningBriefingTaskId: string;
-  updateBriefingTime(period: "morning" | "evening", timeStr: string, now: number): Promise<unknown>;
+  updateBriefingTime(
+    period: "morning" | "evening",
+    timeStr: string,
+    now: number,
+    executor: SqliteExecutor,
+  ): Promise<unknown>;
 }
 
-/** 任务定义变更与定时触发器管理服务：承载 HTTP 更新/删除与 Host 五个定时工具。 */
-export class TaskScheduleService {
-  constructor(private readonly deps: TaskScheduleServiceDeps) {}
+const findTriggerOrFirstByTask = async (
+  db: SqliteExecutor,
+  scheduleId: string,
+): Promise<TaskTriggerRow | null> => {
+  const trg = await getTriggerRow(db, scheduleId);
+  if (trg) return trg;
+  const byTask = await listTriggersForTask(db, scheduleId);
+  return byTask[0] ?? null;
+};
 
-  /** HTTP PATCH 任务定义更新：保持任务、触发器与调度摘要同事务原子更新。 */
+/** 任务定义变更与定时触发器管理服务：承载 HTTP 更新/删除与 Host 五个定时工具。 */
+export class TaskScheduleService<TFence = unknown> {
+  constructor(private readonly deps: TaskScheduleServiceDeps<TFence>) {}
+
+  /** 在恢复队列与运行代际 fence 保护下执行写入；冻结或代际失效时立即拒绝且不入队重放。 */
+  private async runGuarded<T>(fence: TFence, fn: (tx: SqliteExecutor) => Promise<T>): Promise<T> {
+    const result = await this.deps.runIfFenceActive(fence, fn);
+    if (!result.ok) throw this.deps.createOperatingModeError();
+    return result.value;
+  }
+
+  /** HTTP PATCH 任务定义更新：保持任务、触发器与调度摘要同事务原子更新，并与恢复冻结有序。 */
   async updateTask(id: string, input: UpdateTaskRequest): Promise<Task | null> {
     await this.deps.ensureReady();
-    this.deps.assertOperating();
+    const fence = await this.deps.captureOperatingFence();
     const now = this.deps.now();
-    const updated = await this.deps.runInTransaction(async (tx) => {
+    const updated = await this.runGuarded(fence, async (tx) => {
       const existing = await getTaskRow(tx, id);
       if (!existing) return false;
 
@@ -103,7 +131,7 @@ export class TaskScheduleService {
         now,
       );
 
-      // Keep triggers in sync with task-level PATCH updates.
+      // 仅例行任务同步触发器集合与调度摘要。
       if (existing.kind === "routine") {
         const triggers = await listTriggersForTask(tx, id);
         const nextTimezone = input.timezone ?? existing.timezone;
@@ -174,20 +202,23 @@ export class TaskScheduleService {
     });
     if (!updated) return null;
 
-    await this.deps.syncAlarm();
+    if (await this.deps.isFenceActive(fence)) await this.deps.syncAlarm();
     return getTask(this.deps.getDb(), id);
   }
 
-  /** HTTP DELETE 删除任务：保留系统内置任务 403 保护与同步闹钟顺序。 */
+  /** HTTP DELETE 删除任务：将查询系统保护与删除纳入同一 fence 保护窗口，杜绝冻结竞态。 */
   async deleteTask(id: string): Promise<boolean> {
     await this.deps.ensureReady();
-    this.deps.assertOperating();
-    const existing = await getTaskRow(this.deps.getDb(), id);
-    if (existing?.is_system === 1) {
-      throw new ApiError(403, "SYSTEM_TASK_PROTECTED", "系统内置定时任务不能删除");
-    }
-    const ok = await deleteTaskRow(this.deps.getDb(), id, this.deps.now());
-    await this.deps.syncAlarm();
+    const fence = await this.deps.captureOperatingFence();
+    const now = this.deps.now();
+    const ok = await this.runGuarded(fence, async (tx) => {
+      const existing = await getTaskRow(tx, id);
+      if (existing?.is_system === 1) {
+        throw new ApiError(403, "SYSTEM_TASK_PROTECTED", "系统内置定时任务不能删除");
+      }
+      return deleteTaskRow(tx, id, now);
+    });
+    if (await this.deps.isFenceActive(fence)) await this.deps.syncAlarm();
     return ok;
   }
 
@@ -231,11 +262,7 @@ export class TaskScheduleService {
     scheduleId: string,
   ): Promise<{ trigger: TaskTrigger; task: Task; recent_runs: TaskRun[] } | null> {
     const db = this.deps.getDb();
-    let trg = await getTriggerRow(db, scheduleId);
-    if (!trg) {
-      const byTask = await listTriggersForTask(db, scheduleId);
-      trg = byTask[0] ?? null;
-    }
+    const trg = await findTriggerOrFirstByTask(db, scheduleId);
     if (!trg) return null;
     const task = await getTask(db, trg.task_id);
     if (!task) return null;
@@ -248,7 +275,7 @@ export class TaskScheduleService {
     return { trigger: mapTaskTrigger(trg), task, recent_runs: recentRuns };
   }
 
-  /** Host 工具 `schedule_create`：保留原有分步写入、闹钟同步与未来触发预览顺序。 */
+  /** Host 工具 `schedule_create`：保留分步写入语义，每步均受运行代际 fence 保护。 */
   async createSchedule(input: {
     title: string;
     prompt: string;
@@ -259,47 +286,52 @@ export class TaskScheduleService {
     targetChannel: Channel;
     effort?: TaskEffort;
   }): Promise<{ trigger: TaskTrigger; task: Task; nextRuns: string[] }> {
-    const db = this.deps.getDb();
+    const fence = await this.deps.captureOperatingFence();
     const now = this.deps.now();
     if (input.triggerKind === "cron") {
       if (!input.cronExpr?.trim() || !isValidCron(input.cronExpr.trim())) {
         throw badRequest("cron 表达式无效");
       }
     }
-    const taskRow = await createTaskRow(
-      db,
-      {
-        kind: input.triggerKind === "once" ? "one_off" : "routine",
-        title: input.title,
-        prompt: input.prompt,
-        status: "scheduled",
-        source: input.triggerKind === "once" ? "follow_up_timer" : "routine_schedule",
-        sourceChannel: input.targetChannel,
-        originChannel: input.targetChannel,
-        targetChannel: input.targetChannel,
-        effort: input.effort ?? "medium",
-        crons: input.cronExpr ? [input.cronExpr.trim()] : [],
-        timezone: input.timezone,
-        scheduleStatus: "active",
-        once: input.triggerKind === "once",
-      },
-      now,
+    // 保持原有分步写入（非单一事务），避免改变局部失败时的任务留存语义。
+    const taskRow = await this.runGuarded(fence, (tx) =>
+      createTaskRow(
+        tx,
+        {
+          kind: input.triggerKind === "once" ? "one_off" : "routine",
+          title: input.title,
+          prompt: input.prompt,
+          status: "scheduled",
+          source: input.triggerKind === "once" ? "follow_up_timer" : "routine_schedule",
+          sourceChannel: input.targetChannel,
+          originChannel: input.targetChannel,
+          targetChannel: input.targetChannel,
+          effort: input.effort ?? "medium",
+          crons: input.cronExpr ? [input.cronExpr.trim()] : [],
+          timezone: input.timezone,
+          scheduleStatus: "active",
+          once: input.triggerKind === "once",
+        },
+        now,
+      ),
     );
-    const trgRow = await createTriggerRow(
-      db,
-      {
-        taskId: taskRow.id,
-        triggerKind: input.triggerKind,
-        cronExpr: input.cronExpr ?? null,
-        fireAt: input.fireAt ?? null,
-        timezone: input.timezone,
-        targetChannel: input.targetChannel,
-        enabled: true,
-      },
-      now,
+    const trgRow = await this.runGuarded(fence, (tx) =>
+      createTriggerRow(
+        tx,
+        {
+          taskId: taskRow.id,
+          triggerKind: input.triggerKind,
+          cronExpr: input.cronExpr ?? null,
+          fireAt: input.fireAt ?? null,
+          timezone: input.timezone,
+          targetChannel: input.targetChannel,
+          enabled: true,
+        },
+        now,
+      ),
     );
-    await syncTaskScheduleSummary(db, taskRow.id, now);
-    await this.deps.syncAlarm();
+    await this.runGuarded(fence, (tx) => syncTaskScheduleSummary(tx, taskRow.id, now));
+    if (await this.deps.isFenceActive(fence)) await this.deps.syncAlarm();
 
     const nextRuns: string[] = [];
     if (input.triggerKind === "once" && trgRow.fire_at !== null) {
@@ -315,12 +347,12 @@ export class TaskScheduleService {
     }
     return {
       trigger: mapTaskTrigger(trgRow),
-      task: (await getTask(db, taskRow.id))!,
+      task: (await getTask(this.deps.getDb(), taskRow.id))!,
       nextRuns,
     };
   }
 
-  /** Host 工具 `schedule_update`：保留原有分步写入、触发器回退与早晚简报时间同步。 */
+  /** Host 工具 `schedule_update`：保留分步写入与简报同步，每步写入及回写均受 fence 保护。 */
   async updateSchedule(
     scheduleId: string,
     patch: {
@@ -335,13 +367,10 @@ export class TaskScheduleService {
       effort?: TaskEffort;
     },
   ): Promise<{ trigger: TaskTrigger; task: Task } | null> {
+    const fence = await this.deps.captureOperatingFence();
     const db = this.deps.getDb();
     const now = this.deps.now();
-    let trg = await getTriggerRow(db, scheduleId);
-    if (!trg) {
-      const byTask = await listTriggersForTask(db, scheduleId);
-      trg = byTask[0] ?? null;
-    }
+    const trg = await findTriggerOrFirstByTask(db, scheduleId);
     if (!trg) return null;
     if (patch.cronExpr !== undefined && patch.cronExpr !== null && !isValidCron(patch.cronExpr)) {
       throw badRequest("cron 表达式无效");
@@ -349,35 +378,39 @@ export class TaskScheduleService {
     const taskRow = await getTaskRow(db, trg.task_id);
     if (!taskRow) return null;
 
-    const updatedTrg = await updateTriggerRow(
-      db,
-      trg.id,
-      {
-        ...(patch.triggerKind !== undefined ? { triggerKind: patch.triggerKind } : {}),
-        ...(patch.cronExpr !== undefined ? { cronExpr: patch.cronExpr } : {}),
-        ...(patch.fireAt !== undefined ? { fireAt: patch.fireAt } : {}),
-        ...(patch.timezone !== undefined ? { timezone: patch.timezone } : {}),
-        ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
-        ...(patch.targetChannel !== undefined ? { targetChannel: patch.targetChannel } : {}),
-      },
-      now,
+    const updatedTrg = await this.runGuarded(fence, (tx) =>
+      updateTriggerRow(
+        tx,
+        trg.id,
+        {
+          ...(patch.triggerKind !== undefined ? { triggerKind: patch.triggerKind } : {}),
+          ...(patch.cronExpr !== undefined ? { cronExpr: patch.cronExpr } : {}),
+          ...(patch.fireAt !== undefined ? { fireAt: patch.fireAt } : {}),
+          ...(patch.timezone !== undefined ? { timezone: patch.timezone } : {}),
+          ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+          ...(patch.targetChannel !== undefined ? { targetChannel: patch.targetChannel } : {}),
+        },
+        now,
+      ),
     );
     if (!updatedTrg) return null;
 
-    await updateTaskRow(
-      db,
-      taskRow.id,
-      {
-        ...(patch.title !== undefined ? { title: patch.title } : {}),
-        ...(patch.prompt !== undefined ? { prompt: patch.prompt } : {}),
-        ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
-        ...(patch.targetChannel !== undefined ? { target_channel: patch.targetChannel } : {}),
-        ...(patch.timezone !== undefined ? { timezone: patch.timezone } : {}),
-      },
-      now,
+    await this.runGuarded(fence, (tx) =>
+      updateTaskRow(
+        tx,
+        taskRow.id,
+        {
+          ...(patch.title !== undefined ? { title: patch.title } : {}),
+          ...(patch.prompt !== undefined ? { prompt: patch.prompt } : {}),
+          ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+          ...(patch.targetChannel !== undefined ? { target_channel: patch.targetChannel } : {}),
+          ...(patch.timezone !== undefined ? { timezone: patch.timezone } : {}),
+        },
+        now,
+      ),
     );
-    await syncTaskScheduleSummary(db, taskRow.id, now);
-    // Keep bot_profile briefing times aligned when user adjusts system briefing triggers.
+    await this.runGuarded(fence, (tx) => syncTaskScheduleSummary(tx, taskRow.id, now));
+    // 调整系统早晚简报触发器时同步回写 bot_profile 对应时刻。
     if (
       updatedTrg.cron_expr &&
       (taskRow.id === this.deps.morningBriefingTaskId ||
@@ -388,49 +421,50 @@ export class TaskScheduleService {
         const hh = parts[1]!.padStart(2, "0");
         const mm = parts[0]!.padStart(2, "0");
         const timeStr = `${hh}:${mm}`;
-        await this.deps.updateBriefingTime(
-          taskRow.id === this.deps.morningBriefingTaskId ? "morning" : "evening",
-          timeStr,
-          now,
+        const period = taskRow.id === this.deps.morningBriefingTaskId ? "morning" : "evening";
+        await this.runGuarded(fence, (tx) =>
+          this.deps.updateBriefingTime(period, timeStr, now, tx),
         );
       }
     }
-    await this.deps.syncAlarm();
+    if (await this.deps.isFenceActive(fence)) await this.deps.syncAlarm();
     return {
       trigger: mapTaskTrigger(updatedTrg),
       task: (await getTask(db, taskRow.id))!,
     };
   }
 
-  /** Host 工具 `schedule_remove`：保留系统任务保护、ID 回退与末个 routine 触发器删任务规则。 */
+  /** Host 工具 `schedule_remove`：保留系统保护、任务 ID 回退与末触发器规则，每步受 fence 保护。 */
   async removeSchedule(
     scheduleId: string,
   ): Promise<{ ok: boolean; reason?: "not_found" | "is_system" }> {
+    const fence = await this.deps.captureOperatingFence();
     const db = this.deps.getDb();
     const now = this.deps.now();
     const trg = await getTriggerRow(db, scheduleId);
     let taskRow = trg ? await getTaskRow(db, trg.task_id) : null;
     if (!trg) {
+      // 删除入口按任务 ID 独立回退，避免误删他任务首个触发器。
       taskRow = await getTaskRow(db, scheduleId);
       if (!taskRow) return { ok: false, reason: "not_found" };
       if (taskRow.is_system === 1) return { ok: false, reason: "is_system" };
-      const deleted = await deleteTaskRow(db, taskRow.id, now);
-      await this.deps.syncAlarm();
+      const deleted = await this.runGuarded(fence, (tx) => deleteTaskRow(tx, taskRow!.id, now));
+      if (await this.deps.isFenceActive(fence)) await this.deps.syncAlarm();
       return { ok: deleted, ...(deleted ? {} : { reason: "not_found" as const }) };
     }
     if (taskRow?.is_system === 1) {
       return { ok: false, reason: "is_system" };
     }
-    const deleted = await deleteTriggerRow(db, trg.id);
+    const deleted = await this.runGuarded(fence, (tx) => deleteTriggerRow(tx, trg.id));
     if (taskRow) {
       const remaining = await listTriggersForTask(db, taskRow.id);
       if (remaining.length === 0 && taskRow.kind === "routine") {
-        await deleteTaskRow(db, taskRow.id, now);
+        await this.runGuarded(fence, (tx) => deleteTaskRow(tx, taskRow!.id, now));
       } else {
-        await syncTaskScheduleSummary(db, taskRow.id, now);
+        await this.runGuarded(fence, (tx) => syncTaskScheduleSummary(tx, taskRow!.id, now));
       }
     }
-    await this.deps.syncAlarm();
+    if (await this.deps.isFenceActive(fence)) await this.deps.syncAlarm();
     return { ok: deleted, ...(deleted ? {} : { reason: "not_found" as const }) };
   }
 }

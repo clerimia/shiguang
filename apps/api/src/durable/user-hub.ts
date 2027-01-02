@@ -614,7 +614,7 @@ export class UserHub extends DurableObject<Env> {
   private readonly diagnosticsService: DiagnosticsService;
   private readonly inspectorService: InspectorService;
   private readonly taskCreationService: TaskCreationService<OperatingFence>;
-  private readonly taskScheduleService: TaskScheduleService;
+  private readonly taskScheduleService: TaskScheduleService<OperatingFence>;
   private readonly settingsReadService: SettingsReadService;
   private artifactService!: ArtifactService;
   private scheduler!: TaskScheduler;
@@ -765,19 +765,21 @@ export class UserHub extends DurableObject<Env> {
       syncTaskParts: (taskId, fence) => this.syncTaskParts(taskId, fence),
       syncAlarm: () => this.syncAlarm(),
     });
-    this.taskScheduleService = new TaskScheduleService({
+    this.taskScheduleService = new TaskScheduleService<OperatingFence>({
       getDb: () => this.db,
-      runInTransaction: (fn) => this.db.transaction(fn),
       ensureReady: () => this.ready,
-      assertOperating: () => this.assertOperating(),
+      captureOperatingFence: () => this.captureOperatingFence(),
+      isFenceActive: (fence) => this.isFenceActive(fence),
+      runIfFenceActive: (fence, fn) => this.runIfFenceActive(fence, fn),
+      createOperatingModeError: () => operatingModeError(),
       now: () => this.now(),
       syncAlarm: () => this.syncAlarm(),
       listArtifactRefsForRun: (runId) => listArtifactRefsForRun(this.db, runId),
       morningBriefingTaskId: MORNING_BRIEFING_TASK_ID,
       eveningBriefingTaskId: EVENING_BRIEFING_TASK_ID,
-      updateBriefingTime: (period, timeStr, now) =>
+      updateBriefingTime: (period, timeStr, now, executor) =>
         updateBotProfile(
-          this.db,
+          executor,
           period === "morning" ? { briefing_time: timeStr } : { evening_briefing_time: timeStr },
           now,
         ),
