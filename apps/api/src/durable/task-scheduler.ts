@@ -1,5 +1,6 @@
 import { Cron } from "croner";
 import { ModelError } from "../agent/pi-providers";
+import { earliestAlarmAt } from "../domains/task";
 import { ApiError } from "../lib/errors";
 import { modelFailureMessages, type ModelFailureReason } from "../services/model-availability";
 import type { SqliteDatabase, SqliteExecutor } from "./sqlite";
@@ -169,16 +170,12 @@ export interface DrainResult {
 export class TaskScheduler {
   constructor(private readonly deps: TaskSchedulerDeps) {}
 
-  /** UserHub calls tickTriggers, then drainQueue, then merges its earliest non-model
-   * deadline (e.g. approval expiry) here. Only a temporary block adds a retry. */
+  /** 将外部唤醒时间（如模型探测）与触发器和临时退避时间合并，保持逻辑时钟。 */
   async nextAlarmAt(
-    nonModelAt: number | null,
+    otherAt: number | null | undefined,
     drain: Pick<DrainResult, "retryAt">,
   ): Promise<number | null> {
-    const times = [nonModelAt, await nextTriggerFireAt(this.deps.db), drain.retryAt].filter(
-      (at): at is number => at !== null,
-    );
-    return times.length ? Math.min(...times) : null;
+    return earliestAlarmAt(otherAt, drain.retryAt, await nextTriggerFireAt(this.deps.db));
   }
 
   private async gate(phase: "timer" | "claim"): Promise<ModelGate> {

@@ -1,3 +1,4 @@
+export { earliestAlarmAt, planAlarm } from "./alarm-plan";
 export { getTask, listTasks } from "./task-queries";
 export {
   cancelActiveTaskRuns,

@@ -480,7 +480,6 @@ import {
   listAllTriggers,
   listTriggersForTask,
   mapTaskTrigger,
-  nextTriggerFireAt,
   syncSystemRhythmTriggers,
   syncTaskScheduleSummary,
   updateTriggerRow,
@@ -493,7 +492,7 @@ import { FirstMeetingService, readOnboardingStatus } from "./first-meeting";
 import { getMemoryRow } from "./repos/memory";
 import { bindConfigStore } from "../services/config-store";
 import { briefingPreferenceKey, publishBriefing } from "../domains/daily";
-import { getTask, listTasks } from "../domains/task";
+import { getTask, listTasks, planAlarm } from "../domains/task";
 const onboardingStatus = (db: SqliteExecutor) => readOnboardingStatus(db, getSetting);
 import { cleanupAvatarUpload, isAvatarOwnedBy } from "../services/avatar";
 import { limitContext, formatProfileContext, parseProfileMarkdown } from "@shiguang/shared/profile";
@@ -1155,28 +1154,23 @@ export class UserHub extends DurableObject<Env> {
         }
         const now = this.now();
         const wake = wakeSnapshot ?? this.harness?.wake() ?? { active: false };
-        const isActive = overrideActive ?? wake.active;
-        const piHeartbeat = isActive ? now + 60_000 : undefined;
-        const candidates = [
-          piHeartbeat,
-          wake.at,
-          await this.guard.nextProbe(),
-          this.modelRetryAt,
-          await nextTriggerFireAt(this.db),
-          await nextPendingApprovalExpiryAt(this.db),
-          await nextMomentGcAt(this.db),
-          await nextOutboundRetryAt(this.db),
-          await nextBrowserHandoffExpiryAt(this.db),
-          await nextArtifactGcAt(this.db),
-        ].filter((value): value is number => value !== undefined && value !== null && value > 0);
-
-        if (candidates.length === 0) {
-          await this.ctx.storage.deleteAlarm();
-          return;
-        }
-        const earliest = Math.min(...candidates);
-        const wallTarget = Math.max(earliest - this.clockOffsetMs, Date.now() + 1_000);
-        await this.ctx.storage.setAlarm(wallTarget);
+        const wallTarget = planAlarm({
+          now,
+          isActive: overrideActive ?? wake.active,
+          wakeAt: wake.at,
+          schedulerAt: await this.scheduler.nextAlarmAt(await this.guard.nextProbe(), {
+            retryAt: this.modelRetryAt,
+          }),
+          approvalExpiryAt: await nextPendingApprovalExpiryAt(this.db),
+          momentGcAt: await nextMomentGcAt(this.db),
+          outboundRetryAt: await nextOutboundRetryAt(this.db),
+          browserHandoffExpiryAt: await nextBrowserHandoffExpiryAt(this.db),
+          artifactGcAt: await nextArtifactGcAt(this.db),
+          clockOffsetMs: this.clockOffsetMs,
+          wallNow: Date.now(),
+        });
+        if (wallTarget === null) await this.ctx.storage.deleteAlarm();
+        else await this.ctx.storage.setAlarm(wallTarget);
       });
     this.alarmQueue = next;
     return next;
