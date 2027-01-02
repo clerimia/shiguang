@@ -1,5 +1,4 @@
-import type { SqliteExecutor } from "../durable/sqlite";
-import { parseProfileMarkdown, type ProfileSnapshot } from "@shiguang/shared";
+export { readProfile } from "../durable/repos/memory";
 export {
   DEFAULT_SOUL_MD,
   DEFAULT_MEMORY_MD,
@@ -13,12 +12,4 @@ export {
   appendCoreEntry,
   type ProfileSnapshot,
   type CoreAppend,
-} from "@shiguang/shared";
-
-export const readProfile = async (db: SqliteExecutor): Promise<ProfileSnapshot> => {
-  const row = await db.get<{ version: number; content_md: string }>(
-    "SELECT version, content_md FROM memory_files WHERE path = ?",
-    "PROFILE.md",
-  );
-  return { version: row?.version ?? 0, ...parseProfileMarkdown(row?.content_md ?? "") };
-};
+} from "@shiguang/shared/profile";

@@ -318,19 +318,6 @@
       "retire": "P7-01"
     },
     {
-      "ruleId": "API_REPO_UPWARD",
-      "object": {
-        "source": "apps/api/src/durable/repos/memory.ts",
-        "target": "apps/api/src/services/profile.ts",
-        "scope": "production",
-        "kind": "mixed",
-        "syntax": "import"
-      },
-      "domain": "Memory",
-      "reason": "仓储依赖上层实现，存储与业务决策尚未分离",
-      "retire": "P5-03"
-    },
-    {
       "ruleId": "API_PRIVATE_REPO",
       "object": {
         "source": "apps/api/src/durable/repos/push.ts",
@@ -407,19 +394,6 @@
       "domain": "Task",
       "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
       "retire": "P6-02"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
-        "source": "apps/api/src/http/routes/memories.ts",
-        "target": "apps/api/src/durable/repos/memory.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Memory",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P5-03"
     },
     {
       "ruleId": "API_SERVICE_AGENT",

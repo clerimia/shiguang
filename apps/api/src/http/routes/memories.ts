@@ -10,7 +10,7 @@ import {
   type MemoryImportResponse,
 } from "@shiguang/shared";
 import { z } from "zod";
-import { isProtectedMemory } from "../../durable/repos/memory";
+import { isProtectedMemory } from "../../domains/memory";
 import { operatingModeError } from "../../durable/recovery-mode";
 import { getHub } from "../../durable/user-hub";
 import { ApiError, badRequest, conflict, notFound } from "../../lib/errors";
@@ -131,6 +131,7 @@ memoryRoutes.delete("/api/memories/file", async (c) => {
   const query = readQuery(c, memoryDeleteQuerySchema);
   const path = safeMemoryPath(query.path);
   if (isProtectedMemory(path)) {
+    // DEF-11（未批准的现状缺陷边界，非长期预期行为）：路由层返回 400 PROTECTED_FILE，与仓储层 deleteMemoryFile 的 400 BAD_REQUEST 不一致，此处保持现状不统一。
     throw new ApiError(400, "PROTECTED_FILE", "核心记忆文件不能删除，可以编辑");
   }
   const result = await getHub(c.env).removeMemory({ ...query, path });

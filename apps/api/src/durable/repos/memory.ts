@@ -4,13 +4,10 @@ import type {
   MemoryReference,
   MemoryRevision,
   MemorySearchHit,
-  MemorySource,
   MemoryTree,
   MemoryWriteOutcome,
 } from "@shiguang/shared";
 import { ftsPhrase, isFtsQueryUsable, newId, toIso } from "@shiguang/shared";
-import { badRequest, notFound } from "../../lib/errors";
-import { markdownTitle, truncate } from "../../lib/text";
 import {
   appendCoreEntry,
   type CoreAppend,
@@ -18,11 +15,39 @@ import {
   DEFAULT_SOUL_MD,
   formatProfileContext,
   limitContext,
-  readProfile,
+  parseProfileMarkdown,
+  type ProfileSnapshot,
   removedCoreEntry,
   validateCoreMarkdown,
-} from "../../services/profile";
+} from "@shiguang/shared/profile";
+import {
+  assertManualCreationPath,
+  assertWritablePath,
+  isProtectedMemory,
+  MEMORY_INDEX_PATH,
+  memoryFolderOf,
+  memoryTitleOf,
+  normalizeMemoryPath,
+  parseSourceAnnotation,
+  PROFILE_PATH,
+  SOUL_PATH,
+  SOURCE_PREFIX,
+  stripSourceAnnotation,
+  withSourceAnnotation,
+} from "../../domains/memory/memory-rules";
+import { badRequest, notFound } from "../../lib/errors";
+import { truncate } from "../../lib/text";
 import type { SqliteExecutor, SqliteValue } from "../sqlite";
+
+export {
+  isProtectedMemory,
+  MEMORY_INDEX_PATH,
+  normalizeMemoryPath,
+  parseSourceAnnotation,
+  PROFILE_PATH,
+  SOUL_PATH,
+  withSourceAnnotation,
+};
 
 export interface MemoryRow {
   path: string;
@@ -48,103 +73,12 @@ interface ReferenceRow {
   created_at: number;
 }
 
-export const PROFILE_PATH = "PROFILE.md";
-export const MEMORY_INDEX_PATH = "MEMORY.md";
-export const SOUL_PATH = "SOUL.md";
-
-const corePaths = [PROFILE_PATH, MEMORY_INDEX_PATH, SOUL_PATH];
-
-export const normalizeMemoryPath = (raw: string): string => {
-  const parts: string[] = [];
-  for (const segment of raw.normalize("NFC").replaceAll("\\", "/").split("/")) {
-    const part = segment.trim();
-    if (!part || part === ".") continue;
-    if (part === "..") {
-      if (!parts.pop()) throw badRequest("记忆路径越界");
-    } else {
-      parts.push(part);
-    }
-  }
-  const path = parts.join("/");
-  if (!path || /[\p{Cc}:]/u.test(path)) throw badRequest("无效的记忆路径");
-  return corePaths.find((name) => name.toLowerCase() === path.toLowerCase()) ?? path;
-};
-
-export const isProtectedMemory = (path: string) => corePaths.includes(normalizeMemoryPath(path));
-
-const assertWritablePath = (path: string, actor: string) => {
-  if (path === SOUL_PATH) throw badRequest("人格只能由主人在设置中保存");
-  if (
-    /%(?:25|2e|2f|5c)/i.test(path) ||
-    /^vault\//i.test(path) ||
-    (actor !== "user" && /^instructions\//i.test(path))
-  )
-    throw badRequest("不能修改此路径");
-};
-
-// A hand-created file must use a concrete path. Read and background-write
-// callers may still use dot segments for aliases, but creation cannot silently
-// collapse an empty or traversal segment into a different file.
-const assertManualCreationPath = (raw: string) => {
-  const source = raw.normalize("NFC").replaceAll("\\", "/");
-  const parts = source.split("/");
-  if (
-    !source ||
-    parts.some((part) => {
-      const trimmed = part.trim();
-      return !trimmed || trimmed === "." || trimmed === "..";
-    }) ||
-    /[\p{Cc}:]/u.test(source) ||
-    /%/u.test(source)
-  ) {
-    throw badRequest("请在主题文件夹中新建文件");
-  }
-};
-
-const SOURCE_PREFIX = "<!-- shiguang source:";
-
-const stripAnnotation = (content: string): string =>
-  content
-    .split("\n")
-    .filter((line) => !line.trimStart().startsWith(SOURCE_PREFIX))
-    .join("\n")
-    .trimEnd();
-
-export const withSourceAnnotation = (
-  content: string,
-  actor: string,
-  runId: string | null,
-  now: number,
-): string => {
-  const body = stripAnnotation(content);
-  const label = runId ? `${actor} · ${runId}` : actor;
-  return `${body}\n\n${SOURCE_PREFIX} ${label} at=${new Date(now).toISOString()} -->\n`;
-};
-
-export const parseSourceAnnotation = (content: string): MemorySource | null => {
-  const line = content.split("\n").find((item) => item.trimStart().startsWith(SOURCE_PREFIX));
-  if (!line) return null;
-  const body = line.slice(line.indexOf(SOURCE_PREFIX) + SOURCE_PREFIX.length);
-  const match = /^(.*?)\s+at=(\S+)\s*-->$/.exec(body.trim());
-  if (!match) return null;
-  const [actor = "", runId] = (match[1] ?? "").split(" · ");
-  return {
-    actor: actor || "unknown",
-    run_id: runId ?? null,
-    at: match[2] ?? new Date().toISOString(),
-  };
-};
-
-const folderOf = (path: string): string => {
-  const slash = path.lastIndexOf("/");
-  return slash === -1 ? "" : path.slice(0, slash);
-};
-
-const titleOf = (path: string, content: string): string => {
-  const heading = markdownTitle(content, "");
-  if (heading) return heading;
-  const name = path.split("/").pop() ?? path;
-  return name.replace(/\.md$/i, "");
+export const readProfile = async (db: SqliteExecutor): Promise<ProfileSnapshot> => {
+  const row = await db.get<{ version: number; content_md: string }>(
+    "SELECT version, content_md FROM memory_files WHERE path = ?",
+    PROFILE_PATH,
+  );
+  return { version: row?.version ?? 0, ...parseProfileMarkdown(row?.content_md ?? "") };
 };
 
 const upsertMemoryFts = async (
@@ -308,7 +242,7 @@ export const searchMemoryFiles = async (
     path: row.path,
     folder: row.folder,
     title: row.title,
-    snippet: truncate(stripAnnotation(row.content_md), 180),
+    snippet: truncate(stripSourceAnnotation(row.content_md), 180),
     updated_at: toIso(row.updated_at)!,
   }));
 };
@@ -330,10 +264,10 @@ export const readMemoryContext = async (db: SqliteExecutor, usage: "chat" | "bri
     profile_version: profile.version,
     profile: formatProfileContext(profile),
     memory_index: limitContext(
-      stripAnnotation(index?.content_md ?? ""),
+      stripSourceAnnotation(index?.content_md ?? ""),
       usage === "chat" ? 4500 : 2000,
     ),
-    soul: soul ? limitContext(stripAnnotation(soul.content_md), 3500) : null,
+    soul: soul ? limitContext(stripSourceAnnotation(soul.content_md), 3500) : null,
   };
 };
 
@@ -453,7 +387,7 @@ const persistMemoryFile = async (
   const { path } = op;
   const next = withSourceAnnotation(op.content_md, actor, sourceRunId, now);
   if (isProtectedMemory(path)) validateCoreMarkdown(path, next);
-  const title = op.title ?? titleOf(path, next);
+  const title = op.title ?? memoryTitleOf(path, next);
   let version: number;
   if (existing) {
     const changed = await db.runCounted(
@@ -480,7 +414,7 @@ const persistMemoryFile = async (
       `INSERT INTO memory_files (path, folder, title, content_md, version, updated_by, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(path) DO NOTHING`,
       path,
-      folderOf(path),
+      memoryFolderOf(path),
       title,
       next,
       version,
@@ -522,7 +456,7 @@ const saveOwnedFile = async (
   const row = await getMemoryRow(db, path);
   if (!row) {
     if (expectedVersion !== 0) throw notFound("记忆文件不存在");
-    const folder = folderOf(path);
+    const folder = memoryFolderOf(path);
     if (!folder || /^instructions\//i.test(path) || path.includes("//")) {
       throw badRequest("请在主题文件夹中新建文件");
     }
@@ -623,7 +557,7 @@ export const writeMemoryFile = async (
     if (!sourceRunId || /[\s\p{Cc}<>]/u.test(sourceRunId)) {
       throw badRequest("追加记忆需要可追溯的来源");
     }
-    const body = stripAnnotation(existing.content_md);
+    const body = stripSourceAnnotation(existing.content_md);
     const next = appendCoreEntry(path, body, input.append);
     if (next !== body && (await wasRemovedByOwner(db, path, input.append.text))) {
       throw badRequest("不能恢复主人已修正或删除的内容");
@@ -638,7 +572,7 @@ export const writeMemoryFile = async (
   if (
     actor !== "user" &&
     existing &&
-    stripAnnotation(existing.content_md) === stripAnnotation(op.content_md)
+    stripSourceAnnotation(existing.content_md) === stripSourceAnnotation(op.content_md)
   ) {
     return { status: "unchanged", path, version: existing.version };
   }
@@ -662,6 +596,7 @@ export const deleteMemoryFile = async (
 ): Promise<MemoryDeleteOutcome> => {
   path = normalizeMemoryPath(path);
   if (isProtectedMemory(path)) {
+    // DEF-11（未批准的现状缺陷边界，非长期预期行为）：仓储层返回 400 BAD_REQUEST，与路由层 400 PROTECTED_FILE 不一致，此处保持现状不统一。
     throw badRequest("核心记忆文件不能删除，可以编辑");
   }
   assertWritablePath(path, actor);
