@@ -17,6 +17,7 @@ import { generateCompanionDiary, generateDailyBriefing } from "../src/agent/dail
 import type { Env } from "../src/env";
 import { testModelConfig } from "../src/services/connection-test";
 import { bindConfigStore } from "../src/services/config-store";
+import { bindModelAvailabilityStore } from "../src/services/model-availability";
 import { resolveRuntimeModel } from "../src/services/runtime-config";
 
 const { settings } = vi.hoisted(() => ({ settings: new Map<string, string>() }));
@@ -35,7 +36,21 @@ vi.mock("../src/durable/repos/settings", () => ({
   },
 }));
 
-// config-store 由 UserHub 静态块绑定；本文件未导入 UserHub，需显式绑定内存桩。
+// config-store 与 model-availability 由 UserHub 静态块绑定；本文件未导入 UserHub，需显式绑定内存桩。
+const guardStore = {
+  getSetting: async (_db: unknown, key: string) => settings.get(key) ?? null,
+  getSettingNumber: async (_db: unknown, key: string, fallback = 0) =>
+    Number(settings.get(key) ?? fallback),
+  setSetting: async (_db: unknown, key: string, value: string | number | boolean) => {
+    settings.set(key, String(value));
+  },
+  deleteSetting: async (_db: unknown, key: string) => {
+    settings.delete(key);
+  },
+  accrueUsage: async () => true,
+  recordRunTrace: async () => "trace",
+  tokensInRange: async () => 0,
+};
 bindConfigStore({
   getConfigRow: async (_db, key) => {
     const value = settings.get(key);
@@ -46,6 +61,10 @@ bindConfigStore({
     settings.set(key, nextRaw);
     return true;
   },
+});
+bindModelAvailabilityStore({
+  getSetting: guardStore.getSetting,
+  tokensInRange: guardStore.tokensInRange,
 });
 
 vi.mock("../src/durable/repos/usage", () => ({
@@ -188,6 +207,7 @@ it("A4 applies budget and circuit gates with one deduplicated status notice", as
   let env = configured;
   const now = Date.now();
   const host = {
+    store: guardStore,
     timezone: "UTC",
     now: () => now,
     notify: vi.fn(),
@@ -280,6 +300,7 @@ it("A5 never turns blocked, failed or malformed daily calls into synthetic outpu
 
 it("A6 ignores stale validation and generation results after a concurrent change", async () => {
   const host = {
+    store: guardStore,
     timezone: "UTC",
     now: Date.now,
     notify: vi.fn(),
@@ -322,6 +343,7 @@ it("A7 forwards a safe throttle through dispatch and reopens only after the dela
   });
   let now = Date.now();
   const host = {
+    store: guardStore,
     timezone: "UTC",
     now: () => now,
     notify: vi.fn(),

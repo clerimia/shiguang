@@ -10,13 +10,6 @@
       "retire": "P6-07"
     },
     {
-      "ruleId": "SIZE_PRIORITY_GT_1000",
-      "object": "apps/api/src/agent/pi-providers.ts",
-      "domain": "Agent",
-      "reason": "多种模型提供方适配及故障处理集中在同一模块",
-      "retire": "P6-04"
-    },
-    {
       "ruleId": "API_PRIVATE_REPO",
       "object": {
         "source": "apps/api/src/durable/backup-coordinator.ts",
@@ -28,32 +21,6 @@
       "domain": "恢复",
       "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
       "retire": "P6-07"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
-        "source": "apps/api/src/durable/model-guard.ts",
-        "target": "apps/api/src/durable/repos/usage.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "模型",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P6-04"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
-        "source": "apps/api/src/durable/model-guard.ts",
-        "target": "apps/api/src/durable/repos/settings.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "模型",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P6-04"
     },
     {
       "ruleId": "API_PRIVATE_REPO",
@@ -147,19 +114,6 @@
       "retire": "P6-06"
     },
     {
-      "ruleId": "API_SERVICE_AGENT",
-      "object": {
-        "source": "apps/api/src/services/connection-test.ts",
-        "target": "apps/api/src/agent/pi-providers.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "模型",
-      "reason": "模型服务与 Agent 共用内部模型适配逻辑",
-      "retire": "P6-04"
-    },
-    {
       "ruleId": "API_PRIVATE_REPO",
       "object": {
         "source": "apps/api/src/services/key-rotation.ts",
@@ -184,84 +138,6 @@
       "domain": "恢复",
       "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
       "retire": "P6-07"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
-        "source": "apps/api/src/services/model-availability.ts",
-        "target": "apps/api/src/durable/repos/settings.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "模型",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P6-04"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
-        "source": "apps/api/src/services/model-availability.ts",
-        "target": "apps/api/src/durable/repos/usage.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "模型",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P6-04"
-    },
-    {
-      "ruleId": "API_SERVICE_AGENT",
-      "object": {
-        "source": "apps/api/src/services/model-discovery.ts",
-        "target": "apps/api/src/agent/model-catalog.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "模型",
-      "reason": "模型服务与 Agent 共用内部模型适配逻辑",
-      "retire": "P6-04"
-    },
-    {
-      "ruleId": "API_SERVICE_AGENT",
-      "object": {
-        "source": "apps/api/src/services/model-runtime.ts",
-        "target": "apps/api/src/agent/model-catalog.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "模型",
-      "reason": "模型服务与 Agent 共用内部模型适配逻辑",
-      "retire": "P6-04"
-    },
-    {
-      "ruleId": "API_SERVICE_AGENT",
-      "object": {
-        "source": "apps/api/src/services/model-runtime.ts",
-        "target": "apps/api/src/agent/pi-providers.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "模型",
-      "reason": "模型服务与 Agent 共用内部模型适配逻辑",
-      "retire": "P6-04"
-    },
-    {
-      "ruleId": "API_PRIVATE_REPO",
-      "object": {
-        "source": "apps/api/src/services/model-runtime.ts",
-        "target": "apps/api/src/durable/repos/settings.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "模型",
-      "reason": "现有调用方直接引用私有仓储，尚未收敛到公开能力",
-      "retire": "P6-04"
     },
     {
       "ruleId": "API_SERVICE_DURABLE",

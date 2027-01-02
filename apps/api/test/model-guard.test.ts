@@ -3,9 +3,24 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { emptyUsage } from "../src/agent/pi-providers";
-import { ModelGuard } from "../src/durable/model-guard";
-import { setSetting } from "../src/durable/repos/settings";
-import { accrueUsage, tokensInRange } from "../src/durable/repos/usage";
+import { ModelGuard, type ModelGuardStore } from "../src/durable/model-guard";
+import {
+  deleteSetting,
+  getSetting,
+  getSettingNumber,
+  setSetting,
+} from "../src/durable/repos/settings";
+import { accrueUsage, recordRunTrace, tokensInRange } from "../src/durable/repos/usage";
+
+const guardStore: ModelGuardStore = {
+  getSetting,
+  getSettingNumber,
+  setSetting,
+  deleteSetting,
+  accrueUsage,
+  recordRunTrace,
+  tokensInRange,
+};
 import type { SqliteDatabase } from "../src/durable/sqlite";
 import type { Env } from "../src/env";
 
@@ -43,6 +58,7 @@ describe("ModelGuard (SQLite v1 usage_logs)", () => {
     await withDatabase(async (db) => {
       await setSetting(db, "model_outage_state", "{broken", NOW);
       const guard = new ModelGuard(db, {
+        store: guardStore,
         now: () => NOW,
         timezone: "Asia/Shanghai",
         notify: async () => undefined,
@@ -59,6 +75,7 @@ describe("ModelGuard (SQLite v1 usage_logs)", () => {
     await withDatabase(async (db) => {
       const notifications: Array<{ id: string; text: string }> = [];
       const guard = new ModelGuard(db, {
+        store: guardStore,
         now: () => NOW,
         timezone: "Asia/Shanghai",
         notify: async (id, text) => {
@@ -84,6 +101,7 @@ describe("ModelGuard (SQLite v1 usage_logs)", () => {
     await withDatabase(async (db) => {
       const notifications: Array<{ id: string; text: string }> = [];
       const guard = new ModelGuard(db, {
+        store: guardStore,
         now: () => NOW,
         timezone: "Asia/Shanghai",
         notify: async (id, text) => {
@@ -112,6 +130,7 @@ describe("ModelGuard (SQLite v1 usage_logs)", () => {
       let current = NOW;
       const notices: string[] = [];
       const guard = new ModelGuard(db, {
+        store: guardStore,
         now: () => current,
         timezone: "Asia/Shanghai",
         notify: async (_id, text) => {

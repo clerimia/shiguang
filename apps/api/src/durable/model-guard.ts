@@ -1,6 +1,6 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import type { ModelProbeResponse } from "@shiguang/shared";
-import { emptyUsage, messageText, ModelError, requireModelReady } from "../agent/pi-providers";
+import type { ModelProbeResponse, RunOutcome } from "@shiguang/shared";
+import { emptyUsage, messageText, ModelError, requireModelReady } from "../lib/model-providers";
 import {
   MODEL_OUTAGE_KEY as STATE,
   modelFailureFrom,
@@ -11,8 +11,6 @@ import {
   type ModelStatus,
 } from "../services/model-availability";
 import { localDayRange } from "../lib/time";
-import { accrueUsage, recordRunTrace, tokensInRange } from "./repos/usage";
-import { deleteSetting, getSetting, getSettingNumber, setSetting } from "./repos/settings";
 import type { SqliteDatabase, SqliteExecutor } from "./sqlite";
 
 const INTERVAL = 5 * 60_000;
@@ -32,7 +30,54 @@ interface GuardModel {
   recordModelResult?(): Promise<boolean>;
 }
 
+export interface ModelGuardStore {
+  getSetting(db: SqliteExecutor, key: string): Promise<string | null>;
+  getSettingNumber(db: SqliteExecutor, key: string, fallback?: number): Promise<number>;
+  setSetting(
+    db: SqliteExecutor,
+    key: string,
+    value: string | number | boolean,
+    now: number,
+  ): Promise<void>;
+  deleteSetting(db: SqliteExecutor, key: string): Promise<void>;
+  accrueUsage(
+    db: SqliteExecutor,
+    input: {
+      runId: string;
+      requestId: string;
+      sessionId: string;
+      source: string;
+      provider?: string;
+      model?: string;
+      inputTokens: number;
+      outputTokens: number;
+      totalTokens: number;
+    },
+    dayStart: number,
+    now: number,
+  ): Promise<boolean>;
+  recordRunTrace(
+    db: SqliteExecutor,
+    input: {
+      id?: string;
+      sessionId: string;
+      taskId?: string | null;
+      runId?: string | null;
+      triggerSource: string;
+      batchedEventCount: number;
+      stepsCount?: number;
+      durationMs: number;
+      tokensUsed: number;
+      outcome: RunOutcome;
+      productionKind?: string | null;
+    },
+    now: number,
+  ): Promise<string>;
+  tokensInRange(db: SqliteExecutor, from: number, until: number): Promise<number>;
+}
+
 interface GuardHost {
+  store: ModelGuardStore;
   resolveModel?(): Promise<GuardModel>;
   syncBudget?(): Promise<number | null>;
   now(): number;
@@ -62,30 +107,37 @@ export class ModelGuard {
     private host: GuardHost,
   ) {}
 
+  private readOutage(executor: SqliteExecutor, scope?: string) {
+    return readState(executor, scope, {
+      getSetting: this.host.store.getSetting,
+      tokensInRange: this.host.store.tokensInRange,
+    });
+  }
+
   async isHeld() {
     const model = await this.host.resolveModel?.();
     if (model && needsModelRepair(model.view)) return false;
-    return (await readState(this.db, model?.verificationId)).since !== undefined;
+    return (await this.readOutage(this.db, model?.verificationId)).since !== undefined;
   }
 
   async nextProbe() {
     const model = await this.host.resolveModel?.();
     if (model && (needsModelRepair(model.view) || model.view.reason === "daily_limit")) return;
-    return (await readState(this.db, model?.verificationId)).nextProbe;
+    return (await this.readOutage(this.db, model?.verificationId)).nextProbe;
   }
 
   private async exhaustedDay(tx: SqliteExecutor, now: number) {
-    const limit = await getSettingNumber(tx, "daily_token_limit", -1);
+    const limit = await this.host.store.getSettingNumber(tx, "daily_token_limit", -1);
     if (limit < 0) return;
     const [start, end] = localDayRange(this.host.timezone, now);
-    if ((await tokensInRange(tx, start, end)) >= limit) return start;
+    if ((await this.host.store.tokensInRange(tx, start, end)) >= limit) return start;
   }
 
   private async notifyDailyLimit(now: number): Promise<void> {
     const [start] = localDayRange(this.host.timezone, now);
     const shouldNotify = await this.db.transaction(async (tx) => {
-      if ((await getSetting(tx, DAILY_NOTICE)) === String(start)) return false;
-      await setSetting(tx, DAILY_NOTICE, String(start), now);
+      if ((await this.host.store.getSetting(tx, DAILY_NOTICE)) === String(start)) return false;
+      await this.host.store.setSetting(tx, DAILY_NOTICE, String(start), now);
       return true;
     });
     if (shouldNotify)
@@ -105,7 +157,7 @@ export class ModelGuard {
     }
     const now = this.host.now();
     const status = await this.db.transaction(async (tx) => {
-      const outage = outageStatus(await readState(tx), now);
+      const outage = outageStatus(await this.readOutage(tx), now);
       if (outage) return outage;
       if ((await this.exhaustedDay(tx, now)) !== undefined)
         return { availability: "blocked", reason: "daily_limit" } as const;
@@ -150,7 +202,7 @@ export class ModelGuard {
         const dayStart = localDayRange(this.host.timezone, now)[0];
 
         if (typeof run === "string") {
-          const traceId = await recordRunTrace(
+          const traceId = await this.host.store.recordRunTrace(
             tx,
             {
               sessionId: "main",
@@ -176,7 +228,7 @@ export class ModelGuard {
             now,
           );
         } else {
-          const ok = await accrueUsage(
+          const ok = await this.host.store.accrueUsage(
             tx,
             {
               runId: run.id,
@@ -198,11 +250,11 @@ export class ModelGuard {
         // Usage still belongs to the run, but only its original configuration can
         // receive the observation. Check inside the same transaction as the write.
         if (model?.isCurrent && !(await model.isCurrent(tx))) return;
-        const state = await readState(tx, model?.verificationId);
+        const state = await this.readOutage(tx, model?.verificationId);
         if (state.since !== undefined && run !== "outage_probe") return;
         if (!error) {
           if (state.since === undefined && (state.failures || state.retryAfter))
-            await deleteSetting(tx, STATE);
+            await this.host.store.deleteSetting(tx, STATE);
           return { recorded: true };
         }
         if (error === "context_length_exceeded") return;
@@ -227,11 +279,11 @@ export class ModelGuard {
             state.nextProbe = Math.max(now + INTERVAL, retry ?? 0);
           }
         }
-        await setSetting(tx, STATE, JSON.stringify(state), now);
+        await this.host.store.setSetting(tx, STATE, JSON.stringify(state), now);
         if (!wasHeld && state.since !== undefined) {
           const id = `outage:${state.since}`;
-          if ((await getSetting(tx, OUTAGE_NOTICE_KEY)) !== id) {
-            await setSetting(tx, OUTAGE_NOTICE_KEY, id, now);
+          if ((await this.host.store.getSetting(tx, OUTAGE_NOTICE_KEY)) !== id) {
+            await this.host.store.setSetting(tx, OUTAGE_NOTICE_KEY, id, now);
             return { notice: { id, text: OUTAGE_NOTICE } };
           }
         }
@@ -312,7 +364,7 @@ export class ModelGuard {
     const now = this.host.now();
     const claim = await this.db.transaction(async (tx) => {
       if (model?.isCurrent && !(await model.isCurrent(tx))) return "cooldown";
-      const state = await readState(tx, model?.verificationId);
+      const state = await this.readOutage(tx, model?.verificationId);
       if (state.reason && needsModelRepair({ availability: "blocked", reason: state.reason }))
         return "cooldown";
       if (state.since === undefined) return "healthy";
@@ -323,7 +375,7 @@ export class ModelGuard {
         if (state.nextProbe === undefined || state.nextProbe > now) return "cooldown";
         if (now > deadline) {
           delete state.nextProbe;
-          await setSetting(tx, STATE, JSON.stringify(state), now);
+          await this.host.store.setSetting(tx, STATE, JSON.stringify(state), now);
           return "cooldown";
         }
       }
@@ -331,17 +383,17 @@ export class ModelGuard {
       state.nextProbe = mode === "alarm" && now + INTERVAL <= deadline ? now + INTERVAL : undefined;
       const exhausted = (await this.exhaustedDay(tx, now)) !== undefined;
       if (!exhausted) state.retryAfter = now + INTERVAL;
-      await setSetting(tx, STATE, JSON.stringify(state), now);
+      await this.host.store.setSetting(tx, STATE, JSON.stringify(state), now);
       return exhausted ? "daily_limit" : state.since;
     });
     if (typeof claim !== "number") return claim;
     const reply = await this.complete("outage_probe", "Reply 1", "1", 1, model, model?.probe);
     if (!reply || (reply.stopReason !== "stop" && reply.stopReason !== "length")) return "failed";
     await this.db.transaction(async (tx) => {
-      const state = await readState(tx, model?.verificationId);
+      const state = await this.readOutage(tx, model?.verificationId);
       if (state.since === claim) {
-        await deleteSetting(tx, STATE);
-        await deleteSetting(tx, OUTAGE_NOTICE_KEY);
+        await this.host.store.deleteSetting(tx, STATE);
+        await this.host.store.deleteSetting(tx, OUTAGE_NOTICE_KEY);
       }
     });
     await this.host.recovered(claim);

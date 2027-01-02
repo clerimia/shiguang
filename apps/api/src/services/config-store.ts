@@ -27,6 +27,24 @@ function configStore() {
   return persistence;
 }
 
+export async function readConfigRow(
+  db: SqliteExecutor,
+  key: string,
+): Promise<{ value_json: string } | null> {
+  return configStore().getConfigRow(db, key);
+}
+
+export async function compareAndSetConfigValue(
+  db: SqliteExecutor,
+  key: string,
+  expectedRaw: string | null,
+  nextRaw: string,
+  encrypted: boolean,
+  now: number,
+): Promise<boolean> {
+  return configStore().compareAndSetConfig(db, key, expectedRaw, nextRaw, encrypted, now);
+}
+
 export async function readJsonConfig<T>(db: SqliteExecutor, key: string) {
   const row = await configStore().getConfigRow(db, key);
   const raw = row?.value_json ?? null;

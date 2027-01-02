@@ -1,7 +1,7 @@
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { env, reset, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ModelGuard } from "../src/durable/model-guard";
+import { ModelGuard, type ModelGuardStore } from "../src/durable/model-guard";
 import { listRecentOutbox } from "../src/durable/repos/outbox";
 import {
   BACKUP_STALE_MS,
@@ -14,8 +14,23 @@ import { MAX_CONCURRENT_TASK_RUNS, TaskScheduler } from "../src/durable/task-sch
 import { getHub } from "../src/durable/user-hub";
 import { createTaskRow, enqueueTaskRunIdempotent } from "../src/durable/repos/tasks";
 import type { Env } from "../src/env";
-import { setSetting } from "../src/durable/repos/settings";
-import { accrueUsage } from "../src/durable/repos/usage";
+import {
+  deleteSetting,
+  getSetting,
+  getSettingNumber,
+  setSetting,
+} from "../src/durable/repos/settings";
+import { accrueUsage, recordRunTrace, tokensInRange } from "../src/durable/repos/usage";
+
+const guardStore: ModelGuardStore = {
+  getSetting,
+  getSettingNumber,
+  setSetting,
+  deleteSetting,
+  accrueUsage,
+  recordRunTrace,
+  tokensInRange,
+};
 import { localDayRange } from "../src/lib/time";
 
 const baseBindings = env as unknown as Env;
@@ -168,6 +183,7 @@ describe("Ticket #48: serious failure alerts, deduplication, recovery reset & bu
         throw new Error("should not call upstream when budget exhausted");
       });
       const guard = new ModelGuard(db, {
+        store: guardStore,
         now: () => now,
         timezone: "Asia/Shanghai",
         notify,

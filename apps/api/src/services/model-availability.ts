@@ -1,7 +1,23 @@
-import { getSetting } from "../durable/repos/settings";
-import { tokensInRange } from "../durable/repos/usage";
 import type { SqliteExecutor } from "../durable/sqlite";
 import { localDayRange } from "../lib/time";
+
+export interface ModelAvailabilityStore {
+  getSetting(db: SqliteExecutor, key: string): Promise<string | null>;
+  tokensInRange(db: SqliteExecutor, from: number, until: number): Promise<number>;
+}
+
+// 组合根绑定无状态仓储函数；测试亦可经显式 store 参数注入，避免全局状态耦合。
+let boundStore: Readonly<ModelAvailabilityStore> | undefined;
+export function bindModelAvailabilityStore(port: ModelAvailabilityStore) {
+  if (boundStore) throw new Error("模型可用性存储已绑定");
+  boundStore = Object.freeze({ ...port });
+}
+
+function availabilityStore(override?: ModelAvailabilityStore): Readonly<ModelAvailabilityStore> {
+  const store = override ?? boundStore;
+  if (!store) throw new Error("模型可用性存储尚未绑定");
+  return store;
+}
 
 export const modelFailureMessages = {
   not_configured: "请配置模型密钥和服务地址",
@@ -171,8 +187,12 @@ interface Outage {
 
 export const MODEL_OUTAGE_KEY = "model_outage_state";
 
-export const readModelOutage = async (db: SqliteExecutor, scope?: string): Promise<Outage> => {
-  const raw = await getSetting(db, MODEL_OUTAGE_KEY);
+export const readModelOutage = async (
+  db: SqliteExecutor,
+  scope?: string,
+  store?: ModelAvailabilityStore,
+): Promise<Outage> => {
+  const raw = await availabilityStore(store).getSetting(db, MODEL_OUTAGE_KEY);
   if (!raw) return { scope, failures: 0 };
   try {
     const parsed = JSON.parse(raw) as Partial<Outage>;
@@ -233,6 +253,7 @@ export async function evaluateModelLimits(
   budget: number | null,
   timezone: string,
   now: number,
+  store?: ModelAvailabilityStore,
 ): Promise<{ status: ModelStatus; retryAt: number | null }> {
   const baseRetryAt =
     status.availability === "blocked" &&
@@ -241,11 +262,12 @@ export async function evaluateModelLimits(
       ? verificationRetryAt
       : null;
   if (status.availability !== "ready") return { status, retryAt: baseRetryAt };
-  const outage = outageSnapshot(await readModelOutage(db, verificationId), now);
+  const resolvedStore = availabilityStore(store);
+  const outage = outageSnapshot(await readModelOutage(db, verificationId, resolvedStore), now);
   if (outage && needsModelRepair(outage.status)) return outage;
   if (budget !== null) {
     const [start, end] = localDayRange(timezone, now);
-    if ((await tokensInRange(db, start, end)) >= budget)
+    if ((await resolvedStore.tokensInRange(db, start, end)) >= budget)
       return {
         status: {
           availability: "blocked",
@@ -265,7 +287,9 @@ export async function applyModelLimits(
   budget: number | null,
   timezone: string,
   now: number,
+  store?: ModelAvailabilityStore,
 ): Promise<ModelStatus> {
-  return (await evaluateModelLimits(db, status, verificationId, undefined, budget, timezone, now))
-    .status;
+  return (
+    await evaluateModelLimits(db, status, verificationId, undefined, budget, timezone, now, store)
+  ).status;
 }

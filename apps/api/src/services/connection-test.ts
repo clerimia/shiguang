@@ -3,7 +3,7 @@ import type {
   ModelConfigUpdate,
   ModelTestResponse,
 } from "@shiguang/shared";
-import { createShiguangModels, resolveModelRef } from "../agent/pi-providers";
+import { createShiguangModels, resolveModelRef } from "../lib/model-providers";
 import type { SqliteExecutor } from "../durable/sqlite";
 import type { Env } from "../env";
 import { resolveRuntimeModel } from "./runtime-config";

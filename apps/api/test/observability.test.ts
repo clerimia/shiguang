@@ -8,8 +8,25 @@ import {
 } from "@shiguang/shared";
 import { DurableObjectSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
 import { emptyUsage } from "../src/agent/pi-providers";
-import { ModelGuard } from "../src/durable/model-guard";
+import { ModelGuard, type ModelGuardStore } from "../src/durable/model-guard";
+import {
+  deleteSetting,
+  getSetting,
+  getSettingNumber,
+  setSetting,
+} from "../src/durable/repos/settings";
+import { accrueUsage, recordRunTrace, tokensInRange } from "../src/durable/repos/usage";
 import { getHub } from "../src/durable/user-hub";
+
+const guardStore: ModelGuardStore = {
+  getSetting,
+  getSettingNumber,
+  setSetting,
+  deleteSetting,
+  accrueUsage,
+  recordRunTrace,
+  tokensInRange,
+};
 import type { Env } from "../src/env";
 import { app } from "../src/http/app";
 import { errorResponse } from "../src/lib/errors";
@@ -324,6 +341,7 @@ describe("Synthetic faults and recovery observability across model, Feishu, R2, 
         const db = new DurableObjectSqliteDatabase(state.storage);
         let now = Date.parse("2026-12-28T10:00:00.000Z");
         const guard = new ModelGuard(db, {
+          store: guardStore,
           now: () => now,
           timezone: "Asia/Shanghai",
           notify: async (id, text) => {

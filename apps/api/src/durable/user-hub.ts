@@ -412,6 +412,7 @@ import {
   getOwnerProfile,
   getSessionVersion,
   getSetting,
+  getSettingNumber,
   setConfig,
   setSetting,
   updateBotProfile,
@@ -471,7 +472,7 @@ import {
   type TaskRow,
   type TaskRunRow,
 } from "./repos/tasks";
-import { recordRunTrace } from "./repos/usage";
+import { accrueUsage, recordRunTrace, tokensInRange } from "./repos/usage";
 import {
   createTriggerRow,
   deleteTriggerRow,
@@ -491,6 +492,7 @@ import { isMemoryFtsVirtual, isMomentFtsVirtual, initializeSchema, seedDatabase 
 import { FirstMeetingService, readOnboardingStatus } from "./first-meeting";
 import { getMemoryRow } from "./repos/memory";
 import { bindConfigStore } from "../services/config-store";
+import { bindModelAvailabilityStore } from "../services/model-availability";
 import { briefingPreferenceKey, publishBriefing } from "../domains/daily";
 import { getTask, listTasks, planAlarm } from "../domains/task";
 const onboardingStatus = (db: SqliteExecutor) => readOnboardingStatus(db, getSetting);
@@ -743,6 +745,15 @@ export class UserHub extends DurableObject<Env> {
         return modelEnv;
       });
       this.guard = new ModelGuard(this.db, {
+        store: {
+          getSetting,
+          getSettingNumber,
+          setSetting,
+          deleteSetting,
+          accrueUsage,
+          recordRunTrace,
+          tokensInRange,
+        },
         now: this.now,
         timezone: this.timezone,
         complete: (system, input, maxTokens) =>
@@ -1317,6 +1328,7 @@ export class UserHub extends DurableObject<Env> {
 
   static {
     bindConfigStore({ getConfigRow, compareAndSetConfig });
+    bindModelAvailabilityStore({ getSetting, tokensInRange });
   }
 
   async bootstrap(): Promise<Bootstrap> {

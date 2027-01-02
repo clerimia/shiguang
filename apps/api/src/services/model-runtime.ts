@@ -4,14 +4,15 @@ import type {
   ModelProvider,
   ThinkingLevel,
 } from "@shiguang/shared";
-import { extractModelCapabilities, lookupPiModel } from "../agent/model-catalog";
-import { isMockEnv, resolveModelRef } from "../agent/pi-providers";
-import { getConfigRow, compareAndSetConfig } from "../durable/repos/settings";
+import { extractModelCapabilities, lookupPiModel } from "../lib/model-catalog";
+import { isMockEnv, resolveModelRef } from "../lib/model-providers";
 import type { SqliteExecutor } from "../durable/sqlite";
 import type { Env } from "../env";
 import { ApiError, badRequest } from "../lib/errors";
 import { isPaidModelsDisabled } from "../lib/staging-safety";
 import {
+  compareAndSetConfigValue,
+  readConfigRow,
   readConnectorSecret,
   readJsonConfig,
   saveJsonConfig,
@@ -103,7 +104,7 @@ function mergeTierModels(
 }
 
 export async function readModelConfigRevision(db: SqliteExecutor): Promise<string | null> {
-  return (await getConfigRow(db, MODEL_KEY))?.value_json ?? null;
+  return (await readConfigRow(db, MODEL_KEY))?.value_json ?? null;
 }
 
 export async function readDailyTokenBudget(db: SqliteExecutor, env: Env): Promise<number | null> {
@@ -363,7 +364,7 @@ export async function resolveRuntimeModel(
   if (persist) await saveJsonConfig(db, MODEL_KEY, raw, next, Boolean(next.api_key_enc), now);
   const expected = persist ? JSON.stringify(next) : raw;
   const isCurrent = async (tx: SqliteExecutor) =>
-    ((await getConfigRow(tx, MODEL_KEY))?.value_json ?? null) === expected;
+    ((await readConfigRow(tx, MODEL_KEY))?.value_json ?? null) === expected;
   const recordModelResult = async (failure?: ModelFailure, draft = false) => {
     if (!fingerprint) return false;
     const updated = { ...(persist ? next : stored) };
@@ -391,7 +392,7 @@ export async function resolveRuntimeModel(
         delete updated.testedAt;
       }
     }
-    return compareAndSetConfig(
+    return compareAndSetConfigValue(
       db,
       MODEL_KEY,
       expected,
