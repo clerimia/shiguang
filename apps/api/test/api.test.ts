@@ -671,20 +671,6 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
       );
     });
 
-    const snapshotCounts = async () =>
-      runInDurableObject(getHub(bindings), async (_instance, state) => {
-        const sql = state.storage.sql;
-        const countOf = (table: string) =>
-          Number(sql.exec(`SELECT COUNT(*) AS c FROM ${table}`).one().c);
-        return {
-          tasks: countOf("tasks"),
-          triggers: countOf("task_triggers"),
-          outbox: countOf("outbox"),
-          revisions: countOf("memory_revisions"),
-        };
-      });
-    const before = await snapshotCounts();
-
     const minRes = await api(cookie, "/api/inspector/overview?limit=1");
     expect(minRes.status).toBe(200);
     const minOverview = inspectorOverviewSchema.parse(await minRes.json());
@@ -720,7 +706,20 @@ describe("ShiGuang single-user API (Phases 1–4)", () => {
       expect(aprPart.editable_fields).toEqual([]);
     }
     expect(maxOverview.stats.active_tasks).toBeGreaterThanOrEqual(1);
-    expect(await snapshotCounts()).toEqual(before);
+
+    // 在同一 DO 内直接隔离调用 inspectorOverview，排除 HTTP 鉴权写入并捕获 INSERT/UPDATE/DELETE。
+    await runInDurableObject(getHub(bindings), async (instance, state) => {
+      const sql = state.storage.sql;
+      const totalChanges = () => Number(sql.exec("SELECT total_changes() AS c").one().c);
+      const before = totalChanges();
+      await instance.inspectorOverview(100);
+      const afterRead = totalChanges();
+      expect(afterRead - before).toBe(0);
+
+      // 正对照：原地 UPDATE 不改变行数，但 total_changes() 必须检出写入。
+      sql.exec("UPDATE tasks SET title = title WHERE id = 't_once'");
+      expect(totalChanges() - afterRead).toBe(1);
+    });
   });
 
   it("keeps a parked Run cancellable when pausing a Routine and resolves its card once", async () => {

@@ -363,4 +363,68 @@ describe("InspectorService", () => {
     overview.run_traces.pop();
     expect(sourceTraces).toHaveLength(1);
   });
+
+  it("propagates the exact error from phase 1 without starting phases 2 or 3", async () => {
+    const phase1Error = new Error("harness inspect failed");
+    const deps = createDeps({
+      inspectRuntimeTasks: vi.fn(async () => {
+        throw phase1Error;
+      }),
+    });
+
+    await expect(new InspectorService(deps).overview()).rejects.toBe(phase1Error);
+    expect(deps.latestRevisionTimestampForRun).not.toHaveBeenCalled();
+    expect(deps.memoryRevisionsForRun).not.toHaveBeenCalled();
+    expect(deps.listEnabledTriggers).not.toHaveBeenCalled();
+    expect(deps.listRecentOutbox).not.toHaveBeenCalled();
+    expect(deps.listPendingApprovals).not.toHaveBeenCalled();
+    expect(deps.listRunTraces).not.toHaveBeenCalled();
+    expect(deps.countPendingOutbox).not.toHaveBeenCalled();
+    expect(deps.countPendingApprovals).not.toHaveBeenCalled();
+    expect(deps.countActiveTasks).not.toHaveBeenCalled();
+    expect(deps.countArtifacts).not.toHaveBeenCalled();
+    expect(deps.countMemoryFiles).not.toHaveBeenCalled();
+  });
+
+  it("propagates the exact error from phase 2 revision reads without starting phase 3", async () => {
+    const tsError = new Error("revision timestamp read failed");
+    const tsFailDeps = createDeps({
+      latestDreamingRunIds: vi.fn(async () => ["dream_1"]),
+      latestRevisionTimestampForRun: vi.fn(async () => {
+        throw tsError;
+      }),
+    });
+
+    await expect(new InspectorService(tsFailDeps).overview()).rejects.toBe(tsError);
+    expect(tsFailDeps.memoryRevisionsForRun).not.toHaveBeenCalled();
+    expect(tsFailDeps.listEnabledTriggers).not.toHaveBeenCalled();
+    expect(tsFailDeps.listRecentOutbox).not.toHaveBeenCalled();
+    expect(tsFailDeps.listPendingApprovals).not.toHaveBeenCalled();
+    expect(tsFailDeps.listRunTraces).not.toHaveBeenCalled();
+    expect(tsFailDeps.countPendingOutbox).not.toHaveBeenCalled();
+    expect(tsFailDeps.countPendingApprovals).not.toHaveBeenCalled();
+    expect(tsFailDeps.countActiveTasks).not.toHaveBeenCalled();
+    expect(tsFailDeps.countArtifacts).not.toHaveBeenCalled();
+    expect(tsFailDeps.countMemoryFiles).not.toHaveBeenCalled();
+
+    const revError = new Error("revision list read failed");
+    const revFailDeps = createDeps({
+      latestDreamingRunIds: vi.fn(async () => ["dream_1"]),
+      latestRevisionTimestampForRun: vi.fn(async () => NOW),
+      memoryRevisionsForRun: vi.fn(async () => {
+        throw revError;
+      }),
+    });
+
+    await expect(new InspectorService(revFailDeps).overview()).rejects.toBe(revError);
+    expect(revFailDeps.listEnabledTriggers).not.toHaveBeenCalled();
+    expect(revFailDeps.listRecentOutbox).not.toHaveBeenCalled();
+    expect(revFailDeps.listPendingApprovals).not.toHaveBeenCalled();
+    expect(revFailDeps.listRunTraces).not.toHaveBeenCalled();
+    expect(revFailDeps.countPendingOutbox).not.toHaveBeenCalled();
+    expect(revFailDeps.countPendingApprovals).not.toHaveBeenCalled();
+    expect(revFailDeps.countActiveTasks).not.toHaveBeenCalled();
+    expect(revFailDeps.countArtifacts).not.toHaveBeenCalled();
+    expect(revFailDeps.countMemoryFiles).not.toHaveBeenCalled();
+  });
 });
