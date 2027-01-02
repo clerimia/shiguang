@@ -10,7 +10,6 @@ import type {
 import { newId, toIso } from "@shiguang/shared";
 import { badRequest, conflict, notFound } from "../../lib/errors";
 import type { SqliteDatabase, SqliteExecutor, SqliteValue } from "../sqlite";
-import { revokeArtifactShareForDeletedArtifact } from "../artifact-shares";
 
 interface ArtifactRow {
   id: string;
@@ -394,21 +393,20 @@ export const getArtifactRevision = async (
   return { artifact: mapSummary(row), revision: mapRevision(rev) };
 };
 
-export const deleteArtifact = async (
-  db: SqliteDatabase,
+/** 仅在当前事务内执行软删除；公开分享撤销与生命周期审计由上层 ArtifactService 协调。 */
+export const softDeleteArtifactRecord = async (
+  db: SqliteExecutor,
   id: string,
   now: number,
-): Promise<boolean> =>
-  db.transaction(async (tx) => {
-    const changed = await tx.runCounted(
-      `UPDATE artifacts SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
-      now,
-      now,
-      id,
-    );
-    if (changed > 0) await revokeArtifactShareForDeletedArtifact(tx, id);
-    return changed > 0;
-  });
+): Promise<boolean> => {
+  const changed = await db.runCounted(
+    `UPDATE artifacts SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
+    now,
+    now,
+    id,
+  );
+  return changed > 0;
+};
 
 export const listArtifactsForTask = async (
   db: SqliteExecutor,

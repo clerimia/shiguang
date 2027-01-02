@@ -325,19 +325,6 @@
       "retire": "P6-05"
     },
     {
-      "ruleId": "API_REPO_UPWARD",
-      "object": {
-        "source": "apps/api/src/durable/repos/artifacts.ts",
-        "target": "apps/api/src/durable/artifact-shares.ts",
-        "scope": "production",
-        "kind": "runtime",
-        "syntax": "import"
-      },
-      "domain": "Artifact",
-      "reason": "仓储依赖上层实现，存储与业务决策尚未分离",
-      "retire": "P5-01"
-    },
-    {
       "ruleId": "API_PRIVATE_REPO",
       "object": {
         "source": "apps/api/src/durable/repos/browser-handoffs.ts",

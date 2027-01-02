@@ -33,17 +33,17 @@ export async function getArtifactShareState(
   };
 }
 
-interface CreateShare {
+export interface CreateShare {
   artifactId: string;
   version: number;
   expectedShareEpoch: number;
   tokenHash: string;
 }
-interface RevokeShare {
+export interface RevokeShare {
   artifactId: string;
   bindingId: string;
 }
-interface UpdateShare extends RevokeShare {
+export interface UpdateShare extends RevokeShare {
   version: number;
 }
 

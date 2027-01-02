@@ -252,6 +252,7 @@ import {
   type RotationStateView,
 } from "../services/key-rotation";
 import { fetchPageText, searchWeb, tavilySearch } from "../services/web";
+import { ArtifactService } from "../domains/artifact";
 import * as shares from "./artifact-shares";
 import type { ArtifactRef } from "@shiguang/shared";
 import {
@@ -290,6 +291,7 @@ import {
   listArtifactRefsForRun,
   listArtifacts as listArtifactRows,
   listArtifactsForTask,
+  softDeleteArtifactRecord,
 } from "./repos/artifacts";
 import {
   deleteArtifactWithLifecycle,
@@ -1560,7 +1562,7 @@ export class UserHub extends DurableObject<Env> {
 
   async getArtifactShareState(artifactId: string) {
     await this.ready;
-    return shares.getArtifactShareState(this.db, artifactId);
+    return this.artifactService().getShareState(artifactId);
   }
   async createArtifactShare(input: {
     artifactId: string;
@@ -1570,27 +1572,27 @@ export class UserHub extends DurableObject<Env> {
   }) {
     await this.ready;
     this.assertOperating();
-    return shares.createArtifactShare(this.db, input, this.now());
+    return this.artifactService().createShare(input);
   }
   async updateArtifactShare(input: { artifactId: string; version: number; bindingId: string }) {
     await this.ready;
     this.assertOperating();
-    return shares.updateArtifactShare(this.db, input, this.now());
+    return this.artifactService().updateShare(input);
   }
   async revokeArtifactShare(input: { artifactId: string; bindingId: string }) {
     await this.ready;
     this.assertOperating();
-    return shares.revokeArtifactShare(this.db, input, this.now());
+    return this.artifactService().revokeShare(input);
   }
   async resolveArtifactShare(tokenHash: string) {
     await this.ready;
     if (this.operatingFrozen) return null;
-    return shares.resolveArtifactShare(this.db, tokenHash);
+    return this.artifactService().resolvePublicShare(tokenHash);
   }
   async resolveArtifactShareDownload(tokenHash: string, bindingId: string) {
     await this.ready;
     if (this.operatingFrozen) return null;
-    return shares.resolveArtifactShareDownload(this.db, tokenHash, bindingId);
+    return this.artifactService().resolvePublicShareDownload(tokenHash, bindingId);
   }
 
   async getArtifact(id: string): Promise<ArtifactDetail | null> {
@@ -1606,6 +1608,27 @@ export class UserHub extends DurableObject<Env> {
     return getArtifactRevision(this.db, id, version);
   }
 
+  private artifactService(): ArtifactService {
+    return new ArtifactService({
+      repo: { softDelete: softDeleteArtifactRecord },
+      shares: {
+        getState: (artifactId) => shares.getArtifactShareState(this.db, artifactId),
+        create: (input, now) => shares.createArtifactShare(this.db, input, now),
+        update: (input, now) => shares.updateArtifactShare(this.db, input, now),
+        revoke: (input, now) => shares.revokeArtifactShare(this.db, input, now),
+        resolvePublic: (tokenHash) => shares.resolveArtifactShare(this.db, tokenHash),
+        resolvePublicDownload: (tokenHash, bindingId) =>
+          shares.resolveArtifactShareDownload(this.db, tokenHash, bindingId),
+        revokeForDeletedArtifact: shares.revokeArtifactShareForDeletedArtifact,
+      },
+      lifecycle: {
+        deleteWithLifecycle: deleteArtifactWithLifecycle,
+        restoreWithLifecycle: restoreArtifactWithLifecycle,
+      },
+      now: () => this.now(),
+    });
+  }
+
   private withArtifactLifecycleLock<T>(fn: () => Promise<T>): Promise<T> {
     const work = this.artifactLifecycleQueue.then(fn);
     this.artifactLifecycleQueue = work.then(
@@ -1619,7 +1642,7 @@ export class UserHub extends DurableObject<Env> {
     await this.ready;
     this.assertOperating();
     const ok = await this.withArtifactLifecycleLock(() =>
-      this.db.transaction((tx) => deleteArtifactWithLifecycle(tx, id, this.now())),
+      this.db.transaction((tx) => this.artifactService().deleteWithLifecycle(tx, id)),
     );
     if (ok) await this.syncAlarm();
     return ok;
@@ -1629,7 +1652,7 @@ export class UserHub extends DurableObject<Env> {
     await this.ready;
     this.assertOperating();
     const result = await this.withArtifactLifecycleLock(() =>
-      this.db.transaction((tx) => restoreArtifactWithLifecycle(tx, id, this.now())),
+      this.db.transaction((tx) => this.artifactService().restore(tx, id)),
     );
     if (result.status === "restored" && !result.alreadyActive) await this.syncAlarm();
     return result;
