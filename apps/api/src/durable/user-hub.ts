@@ -394,7 +394,6 @@ import {
   bumpSessionVersion,
   compareAndSetConfig,
   deleteSetting,
-  getConfigRow,
   getBotProfile,
   getConfigRow,
   getOwnerProfile,
